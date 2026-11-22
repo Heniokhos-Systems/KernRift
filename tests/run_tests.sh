@@ -39319,6 +39319,9 @@ stp xzr, xzr, [sp, #-16]!
 movz x0, #0x3C5
 dsb ish
 dmb ish
+yield
+wfe
+sev
 and x0, x1, #0xffff0000ffff0000
 orr x0, xzr, #0x5555555555555555
 and x0, x1, #0xffffffff00000000
@@ -39725,6 +39728,86 @@ A1PY
 )
     if [ "${A1_O#ok }" != "$A1_O" ]; then PASS=$((PASS + 1)); echo "  docs_asm_examples_follow_rules: PASS (${A1_O#ok })"
     else echo "FAIL: docs_asm_examples_follow_rules ($(tr '\n' ';' <<< "$A1_O" | cut -c1-400))"; FAIL=$((FAIL + 1)); fi
+fi
+
+# --- FT-K2 (#333, #353): arm64 `yield`, the arm64 listing's missing hint and
+# compare mnemonics, and section 14's x86_64 list complete. Red at 8a55d7fa:
+# `yield` was "unrecognized" (unlocated), wfe/sev listed with a blank
+# mnemonic, `cmp` listed as `sub sp, ...`, and the x86 list missed 37 forms.
+# k2_words TARGET MODE TEXT -> the listing words between the A1 markers.
+k2_words() {
+    a1_flags $1 $2
+    printf 'fn f() {\n    asm { "movz x17, #0xbeef"; "%s"; "movz x17, #0xfeed" } clobbers(x17)\n}\nfn main() { f()  exit(0) }\n' "$3" > $A1_D/k2.kr
+    rm -f $A1_D/k2.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k2.kr -o k2.s > /dev/null 2>&1 )
+    awk '/: d297ddf1/ {on=1; next} /: d29fddb1/ {on=0} on { print $2 }' $A1_D/k2.s 2> /dev/null | tr '\n' ' ' | sed 's/ $//'
+}
+# k2_lst TARGET MODE HEXWORD -> the listing text of a raw word (after the word).
+k2_lst() {
+    a1_flags $1 $2
+    printf 'fn f() {\n    asm { "movz x17, #0xbeef"; "0x%s"; "movz x17, #0xfeed" } clobbers(x0, x2, x17)\n}\nfn main() { f()  exit(0) }\n' "$3" > $A1_D/k2l.kr
+    rm -f $A1_D/k2l.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k2l.kr -o k2l.s > /dev/null 2>&1 )
+    awk '/: d297ddf1/ {on=1; next} /: d29fddb1/ {on=0} on { sub(/^[ \t]*[0-9a-f]+: [0-9a-f]+[ \t]*/, ""); print }' $A1_D/k2l.s 2> /dev/null | head -1
+}
+# asm_a64_yield_encodes: "yield" is HINT #1, d503203f, IR / --legacy / -c.
+for K2_M in ir legacy obj; do
+    K2_W=$(k2_words linux $K2_M yield)
+    [ "$K2_W" = d503203f ] || A1_BAD="$A1_BAD $K2_M: got '$K2_W';"
+done
+a1_row asm_a64_yield_encodes "yield = d503203f, IR/--legacy/-c"
+# asm_a64_yield_trailing_text_refused: the located #245 trailing-text error,
+# as for wfe/sev (it was the unlocated "unrecognized asm instruction").
+a1_try linux "ir legacy obj" 'yield x' "$(a1_trail 'yield x' 'x')"
+a1_row asm_a64_yield_trailing_text_refused "'yield x': the located #245 trailing-text error"
+# win_asm_a64_yield_accepted: a Windows arm64 build of the new mnemonic (the
+# #143 scanner runs there). It does not test the write classification -- a
+# zero-operand mnemonic names no register either way; asm_write_class_covers_
+# assembler is that guard.
+for K2_M in ir legacy; do
+    K2_W=$(k2_words windows $K2_M yield)
+    [ "$K2_W" = d503203f ] || A1_BAD="$A1_BAD windows $K2_M: got '$K2_W';"
+done
+a1_row win_asm_a64_yield_accepted "--target=windows arm64: yield builds as d503203f, IR/--legacy"
+# asm_listing_a64_yield / asm_listing_a64_wfe_sev: the listing names them.
+for K2_M in ir legacy; do
+    K2_T=$(k2_lst linux $K2_M d503203f); [ "$K2_T" = yield ] || A1_BAD="$A1_BAD $K2_M d503203f: '$K2_T';"
+done
+a1_row asm_listing_a64_yield "d503203f lists as yield"
+for K2_P in d503205f:wfe d503209f:sev; do
+    for K2_M in ir legacy; do
+        K2_T=$(k2_lst linux $K2_M ${K2_P%%:*}); [ "$K2_T" = "${K2_P#*:}" ] || A1_BAD="$A1_BAD $K2_M ${K2_P%%:*}: '$K2_T';"
+    done
+done
+a1_row asm_listing_a64_wfe_sev "d503205f lists as wfe, d503209f as sev (they were blank)"
+# asm_listing_a64_cmp_not_sub_sp (#353): ADDS/SUBS set flags, and with Rd = 31
+# they are cmn/cmp (Rd 31 is xzr there). The listing ignored the S bit and
+# printed `subs xzr, x0, #5` as `sub sp, x0, #5`.
+for K2_P in 'f100141f|cmp x0, #5' 'eb01001f|cmp x0, x1' 'f1001402|subs x2, x0, #5' 'b100141f|cmn x0, #5' \
+            'ab01001f|cmn x0, x1' 'b1001402|adds x2, x0, #5' 'eb010002|subs x2, x0, x1' 'd1001402|sub x2, x0, #5'; do
+    for K2_M in ir legacy; do
+        K2_T=$(k2_lst linux $K2_M ${K2_P%%|*}); [ "$K2_T" = "${K2_P#*|}" ] || A1_BAD="$A1_BAD $K2_M ${K2_P%%|*}: '$K2_T' want '${K2_P#*|}';"
+    done
+done
+a1_row asm_listing_a64_cmp_not_sub_sp "cmp/cmn/subs/adds listed by their flag-setting names (#353)"
+# lang_doc_lists_a64_yield / lang_doc_lists_x86_pause_mfence: section 14's
+# "Supported instructions" lists name them.
+K2_DOC=$DIR/../docs/LANGUAGE.md
+K2_X86=$(awk '/^## 14\. /{s=1} s && /^\*\*x86_64\*\*/{x=1} s && /^\*\*ARM64\*\*/{x=0; a=1} s && /^Register 31 must/{a=0} x {print "X " $0} a {print "A " $0}' $K2_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -q '^A .*`yield`' <<< "$K2_X86"; then PASS=$((PASS + 1)); echo "  lang_doc_lists_a64_yield: PASS"
+else echo "FAIL: lang_doc_lists_a64_yield (section 14's ARM64 list does not name \`yield\`)"; FAIL=$((FAIL + 1)); fi
+TOTAL=$((TOTAL + 1))
+if grep -q '^X .*`pause`' <<< "$K2_X86" && grep -q '^X .*`mfence`' <<< "$K2_X86"; then PASS=$((PASS + 1)); echo "  lang_doc_lists_x86_pause_mfence: PASS"
+else echo "FAIL: lang_doc_lists_x86_pause_mfence (section 14's x86_64 list does not name both \`pause\` and \`mfence\`)"; FAIL=$((FAIL + 1)); fi
+# lang_doc_x86_asm_list_complete: a declared keyword -> doc-form manifest over
+# asm_emit_x86 (exit 2 = a keyword unmapped or stale, 1 = a form undocumented).
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row lang_doc_x86_asm_list_complete "needs python3"
+else
+    K2_O=$(python3 -I -B "$DIR/helpers/x86_asm_doc_manifest.py" "$DIR/../src/codegen.kr" $K2_DOC 2>&1); K2_RC=$?
+    if [ $K2_RC = 0 ]; then PASS=$((PASS + 1)); echo "  lang_doc_x86_asm_list_complete: PASS (${K2_O#x86_asm_doc_manifest: })"
+    else echo "FAIL: lang_doc_x86_asm_list_complete (rc=$K2_RC: $(cut -c1-400 <<< "$K2_O"))"; FAIL=$((FAIL + 1)); fi
 fi
 rm -rf $A1_D
 
