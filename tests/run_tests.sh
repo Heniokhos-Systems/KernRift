@@ -24316,19 +24316,14 @@ img_refuses stacktop_range "must be below 2^32 on arm64" --arch=arm64 --target=n
 #    consume it (mirrors --load-addr=0's existing refusal).
 img_refuses stacktop_zero_refused "stack-top=0 is refused" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0
 
-# 5. x86_64 ACCEPTS a stack top that is not 16-byte aligned -- the asymmetry
-#    with arm64 is deliberate (D4) and must be pinned as an ACCEPT, not a
-#    refusal: a shared alignment rule would be wrong on one of the two
-#    arches. 0x90001 is neither 16-byte aligned nor 4-byte aligned.
-TOTAL=$((TOTAL + 1))
-rm -f $SUITE_TMP/krc_stk_$$
-if $KRC $KRC_FLAGS "$STK_SRC" -o $SUITE_TMP/krc_stk_$$ --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90001 >/dev/null 2>&1 \
-   && [ -f $SUITE_TMP/krc_stk_$$ ]; then
-    PASS=$((PASS + 1)); echo "  stacktop_x86_accepts_unaligned_16: PASS"
-else
-    echo "FAIL: stacktop_x86_accepts_unaligned_16"; FAIL=$((FAIL + 1))
-fi
-rm -f $SUITE_TMP/krc_stk_$$
+# 5. x86_64 REFUSES a stack top that is not 16-byte aligned (#352, FT-K3).
+#    This row used to pin the opposite (D4: "x86_64 accepts any alignment",
+#    stacktop_x86_accepts_unaligned_16). That was wrong: the stub sets rsp to
+#    the value and `call`s the entry function, and the ABI wants rsp a
+#    multiple of 16 at a call, so the entry started misaligned. 0x90001 is
+#    neither 16- nor 4-byte aligned; 0x90008 is the 8-mod-16 case.
+img_refuses image_x86_64_stack_top_unaligned_refused "must be 16-byte aligned on x86_64" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90001
+img_refuses image_x86_64_stack_top_unaligned8_refused "must be 16-byte aligned on x86_64" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90008
 
 # 6. x86_64 has its OWN range rule, independent of arm64's 2^32/alignment
 #    rules (review C4/N2): a stack top >= 0x80000000 is refused because the
@@ -24367,7 +24362,7 @@ img_refuses stacktop_x86_range_collision "0x1000-0x4000 on x86_64" --arch=x86_64
 #     Both edges are pinned as rows because a one-sided fix is exactly how the
 #     off-by-eight got here: the refusal above (6b, 0x2000) is green under BOTH
 #     the wrong rule and the right one, so it could never have caught this.
-#     0x4007 is the last refused value and 0x4008 the first accepted one.
+#     0x4007 is the last value the band refuses; 0x4008 is then refused by the 16-byte rule (#352), so 0x4010 is the first accepted one.
 stk_accepts() {   # $1 label, $2... krc args -- the accept twin of img_refuses
     local label="$1"; shift
     TOTAL=$((TOTAL + 1))
@@ -24386,8 +24381,12 @@ img_refuses stacktop_x86_page_table_high_edge_refused "0x1000-0x4000 on x86_64" 
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4000
 img_refuses stacktop_x86_page_table_last_refused "0x1000-0x4000 on x86_64" \
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4007
-stk_accepts stacktop_x86_page_table_first_accepted \
+# 0x4008 clears the tables but is not 16-aligned (#352): refused by the
+# alignment rule, which runs after the band so 0x4007 keeps the band message.
+img_refuses stacktop_x86_page_table_edge_unaligned_refused "must be 16-byte aligned on x86_64" \
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4008
+stk_accepts stacktop_x86_page_table_first_accepted \
+    --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4010
 
 # 7. arm64 refuses a stack top INSIDE THE IMAGE, exactly as x86_64 does.
 #    This rule is architecture-independent -- the first push writes
@@ -24636,8 +24635,15 @@ img_refuses reset_vector_page_table_low_edge_refused "0x1000-0x7000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x1001
 img_refuses reset_vector_page_table_high_edge_refused "0x1000-0x7000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7007
-stk_accepts reset_vector_page_table_high_edge_accepted \
+# 0x7008 clears the band but is not 16-aligned (#352): the first accepted
+# value is 0x7010. resetvec_x86_64_stack_top_unaligned_refused: the 16-byte
+# rule applies under --reset-vector too (the stage does movabs rsp + call).
+img_refuses reset_vector_page_table_edge_unaligned_refused "must be 16-byte aligned on x86_64" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7008
+stk_accepts reset_vector_page_table_high_edge_accepted \
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7010
+img_refuses resetvec_x86_64_stack_top_unaligned_refused "must be 16-byte aligned on x86_64" \
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x80004
 
 # 8. --stack-top= at or above the reset-vector stage's own 4 GiB identity
 #    map ceiling: refused (review r1 Important 1). Excluding B2's whole x86
@@ -24657,7 +24663,7 @@ stk_accepts reset_vector_page_table_high_edge_accepted \
 img_refuses reset_vector_above_4gib_map_refused "below 0x100000000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x100000000
 stk_accepts reset_vector_at_4gib_map_edge_accepted \
-    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0xFFFFFFFF
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0xFFFFFFF0
 
 # 9. Payload too large for the fixed 65536-byte image: THE REFUSAL THAT
 #    MATTERS MOST, and the one Task 1 does NOT implement. Its absence is not
@@ -25228,7 +25234,8 @@ else
     rvs_ovl_row resetvec_stack_top_in_payload_refused 1048584 R
     # High edge: one byte of the push still inside, then fully clear.
     rvs_ovl_row resetvec_stack_top_payload_high_edge_refused $(( 1048576 + rvs_pl + 7 )) R
-    rvs_ovl_row resetvec_stack_top_payload_high_edge_accepted $(( 1048576 + rvs_pl + 8 )) A
+    # the first value past the band that is also 16-aligned (#352)
+    rvs_ovl_row resetvec_stack_top_payload_high_edge_accepted $(( (1048576 + rvs_pl + 8 + 15) / 16 * 16 )) A
 fi
 rm -f "$RVS_SRC" "$RVS_A" "$RVS_B" "$RVS_P"
 
@@ -25971,8 +25978,211 @@ hd_bound() {
 hd_bound help_docs_stacktop_ceiling      0x40000000 0x40000000 A "the identity map covers exactly the first 1 GiB, and the bound is inclusive: the first push from 0x40000000 lands at 0x3FFFFFF8, inside the map"
 hd_bound help_docs_stacktop_above_ceiling 0x40000000 0x40000010 R "one step past the stated ceiling must be refused, or the ceiling is decorative"
 hd_bound help_docs_stacktop_pt_low        0x1000     0x1000     A "0x1000 is the highest stack top whose first push clears the page tables (it lands at 0xFF8)"
-hd_bound help_docs_stacktop_pt_high       0x4008     0x4008     A "0x4008 is the lowest stack top whose first push clears the page tables (it lands at 0x4000)"
-hd_bound help_docs_stacktop_pt_inside     0x4008     0x4007     R "one below the stated low bound pushes into the page directory's last entry"
+hd_bound help_docs_stacktop_pt_high       0x4010     0x4010     A "0x4010 is the lowest accepted stack top above the page tables: 0x4008 is the lowest whose first push clears them (it lands at 0x4000), and the stack top must also be 16-aligned (#352)"
+hd_bound help_docs_stacktop_pt_inside     0x4010     0x4007     R "below the stated low bound the first push lands in the page directory's last entry"
+
+# --- FT-K3 (#334, #352): statics are 8-aligned on every backend and
+# container, and the bare-metal flags that could break it are refused.
+# Measured at 8a55d7fa (design note): every container already places statics
+# 8-aligned EXCEPT a flat x86_64 image at an x86_64 --load-addr that is not a
+# multiple of 8 (accepted; the multiboot stub embeds it). The layout rows are
+# therefore guards -- their mutation proofs (static_declare_array's
+# after-array pad removed; the 8-byte pad before emit_static_data removed) are
+# recorded with the task. A 3-byte string literal sits before the statics so
+# the second mutation actually moves them.
+K3_D=$SUITE_TMP/k3; rm -rf $K3_D; mkdir -p $K3_D
+cat > $K3_D/mk.kr <<'K3EOF'
+struct P { u8 x  u64 y }
+static u64 mk1 = 0x1122334455667788
+static u8[3] a
+static u16 h = 0x7a7b
+static u64[1] w
+static u8[5] c
+static u64[4] w4
+static P ps
+static u32[3] t3
+static u64 mk2 = 0x8877665544332211
+fn main() {
+    u64 va = a
+    w[0] = va + h
+    w4[1] = c
+    w4[2] = "abc"
+    ps.y = t3
+}
+K3EOF
+# The lkm form needs init/exit functions; same statics.
+sed 's/^fn main() {/@module_init\nfn kinit() -> u64 {/; s/^    ps.y = t3$/    ps.y = t3\n    return 0/' $K3_D/mk.kr > $K3_D/lkm.kr
+printf '\n@module_exit\nfn kexit() {\n}\n' >> $K3_D/lkm.kr
+# The markers are never READ: a read can fold to an immediate, putting the
+# marker bytes in the code too (the checker then refuses them as not unique).
+# k3_struct ROW SOURCE FLAGS...: build, then static_align_check.py.
+k3_check() {   # $1 row, $2 file, [$3 --flat BASE]
+    local out rc; out=$(python3 -I -B "$DIR/helpers/static_align_check.py" "$2" $3 2>&1); rc=$?
+    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS (${out#ok: })"
+    else echo "FAIL: $1 (rc=$rc: $out)"; FAIL=$((FAIL + 1)); fi
+}
+k3_struct() {   # $1 row, $2 source, rest = flags
+    local row=$1 src=$2; shift 2
+    TOTAL=$((TOTAL + 1))
+    rm -f $K3_D/o.bin
+    if ! command -v python3 > /dev/null 2>&1; then skip_row $row "needs python3"; return; fi
+    if ! ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" $src -o o.bin > o.log 2>&1 ) || [ ! -f $K3_D/o.bin ]; then
+        echo "FAIL: $row (did not build: $(grep -m1 error $K3_D/o.log | cut -c1-160))"; FAIL=$((FAIL + 1)); return
+    fi
+    k3_check $row $K3_D/o.bin
+}
+for K3_M in ir legacy; do
+    K3_L=""; [ $K3_M = legacy ] && K3_L=--legacy
+    for K3_C in "linux x86_64" "linux arm64" "android x86_64" "android arm64" "windows x86_64" "windows arm64" "macos x86_64" "macos arm64"; do
+        set -- $K3_C
+        K3_N=$1_$2; [ $1 = linux ] && K3_N=elf_$2; [ $1 = windows ] && K3_N=pe_$2; [ $1 = macos ] && K3_N=macho_$2
+        k3_struct static_u64_naturally_aligned_${K3_N}_$K3_M mk.kr --arch=$2 --target=$1 $K3_L
+    done
+done
+k3_struct static_u64_naturally_aligned_freestanding_x86_64 mk.kr --arch=x86_64 --freestanding
+k3_struct static_u64_naturally_aligned_freestanding_arm64 mk.kr --arch=arm64 --freestanding
+for K3_A in x86_64 arm64; do
+    for K3_T in linux windows macos; do
+        k3_struct static_u64_naturally_aligned_obj_${K3_T}_$K3_A mk.kr --arch=$K3_A --target=$K3_T -c
+    done
+    k3_struct static_u64_naturally_aligned_uefi_$K3_A mk.kr --arch=$K3_A --target=none --emit=uefi
+done
+k3_struct static_u64_naturally_aligned_lkm lkm.kr --arch=x86_64 --emit=lkm
+# Flat images: the address is the load address plus the file offset.
+k3_flat() {   # $1 row, $2 base, [$3 file-offset of the slice], rest = flags
+    local row=$1 base=$2 skip=$3; shift 3
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/o.bin
+    if ! ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o o.bin > o.log 2>&1 ) || [ ! -f $K3_D/o.bin ]; then
+        echo "FAIL: $row (did not build: $(grep -m1 error $K3_D/o.log | cut -c1-160))"; FAIL=$((FAIL + 1)); return
+    fi
+    k3_check $row $K3_D/o.bin "--flat $(( base - skip ))"
+}
+k3_flat static_u64_naturally_aligned_image_x86_64 0x100008 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100008
+k3_flat static_u64_naturally_aligned_image_stub_x86_64 0x100000 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000
+k3_flat static_u64_naturally_aligned_image_arm64 0x40000000 0 --arch=arm64 --target=none --emit=image --load-addr=0x40000000
+k3_flat static_u64_naturally_aligned_image_header_arm64 0x40000000 0 --arch=arm64 --target=none --emit=image --load-addr=0x40000000 --stack-top=0x40800000 --image-header
+k3_flat static_u64_naturally_aligned_reset_vector 0xFFFF0000 0 --arch=x86_64 --target=none --emit=image --reset-vector --stack-top=0x80000
+# ARX: the loader places the container page-congruently (header align 4096),
+# so the file offset's residue is the load address's.
+k3_flat static_u64_naturally_aligned_arx_x86_64 0 0 --arch=x86_64 --target=none --emit=arx
+k3_flat static_u64_naturally_aligned_arx_arm64 0 0 --arch=arm64 --target=none --emit=arx
+# The fat .krbo: every slice.
+TOTAL=$((TOTAL + 1))
+rm -rf $K3_D/sl $K3_D/fat.krbo; mkdir -p $K3_D/sl
+K3_BAD=""
+if ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" mk.kr -o fat.krbo > o.log 2>&1 ) \
+   && python3 -I -B "$DIR/helpers/krbo_slices.py" $K3_D/fat.krbo $K3_D/sl > /dev/null 2>&1; then
+    K3_NS=0
+    for K3_F in $K3_D/sl/*; do
+        K3_NS=$((K3_NS + 1))
+        python3 -I -B "$DIR/helpers/static_align_check.py" $K3_F > /dev/null 2>&1 || K3_BAD="$K3_BAD $(basename $K3_F)"
+    done
+    [ $K3_NS = 8 ] || K3_BAD="$K3_BAD (want 8 slices, got $K3_NS)"
+else K3_BAD="did not build or slice"; fi
+if [ -z "$K3_BAD" ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_krbo: PASS (all 8 slices)"
+else echo "FAIL: static_u64_naturally_aligned_krbo ($K3_BAD)"; FAIL=$((FAIL + 1)); fi
+# The fat boot image: the x86_64 multiboot slice at x86_load + its offset.
+TOTAL=$((TOTAL + 1)); rm -f $K3_D/fat.img
+K3_O=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --target=none --arch=x86_64,arm64 --emit=fatimage mk.kr -o fat.img 2>&1 )
+K3_MB=$(sed -n 's/.*x86_64 multiboot: file=\([0-9]*\) .* load=\([0-9]*\) .*/\1 \2/p' <<< "$K3_O" | head -1)
+if [ -f $K3_D/fat.img ] && [ -n "$K3_MB" ]; then
+    set -- $K3_MB
+    K3_R=$(python3 -I -B - $K3_D/fat.img $1 $2 <<'K3PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); fo = int(sys.argv[2]); load = int(sys.argv[3])
+m = struct.pack('<Q', 0x1122334455667788)
+hits = [i for i in range(len(d)) if d[i:i+8] == m and i >= fo]
+print('none' if not hits else ('ok' if (load + hits[0] - fo) % 8 == 0 else 'misaligned %#x' % (load + hits[0] - fo)))
+K3PY
+)
+else K3_R="did not build: $(head -1 <<< "$K3_O" | cut -c1-120)"; fi
+if [ "$K3_R" = ok ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_fatimage: PASS (x86_64 multiboot slice)"
+else echo "FAIL: static_u64_naturally_aligned_fatimage ($K3_R)"; FAIL=$((FAIL + 1)); fi
+# Runtime: the gaps between statics and every address & 7, natively or qemu.
+cat > $K3_D/rt.kr <<'K3EOF'
+struct P { u8 x  u64 y }
+static u8[3] a
+static u64 s1
+static u16 h
+static u8[1] b
+static u64[1] w
+static u8[5] c
+static u64[4] w4
+static P ps
+static f64 fl
+static u32[3] t3
+static u8[1] d
+fn main() {
+    u64 va = a
+    u64 vb = b
+    u64 vw = w
+    u64 vc = c
+    u64 vw4 = w4
+    u64 vps = ps
+    u64 vt3 = t3
+    u64 vd = d
+    u64 all = va | vb | vw | vc | vw4 | vps | vt3 | vd
+    if (all & 7) != 0 { exit(1) }
+    if vb - va != 24 || vw - va != 32 || vc - va != 40 || vw4 - va != 48 { exit(2) }
+    if vps - va != 80 || vt3 - va != 104 || vd - va != 120 { exit(3) }
+    exit(0)
+}
+K3EOF
+for K3_A in x86_64 arm64; do
+    for K3_M in ir legacy; do
+        K3_L=""; [ $K3_M = legacy ] && K3_L=--legacy
+        TOTAL=$((TOTAL + 1)); rm -f $K3_D/rt
+        K3_Q=""; if [ $K3_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then K3_Q=$(qemu_bin aarch64); fi
+        if [ $K3_A = arm64 ] && [ "$(uname -m)" != aarch64 ] && [ -z "$K3_Q" ]; then skip_row static_u64_naturally_aligned_run_${K3_A}_$K3_M "needs qemu-aarch64"; continue; fi
+        if [ $K3_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row static_u64_naturally_aligned_run_${K3_A}_$K3_M "needs an x86_64 host"; continue; fi
+        ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K3_A --target=linux $K3_L rt.kr -o rt > /dev/null 2>&1 )
+        if [ -f $K3_D/rt ]; then timeout -k 5 60 $K3_Q $K3_D/rt; K3_RC=$?; else K3_RC=build; fi
+        if [ "$K3_RC" = 0 ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_run_${K3_A}_$K3_M: PASS"
+        else echo "FAIL: static_u64_naturally_aligned_run_${K3_A}_$K3_M (exit $K3_RC: 1 = an address not 8-aligned, 2/3 = a gap moved)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# The refusals (#334, #352): rc 1, the message, no artifact.
+k3_refuses() {   # $1 row, $2 message substring, rest = flags
+    local row=$1 pat=$2; shift 2
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/r.bin
+    local out st; out=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o r.bin 2>&1 ); st=$?
+    if [ $st = 1 ] && grep -qF -- "$pat" <<< "$out" && [ ! -f $K3_D/r.bin ]; then PASS=$((PASS + 1)); echo "  $row: PASS"
+    else echo "FAIL: $row (exit=$st, artifact=$([ -f $K3_D/r.bin ] && echo yes || echo no), out=$(head -1 <<< "$out" | cut -c1-160))"; FAIL=$((FAIL + 1)); fi
+}
+k3_accepts() {   # $1 row, rest = flags
+    local row=$1; shift
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/r.bin
+    local out st; out=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o r.bin 2>&1 ); st=$?
+    if [ $st = 0 ] && [ -f $K3_D/r.bin ]; then PASS=$((PASS + 1)); echo "  $row: PASS"
+    else echo "FAIL: $row (exit=$st, out=$(grep -m1 error <<< "$out" | cut -c1-160))"; FAIL=$((FAIL + 1)); fi
+}
+K3_LA="must be a multiple of 8 on x86_64"
+k3_refuses image_x86_64_load_addr_unaligned_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100004
+k3_refuses image_x86_64_load_addr_unaligned_stub_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100004 --stack-top=0x90000
+k3_refuses image_x86_64_load_addr_odd_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100001
+k3_accepts image_x86_64_load_addr_8_aligned_accepted --arch=x86_64 --target=none --emit=image --load-addr=0x100008
+k3_refuses fatimage_x86_64_load_addr_unaligned_refused "--load-addr=x86_64: must be a multiple of 8" --target=none --arch=x86_64,arm64 --emit=fatimage --load-addr=x86_64:0x400004
+k3_refuses fatimage_x86_64_stack_top_unaligned_refused "--stack-top=x86_64: must be 16-byte aligned" --target=none --arch=x86_64,arm64 --emit=fatimage --stack-top=x86_64:0x3f0008
+k3_accepts image_x86_64_stack_top_16_aligned_accepted --arch=x86_64 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000
+# cli_help_bare_alignment_rules: --help states the x86_64 rules, and no
+# message or help line keeps the stale "any address" / "never embedded" /
+# "accepts any alignment" wording (FT-K3 review).
+TOTAL=$((TOTAL + 1)); K3_BAD=""
+grep -- '--load-addr=<addr>' "$HD_HELP" | grep -qF 'x86_64: a multiple of 8' || K3_BAD="$K3_BAD --load-addr line lacks the x86_64 multiple-of-8 rule;"
+grep -- '--stack-top=<addr>' "$HD_HELP" | grep -qF 'both arches: 16-byte aligned' || K3_BAD="$K3_BAD --stack-top line lacks the 16-byte rule;"
+grep -- '--stack-top=<addr>' "$HD_HELP" | grep -qF 'except the 16-byte alignment' || K3_BAD="$K3_BAD --stack-top line keeps 'NONE of the x86_64 rules' for --reset-vector;"
+grep -- '--reset-vector ' "$HD_HELP" | grep -qF -- '--stack-top= (16-byte aligned)' || K3_BAD="$K3_BAD --reset-vector line lacks the 16-byte rule;"
+K3_ST=$(cat "$DIR/../src/main.kr" "$HD_HELP" | grep -cE 'boots? at any address|never embedded in the bytes|x86_64 accepts any alignment|validated \(arm64: 4096-aligned\) and reported, never embedded')
+[ "$K3_ST" = 0 ] || K3_BAD="$K3_BAD $K3_ST stale-wording lines remain in src/main.kr or --help;"
+if [ -z "$K3_BAD" ]; then PASS=$((PASS + 1)); echo "  cli_help_bare_alignment_rules: PASS"
+else echo "FAIL: cli_help_bare_alignment_rules ($K3_BAD)"; FAIL=$((FAIL + 1)); fi
+# lang_doc_static_alignment_rule: section 10 states the rule.
+TOTAL=$((TOTAL + 1))
+K3_S10=$(awk '/^## 10\. /{s=1} /^## 11\. /{s=0} s' "$HD_DOC")
+if grep -qF 'Every static begins at a multiple of 8 bytes in memory' <<< "$K3_S10" && grep -qF 'Struct fields are' <<< "$K3_S10" \
+   && grep -qF 'must be a multiple of 8 on x86_64' <<< "$K3_S10"; then PASS=$((PASS + 1)); echo "  lang_doc_static_alignment_rule: PASS"
+else echo "FAIL: lang_doc_static_alignment_rule (section 10 does not state the static alignment rule, the packed-field caveat and the x86_64 --load-addr rule)"; FAIL=$((FAIL + 1)); fi
+rm -rf $K3_D
 
 # 4. THE --image-header HONESTY TEXT IS A DELIVERABLE, SO IT IS GUARDED
 #    (sub-project C, final review, I7).
