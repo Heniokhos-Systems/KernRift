@@ -40225,6 +40225,117 @@ else
     if [ $K2_RC = 0 ]; then PASS=$((PASS + 1)); echo "  lang_doc_x86_asm_list_complete: PASS (${K2_O#x86_asm_doc_manifest: })"
     else echo "FAIL: lang_doc_x86_asm_list_complete (rc=$K2_RC: $(cut -c1-400 <<< "$K2_O"))"; FAIL=$((FAIL + 1)); fi
 fi
+
+# --- FT-K10 (#342 doc): x86_64 `mov r64, [r64]` / `mov [r64], r64`. Red at
+# 8a55d7fa: every form was the unlocated "unrecognized asm instruction", the
+# listing left REX.B/REX.X `mov` blank, and Appendix A gave Win64 as KernRift's
+# Windows x64 convention.
+# asm_x86_mem_{load,store}_base_<reg>: each base with data rax and r15 and the
+# diagonal, IR and --legacy, byte-compared with llvm-mc AND GNU as
+# (tests/helpers/x86_asm_reference.py; the references must agree).
+K10_REGS="rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+for K10_B in $K10_REGS; do
+    for K10_DIR in load store; do
+        K10_N=asm_x86_mem_${K10_DIR}_base_$K10_B
+        TOTAL=$((TOTAL + 1))
+        if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1 || ! command -v as > /dev/null 2>&1 || ! command -v objcopy > /dev/null 2>&1; then
+            skip_row $K10_N "needs python3, llvm-mc, GNU as and objcopy (the independent encoders)"; continue
+        fi
+        : > $A1_D/k10.txt
+        for K10_R in rax r15 $K10_B; do
+            if [ $K10_DIR = load ]; then echo "mov $K10_R, [$K10_B]" >> $A1_D/k10.txt; else echo "mov [$K10_B], $K10_R" >> $A1_D/k10.txt; fi
+        done
+        K10_O=$(timeout 600 python3 -I -B "$DIR/helpers/x86_asm_reference.py" $A1_D/k10.txt $A1_D/k10ref "$KRC_RAW_CC" 2>&1); K10_RC=$?
+        if [ $K10_RC = 0 ]; then PASS=$((PASS + 1)); echo "  $K10_N: PASS ($(tail -1 <<< "$K10_O"))"
+        else echo "FAIL: $K10_N (rc=$K10_RC: $(grep -v '^ok ' <<< "$K10_O" | tr '\n' ' ' | cut -c1-300))"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# asm_x86_mem_store_rsp_data / asm_x86_mem_load_rsp_data: the two forms
+# ctx_switch needs (they were raw hex), exact bytes. rsp as the DATA register
+# is legal text; the constraint clauses still cannot name rsp (section 14).
+k10_bytes() {   # MODE TEXT -> the listing bytes between the markers
+    a1_flags x86_64 $1
+    printf '@naked fn g() {\n    asm { "mov r11, r11"; "%s"; "mov r10, r10"; "ret" }\n}\nfn main() { exit(fn_addr("g") & 0) }\n' "$2" > $A1_D/k10b.kr
+    rm -f $A1_D/k10b.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k10b.kr -o k10b.s > /dev/null 2>&1 )
+    awk '/: 4d 89 db/ {on=1; next} /: 4d 89 d2/ {on=0} on { sub(/^[ \t]*[0-9a-f]+: /, ""); print }' $A1_D/k10b.s 2> /dev/null | head -1
+}
+for K10_P in "asm_x86_mem_store_rsp_data|mov [rdi], rsp|48 89 27  mov [rdi], rsp" "asm_x86_mem_load_rsp_data|mov rsp, [rsi]|48 8b 26  mov rsp, [rsi]"; do
+    K10_N=${K10_P%%|*}; K10_R=${K10_P#*|}; K10_T=${K10_R%%|*}; K10_W=${K10_R#*|}
+    for K10_M in ir legacy obj; do
+        K10_G=$(k10_bytes $K10_M "$K10_T"); [ "$K10_G" = "$K10_W" ] || A1_BAD="$A1_BAD $K10_M: '$K10_G';"
+    done
+    a1_row $K10_N "'$K10_T' = ${K10_W%%  *}, listed as written, IR/--legacy/-c"
+done
+# asm_x86_rsp_disp_load_still_accepted (guard): the older [rsp+d] load form.
+for K10_M in ir legacy; do
+    K10_G=$(k10_bytes $K10_M "mov rax, [rsp+0x100]"); [ "${K10_G%%  *}" = "48 8b 84 24 00 01 00 00" ] || A1_BAD="$A1_BAD $K10_M: '$K10_G';"
+done
+a1_row asm_x86_rsp_disp_load_still_accepted "mov rax, [rsp+0x100] = 48 8b 84 24 00 01 00 00"
+# The located refusals.
+k10_form() { echo "${A1_L}x86_64 asm '$1': $2"; }
+K10_DISP="a memory operand with a displacement or an index is not supported by the inline assembler; only [reg] is, and mov reg, [rsp+d] as a load"
+for K10_T in 'mov rax, [rcx+8]' 'mov rax, [rax+rbx*8]' 'mov rax, [rcx-8]' 'mov [rsp+8], rax' 'mov [rcx+8], rax'; do
+    a1_try x86_64 "ir legacy obj" "$K10_T" "$(k10_form "$K10_T" "$K10_DISP")"
+done
+a1_row asm_x86_mem_disp_refused "a displacement or index on a base register (and the [rsp+d] STORE): the located error"
+K10_BASE="the base of a memory operand must be a 64-bit general-purpose register, rax ... r15"
+for K10_T in 'mov rax, [eax]' 'mov rax, [rip]' 'mov [foo], rax'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_BASE")"
+done
+a1_row asm_x86_mem_bad_reg_refused "a base that is not a 64-bit register: the located error"
+K10_NAR="only 64-bit data registers (rax ... r15) are supported with a memory operand; a 32/16/8-bit load or store is not encoded by the inline assembler"
+for K10_T in 'mov eax, [rcx]' 'mov [rcx], ax' 'mov al, [rcx]' 'mov r8d, [rcx]' 'mov [rcx], r9b'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_NAR")"
+done
+a1_row asm_x86_mem_narrow_data_refused "32/16/8-bit data registers with a memory operand: the located error"
+K10_IMM="storing an immediate to memory is not supported by the inline assembler; load it into a register first"
+for K10_T in 'mov [rcx], 5' 'mov [rcx], 0x10'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_IMM")"
+done
+a1_row asm_x86_mem_imm_store_refused "an immediate store: the located error"
+a1_try x86_64 "ir legacy obj" 'mov rax, [rcx] x' "$(a1_trail 'mov rax, [rcx] x' 'x')"
+a1_try x86_64 "ir legacy" 'mov rax, [rcx]  x' "$(a1_trail 'mov rax, [rcx]  x' 'x')"
+a1_try x86_64 "ir legacy" 'mov [rcx] x, rax' "$(k10_form 'mov [rcx] x, rax' 'a memory operand is written [reg], with nothing after the closing bracket')"
+a1_row asm_x86_mem_trailing_text_refused "text after a memory operand: the located #245 trailing-text error (or the bracket error)"
+a1_try x86_64 "ir legacy" 'MOV RAX, [RCX]' "$(a1_case x86_64 M)"
+a1_try x86_64 "ir legacy" 'mov rax, [RCX]' "$(a1_case x86_64 R)"
+a1_row asm_x86_mem_upper_case_refused "upper case: the A1 lower-case rule (#245) refuses it first"
+# asm_listing_x86_mem_rex_b: REX.B / REX.X mov lists its mnemonic (it was blank).
+for K10_P in "mov rax, [r12]|49 8b 04 24  mov rax, [r12]" "mov rax, [r13]|49 8b 45 00  mov rax, [r13+0x00]" \
+             "mov [r15], r15|4d 89 3f  mov [r15], r15" "mov r8, [r9]|4d 8b 01  mov r8, [r9]" "mov [r8], rax|49 89 00  mov [r8], rax"; do
+    for K10_M in ir legacy; do
+        K10_G=$(k10_bytes $K10_M "${K10_P%%|*}"); [ "$K10_G" = "${K10_P#*|}" ] || A1_BAD="$A1_BAD $K10_M '${K10_P%%|*}': '$K10_G';"
+    done
+done
+a1_row asm_listing_x86_mem_rex_b "REX.B/REX.X memory moves list as written"
+# win_asm_mov_rbp_from_mem_refused (guard: #143's first-operand rule already
+# refused it at 8a55d7fa; mutation proof recorded with the task) and
+# win_asm_mov_mem_rbp_base_allowed (red: it was "unrecognized").
+a1_try x86_64_windows "ir legacy" 'mov rbp, [rcx]' "${A1_L}this asm instruction writes rbp -- on Windows rbp is the frame pointer every unwind record relies on (#143); use another register"
+a1_row win_asm_mov_rbp_from_mem_refused "--target=windows: mov rbp, [rcx] writes rbp: refused (#143)"
+for K10_M in ir legacy; do
+    a1_flags x86_64_windows $K10_M
+    printf 'fn f(uint64 a) -> uint64 {\n    uint64 v = a\n    asm { "mov [rbp], rax" } in(v -> rax)\n    return v\n}\nfn main() { exit(f(0) & 0) }\n' > $A1_D/k10w.kr
+    rm -f $A1_D/k10w.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k10w.kr -o k10w.s > /dev/null 2> k10w.se )
+    grep -q ': 48 89 45 00  mov \[rbp+0x00\], rax$' $A1_D/k10w.s 2> /dev/null || A1_BAD="$A1_BAD $K10_M: $(head -1 $A1_D/k10w.se | cut -c1-160);"
+done
+a1_row win_asm_mov_mem_rbp_base_allowed "--target=windows: mov [rbp], rax reads rbp: builds as 48 89 45 00"
+# lang_doc_appendix_a_win64_first_arg_rdi / lang_doc_x86_mem_operand_forms.
+K10_DOC=$DIR/../docs/LANGUAGE.md
+K10_APPA=$(awk '/^## Appendix A\. /{s=1} /^## Appendix B\. /{s=0} s' $K10_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -qF '| IR backend (the default) | `rdi rsi rdx rcx r8 r9` |' <<< "$K10_APPA" && grep -qF '| `--legacy` and `-c` | `rcx rdx r8 r9` |' <<< "$K10_APPA" \
+   && grep -qF '**The callback rule:**' <<< "$K10_APPA" && grep -qF 'mov rdi, rcx' <<< "$K10_APPA"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_appendix_a_win64_first_arg_rdi: PASS"
+else echo "FAIL: lang_doc_appendix_a_win64_first_arg_rdi (Appendix A lacks the IR (rdi first) and --legacy Windows x64 rows, or the callback rule)"; FAIL=$((FAIL + 1)); fi
+K10_S14=$(awk '/^## 14\. /{s=1} /^## 15\. /{s=0} s' $K10_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -qF '`mov <reg>, [<reg>]` and `mov [<reg>], <reg>`' <<< "$K10_S14" && ! grep -qF 'there is **no memory operand**' <<< "$K10_S14" \
+   && grep -qF 'sound only in a' <<< "$K10_S14"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_x86_mem_operand_forms: PASS"
+else echo "FAIL: lang_doc_x86_mem_operand_forms (section 14 does not list the two memory forms with the rsp caveat, or still says there is no memory operand)"; FAIL=$((FAIL + 1)); fi
 rm -rf $A1_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
