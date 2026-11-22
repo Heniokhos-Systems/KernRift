@@ -20,6 +20,18 @@ register, an immediate store and text after the operand are located errors (all 
 asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp` (#143) and
 `mov [rbp], r` is allowed.
 
+### Fixed — standard library
+
+**`std/heap_bump.kr` is safe with several CPUs (#335).** `alloc` moved the cursor with a plain
+read-modify-write, so two CPUs could be handed the same block (measured with four CPUs under QEMU:
+about 10000 of 16384 blocks overlapped, on x86_64 and arm64). It now installs each block with a
+compare-and-swap on a snapshot of the cursor and retries when another CPU moved it; the single-CPU
+checks and halts are unchanged. With several CPUs halting, the first one's reason and request are
+kept. Call `heap_bump_init` on one CPU before starting the others. `heap_bump_next`,
+`heap_bump_total` and `heap_bump_fail_reason` are now one-element arrays (the atomics need an
+address). On arm64 with the MMU off the SMP claim is QEMU's, as the exclusives are not
+architecturally guaranteed on Device memory.
+
 ### Changed — bare metal (refusals; rebuild flags if you used these values)
 
 **An x86_64 `--load-addr=` must be a multiple of 8 (#334).** Every static is 8-aligned relative to
