@@ -6822,6 +6822,8 @@ rm -f $SUITE_TMP/krc_sib_$$.kr $SUITE_TMP/krc_sib_$$.s
 # for the ModR/M opcodes the listing knows. Each case is followed by a nop:
 # the case must be one raw line holding exactly its bytes, and the nop must
 # start the next line. Parent compiler: every case splits. Listing text only.
+# (A case the listing has since learned to decode -- 4D 89 44 24 08, mov
+# [r12+0x08], r8, FT-K10 -- may carry its mnemonic after the bytes.)
 RAWL_SEQS="4D_89_44_24_08 48_C7_04_24_01_00_00_00 49_81_44_24_08_01_00_00_00 4A_83_2C_95_CB_CD_58_2D_77 41_8B_84_24_00_01_00_00 4C_01_04_24"
 {
     echo 'fn main() {'
@@ -6836,7 +6838,7 @@ if $KRC --arch=x86_64 --emit=asm $SUITE_TMP/krc_rawl_$$.kr -o $SUITE_TMP/krc_raw
     RAWL_BAD=""
     for RAWL_S in $RAWL_SEQS; do
         RAWL_B=$(echo "$RAWL_S" | tr 'A-F_' 'a-f ')
-        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B ?$" $SUITE_TMP/krc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
+        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B( ?$|  [a-z])" $SUITE_TMP/krc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
             RAWL_BAD="$RAWL_BAD $RAWL_S"
         fi
     done

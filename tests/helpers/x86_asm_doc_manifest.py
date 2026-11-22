@@ -30,8 +30,10 @@ MANIFEST = {
     ('0', 'int 0x'): ('`int 0xNN`',), ('0', 'pause'): ('`pause`',),
     ('0', 'push '): ('`push <reg>`',), ('0', 'pop '): ('`pop <reg>`',),
     ('0', 'call '): ('`call <reg>`',), ('0', 'jmp '): ('`jmp <reg>`',),
-    # `mov ` opens four forms; the gs: load is the asm_contains(", gs:[") arm
-    ('0', 'mov '): ('`mov <reg>, <reg>`', '`mov <reg>, cs`', '`mov <reg>, [rsp+d]`', '`mov <reg>, gs:[d]`'),
+    # `mov ` opens six forms; the gs: load is the asm_contains(", gs:[") arm
+    # and the two base-register memory forms are asm_x86_mem_mov's (FT-K10)
+    ('0', 'mov '): ('`mov <reg>, <reg>`', '`mov <reg>, cs`', '`mov <reg>, [rsp+d]`', '`mov <reg>, gs:[d]`',
+                    '`mov <reg>, [<reg>]`', '`mov [<reg>], <reg>`'),
     ('cs_s', 'cs'): ('`mov <reg>, cs`',),
     ('m_s', '[rsp+'): ('`mov <reg>, [rsp+d]`',),
     ('0', 'rdrand '): ('`rdrand <reg>`',), ('0', 'rdseed '): ('`rdseed <reg>`',),

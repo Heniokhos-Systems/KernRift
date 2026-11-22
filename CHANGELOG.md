@@ -12,6 +12,14 @@ Changes on the freestanding-threads branch; not part of v2.11.1.
 mnemonic with the usual exact-parse rules (`"yield x"` is the located trailing-text error, #245); it
 was refused as "unrecognized asm instruction" and had to be written as raw hex.
 
+**x86_64 inline asm: `mov r64, [r64]` and `mov [r64], r64` (#342).** A base register and nothing
+else between the brackets, 64-bit data registers (`rsp` included, so a context switch can save and
+restore its stack pointer through memory); `[rsp]`/`[r12]` take the SIB byte and `[rbp]`/`[r13]`
+the explicit zero displacement the hardware needs. A displacement or index, a 32/16/8-bit data
+register, an immediate store and text after the operand are located errors (all were "unrecognized
+asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp` (#143) and
+`mov [rbp], r` is allowed.
+
 ### Changed — bare metal (refusals; rebuild flags if you used these values)
 
 **An x86_64 `--load-addr=` must be a multiple of 8 (#334).** Every static is 8-aligned relative to
@@ -30,6 +38,10 @@ values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset ve
 
 ### Fixed — tools
 
+**The x86_64 `--emit=asm` listing decodes REX.W `mov` with REX.B or REX.X** (a base, index or
+register operand in `r8`–`r15`): `49 8b 04 24`, `mov rax, [r12]`, and the compiler's own `49 89 dd`,
+`mov r13, rbx`, were listed with a blank mnemonic.
+
 **`--emit=asm` listed some arm64 instructions wrongly or not at all (#353).** `wfe`, `sev` and
 `yield` had a blank mnemonic column. `adds`/`subs` were listed as `add`/`sub` — and with the zero
 register as destination, i.e. `cmn`/`cmp`, as `sub sp, …` or not at all; the register form also
@@ -37,6 +49,12 @@ listed register 31 as `sp` (it is `xzr` there) and dropped the shift of its last
 32-bit immediate form listed `wsp` as `wzr`. The bytes were always right; only the listing was wrong.
 
 ### Documentation
+
+**Appendix A gives KernRift's real Windows x64 convention (#342).** Calls between KernRift
+functions use `rdi rsi rdx rcx r8 r9` with no shadow space under the IR backend and Win64
+(`rcx rdx r8 r9`, shadow space) under `--legacy`/`-c`; the table said Win64 for both. It now states
+the callback rule: a KernRift function Windows calls on x64 goes through a `@naked` thunk that moves
+`rcx` to `rdi`, and never returns to Windows.
 
 **LANGUAGE.md §10 states the static alignment rule (#334).** Every static begins 8-aligned on every
 backend and container (measured, and now checked by rows on each); struct fields are packed, so a

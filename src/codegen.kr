@@ -12875,6 +12875,11 @@ fn asm_emit_x86(uint64 str_tok) {
         }
     }
 
+    // FT-K10: `mov r64, [r64]` / `mov [r64], r64` -- base register only. Before
+    // the register-to-register form, so that parser never sees a bracket; after
+    // the `[rsp+d]` load above, which keeps working.
+    if asm_match(sptr, 0, "mov ", 4) != 0 && asm_x86_mem_mov(sptr, slen) != 0 { return }
+
     // `mov dst, src` -- REX.W 89 /r, which is MOV r/m64, r64, so the ModRM reg
     // field is the SOURCE and rm is the destination. REX.R extends the source,
     // REX.B the destination; getting those two the wrong way round silently
@@ -22286,7 +22291,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1988 (asm listing) and
-// main.kr:5744 (esp32 image) call this directly and bypass
+// main.kr:5786 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -23232,6 +23237,106 @@ fn asm_x86_num_fatal() {
     write(2, m, str_len(m))
     diag_span_of(asm_cur_tok)
     fatal_exit()
+}
+
+// A located refusal of an x86_64 form: `x86_64 asm '<text>': <why>`.
+fn asm_x86_form_fatal(uint64 sptr, uint64 slen, uint64 why) {
+    diag_loc_head(asm_cur_tok, 0)
+    write(2, "x86_64 asm '", 12)
+    write(2, sptr, slen)
+    write(2, "': ", 3)
+    write(2, why, str_len(why))
+    write(2, "\n", 1)
+    diag_span_of(asm_cur_tok)
+    fatal_exit()
+}
+
+// FT-K10 (spec K10, #342): `mov r64, [r64]` (REX.W 8B /r) and `mov [r64], r64`
+// (REX.W 89 /r), a base register and nothing else between the brackets.
+// Returns 0 when the text is not this shape (no bracketed operand, or one on
+// both sides), so the caller's other `mov` forms and its `unrecognized` error
+// still apply; every malformed bracketed form is refused here, located.
+//
+// THREE BASE REGISTERS NEED THE ENCODER'S HELP. ModRM rm = 100 means "a SIB
+// byte follows", so rsp and r12 as a base take SIB 0x24 (base 100, no index);
+// mod = 00 with rm = 101 means RIP-relative, so rbp and r13 take mod = 01 with
+// an explicit disp8 of 0. Every other base is ModRM 00 reg base.
+fn asm_x86_mem_mov(uint64 sptr, uint64 slen) -> uint64 {
+    uint64 c = 4
+    while c < slen && load8(sptr + c) != 44 { c = c + 1 }
+    if c >= slen { return 0 }
+    uint64 l0 = 4
+    uint64 l1 = c
+    while l1 > l0 && asm_blank(load8(sptr + l1 - 1)) != 0 { l1 = l1 - 1 }
+    uint64 r0 = c + 1
+    while r0 < slen && asm_blank(load8(sptr + r0)) != 0 { r0 = r0 + 1 }
+    uint64 lmem = 0
+    if l1 > l0 && load8(sptr + l0) == 91 { lmem = 1 }
+    uint64 rmem = 0
+    if r0 < slen && load8(sptr + r0) == 91 { rmem = 1 }
+    if lmem == rmem { return 0 }
+    // the memory operand [m0, m1) between the brackets, and the register token
+    uint64 m0 = 0
+    uint64 m1 = 0
+    uint64 t0 = 0
+    uint64 t1 = 0
+    if lmem != 0 {
+        m0 = l0 + 1
+        m1 = m0
+        while m1 < l1 && load8(sptr + m1) != 93 { m1 = m1 + 1 }
+        if m1 >= l1 || m1 + 1 != l1 { asm_x86_form_fatal(sptr, slen, "a memory operand is written [reg], with nothing after the closing bracket") }
+        t0 = r0
+        t1 = t0
+        while t1 < slen && asm_blank(load8(sptr + t1)) == 0 { t1 = t1 + 1 }
+        uint64 tr = t1
+        while tr < slen && asm_blank(load8(sptr + tr)) != 0 { tr = tr + 1 }
+        if tr < slen { asm_trailing_fatal(sptr, slen, tr) }
+    } else {
+        t0 = l0
+        t1 = l1
+        m0 = r0 + 1
+        m1 = m0
+        while m1 < slen && load8(sptr + m1) != 93 { m1 = m1 + 1 }
+        if m1 >= slen { asm_x86_form_fatal(sptr, slen, "a memory operand is written [reg], and this one has no closing bracket") }
+        uint64 tr = m1 + 1
+        while tr < slen && asm_blank(load8(sptr + tr)) != 0 { tr = tr + 1 }
+        if tr < slen { asm_trailing_fatal(sptr, slen, tr) }
+    }
+    // a displacement or an index: refused (the [rsp+d] LOAD was taken above)
+    uint64 k = m0
+    while k < m1 {
+        uint64 ch = load8(sptr + k)
+        if ch == 43 || ch == 45 || ch == 42 || asm_blank(ch) != 0 {
+            asm_x86_form_fatal(sptr, slen, "a memory operand with a displacement or an index is not supported by the inline assembler; only [reg] is, and mov reg, [rsp+d] as a load")
+        }
+        k = k + 1
+    }
+    uint64 b = asm_x86_reg(sptr, m0, m1 - m0)
+    if b == 0xFFFF { asm_x86_form_fatal(sptr, slen, "the base of a memory operand must be a 64-bit general-purpose register, rax ... r15") }
+    uint64 r = asm_x86_reg(sptr, t0, t1 - t0)
+    if r == 0xFFFF {
+        uint64 c0 = load8(sptr + t0)
+        if lmem != 0 && (c0 >= 48 && c0 <= 57) {
+            asm_x86_form_fatal(sptr, slen, "storing an immediate to memory is not supported by the inline assembler; load it into a register first")
+        }
+        asm_x86_form_fatal(sptr, slen, "only 64-bit data registers (rax ... r15) are supported with a memory operand; a 32/16/8-bit load or store is not encoded by the inline assembler")
+    }
+    uint64 rex = 0x48
+    if r >= 8 { rex = rex | 0x04 }
+    if b >= 8 { rex = rex | 0x01 }
+    emit_byte(rex)
+    if lmem != 0 { emit_byte(0x89) } else { emit_byte(0x8B) }
+    uint64 bl = b & 7
+    if bl == 4 {
+        emit_byte(((r & 7) << 3) | 4)
+        emit_byte(0x24)
+    } else if bl == 5 {
+        emit_byte(0x40 | ((r & 7) << 3) | 5)
+        emit_byte(0)
+    } else {
+        emit_byte(((r & 7) << 3) | bl)
+    }
+    return 1
 }
 
 fn asm_x86_unsupported(uint64 sptr, uint64 slen, uint64 what) {

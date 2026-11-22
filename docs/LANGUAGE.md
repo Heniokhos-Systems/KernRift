@@ -1349,8 +1349,16 @@ list -- row `lang_doc_x86_asm_list_complete` checks it against the assembler):
   `inb`, `inw`, `ind`, `outb`, `outw`, `outd` (port in `dx`);
 - registers: `mov <reg>, <reg>`, `mov <reg>, cs`, `push <reg>`, `pop <reg>`,
   and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`);
-- memory: `mov <reg>, [rsp+d]` (a load from the stack, e.g. an interrupt
+- memory: `mov <reg>, [<reg>]` and `mov [<reg>], <reg>` (a base register and
+  nothing else between the brackets; 64-bit data registers only, `rsp`
+  included), `mov <reg>, [rsp+d]` (a load from the stack, e.g. an interrupt
   frame), `mov <reg>, gs:[d]`, `mov gs:[d], <reg>`, `push gs:[d]`.
+
+A base-register memory operand takes no displacement or index (`[rcx+8]`,
+`[rax+rbx*8]`), no 32/16/8-bit data register (`mov eax, [rcx]`) and no
+immediate (`mov [rcx], 5`): each is a located error, as is text after the
+closing bracket. `[rsp]`/`[r12]` and `[rbp]`/`[r13]` are encoded with the SIB
+byte and the explicit zero displacement the hardware requires.
 
 Every form is matched exactly: `mov cr3, rax junk` or `invlpg [rax]; nop` is
 an error, not the first instruction. A `gs:` displacement (`mov rax, gs:[d]`,
@@ -1362,10 +1370,13 @@ bits is an error (#282, #289).
 `call <reg>` exists for the one thing `call_ptr` cannot do: enter a function
 after changing `rsp` yourself. `call_ptr` is framed normally by the compiler,
 and a compiler-managed frame does not survive `rsp` moving underneath it, so a
-stack-switching trampoline has to make the call from inline asm. Note what is
-still absent — there is **no memory operand** (`mov [rcx], rsp`) and no
-immediate arithmetic (`and rsp, -16`), so a trampoline must keep its saved
-state in registers and let the caller do any alignment.
+stack-switching trampoline has to make the call from inline asm. A trampoline
+can save and restore its state through memory (`mov [rdi], rsp`,
+`mov rsp, [rsi]`), but a form that **writes `rsp`** is sound only in a
+`@naked` function, or where the asm also does its own stack switch and never
+lets compiled code run on the old frame: a compiler-managed frame does not
+survive `rsp` moving underneath it. There is still no immediate arithmetic
+(`and rsp, -16`), so the caller does any alignment.
 
 **ARM64** (64-bit forms only; registers `x0` … `x30`, `sp`, `xzr`, with no
 leading zeros):
@@ -3765,6 +3776,27 @@ reason about register allocation, interoperate with C, or write
 | Linux   | `rdi rsi rdx rcx r8 r9` (then stack) | `rax`  | `rbx rbp r12 r13 r14 r15 rsp`   | 16                  |
 | macOS   | same (System V)                     | `rax`  | same                            | 16                  |
 | Windows | `rcx rdx r8 r9` (then stack, +32 shadow) | `rax` | `rbx rbp rdi rsi rsp r12..r15 xmm6..xmm15` | 16 |
+
+The Windows row is the platform ABI, used for every call to a Win32 import.
+**Calls between KernRift functions on Windows x64 follow the backend's own
+convention** (#342; measured, not a choice made per program):
+
+| Windows x64, KernRift → KernRift | Arg regs | Return | Stack args |
+|---|---|---|---|
+| IR backend (the default) | `rdi rsi rdx rcx r8 r9` | `rax` | at `[rsp]`, `[rsp+8]` … at the call, no shadow space |
+| `--legacy` and `-c` | `rcx rdx r8 r9` | `rax` | after 32 bytes of shadow space, as Win64 |
+
+So a KernRift function compiled by the IR backend is **not Win64-callable**:
+Windows passes the first argument in `rcx` and it expects it in `rdi`.
+**The callback rule:** a KernRift function handed to Windows as a callback on
+x64 — a thread start routine, a fiber start routine, a window procedure, any
+function Windows calls — goes through a `@naked` thunk that moves the argument
+(`mov rdi, rcx`) and `jmp`s to the KernRift function, keeping RSP at its entry
+value; and that function never returns to Windows (it ends a thread with
+`ExitThread`, a fiber with `SwitchToFiber`), because with either backend it
+does not preserve `rsi`, `rdi` or `xmm6`–`xmm15` (#160). On Windows arm64 the
+first argument is `x0` for both ABIs, so the function can be passed directly;
+the no-return rule still applies.
 
 - The table gives each platform's ABI. KernRift's own code does **not**
   preserve `rsi`, `rdi` or `xmm6`–`xmm15` on Windows (#160); an inline-asm

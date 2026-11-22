@@ -334,7 +334,15 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 # more, listing text only: probe_io.kr's `eb0a001f` was listed as
 # `sub sp, x0, x10` and is now `cmp x0, x10` -- probe_arm64_{android,linux,
 # windows}_asm. No executable or object byte moved.
-G1_MOVED="probe_arm64_android_asm
+# FT-K10 (the x86_64 --emit=asm listing decodes REX.W mov with REX.B/REX.X),
+# 4 rows more, listing text only: probe_io.kr's `49 89 dd` and friends had a
+# blank mnemonic and now read `mov r13, rbx` -- probe_x86_64_{android,linux,
+# macos,windows}_asm. The executables are byte-identical.
+G1_MOVED="probe_x86_64_android_asm
+probe_x86_64_linux_asm
+probe_x86_64_macos_asm
+probe_x86_64_windows_asm
+probe_arm64_android_asm
 probe_arm64_linux_asm
 probe_arm64_windows_asm
 krc_x86_64_macos_ir

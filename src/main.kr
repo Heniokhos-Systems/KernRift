@@ -3030,6 +3030,48 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         write_hex32(fd, imm_ii)
                     }
                     pos = pos + tlen_ii
+                } else if (b0 & 0xF8) == 0x48 && (b0 & 3) != 0 && pos + 3 <= fn_end && (x86_lb(bp + 1) == 0x89 || x86_lb(bp + 1) == 0x8B) {
+                    // FT-K10: REX.W mov with REX.B and/or REX.X (49 4A 4B 4D 4E 4F):
+                    // a base or index in r8-r15, or a register operand there.
+                    // These used to list with a blank mnemonic (`49 8b 04 24`,
+                    // mov rax, [r12]; `4d 89 3f`, mov [r15], r15).
+                    uint64 b1_x = x86_lb(bp + 1)
+                    uint64 bp2x = bp + 2
+                    uint64 modrm_x = x86_lb(bp2x)
+                    uint64 reg_x = ((modrm_x >> 3) & 7) | (((b0 >> 2) & 1) << 3)
+                    uint64 rm_x = (modrm_x & 7) | ((b0 & 1) << 3)
+                    uint64 tlen_x = 3 + x86_modrm_extra(bp2x)
+                    uint64 whole_x = 1
+                    if pos + tlen_x > fn_end { tlen_x = fn_end - pos  whole_x = 0 }
+                    uint64 dbix = 0
+                    while dbix < tlen_x {
+                        write_hex8(fd, x86_lb(bp + dbix))
+                        if dbix + 1 < tlen_x { write(fd, " ", 1) }
+                        dbix = dbix + 1
+                    }
+                    if whole_x != 0 {
+                        write(fd, "  mov ", 6)
+                        if ((modrm_x >> 6) & 3) == 3 {
+                            if b1_x == 0x89 {
+                                write_x86_reg64(fd, rm_x)
+                                write(fd, ", ", 2)
+                                write_x86_reg64(fd, reg_x)
+                            } else {
+                                write_x86_reg64(fd, reg_x)
+                                write(fd, ", ", 2)
+                                write_x86_reg64(fd, rm_x)
+                            }
+                        } else if b1_x == 0x89 {
+                            write_x86_mem(fd, bp2x, b0 & 3)
+                            write(fd, ", ", 2)
+                            write_x86_reg64(fd, reg_x)
+                        } else {
+                            write_x86_reg64(fd, reg_x)
+                            write(fd, ", ", 2)
+                            write_x86_mem(fd, bp2x, b0 & 3)
+                        }
+                    }
+                    pos = pos + tlen_x
                 } else if (b0 == 0x4C) && pos + 3 <= fn_end {
                     // REX.WR prefix (r8-r15 in reg field) + mov r/m,r or mov r,r/m
                     uint64 bp1_c = bp + 1
@@ -5263,7 +5305,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:15775 / codegen_aarch64.kr:6876).
+                    // early-return, codegen.kr:15780 / codegen_aarch64.kr:6876).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
