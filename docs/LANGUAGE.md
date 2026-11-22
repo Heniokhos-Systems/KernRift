@@ -1283,12 +1283,27 @@ asm("0xD503201F")        // nop (ARM64)
 
 ### Supported instructions
 
-**x86_64**: `nop`, `ret`, `hlt`, `int3`, `iretq`, `cli`, `sti`, `cpuid`,
-`rdmsr`, `wrmsr`, `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax`,
-`swapgs`, control-register moves (`mov cr0, rax`, etc.), port I/O
-(`in al, dx`, `out dx, al`, wide variants), register-to-register `mov`,
-`push`/`pop` of a register, and **`call <reg>` / `jmp <reg>`** (indirect,
-`FF /2` and `FF /4`).
+**x86_64** (`<reg>` is a 64-bit register, `rax` … `r15`; this is the whole
+list -- row `lang_doc_x86_asm_list_complete` checks it against the assembler):
+- `nop`, `ret`, `hlt`, `int3`, `int 0xNN`, `iretq`, `cli`, `sti`, `cld`,
+  `std`, `pushfq`, `popfq`, `cpuid`, `rdtsc`, `rdmsr`, `wrmsr`, `swapgs`,
+  `syscall`, `sysret` (returns to 32-bit compatibility mode), `sysretq`
+  (returns to 64-bit mode);
+- `pause` (the spin-loop hint, `F3 90`; a no-op on cores without it) and the
+  fences `mfence` (full: no load or store passes it), `lfence`, `sfence`;
+- `rdrand <reg>` / `rdseed <reg>` (CF = 1 when the register holds a value; CF
+  = 0 means the hardware declined and the register is zero), `setc <reg>`
+  (writes the register's low byte);
+- `lgdt [rax]`, `lidt [rax]`, `sidt [rax]`, `ltr ax`, `invlpg [rax]`,
+  `clflush [rax|rbx|rcx|rdx|rsi|rdi]`;
+- control registers: `mov cr0|cr2|cr3|cr4, rax`, `mov rax, cr0|cr2|cr3|cr4`;
+- port I/O: `in al, dx`, `in ax, dx`, `in eax, dx`, `out dx, al`,
+  `out dx, ax`, `out dx, eax`, and the operand-less spellings of the same six,
+  `inb`, `inw`, `ind`, `outb`, `outw`, `outd` (port in `dx`);
+- registers: `mov <reg>, <reg>`, `mov <reg>, cs`, `push <reg>`, `pop <reg>`,
+  and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`);
+- memory: `mov <reg>, [rsp+d]` (a load from the stack, e.g. an interrupt
+  frame), `mov <reg>, gs:[d]`, `mov gs:[d], <reg>`, `push gs:[d]`.
 
 Every form is matched exactly: `mov cr3, rax junk` or `invlpg [rax]; nop` is
 an error, not the first instruction. A `gs:` displacement (`mov rax, gs:[d]`,
@@ -1307,8 +1322,8 @@ state in registers and let the caller do any alignment.
 
 **ARM64** (64-bit forms only; registers `x0` … `x30`, `sp`, `xzr`, with no
 leading zeros):
-- `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `isb`; barriers `dsb sy|ish`,
-  `dmb sy|ish`;
+- `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `yield` (the spin-loop hint,
+  `D503203F`), `isb`; barriers `dsb sy|ish`, `dmb sy|ish`;
 - `dc cvac|cvau|civac|cvap|ivac|isw|csw|cisw, xN`, `ic ivau, xN`,
   `ic iallu|ialluis`, `tlbi vmalle1|vmalle1is|alle1|alle2|alle3`;
 - `msr daifset|daifclr, #imm` (0 … 15); `svc`, `smc`, `hvc`, `brk #imm`

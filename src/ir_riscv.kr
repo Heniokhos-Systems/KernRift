@@ -2928,7 +2928,7 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 // bytes against an arbitrary string-literal payload. Strip the quotes and
 // byte-compare against fn_table instead — ported from
 // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7652-7753), identical to
-// the x86 resolver (codegen.kr:16952-17016).
+// the x86 resolver (codegen.kr:16954-17018).
 fn resolve_fnaddr_fixups_riscv() {
     uint64 i = 0
     while i < fnaddr_fixup_count {
@@ -2994,7 +2994,7 @@ fn resolve_fnaddr_fixups_riscv() {
             patch_u32(wpo + 4, (lo << 20) | (rd << 15) | (rd << 7) | 0x13)
         } else {
             // Undefined function — mirror the x86/arm64 fn_addr resolvers
-            // (codegen.kr:17011-17012, codegen_aarch64.kr:7748-7749): without
+            // (codegen.kr:17013-17014, codegen_aarch64.kr:7748-7749): without
             // this the placeholder pair would silently resolve to disp=0
             // (pointing at its own auipc) instead of failing to compile.
             write(2, "error: fn_addr: undefined function '", 36)

@@ -39782,9 +39782,12 @@ done
 a1_row asm_listing_a64_wfe_sev "d503205f lists as wfe, d503209f as sev (they were blank)"
 # asm_listing_a64_cmp_not_sub_sp (#353): ADDS/SUBS set flags, and with Rd = 31
 # they are cmn/cmp (Rd 31 is xzr there). The listing ignored the S bit and
-# printed `subs xzr, x0, #5` as `sub sp, x0, #5`.
+# printed `subs xzr, x0, #5` as `sub sp, x0, #5`. The register form also
+# listed register 31 as sp (it is xzr there) and dropped Rm's shift, and the
+# 32-bit immediate form listed wsp as wzr.
 for K2_P in 'f100141f|cmp x0, #5' 'eb01001f|cmp x0, x1' 'f1001402|subs x2, x0, #5' 'b100141f|cmn x0, #5' \
-            'ab01001f|cmn x0, x1' 'b1001402|adds x2, x0, #5' 'eb010002|subs x2, x0, x1' 'd1001402|sub x2, x0, #5'; do
+            'ab01001f|cmn x0, x1' 'b1001402|adds x2, x0, #5' 'eb010002|subs x2, x0, x1' 'd1001402|sub x2, x0, #5' \
+            'cb010802|sub x2, x0, x1, lsl #2' '8b1f0002|add x2, x0, xzr' '11001fe2|add w2, wsp, #7'; do
     for K2_M in ir legacy; do
         K2_T=$(k2_lst linux $K2_M ${K2_P%%|*}); [ "$K2_T" = "${K2_P#*|}" ] || A1_BAD="$A1_BAD $K2_M ${K2_P%%|*}: '$K2_T' want '${K2_P#*|}';"
     done

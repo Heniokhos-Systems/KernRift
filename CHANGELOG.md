@@ -2,6 +2,31 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
+## Unreleased (threads)
+
+Changes on the freestanding-threads branch; not part of v2.11.1.
+
+### Added
+
+**arm64 inline asm: `yield` (#333).** The spin-loop hint (`HINT #1`, `D503203F`) is an accepted
+mnemonic with the usual exact-parse rules (`"yield x"` is the located trailing-text error, #245); it
+was refused as "unrecognized asm instruction" and had to be written as raw hex.
+
+### Fixed — tools
+
+**`--emit=asm` listed some arm64 instructions wrongly or not at all (#353).** `wfe`, `sev` and
+`yield` had a blank mnemonic column. `adds`/`subs` were listed as `add`/`sub` — and with the zero
+register as destination, i.e. `cmn`/`cmp`, as `sub sp, …` or not at all; the register form also
+listed register 31 as `sp` (it is `xzr` there) and dropped the shift of its last operand, and the
+32-bit immediate form listed `wsp` as `wzr`. The bytes were always right; only the listing was wrong.
+
+### Documentation
+
+**LANGUAGE.md §14 lists every x86_64 inline-asm form (#333).** The list had 20 of the 57 accepted
+forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sysretq`, `clflush`,
+`mov <reg>, cs`, the `gs:` and `[rsp+d]` moves and the rest were accepted but undocumented. A row
+now checks the list against the assembler through a declared manifest.
+
 ## v2.11.1 (unreleased)
 
 ### Fixed — correctness

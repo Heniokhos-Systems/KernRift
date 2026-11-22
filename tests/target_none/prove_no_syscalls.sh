@@ -330,7 +330,14 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #     *_windows_obj;
 #   #302 (--legacy float values): probe_io.kr's f32/f64 conversions and float
 #     negation -- the probe_* --legacy and object rows.
-G1_MOVED="krc_x86_64_macos_ir
+# FT-K2 (#353, the arm64 --emit=asm listing names flag-setting add/sub), 3 rows
+# more, listing text only: probe_io.kr's `eb0a001f` was listed as
+# `sub sp, x0, x10` and is now `cmp x0, x10` -- probe_arm64_{android,linux,
+# windows}_asm. No executable or object byte moved.
+G1_MOVED="probe_arm64_android_asm
+probe_arm64_linux_asm
+probe_arm64_windows_asm
+krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
 krc_arm64_macos_ir

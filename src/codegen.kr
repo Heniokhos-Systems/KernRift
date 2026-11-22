@@ -13984,6 +13984,8 @@ fn asm_emit_a64(uint64 str_tok) {
     if asm_match(sptr, 0, "wfi", 3) != 0 && slen == 3 { emit_a64(0xD503207F); return }
     if asm_match(sptr, 0, "wfe", 3) != 0 && slen == 3 { emit_a64(0xD503205F); return }
     if asm_match(sptr, 0, "sev", 3) != 0 && slen == 3 { emit_a64(0xD503209F); return }
+    // YIELD (HINT #1): the spin-loop hint, the arm64 counterpart of x86 `pause` (#333)
+    if asm_match(sptr, 0, "yield", 5) != 0 && slen == 5 { emit_a64(0xD503203F); return }
     if asm_match(sptr, 0, "isb", 3) != 0 && slen == 3 { emit_a64(0xD5033FDF); return }
     if asm_match(sptr, 0, "dsb sy", 6) != 0 && asm_rest_blank(sptr, slen, 6) != 0 { emit_a64(0xD5033F9F); return }
     if asm_match(sptr, 0, "dmb sy", 6) != 0 && asm_rest_blank(sptr, slen, 6) != 0 { emit_a64(0xD5033FBF); return }
@@ -22283,8 +22285,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1967 (asm listing) and
-// main.kr:5698 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1974 (asm listing) and
+// main.kr:5730 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -22613,7 +22615,7 @@ fn leg_cs_backstop(uint64 node, uint64 arch) {
 // prefix test any more (`bic` used to pass as a "b*" branch, #251).
 // Unknown mnemonics count as writing their first register.
 // ---------------------------------------------------------------------------
-fn asm_wc_none() -> uint64 { return "|b|bl|br|blr|cbz|cbnz|tbz|tbnz|ret|eret|nop|wfi|wfe|sev|isb|dsb|dmb|dc|ic|tlbi|at|sys|hint|msr|smc|hvc|brk|svc|hlt|cmp|cmn|tst|ccmp|ccmn|prfm|prfum|str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|stllr|stllrb|stllrh|braa|brab|braaz|brabz|blraa|blrab|blraaz|blrabz|retaa|retab|eretaa|eretab|cfp|cpp|dvp|setf8|setf16|" }
+fn asm_wc_none() -> uint64 { return "|b|bl|br|blr|cbz|cbnz|tbz|tbnz|ret|eret|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|at|sys|hint|msr|smc|hvc|brk|svc|hlt|cmp|cmn|tst|ccmp|ccmn|prfm|prfum|str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|stllr|stllrb|stllrh|braa|brab|braaz|brabz|blraa|blrab|blraaz|blrabz|retaa|retab|eretaa|eretab|cfp|cpp|dvp|setf8|setf16|" }
 fn asm_wc_first() -> uint64 { return "|mov|movz|movk|movn|mvn|mrs|and|ands|orr|orn|eor|eon|bic|bics|bfi|bfxil|bfm|sbfm|ubfm|sbfx|ubfx|lsl|lsr|asr|ror|add|adds|sub|subs|neg|negs|adc|adcs|sbc|sbcs|mul|madd|msub|smull|umull|smulh|umulh|sdiv|udiv|csel|csinc|csinv|csneg|cset|csetm|cinc|adr|adrp|ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldurb|ldurh|ldursb|ldursh|ldursw|ldar|ldarb|ldarh|ldxr|ldxrb|ldxrh|ldaxr|ldaxrb|ldaxrh|ldapr|cas|casa|casl|casal|clz|cls|rbit|rev|rev16|rev32|sysl|" }
 fn asm_wc_both() -> uint64 { return "|ldp|ldnp|ldpsw|ldxp|ldaxp|" }
 fn asm_wc_status() -> uint64 { return "|stxr|stxrb|stxrh|stlxr|stlxrb|stlxrh|stxp|stlxp|" }
@@ -23136,7 +23138,7 @@ fn asm_unsupported(uint64 sptr, uint64 slen, uint64 what, uint64 hint) {
 // of that function; tests/helpers/asm_write_class_cover.py fails when the two
 // differ. Used only to word the refusal of an accepted mnemonic's unsupported
 // operation or option.
-fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|" }
+fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|" }
 
 // Reached only when no accepted form matched (asm_emit_a64, just before its
 // `unrecognized` error): an accepted mnemonic with an unsupported operation or

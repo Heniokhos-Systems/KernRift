@@ -1183,6 +1183,13 @@ fn write_a64_xreg(uint64 fd, uint64 reg) {
     }
 }
 
+// Register 31 as the 32-bit stack pointer, for the fields where 31 means sp
+// (add/sub immediate without S); everywhere else write_a64_wreg's wzr.
+fn write_a64_wsp(uint64 fd, uint64 reg) {
+    if reg == 31 { write(fd, "wsp", 3)  return }
+    write_a64_wreg(fd, reg)
+}
+
 fn write_a64_wreg(uint64 fd, uint64 reg) {
     uint8[4] rb
     if reg == 31 {
@@ -2055,6 +2062,9 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 if wi == 0xD503201F { write(fd, "nop", 3) }
                 else if wi == 0xD65F03C0 { write(fd, "ret", 3) }
                 else if wi == 0xD503207F { write(fd, "wfi", 3) }
+                else if wi == 0xD503205F { write(fd, "wfe", 3) }
+                else if wi == 0xD503209F { write(fd, "sev", 3) }
+                else if wi == 0xD503203F { write(fd, "yield", 5) }
                 else if wi == 0xD5033FDF { write(fd, "isb", 3) }
                 else if wi == 0xD5033BBF { write(fd, "dmb ish", 7) }
                 else if wi == 0xD5033B9F { write(fd, "dsb ish", 7) }
@@ -2100,23 +2110,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         write(fd, drb, drl)
                     }
                 }
-                // ADD/SUB immediate (bits 28:24 = 10001)
-                else if (wi & 0x1F000000) == 0x11000000 && (wi & 0x20000000) == 0 {
+                // ADD/SUB immediate (bits 28:24 = 10001). Bit 29 (S) makes it
+                // adds/subs, whose Rd 31 is the zero register, and with Rd 31
+                // they are the cmn/cmp aliases. Ignoring S listed
+                // `subs xzr, x0, #5` (cmp x0, #5) as `sub sp, x0, #5` or not at
+                // all (#353). Rn is always sp-or-register here.
+                else if (wi & 0x1F000000) == 0x11000000 {
                     uint64 is_64 = (wi >> 31) & 1
-                    if (wi & 0x40000000) != 0 {
-                        write(fd, "sub ", 4)
+                    uint64 is_sub = (wi >> 30) & 1
+                    uint64 sflag = (wi >> 29) & 1
+                    if sflag != 0 && rd == 31 {
+                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
                     } else {
-                        write(fd, "add ", 4)
-                    }
-                    if is_64 != 0 {
-                        write_a64_xreg(fd, rd)
+                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
+                        if sflag != 0 { write(fd, "s", 1) }
+                        write(fd, " ", 1)
+                        if is_64 != 0 {
+                            if sflag != 0 { write_a64_xzr(fd, rd) } else { write_a64_xreg(fd, rd) }
+                        } else {
+                            if sflag != 0 { write_a64_wreg(fd, rd) } else { write_a64_wsp(fd, rd) }
+                        }
                         write(fd, ", ", 2)
-                        write_a64_xreg(fd, rn)
-                    } else {
-                        write_a64_wreg(fd, rd)
-                        write(fd, ", ", 2)
-                        write_a64_wreg(fd, rn)
                     }
+                    if is_64 != 0 { write_a64_xreg(fd, rn) } else { write_a64_wsp(fd, rn) }
                     write(fd, ", #", 3)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     drl = fmt_uint(drb, imm12)
@@ -2125,26 +2141,42 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     // review finding 4: d14023ff read as `sub sp, sp, #8`)
                     if (wi & 0x400000) != 0 { write(fd, ", lsl #12", 9) }
                 }
-                // ADD/SUB register (shifted): bits 28:24 = 01011, bit 21 = 0
+                // ADD/SUB register (shifted): bits 28:24 = 01011, bit 21 = 0.
+                // Register 31 is the zero register in all three fields of this
+                // form (it was listed as sp), S makes it adds/subs and, with
+                // Rd 31, cmn/cmp (#353), and imm6 is a shift of Rm (it was
+                // dropped).
                 else if (wi & 0x1F200000) == 0x0B000000 {
                     uint64 is_64 = (wi >> 31) & 1
-                    if (wi & 0x40000000) != 0 {
-                        write(fd, "sub ", 4)
+                    uint64 is_sub = (wi >> 30) & 1
+                    uint64 sflag = (wi >> 29) & 1
+                    if sflag != 0 && rd == 31 {
+                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
                     } else {
-                        write(fd, "add ", 4)
+                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
+                        if sflag != 0 { write(fd, "s", 1) }
+                        write(fd, " ", 1)
+                        if is_64 != 0 { write_a64_xzr(fd, rd) } else { write_a64_wreg(fd, rd) }
+                        write(fd, ", ", 2)
                     }
                     if is_64 != 0 {
-                        write_a64_xreg(fd, rd)
+                        write_a64_xzr(fd, rn)
                         write(fd, ", ", 2)
-                        write_a64_xreg(fd, rn)
-                        write(fd, ", ", 2)
-                        write_a64_xreg(fd, rm)
+                        write_a64_xzr(fd, rm)
                     } else {
-                        write_a64_wreg(fd, rd)
-                        write(fd, ", ", 2)
                         write_a64_wreg(fd, rn)
                         write(fd, ", ", 2)
                         write_a64_wreg(fd, rm)
+                    }
+                    uint64 sh_amt = (wi >> 10) & 0x3F
+                    if sh_amt != 0 {
+                        uint64 sh_ty = (wi >> 22) & 3
+                        if sh_ty == 0 { write(fd, ", lsl #", 7) }
+                        else if sh_ty == 1 { write(fd, ", lsr #", 7) }
+                        else if sh_ty == 2 { write(fd, ", asr #", 7) }
+                        else { write(fd, ", <reserved shift> #", 20) }
+                        drl = fmt_uint(drb, sh_amt)
+                        write(fd, drb, drl)
                     }
                 }
                 // LDR 64-bit unsigned offset
@@ -5217,7 +5249,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:15773 / codegen_aarch64.kr:6876).
+                    // early-return, codegen.kr:15775 / codegen_aarch64.kr:6876).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
