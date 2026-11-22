@@ -1,0 +1,155 @@
+// Boot-gate subject L_heap_bump_smp_no_overlap_a64 (FT-S3, #335): four CPUs
+// allocate from std/heap_bump.kr at once and no block may be handed out
+// twice. qemu `virt`, cortex-a57, -smp 4, MTTCG. CPUs 1-3 are started with
+// PSCI CPU_ON (HVC; QEMU's virt firmware interface) -- a test-local bring-up
+// in the shape of the freestanding-threads prototype p3, not the thread
+// library (which does not exist yet).
+//
+// Every CPU, the boot CPU included, allocates N 16-byte blocks, stamps each
+// with (cpu << 32) | i the moment it gets it, and records the address. The
+// boot CPU then checks every record: a block two CPUs were both given carries
+// only the later stamp, so the other's check fails; and heap_bump_used() must
+// account for every byte. Prints `HEAPSMP PASS <ok>/<total>` or
+// `HEAPSMP FAIL overlap=<k> lost=<bytes>`.
+//
+// The control (the boot gate builds it from this file) imports the pre-S3
+// allocator, tests/target_none/boot/heap_bump_plain_ctl.kr, and must FAIL.
+import "../std/uart_pl011.kr"
+import "../std/heap_bump.kr"
+
+static u64[1] arrived
+// start barrier: every CPU checks in (ready), then all allocate at once (go)
+static u64[1] ready
+static u64[1] go
+static u64 HS_N = 4096
+static u64 HS_NCPU = 4
+// one record table per CPU: HS_N addresses of 8 bytes each
+static u64 HS_TAB = 0x43000000
+static u64 HS_HEAP = 0x42000000
+
+fn relax() { asm("yield") }
+
+// TODO(#340, F1): the arm64 boot stub does not enable FP/SIMD; every CPU this
+// subject runs on enables it itself (CPACR_EL1.FPEN = 0b11) before compiled
+// code that may use the SIMD registers runs.
+fn fp_on() {
+    asm { "mrs x9, cpacr_el1"; "orr x9, x9, #0x300000"; "msr cpacr_el1, x9"; "isb" } clobbers(x9)
+}
+
+@naked
+fn ctx_tramp() {
+    asm { "mov x0, x19"; "blr x20"; "blr x21"; "brk #0" }
+}
+
+// PSCI entry: x0 = the context id = the frame address. FP/SIMD first (#340),
+// then install the frame and "return" into ctx_tramp.
+@naked
+fn ap_entry() {
+    asm {
+        "mrs x9, cpacr_el1";
+        "orr x9, x9, #0x300000";
+        "msr cpacr_el1, x9";
+        "isb";
+        "mov sp, x0";
+        "ldp x19, x20, [sp]";
+        "ldp x21, x22, [sp, #16]";
+        "ldp x23, x24, [sp, #32]";
+        "ldp x25, x26, [sp, #48]";
+        "ldp x27, x28, [sp, #64]";
+        "ldp x29, x30, [sp, #80]";
+        "add sp, sp, #160";
+        "ret"
+    }
+}
+
+fn ctx_make(u64 base, u64 size, u64 fnp, u64 arg, u64 on_exit) -> u64 {
+    u64 top = (base + size) & 0xFFFFFFFFFFFFFFF0
+    u64 sp = top - 160
+    memset(sp, 0, 160)
+    store64(sp + 0, arg)
+    store64(sp + 8, fnp)
+    store64(sp + 16, on_exit)
+    store64(sp + 88, fn_addr("ctx_tramp"))
+    return sp
+}
+
+fn psci_cpu_on(u64 target, u64 entry, u64 ctx) -> u64 {
+    u64 fid = 0xC4000003
+    u64 r = 0
+    asm { "hvc #0" } in(fid -> x0, target -> x1, entry -> x2, ctx -> x3) out(x0 -> r) clobbers(x1, x2, x3)
+    return r
+}
+
+fn ap_park(u64 rc) {
+    loop { asm("wfe") }
+}
+
+fn worker(u64 cpu) -> u64 {
+    u64 tab = HS_TAB + cpu * HS_N * 8
+    atomic_add(ready, 1)
+    while atomic_load(go) == 0 { relax() }
+    u64 i = 0
+    while i < HS_N {
+        u64 p = alloc(16)
+        store64(p, (cpu << 32) | i)
+        store64(tab + i * 8, p)
+        i = i + 1
+    }
+    atomic_add(arrived, 1)
+    return 0
+}
+
+fn main() -> u64 {
+    fp_on()
+    pl011_init()
+    heap_bump_init(HS_HEAP, 0x100000)
+    u64 c = 1
+    while c < HS_NCPU {
+        u64 sp = ctx_make(0x41000000 + c * 0x10000, 0x10000, fn_addr("worker"), c, fn_addr("ap_park"))
+        dmb()
+        u64 rc = psci_cpu_on(c, fn_addr("ap_entry"), sp)
+        if rc != 0 { print("HEAPSMP FAIL cpu_on ") println(c) loop { asm("wfe") } }
+        u64 spins = 0
+        while atomic_load(ready) != c && spins < 400000000 { relax()  spins = spins + 1 }
+        if atomic_load(ready) != c { print("HEAPSMP FAIL cpu ") print(c) println_str(" did not start") loop { asm("wfe") } }
+        c = c + 1
+    }
+    // pure publication of `go` (see heap_smp_x86.kr)
+    atomic_store(go, 1)
+    worker(0)
+    u64 spins = 0
+    while atomic_load(arrived) != HS_NCPU && spins < 400000000 { relax()  spins = spins + 1 }
+    if atomic_load(arrived) != HS_NCPU { println_str("HEAPSMP FAIL not all CPUs finished") loop { asm("wfe") } }
+    u64 bad = 0
+    u64 okc = 0
+    c = 0
+    while c < HS_NCPU {
+        u64 tab = HS_TAB + c * HS_N * 8
+        u64 i = 0
+        while i < HS_N {
+            u64 p = load64(tab + i * 8)
+            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + 0x100000 {
+                okc = okc + 1
+            } else {
+                bad = bad + 1
+            }
+            i = i + 1
+        }
+        c = c + 1
+    }
+    u64 want = HS_NCPU * HS_N * 16
+    u64 used = heap_bump_used()
+    if bad == 0 && used == want {
+        print("HEAPSMP PASS ")
+        print(okc)
+        print("/")
+        println(HS_NCPU * HS_N)
+    } else {
+        print("HEAPSMP FAIL overlap=")
+        print(bad)
+        print(" lost=")
+        println(want - used)
+    }
+    loop { asm("wfe") }
+    return 0
+}

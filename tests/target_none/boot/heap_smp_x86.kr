@@ -1,0 +1,162 @@
+// Boot-gate subject L_heap_bump_smp_no_overlap_x86 (FT-S3, #335): four CPUs
+// allocate from std/heap_bump.kr at once and no block may be handed out
+// twice. qemu-system-x86_64 -cpu qemu64,+x2apic -smp 4, MTTCG, multiboot
+// (-kernel). CPUs 1-3 are started with x2APIC INIT-SIPI-SIPI into a 16->64
+// trampoline copied to 0x8000 -- a test-local bring-up in the shape of the
+// freestanding-threads prototype p4 (tramp.S assembled once, its bytes
+// below), not the thread library.
+//
+// Same worker and check as heap_smp_a64.kr. Prints `HEAPSMP PASS <ok>/<total>`
+// or `HEAPSMP FAIL overlap=<k> lost=<bytes>`. The control imports the pre-S3
+// allocator (heap_bump_plain_ctl.kr) and must FAIL.
+import "../std/uart_16550.kr"
+import "../std/x86.kr"
+import "../std/heap_bump.kr"
+
+static u64[1] arrived
+// start barrier: every CPU checks in (ready), then all allocate at once (go)
+static u64[1] ready
+static u64[1] go
+static u64 HS_N = 4096
+static u64 HS_NCPU = 4
+static u64 HS_TAB = 0x2000000
+static u64 HS_HEAP = 0x1000000
+
+fn relax() { asm("pause") }
+
+// TODO(#340, F1): the multiboot stub does not enable SSE; the boot CPU sets
+// CR0.MP, clears CR0.EM and sets CR4.OSFXSR|OSXMMEXCPT itself. The APs'
+// trampoline below does the same (its `orl $0x620, %eax` into CR4 and the CR0
+// mask/or).
+fn fp_on() {
+    write_cr0((read_cr0() & 0xFFFFFFFFFFFFFFFB) | 2)
+    write_cr4(read_cr4() | 0x600)
+}
+
+@naked
+fn ctx_tramp() {
+    asm { "mov rdi, r12"; "call r13"; "mov rdi, rax"; "call r14"; "hlt" }
+}
+
+fn ctx_make(u64 base, u64 size, u64 fnp, u64 arg, u64 on_exit) -> u64 {
+    u64 top = (base + size) & 0xFFFFFFFFFFFFFFF0
+    u64 sp = top - 72
+    memset(sp, 0, 72)
+    store64(sp + 24, arg)
+    store64(sp + 16, fnp)
+    store64(sp + 8, on_exit)
+    store64(sp + 48, fn_addr("ctx_tramp"))
+    return sp
+}
+
+// The p4 trampoline (16-bit real mode at 0x8000: lgdt, CR4 PAE|OSFXSR|
+// OSXMMEXCPT, CR3 from the slot at +136, EFER.LME, CR0 PG|PE|MP, far jump to
+// 64-bit, rsp from the slot at +144, pop the callee-saved frame, ret).
+fn install_tramp(u64 base) {
+    store64(base + 0, 0x010F66D88EC031FA)
+    store64(base + 8, 0x0D66E0200F808016)
+    store64(base + 16, 0x66E0220F00000620)
+    store64(base + 24, 0xB966D8220F8088A1)
+    store64(base + 32, 0x0D66320FC0000080)
+    store64(base + 40, 0x200F300F00000100)
+    store64(base + 48, 0x669FFFFFFB2566C0)
+    store64(base + 56, 0xC0220F800000030D)
+    store64(base + 64, 0x000800008048EA66)
+    store64(base + 72, 0xC08ED88E0010B866)
+    store64(base + 80, 0x809025248B48D08E)
+    store64(base + 88, 0x5D415E415F410000)
+    store64(base + 96, 0x001F0FC35D5B5C41)
+    store64(base + 104, 0x0000000000000000)
+    store64(base + 112, 0x00AF9A000000FFFF)
+    store64(base + 120, 0x00CF92000000FFFF)
+    store64(base + 128, 0x9090000080680017)
+    store64(base + 136, 0x0000000000000000)
+    store64(base + 144, 0x0000000000000000)
+}
+
+fn delay(u64 n) {
+    u64 t0 = rdtsc()
+    while rdtsc() - t0 < n { relax() }
+}
+
+fn ap_park(u64 rc) { loop { asm("hlt") } }
+
+fn worker(u64 cpu) -> u64 {
+    u64 tab = HS_TAB + cpu * HS_N * 8
+    atomic_add(ready, 1)
+    while atomic_load(go) == 0 { relax() }
+    u64 i = 0
+    while i < HS_N {
+        u64 p = alloc(16)
+        store64(p, (cpu << 32) | i)
+        store64(tab + i * 8, p)
+        i = i + 1
+    }
+    atomic_add(arrived, 1)
+    return 0
+}
+
+fn main() -> u64 {
+    fp_on()
+    uart16550_init()
+    heap_bump_init(HS_HEAP, 0x100000)
+    wrmsr(0x1B, rdmsr(0x1B) | 0xC00)          // xAPIC enable + x2APIC
+    u64 base = 0x8000
+    install_tramp(base)
+    store64(base + 136, read_cr3())
+    u64 c = 1
+    while c < HS_NCPU {
+        u64 sp = ctx_make(0x200000 + c * 0x10000, 0x10000, fn_addr("worker"), c, fn_addr("ap_park"))
+        store64(base + 144, sp)
+        dmb()
+        wrmsr(0x830, (c << 32) | 0x4500)       // INIT
+        delay(10000000)
+        wrmsr(0x830, (c << 32) | 0x4608)       // SIPI vector 0x08
+        delay(200000)
+        wrmsr(0x830, (c << 32) | 0x4608)
+        // the trampoline slot is reused: wait until this AP has checked in
+        u64 spins = 0
+        while atomic_load(ready) != c && spins < 400000000 { relax()  spins = spins + 1 }
+        if atomic_load(ready) != c { print("HEAPSMP FAIL ap ") print(c) println_str(" did not start") loop { asm("hlt") } }
+        c = c + 1
+    }
+    // pure publication of `go`: an atomic_store is enough (no load of another
+    // word follows it, so #341's missing store-load fence does not matter)
+    atomic_store(go, 1)
+    worker(0)
+    u64 spins = 0
+    while atomic_load(arrived) != HS_NCPU && spins < 400000000 { relax()  spins = spins + 1 }
+    if atomic_load(arrived) != HS_NCPU { println_str("HEAPSMP FAIL not all CPUs finished") loop { asm("hlt") } }
+    u64 bad = 0
+    u64 okc = 0
+    c = 0
+    while c < HS_NCPU {
+        u64 tab = HS_TAB + c * HS_N * 8
+        u64 i = 0
+        while i < HS_N {
+            u64 p = load64(tab + i * 8)
+            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + 0x100000 {
+                okc = okc + 1
+            } else {
+                bad = bad + 1
+            }
+            i = i + 1
+        }
+        c = c + 1
+    }
+    u64 want = HS_NCPU * HS_N * 16
+    u64 used = heap_bump_used()
+    if bad == 0 && used == want {
+        print("HEAPSMP PASS ")
+        print(okc)
+        print("/")
+        println(HS_NCPU * HS_N)
+    } else {
+        print("HEAPSMP FAIL overlap=")
+        print(bad)
+        print(" lost=")
+        println(want - used)
+    }
+    loop { asm("hlt") }
+    return 0
+}

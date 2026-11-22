@@ -28669,6 +28669,85 @@ PVEOF
     rm -f "$PV_D/hb.out"
 done
 
+# --- FT-S3 (#335): std/heap_bump.kr on one CPU, hosted, every backend: the
+# block addresses, heap_bump_used(), 16-byte alignment, and the halt reasons.
+# The success path imports the REAL module. The halt checks use a copy the row
+# generates from the real file with exactly one edit -- heap_bump_halt's
+# `loop { }` turned into `exit(100 + reason)` -- so the tested code cannot
+# drift from the module (exit 2 unless that edit applied exactly once).
+# Guards at 8a55d7fa (the plain bump is right on one CPU); with the CAS bump
+# they are also the regression rows of the #351 workaround (x86_64 IR
+# atomic_cas through a spilled pointer swapped through the expected value:
+# without _heap_bump_try the reviewer's shape crashes, exit 139).
+S3_D=$SUITE_TMP/s3; rm -rf $S3_D; mkdir -p $S3_D/std
+cp "$DIR/../std/heap_bump.kr" $S3_D/std/heap_bump.kr
+S3_N=$(grep -c '^    loop { }$' "$DIR/../std/heap_bump.kr")
+sed 's/^    loop { }$/    exit(100 + reason)/' "$DIR/../std/heap_bump.kr" > $S3_D/std/heap_bump_exit.kr
+cat > $S3_D/ok.kr <<'S3EOF'
+import "std/heap_bump.kr"
+static u8[512] buf
+fn main() {
+    u64 base = buf
+    base = (base + 15) & 0xFFFFFFFFFFFFFFF0
+    heap_bump_init(base, 0x100)
+    u64 a = alloc(1)
+    u64 b = alloc(16)
+    u64 c = alloc(17)
+    u64 d = alloc(0)
+    if a != base { exit(1) }
+    if b != base + 0x10 { exit(2) }
+    if c != base + 0x20 { exit(3) }
+    if d != base + 0x40 { exit(4) }
+    if heap_bump_used() != 0x50 { exit(5) }
+    if heap_bump_remaining() != 0xb0 { exit(6) }
+    if ((a | b | c | d) & 15) != 0 { exit(7) }
+    u64 e = alloc(0xb0)
+    if e != base + 0x50 { exit(8) }
+    if heap_bump_remaining() != 0 { exit(10) }
+    exit(9)
+}
+S3EOF
+sed 's#^import "std/heap_bump.kr"$#import "std/heap_bump_exit.kr"#' $S3_D/ok.kr | sed 's/^    exit(9)$/    u64 f = alloc(1)\n    exit(11)/' > $S3_D/full.kr
+cat > $S3_D/uninit.kr <<'S3EOF'
+import "std/heap_bump_exit.kr"
+fn main() {
+    u64 p = alloc(8)
+    exit(12)
+}
+S3EOF
+for S3_A in x86_64 arm64; do
+    for S3_M in ir legacy; do
+        S3_R=heap_bump_hosted_single_cpu_${S3_A}_$S3_M
+        TOTAL=$((TOTAL + 1))
+        S3_L=""; [ $S3_M = legacy ] && S3_L=--legacy
+        S3_Q=""
+        if [ $S3_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then
+            S3_Q=$(qemu_bin aarch64); [ -n "$S3_Q" ] || { skip_row $S3_R "needs qemu-aarch64"; continue; }
+        fi
+        if [ $S3_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row $S3_R "needs an x86_64 host"; continue; fi
+        if [ "$S3_N" != 1 ]; then echo "FAIL: $S3_R (std/heap_bump.kr has $S3_N 'loop { }' lines, want exactly 1 -- the halt copy cannot be generated)"; FAIL=$((FAIL + 1)); continue; fi
+        S3_BAD=""
+        for S3_P in ok:9 full:102 uninit:101; do
+            rm -f $S3_D/t
+            ( cd $S3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$S3_A --target=linux $S3_L ${S3_P%%:*}.kr -o t > t.log 2>&1 )
+            if [ -f $S3_D/t ]; then timeout -k 5 30 $S3_Q $S3_D/t; S3_RC=$?; else S3_RC="build($(grep -m1 error $S3_D/t.log | cut -c1-80))"; fi
+            [ "$S3_RC" = "${S3_P#*:}" ] || S3_BAD="$S3_BAD ${S3_P%%:*}: exit $S3_RC want ${S3_P#*:};"
+        done
+        if [ -z "$S3_BAD" ]; then PASS=$((PASS + 1)); echo "  $S3_R: PASS (addresses, used, alignment; exhaustion halts with reason 2, use before init with reason 1)"
+        else echo "FAIL: $S3_R ($S3_BAD exit 1-10 = which check: see the row source)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# heap_bump_halt_first_reason_kept: the module keeps ONE `loop { }` (boot leg
+# L3 locates the halt by the image's unique self-branch) and the halt records
+# the first reason with atomic_cas, so CPUs halting together leave one
+# consistent (reason, request) pair. Red at 8a55d7fa: a plain store.
+TOTAL=$((TOTAL + 1))
+S3_H=$(awk '/^fn heap_bump_halt\(/{s=1} s{print} s && /^}/{exit}' "$DIR/../std/heap_bump.kr")
+if [ "$S3_N" = 1 ] && grep -qF 'atomic_cas(heap_bump_fail_reason, 0, reason)' <<< "$S3_H" && grep -qF 'loop { }' <<< "$S3_H"; then
+    PASS=$((PASS + 1)); echo "  heap_bump_halt_first_reason_kept: PASS"
+else echo "FAIL: heap_bump_halt_first_reason_kept (want exactly one 'loop { }', inside heap_bump_halt, and the reason recorded by atomic_cas(heap_bump_fail_reason, 0, reason); loop lines: $S3_N)"; FAIL=$((FAIL + 1)); fi
+rm -rf $S3_D
+
 # Both providers in one program: a UART for output and a bump heap for
 # storage is the shape a real bare-metal program has, and nothing about
 # registering two overrides may interfere with either.

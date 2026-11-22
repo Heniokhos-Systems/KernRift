@@ -3719,6 +3719,77 @@ leg9() {
 # with L9_control_gdt_08_64bit_no_protected_mode -- the second of the two
 # triple-fault classes Task 2 measured, which until then had static coverage
 # only.
+# =============================================================================
+# L10 -- heap_bump on four CPUs at once (FT-S3, #335). std/heap_bump.kr's
+#        alloc used to be a plain read-modify-write of the cursor, so two CPUs
+#        could be handed the same block. Subjects heap_smp_a64.kr (qemu virt,
+#        cortex-a57, PSCI CPU_ON) and heap_smp_x86.kr (qemu64 + x2APIC,
+#        INIT-SIPI-SIPI): every CPU allocates 4096 16-byte blocks behind a
+#        start barrier, stamps each and records it; the boot CPU checks every
+#        stamp and heap_bump_used(), and prints HEAPSMP PASS or FAIL.
+#        -smp 4 with -accel tcg,thread=multi: the control's discrimination
+#        needs real parallelism, so MTTCG is pinned rather than assumed.
+#
+#        THE CONTROL is the same subject importing the pre-S3 allocator
+#        (boot/heap_bump_plain_ctl.kr). It must print `HEAPSMP FAIL overlap=`
+#        with a nonzero count in at least one of up to 5 boots (measured at
+#        S3: every boot, ~10000 overlaps on both arches); never seeing one
+#        means the leg cannot tell the two allocators apart, which is a FAIL.
+# =============================================================================
+L10_TIMEOUT=60
+l10_boot() {   # $1 arch a64|x86, $2 image, $3 entry, $4 serial
+    local sv_t="$BOOT_TIMEOUT" sv_d="$BOOT_DEADLINE_TICKS"
+    BOOT_TIMEOUT=$L10_TIMEOUT; BOOT_DEADLINE_TICKS=$(( L10_TIMEOUT * 20 ))
+    PARKED_PC=NOQMPRUN
+    if [ "$1" = a64 ]; then
+        boot_run a64 "$4" "HEAPSMP (PASS|FAIL)" -smp 4 -accel tcg,thread=multi \
+            -device loader,file="$2",addr=$(printf 0x%x "$A64_LOAD"),force-raw=on \
+            -device loader,addr=$(printf 0x%x $(( A64_LOAD + $3 ))),cpu-num=0
+    else
+        boot_run x86 "$4" "HEAPSMP (PASS|FAIL)" -cpu qemu64,+x2apic -smp 4 -accel tcg,thread=multi -kernel "$2"
+    fi
+    local rc=$?
+    BOOT_TIMEOUT="$sv_t"; BOOT_DEADLINE_TICKS="$sv_d"
+    return $rc
+}
+leg10() {
+    echo "--- L10: heap_bump on four CPUs (FT-S3) ---"
+    cp "$BOOT/heap_bump_plain_ctl.kr" "$WORK/"
+    local a st e ser line n got
+    for a in a64 x86; do
+        st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
+        cp "$BOOT/heap_smp_$a.kr" "$WORK/hs_$a.kr"
+        sed 's#^import "../std/heap_bump.kr"$#import "heap_bump_plain_ctl.kr"#' "$BOOT/heap_smp_$a.kr" > "$WORK/hsc_$a.kr"
+        if ! grep -q '^import "heap_bump_plain_ctl.kr"$' "$WORK/hsc_$a.kr"; then
+            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not switch the allocator import"; continue
+        fi
+        if ! e=$(build_image $a "$WORK/hs_$a.kr" "$WORK/hs_$a.img" "$st"); then
+            bad "L_heap_bump_smp_no_overlap_$a" "heap_smp_$a.kr did not compile"; continue
+        fi
+        ser="$WORK/hs_$a.ser"
+        l10_boot $a "$WORK/hs_$a.img" "$e" "$ser"
+        line=$(tr -d '\r' < "$ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
+        case "$line" in
+            "HEAPSMP PASS 16384/16384") ok "L_heap_bump_smp_no_overlap_$a" "$line" ;;
+            *) bad "L_heap_bump_smp_no_overlap_$a" "want 'HEAPSMP PASS 16384/16384', got '${line:-no HEAPSMP line}'" ;;
+        esac
+        if ! e=$(build_image $a "$WORK/hsc_$a.kr" "$WORK/hsc_$a.img" "$st"); then
+            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not compile"; continue
+        fi
+        got=""
+        for n in 1 2 3 4 5; do
+            l10_boot $a "$WORK/hsc_$a.img" "$e" "$WORK/hsc_$a.ser"
+            line=$(tr -d '\r' < "$WORK/hsc_$a.ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
+            case "$line" in
+                "HEAPSMP FAIL overlap=0 "*) ;;
+                "HEAPSMP FAIL overlap="*) got="$line (boot $n)"; break ;;
+            esac
+        done
+        if [ -n "$got" ]; then ok "L_heap_bump_smp_control_plain_overlaps_$a" "$got"
+        else bad "L_heap_bump_smp_control_plain_overlaps_$a" "5 boots of the pre-S3 allocator never showed an overlap (last: '${line:-no HEAPSMP line}'): the leg does not discriminate"; fi
+    done
+}
+
 run_leg leg0 L0_deadboot_x86 L0_deadboot_a64 L0_liveboot_not_flagged L0_alarm_not_a_dead_boot
 run_leg leg1 L1_multiboot_header L1_no_header_image_refused L1_self_boot_sentinel \
              L1_halt_parked L1_control_entry_addr_honoured L1_control_no_return \
@@ -3751,6 +3822,8 @@ run_leg leg9 L9_reset_vector_report_and_anchors L9_reset_vector_boots L9_halt_pa
              L9_control_reset_jmp_spins_silent \
              L9_control_zeroed_payload L9_control_kentoff_steers_the_call \
              L9_stack_top_above_2_31_boots
+run_leg leg10 L_heap_bump_smp_no_overlap_a64 L_heap_bump_smp_control_plain_overlaps_a64 \
+              L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_control_plain_overlaps_x86
 
 echo ""
 echo "boot gate: $PASS pass, $FAIL FAIL, $SKIP SKIP"
