@@ -26125,6 +26125,17 @@ fn main() {
     if (all & 7) != 0 { exit(1) }
     if vb - va != 24 || vw - va != 32 || vc - va != 40 || vw4 - va != 48 { exit(2) }
     if vps - va != 80 || vt3 - va != 104 || vd - va != 120 { exit(3) }
+    // A scalar has no address to print, so find s1 by its value: it must be
+    // the slot right after a (offset 8) -- an array-only check cannot see a
+    // misplaced scalar, because the next array rounds up again.
+    s1 = 0x0123456789ABCDEF
+    u64 i = 0
+    u64 pos = 99
+    while i < 24 { if load64(va + i) == 0x0123456789ABCDEF { pos = i } i = i + 1 }
+    if pos != 8 { exit(4) }
+    // a string before the static block moves it unless the pad is there
+    u64 str = "abc"
+    if load8(str) != 97 { exit(5) }
     exit(0)
 }
 K3EOF
@@ -26138,7 +26149,7 @@ for K3_A in x86_64 arm64; do
         ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K3_A --target=linux $K3_L rt.kr -o rt > /dev/null 2>&1 )
         if [ -f $K3_D/rt ]; then timeout -k 5 60 $K3_Q $K3_D/rt; K3_RC=$?; else K3_RC=build; fi
         if [ "$K3_RC" = 0 ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_run_${K3_A}_$K3_M: PASS"
-        else echo "FAIL: static_u64_naturally_aligned_run_${K3_A}_$K3_M (exit $K3_RC: 1 = an address not 8-aligned, 2/3 = a gap moved)"; FAIL=$((FAIL + 1)); fi
+        else echo "FAIL: static_u64_naturally_aligned_run_${K3_A}_$K3_M (exit $K3_RC: 1 = an address not 8-aligned, 2/3 = a gap moved, 4 = the scalar s1 is not at a+8)"; FAIL=$((FAIL + 1)); fi
     done
 done
 # The refusals (#334, #352): rc 1, the message, no artifact.

@@ -955,6 +955,24 @@ What an initializer still cannot be is a **function call** or a string literal �
 a call has no compile-time value, and a string initializer has its own separate
 fixup. Set those at startup.
 
+### Alignment
+
+Every static begins at a multiple of 8 bytes in memory, on every backend and
+container — scalars of any type (each scalar static occupies an 8-byte slot),
+arrays of any element type, and struct statics. The elements of an array are at
+its base plus `i × sizeof(element)`, so a `u64[]`, `f64[]` or pointer array has
+every element 8-aligned and a `u32[]` every element 4-aligned. Struct fields are
+packed (§7): a `u64` field after a `u8` field is **not** aligned, and neither is
+a struct-array element whose struct size is not a multiple of 8 — pad the struct
+by hand when the field is used with `atomic_*` or as MMIO. There is no `@align`;
+for a larger alignment, over-allocate and round the address up.
+
+The guarantee needs the program loaded where its container says, which is
+automatic for every OS executable, `-c` object (its data section is 8-aligned),
+`.ko`, UEFI application and ARX container. For `--emit=image` the load address
+must be a multiple of 8 on x86_64 (refused otherwise, §20) and of 4096 on arm64.
+Rows `static_u64_naturally_aligned_*` check it on every backend and container.
+
 ### const
 
 ```kr
@@ -1154,7 +1172,10 @@ fault on it, and nothing checks it.
 
 ### Atomic operations
 
-Lock-free atomic primitives are available as builtins:
+Lock-free atomic primitives are available as builtins. The address must be
+8-aligned: arm64's exclusives fault on an unaligned word, and an x86_64 `lock`
+across a cache line is a split lock. Every static begins 8-aligned (§10), so a
+`static u64[1]` word qualifies; a packed struct field may not.
 
 ```kr
 u64 v   = atomic_load(addr)
@@ -2247,10 +2268,14 @@ vector must start at. Two forms override that, both to `0`: under
 `--reset-vector` the stage *is* the first byte of the file, so in both cases
 the address to start at is file offset 0. All values are decimal.
 
-`--load-addr=` is **required, validated, and reported — never embedded**:
-x86_64 images are fully RIP-relative and run at any address; arm64 images
-are position-independent modulo 4 KiB, so a non-4096-aligned `--load-addr`
-is refused on arm64 only. Requires `--target=none` (a hosted OS would put
+`--load-addr=` is **required, validated, and reported**, and embedded only by
+the `--stack-top=` stub below (the x86_64 multiboot header and its entry
+address): x86_64 images are fully RIP-relative and run at any **8-aligned**
+address, so an x86_64 `--load-addr` that is not a multiple of 8 is refused —
+every static is 8-aligned relative to the image start (§10), and a loader that
+places a stub-less image itself must place it 8-aligned too; arm64 images are
+position-independent modulo 4 KiB, so a non-4096-aligned `--load-addr` is
+refused on arm64. Requires `--target=none` (a hosted OS would put
 its syscalls in the blob), an explicit `--arch=x86_64|arm64` (riscv32/xtensa
 already own their raw paths via `--freestanding`). `-g` is refused.
 **`--reset-vector` is the one exception to "required":** it *refuses*
@@ -2292,7 +2317,7 @@ below:
 | | accepted `--stack-top=` | accepted `--load-addr=` |
 |---|---|---|
 | **arm64** | 16-byte aligned, below 2^32 | 4096-aligned (unchanged by this flag) |
-| **x86_64** | **at most `0x40000000`**, and **at most `0x1000` or at least `0x4008`** | **`0x4000` … below `0x40000000`** |
+| **x86_64** | **16-byte aligned**, **at most `0x40000000`**, and **at most `0x1000` or at least `0x4010`** | **`0x4000` … below `0x40000000`**, a multiple of 8 |
 
 Both arches additionally refuse a stack top that starts **inside the image**
 (again, this section's stubs only — `--reset-vector` refuses `--load-addr=`,
@@ -2316,8 +2341,13 @@ may live there. The stack bound is stated on the **first push**, not on the
 pointer: the trampoline's `call` writes the eight bytes below the stack top, so
 `0x1000` is accepted (its push lands at `0xFF8`, under the tables) and `0x4000`
 is refused (its push at `0x3FF8` would overwrite the last page-directory entry,
-which maps the top 2 MiB of the mapped GiB). `0x4008` is the lowest accepted
-value above the tables. Passing `--stack-top=` is what makes the two
+which maps the top 2 MiB of the mapped GiB). `0x4008` is the lowest value whose
+push clears the tables, and `0x4010` the lowest accepted one, because an
+x86_64 stack top must also be **16-byte aligned** (#352, refused otherwise,
+after the range checks so an out-of-range value keeps its own message): the
+stub sets `rsp` to it and then `call`s the entry function, and the ABI wants
+`rsp` a multiple of 16 at a call. Before this rule x86_64 accepted any
+alignment and the entry function started misaligned. Passing `--stack-top=` is what makes the two
 `--load-addr` bounds apply: without it no trampoline is emitted and the image is
 a blob for a loader of your own, which is subject to none of this.
 
@@ -2531,7 +2561,12 @@ in between. Because of that, the geometry differs from every other
   stack top whose first push (the stack grows down, so the first push writes
   the eight bytes *below* the stack top — same convention as the existing
   rule) would land in that wider band is refused: at most `0x1000`, or at
-  least `0x7008`. This bound is checked today, from the flag value alone.
+  least `0x7008` — `0x7010` in practice, because of the next rule. This bound
+  is checked today, from the flag value alone.
+* **`--stack-top=` must be 16-byte aligned (#352)** — the one rule this form
+  shares with the self-boot stub: the stage sets `rsp` to it and `call`s the
+  entry function. It is checked last, so a value the band, ceiling or payload
+  rules refuse keeps their message.
 * **`--stack-top=` also has its own, wider ceiling: `0x100000000` (4 GiB),
   not the existing trampoline's `0x40000000` (1 GiB).** The existing
   self-boot trampoline's identity map is a single GiB; the reset-vector

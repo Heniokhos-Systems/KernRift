@@ -1183,6 +1183,20 @@ fn write_a64_xreg(uint64 fd, uint64 reg) {
     }
 }
 
+// #352 (FT-K3): the x86_64 boot stubs set rsp to --stack-top= and `call` the
+// entry function, and the KernRift/SysV ABI wants rsp a multiple of 16 at a
+// call, so an x86_64 --stack-top= must be 16-aligned (--emit=image's multiboot
+// stub, --reset-vector's stage and each fat image's x86_64 slice). Run LAST,
+// after the range and overlap checks, so a value those refuse keeps their more
+// specific message.
+fn img_x86_stack_align_check(uint64 st) {
+    if (st & 15) != 0 {
+        uint64 m = "error: --stack-top= must be 16-byte aligned on x86_64: the boot stub sets rsp to it and then `call`s the entry function, and the ABI requires rsp to be a multiple of 16 at a call (#352)\n"
+        write(2, m, str_len(m))
+        fatal_exit()
+    }
+}
+
 // Register 31 as the 32-bit stack pointer, for the fields where 31 means sp
 // (add/sub immediate without S); everywhere else write_a64_wreg's wzr.
 fn write_a64_wsp(uint64 fd, uint64 reg) {
@@ -6358,6 +6372,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 write(2, rvo_m, str_len(rvo_m))
                 fatal_exit()
             }
+            img_x86_stack_align_check(stack_top)
             // PAYLEN, the seventh and last patch site. The stage copies with
             // `rep movsl`, so the immediate is a DWORD COUNT and the `+ 3`
             // rounds it UP. The over-read of up to 3 bytes past the payload
@@ -6500,6 +6515,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 write(2, st_in, str_len(st_in))
                 fatal_exit()
             }
+            if arch == 0 { img_x86_stack_align_check(stack_top) }
         }
         uint8[64] ib
         uint64 im = "image: arch="
@@ -10930,7 +10946,7 @@ fn main() {
                 write(1, h_arx, str_len(h_arx))
                 uint64 h_axm = "  --emit=arxmod            the same container as --emit=arx plus header flag bit 2 and a MODINFO table: an ApexRift LOADABLE KERNEL MODULE. Requires --mod-name=NAME and --mod-abi=N (the kernel module ABI it was built against); --mod-version=N is optional. The loader reads all three before it enters anything, which is the point -- a module discovers a mismatched ABI while it is already loaded and already privileged\n"
                 write(1, h_axm, str_len(h_axm))
-                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned) and reported, never embedded\n"
+                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned; x86_64: a multiple of 8) and reported; embedded only by the --stack-top= entry stub\n"
                 write(1, h_la, str_len(h_la))
                 // EVERY x86_64 NUMBER ON THIS LINE IS THE MULTIBOOT STUB's, AND
                 // --reset-vector REPLACES ALL OF THEM (sub-project E, Task 4):
@@ -10941,11 +10957,11 @@ fn main() {
                 // second set of numbers: help_docs_stacktop_* probes THESE
                 // numbers against the compiler, and a line carrying two rule
                 // sets could satisfy those greps with the wrong one.
-                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline); validated per-arch (arm64: 16-byte aligned, <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4008, and --load-addr must then be in [0x4000,0x40000000)); on both arches the stack must not start inside the image; no default. Under --reset-vector NONE of the x86_64 rules here apply -- that form has its own, wider ones; see LANGUAGE.md\n"
+                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline); validated per-arch (both arches: 16-byte aligned; arm64: <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4010 once 16-aligned, and --load-addr must then be in [0x4000,0x40000000)); on both arches the stack must not start inside the image; no default. Under --reset-vector none of the x86_64 rules here apply except the 16-byte alignment -- that form has its own, wider ones; see LANGUAGE.md\n"
                 write(1, h_st, str_len(h_st))
                 uint64 h_ih = "  --image-header            prefix the 64-byte arm64 Linux Image header (magic 0x644d5241) so a loader can boot the artifact from its first byte; requires --emit=image, --arch=arm64 and --stack-top=\n"
                 write(1, h_ih, str_len(h_ih))
-                uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top=, refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
+                uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top= (16-byte aligned), refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
                 write(1, h_rv, str_len(h_rv))
                 write(1, "  -c                        shorthand for --emit=obj\n", 53)
                 write(1, "  -o <path>                 output path\n\n", 41)
@@ -11575,7 +11591,7 @@ fn main() {
         // every such build. See the reset-vector block just above for the
         // flag's own load-addr refusal.
         if load_addr_set == 0 && reset_vector_set == 0 {
-            uint64 im_la = "error: --emit=image requires --load-addr=<addr>: nothing in a flat image records where it will run -- not even --image-header's Image header, whose text_offset is an offset from the loader's own base and never an absolute address; the value is validated (arm64) and reported, never embedded in the bytes\n"
+            uint64 im_la = "error: --emit=image requires --load-addr=<addr>: nothing in a flat image records where it will run -- not even --image-header's Image header, whose text_offset is an offset from the loader's own base and never an absolute address; the value is validated and reported, and embedded only by the --stack-top= entry stub (the x86_64 multiboot header and entry address)\n"
             write(2, im_la, str_len(im_la))
             fatal_exit()
         }
@@ -11587,8 +11603,16 @@ fn main() {
             fatal_exit()
         }
         if arch == 1 && (load_addr & 4095) != 0 {
-            uint64 im_al = "error: --load-addr= must be 4096-aligned on arm64: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. This constraint is arm64-only -- x86_64 images are RIP-relative and boot at any address\n"
+            uint64 im_al = "error: --load-addr= must be 4096-aligned on arm64: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. This constraint is arm64-only -- x86_64 images are RIP-relative and boot at any 8-aligned address (LANGUAGE.md section 10)\n"
             write(2, im_al, str_len(im_al))
+            fatal_exit()
+        }
+        // FT-K3 (#334): every static is 8-aligned RELATIVE TO THE IMAGE START
+        // (LANGUAGE.md section 10), so the image must be placed 8-aligned. The
+        // multiboot stub embeds this address, and a loader honours it.
+        if arch == 0 && (load_addr & 7) != 0 && reset_vector_set == 0 {
+            uint64 im_a8 = "error: --load-addr= must be a multiple of 8 on x86_64: statics are 8-aligned relative to the image start, so the image must be placed on an 8-byte boundary (LANGUAGE.md section 10)\n"
+            write(2, im_a8, str_len(im_a8))
             fatal_exit()
         }
         if debug_info_mode != 0 {
@@ -11620,7 +11644,7 @@ fn main() {
                 // if SP is not 16-byte aligned -- the same constraint
                 // make_stub.py already refuses on. x86_64 has no such rule.
                 if (stack_top & 15) != 0 {
-                    uint64 st_al = "error: --stack-top= must be 16-byte aligned on arm64: aarch64 faults on the first SP-relative stack access if SP is not 16-byte aligned. This constraint is arm64-only -- x86_64 accepts any alignment\n"
+                    uint64 st_al = "error: --stack-top= must be 16-byte aligned on arm64: aarch64 faults on the first SP-relative stack access if SP is not 16-byte aligned. x86_64 has the same 16-byte rule, for its `call` into the entry function (#352)\n"
                     write(2, st_al, str_len(st_al))
                     fatal_exit()
                 }
@@ -12120,8 +12144,13 @@ fn main() {
             write(2, fa_z, str_len(fa_z))
             fatal_exit()
         }
+        if (fat_load_x86 & 7) != 0 {
+            uint64 fa_a8 = "error: --load-addr=x86_64: must be a multiple of 8: statics are 8-aligned relative to the slice start, every slice offset inside a fat image is 4096-aligned, so the base has to be 8-aligned (LANGUAGE.md section 10)\n"
+            write(2, fa_a8, str_len(fa_a8))
+            fatal_exit()
+        }
         if (fat_load_a64 & 4095) != 0 {
-            uint64 fa_al = "error: --load-addr=arm64: must be 4096-aligned: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. Every slice offset inside a fat image is already 4096-aligned, so the base has to be too. This constraint is arm64-only -- the x86_64 slice is RIP-relative and boots at any address\n"
+            uint64 fa_al = "error: --load-addr=arm64: must be 4096-aligned: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. Every slice offset inside a fat image is already 4096-aligned, so the base has to be too. This constraint is arm64-only -- the x86_64 slice is RIP-relative and boots at any 8-aligned address (LANGUAGE.md section 10)\n"
             write(2, fa_al, str_len(fa_al))
             fatal_exit()
         }
@@ -12153,6 +12182,13 @@ fn main() {
         if fat_stack_x86 > 1073741824 {
             uint64 fs_1g = "error: --stack-top=x86_64: must be at most 0x40000000: the multiboot slice's trampoline maps a single 512-entry page directory of 2 MiB pages, exactly the first 1 GiB, and a stack above that is unmapped the moment paging is enabled -- the first push triple-faults\n"
             write(2, fs_1g, str_len(fs_1g))
+            fatal_exit()
+        }
+        // #352 (FT-K3): last of the x86_64 slice's stack rules, like the
+        // single-image check, so a value refused above keeps its message.
+        if (fat_stack_x86 & 15) != 0 {
+            uint64 fs_al = "error: --stack-top=x86_64: must be 16-byte aligned: the multiboot slice's stub sets rsp to it and then `call`s the entry function, and the ABI requires rsp to be a multiple of 16 at a call (#352)\n"
+            write(2, fs_al, str_len(fs_al))
             fatal_exit()
         }
     }

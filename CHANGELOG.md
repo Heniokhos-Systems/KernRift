@@ -12,6 +12,22 @@ Changes on the freestanding-threads branch; not part of v2.11.1.
 mnemonic with the usual exact-parse rules (`"yield x"` is the located trailing-text error, #245); it
 was refused as "unrecognized asm instruction" and had to be written as raw hex.
 
+### Changed — bare metal (refusals; rebuild flags if you used these values)
+
+**An x86_64 `--load-addr=` must be a multiple of 8 (#334).** Every static is 8-aligned relative to
+the image start (LANGUAGE.md §10), so an image placed off an 8-byte boundary put every static off
+its alignment — fatal for an arm64-style exclusive, a split lock for x86 `lock cmpxchg`. The
+multiboot stub embeds the address, so this is enforced for `--emit=image` and for
+`--emit=fatimage`'s `--load-addr=x86_64:`. It was accepted before (measured: `0x100004` put every
+static at an address ≡ 4 mod 8).
+
+**An x86_64 `--stack-top=` must be 16-byte aligned (#352)**, under `--emit=image` (multiboot stub),
+`--reset-vector` and `--emit=fatimage`'s `--stack-top=x86_64:`, as on arm64. The stub sets `rsp`
+to the value and `call`s the entry function, and the ABI requires `rsp` to be a multiple of 16 at a
+call; before this, x86_64 accepted any alignment and the entry function started misaligned. The
+check runs after the range and payload checks, so those keep their messages; the lowest accepted
+values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset vector).
+
 ### Fixed — tools
 
 **`--emit=asm` listed some arm64 instructions wrongly or not at all (#353).** `wfe`, `sev` and
@@ -21,6 +37,11 @@ listed register 31 as `sp` (it is `xzr` there) and dropped the shift of its last
 32-bit immediate form listed `wsp` as `wzr`. The bytes were always right; only the listing was wrong.
 
 ### Documentation
+
+**LANGUAGE.md §10 states the static alignment rule (#334).** Every static begins 8-aligned on every
+backend and container (measured, and now checked by rows on each); struct fields are packed, so a
+`u64` field after a `u8` is not. The `--load-addr`/`--stack-top` messages and `--help` no longer say
+x86_64 images "boot at any address" or that the load address is "never embedded".
 
 **LANGUAGE.md §14 lists every x86_64 inline-asm form (#333).** The list had 20 of the 57 accepted
 forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sysretq`, `clflush`,
