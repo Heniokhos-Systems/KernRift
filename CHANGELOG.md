@@ -43,6 +43,12 @@ backend and container (measured, and now checked by rows on each); struct fields
 `u64` field after a `u8` is not. The `--load-addr`/`--stack-top` messages and `--help` no longer say
 x86_64 images "boot at any address" or that the load address is "never embedded".
 
+**LANGUAGE.md §12 "Plain reads in loops" (#336).** Measured and now pinned by rows on x86_64 and
+arm64 (IR, `--O0`, `--legacy`): a plain read in a loop is performed on every iteration — nothing
+hoists a load. Repeated reads of one scalar static in a straight-line stretch may be merged, and a
+call the compiler inlines does not separate them. A plain-read spin terminates, but it orders
+nothing: shared words use `atomic_load`.
+
 **LANGUAGE.md §14 lists every x86_64 inline-asm form (#333).** The list had 20 of the 57 accepted
 forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sysretq`, `clflush`,
 `mov <reg>, cs`, the `gs:` and `[rsp+d]` moves and the rest were accepted but undocumented. A row

@@ -1061,7 +1061,9 @@ one address and never moves a read out of a loop. What a plain read does
 **not** carry is a hardware barrier — the CPU may still reorder it — so for
 device registers use `vload*`/`vstore*` or a `device` block (§12, §13). The one
 exception is reading a scalar `static` by name (`x = g`): it cannot fault, and
-the compiler may remove or reuse it. (Before 2.11.1 the default IR backend
+the compiler may remove it, or reuse an earlier read of the same static in the
+same straight-line stretch — but it, too, is performed on every loop iteration
+(§12, "Plain reads in loops"). (Before 2.11.1 the default IR backend
 deleted any unused plain read on every architecture; `--legacy`, `--emit=obj`
 and `--emit=lkm` never did.)
 
@@ -1169,6 +1171,30 @@ address, a u32/f32 at a multiple of 4, a u64/f64 at a multiple of 8 — as
 hardware MMIO registers are. A misaligned volatile access is undefined
 behaviour on every backend (UNDEFINED_BEHAVIOR.md): ARM64's `LDAR`/`STLR`
 fault on it, and nothing checks it.
+
+### Plain reads in loops
+
+**A plain read is re-executed on every loop iteration.** No optimization moves
+a memory read out of a loop, on any backend or at any optimization level: a
+`while` condition or loop body that reads a static, an array element,
+`load64(p)` or `*(p as T) ->` performs that read each time round (#336; rows
+`spin_loop_plain_read_*` check it). **Within one straight-line stretch, repeated
+plain reads of the same scalar static may be merged into one** when no store,
+call, atomic or `asm` lies between them; a loop iteration always starts a new
+stretch. **A call to a function the compiler inlines does not separate reads**:
+a function whose body is a single `return` of an expression with no calls, no
+loads through a pointer, no indexing and no asm (`fn ready() -> u64 { return
+flag }`) is expanded in place, so its static read merges with the caller's like
+any other. A call that is not inlined (its body does anything else) separates
+them. Reads through a pointer or an array index are not merged today, but do not
+rely on that.
+
+So a plain-read spin *terminates* once another thread's store becomes visible,
+but it is not a synchronization primitive: a plain read has no ordering — on
+arm64 it can be satisfied before earlier loads, and nothing orders the data the
+flag publishes. Shared words use `atomic_load` / `atomic_store` or an RMW (below);
+a spin on a word another CPU writes uses `atomic_load` and the spin hint
+(`pause` on x86_64, `yield` on arm64, §14).
 
 ### Atomic operations
 
