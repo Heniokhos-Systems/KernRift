@@ -26335,8 +26335,11 @@ printf '\n@module_exit\nfn kexit() {\n}\n' >> $K3_D/lkm.kr
 # marker bytes in the code too (the checker then refuses them as not unique).
 # k3_struct ROW SOURCE FLAGS...: build, then static_align_check.py.
 k3_check() {   # $1 row, $2 file, [$3 --flat BASE]
+    # one line per copy of the static block (some containers carry two): joined,
+    # so the PASS/FAIL line stays one line
     local out rc; out=$(python3 -I -B "$DIR/helpers/static_align_check.py" "$2" $3 2>&1); rc=$?
-    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS (${out#ok: })"
+    out=$(sed 's/^ok: //' <<< "$out" | tr '\n' ';' | sed 's/;$//')
+    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($out)"
     else echo "FAIL: $1 (rc=$rc: $out)"; FAIL=$((FAIL + 1)); fi
 }
 k3_struct() {   # $1 row, $2 source, rest = flags
@@ -26368,12 +26371,12 @@ done
 k3_struct static_u64_naturally_aligned_lkm lkm.kr --arch=x86_64 --emit=lkm
 # Flat images: the address is the load address plus the file offset.
 k3_flat() {   # $1 row, $2 base, [$3 file-offset of the slice], rest = flags
-    local row=$1 base=$2 skip=$3; shift 3
+    local row=$1 base=$2 slice_off=$3; shift 3
     TOTAL=$((TOTAL + 1)); rm -f $K3_D/o.bin
     if ! ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o o.bin > o.log 2>&1 ) || [ ! -f $K3_D/o.bin ]; then
         echo "FAIL: $row (did not build: $(grep -m1 error $K3_D/o.log | cut -c1-160))"; FAIL=$((FAIL + 1)); return
     fi
-    k3_check $row $K3_D/o.bin "--flat $(( base - skip ))"
+    k3_check $row $K3_D/o.bin "--flat $(( base - slice_off ))"
 }
 k3_flat static_u64_naturally_aligned_image_x86_64 0x100008 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100008
 k3_flat static_u64_naturally_aligned_image_stub_x86_64 0x100000 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000
