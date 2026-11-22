@@ -26195,6 +26195,198 @@ if grep -qF 'Every static begins at a multiple of 8 bytes in memory' <<< "$K3_S1
 else echo "FAIL: lang_doc_static_alignment_rule (section 10 does not state the static alignment rule, the packed-field caveat and the x86_64 --load-addr rule)"; FAIL=$((FAIL + 1)); fi
 rm -rf $K3_D
 
+# --- FT-K4 (#336): a plain read in a loop is performed on every iteration
+# (LANGUAGE.md section 12, "Plain reads in loops"). Measured at 8a55d7fa:
+# LICM hoists no load of any kind, CSE merges only scalar-static reads in one
+# basic block, the AST inliner expands single-return helpers (`ready()`)
+# before every backend and the read stays in the loop. The structural and
+# runtime rows are guards: a scratch compiler whose LICM may hoist loads (ops
+# 30, 77) turns the IR rows red (spin_brk/spin_loop hoisted; the runtime
+# spin hangs), one that also keeps the optimizer under --O0 turns the o0
+# rows red, and one where static_load is not CSE-pure turns the cse rows red
+# (the proofs are recorded with the task). The --legacy rows are declared
+# guards: the legacy code generator has no optimizer to mutate.
+K4_D=$SUITE_TMP/k4; rm -rf $K4_D; mkdir -p $K4_D
+cat > $K4_D/spin.kr <<'K4EOF'
+static u64 flag = 0
+static u64[1] fa
+fn spin_static() -> u64 {
+    u64 n = 0
+    while flag == 0 { n = n + 1 }
+    return n
+}
+fn spin_arr() -> u64 {
+    u64 n = 0
+    while fa[0] == 0 { n = n + 1 }
+    return n
+}
+fn spin_load64(u64 p) -> u64 {
+    u64 n = 0
+    while load64(p) == 0 { n = n + 1 }
+    return n
+}
+fn spin_deref(u64 p) -> u64 {
+    u64 n = 0
+    u64 v = 0
+    unsafe { *(p as u64) -> v }
+    while v == 0 { unsafe { *(p as u64) -> v }  n = n + 1 }
+    return n
+}
+fn get(u64 p) -> u64 { return load64(p) }
+fn spin_call(u64 p) -> u64 {
+    u64 n = 0
+    while get(p) == 0 { n = n + 1 }
+    return n
+}
+fn spin_empty(u64 p) {
+    while load64(p) == 0 { }
+}
+fn spin_static_empty() {
+    while flag == 0 { }
+}
+fn ready() -> u64 { return flag }
+fn notready() -> u64 { return flag == 0 }
+fn spin_inl() -> u64 {
+    u64 n = 0
+    while ready() == 0 { n = n + 1 }
+    return n
+}
+fn spin_inl2() {
+    while notready() { }
+}
+fn spin_brk() -> u64 {
+    u64 n = 0
+    while 1 {
+        if flag != 0 { break }
+        n = n + 1
+    }
+    return n
+}
+fn spin_loop() -> u64 {
+    u64 n = 0
+    loop {
+        if flag != 0 { return n }
+        n = n + 1
+    }
+    return n
+}
+fn spin_two() -> u64 {
+    u64 a = flag
+    u64 n = 0
+    while flag == a { n = n + 1 }
+    return n
+}
+fn main() {
+    u64 p = fa
+    spin_empty(p)
+    spin_static_empty()
+    spin_inl2()
+    exit(spin_static() + spin_arr() + spin_load64(p) + spin_deref(p) + spin_call(p) + spin_inl() + spin_brk() + spin_loop() + spin_two())
+}
+K4EOF
+K4_FNS="spin_static spin_arr spin_load64 spin_deref spin_call:call spin_empty spin_static_empty spin_inl spin_inl2 spin_brk spin_loop spin_two"
+for K4_A in x86_64 arm64; do
+    for K4_M in ir o0 legacy; do
+        K4_F=""; [ $K4_M = o0 ] && K4_F=--O0; [ $K4_M = legacy ] && K4_F=--legacy
+        TOTAL=$((TOTAL + 1)); rm -f $K4_D/s.s
+        if ! command -v python3 > /dev/null 2>&1; then skip_row spin_loop_plain_read_reloaded_${K4_A}_$K4_M "needs python3"; continue; fi
+        ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux $K4_F --emit=asm spin.kr -o s.s > /dev/null 2>&1 )
+        K4_O=$(python3 -I -B "$DIR/helpers/spin_reload_check.py" $K4_A $K4_D/s.s $K4_FNS 2>&1); K4_RC=$?
+        if [ $K4_RC = 0 ]; then PASS=$((PASS + 1)); echo "  spin_loop_plain_read_reloaded_${K4_A}_$K4_M: PASS (12 spin shapes keep their read in the loop)"
+        else echo "FAIL: spin_loop_plain_read_reloaded_${K4_A}_$K4_M (rc=$K4_RC: $(grep -v '^ok' <<< "$K4_O" | tr '\n' ' ' | cut -c1-300))"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# spin_loop_plain_read_terminates_<arch>: the read really is redone. A child
+# (fork; arm64 clone(SIGCHLD)) stores 1 into a MAP_SHARED page after 50 ms;
+# the parent spins on a plain load64 in the loop BODY (the shape LICM could
+# hoist) and exits 42 only after it has seen the store. Hoisted: it hangs.
+k4_term_src() {
+    local mm=9 fk='syscall_raw(57, 0, 0, 0, 0, 0, 0)' ns=35
+    [ "$1" = arm64 ] && { mm=222; fk='syscall_raw(220, 17, 0, 0, 0, 0, 0)'; ns=101; }
+    cat <<KR
+static u64[2] ts
+fn main() {
+    u64 p = syscall_raw($mm, 0, 4096, 3, 33, 0xFFFFFFFFFFFFFFFF, 0)
+    if p > 0xFFFFFFFFFFFFF000 { exit(3) }
+    store64(p, 0)
+    u64 pid = $fk
+    if pid == 0 {
+        ts[0] = 0
+        ts[1] = 50000000
+        syscall_raw($ns, ts, 0, 0, 0, 0, 0)
+        store64(p, 1)
+        exit(0)
+    }
+    if pid > 0xFFFFFFFFFFFFF000 { exit(4) }
+    u64 n = 0
+    loop {
+        if load64(p) != 0 { break }
+        n = n + 1
+    }
+    if load64(p) != 1 { exit(5) }
+    exit(42)
+}
+KR
+}
+for K4_A in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1)); rm -f $K4_D/t
+    K4_Q=""
+    if [ $K4_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then
+        K4_Q=$(qemu_bin aarch64)
+        [ -n "$K4_Q" ] || { skip_row spin_loop_plain_read_terminates_$K4_A "needs qemu-aarch64"; continue; }
+    fi
+    if [ $K4_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row spin_loop_plain_read_terminates_$K4_A "needs an x86_64 host"; continue; fi
+    k4_term_src $K4_A > $K4_D/t.kr
+    ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux t.kr -o t > /dev/null 2>&1 )
+    if [ -f $K4_D/t ]; then timeout -k 5 20 $K4_Q $K4_D/t; K4_RC=$?; else K4_RC=build; fi
+    if [ "$K4_RC" = 42 ]; then PASS=$((PASS + 1)); echo "  spin_loop_plain_read_terminates_$K4_A: PASS (the spin saw the other process's store)"
+    else echo "FAIL: spin_loop_plain_read_terminates_$K4_A (exit $K4_RC; 124 = the spin never saw the store, i.e. the read was hoisted)"; FAIL=$((FAIL + 1)); fi
+done
+# cse_static_read_merged_in_block_<arch> / cse_static_read_merged_across_
+# inlined_call_<arch>: pin the "may be merged" half of the rule, so a change
+# to it is visible. two_static reads `flag` twice in one block -> one read;
+# two_inl reads flag, calls peek() (other) and ready() (flag), both inlined
+# -> one read of flag and one of other.
+cat > $K4_D/c.kr <<'K4EOF'
+static u64 flag = 0
+static u64 other = 0
+fn ready() -> u64 { return flag }
+fn peek() -> u64 { return other }
+fn two_static() -> u64 {
+    u64 a = flag
+    u64 b = flag
+    return a + b
+}
+fn two_inl() -> u64 {
+    u64 a = flag
+    u64 x = peek()
+    u64 b = ready()
+    return a + b + x
+}
+fn main() { exit(two_static() + two_inl()) }
+K4EOF
+for K4_A in x86_64 arm64; do
+    rm -f $K4_D/c.s
+    ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux --emit=asm c.kr -o c.s > /dev/null 2>&1 )
+    for K4_P in "cse_static_read_merged_in_block_$K4_A|two_static:reads=1" "cse_static_read_merged_across_inlined_call_$K4_A|two_inl:reads=2"; do
+        TOTAL=$((TOTAL + 1))
+        if ! command -v python3 > /dev/null 2>&1; then skip_row ${K4_P%%|*} "needs python3"; continue; fi
+        K4_O=$(python3 -I -B "$DIR/helpers/spin_reload_check.py" $K4_A $K4_D/c.s ${K4_P#*|} 2>&1); K4_RC=$?
+        if [ $K4_RC = 0 ]; then PASS=$((PASS + 1)); echo "  ${K4_P%%|*}: PASS (${K4_O#ok: })"
+        else echo "FAIL: ${K4_P%%|*} (rc=$K4_RC: $K4_O)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# lang_doc_spin_loop_rule: section 12 states the rule, section 11 points to it.
+TOTAL=$((TOTAL + 1))
+K4_S12=$(awk '/^## 12\. /{s=1} /^## 13\. /{s=0} s' "$DIR/../docs/LANGUAGE.md")
+K4_S11=$(awk '/^## 11\. /{s=1} /^## 12\. /{s=0} s' "$DIR/../docs/LANGUAGE.md")
+if grep -qF 'A plain read is re-executed on every loop iteration' <<< "$K4_S12" \
+   && grep -qF 'A call to a function the compiler inlines does not separate reads' <<< "$K4_S12" \
+   && grep -qF 'atomic_load' <<< "$K4_S12" && grep -qF 'Plain reads in loops' <<< "$K4_S11"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_spin_loop_rule: PASS"
+else echo "FAIL: lang_doc_spin_loop_rule (section 12 does not state the plain-read loop rule and its inlining carve-out, or section 11 does not point to it)"; FAIL=$((FAIL + 1)); fi
+rm -rf $K4_D
+
 # 4. THE --image-header HONESTY TEXT IS A DELIVERABLE, SO IT IS GUARDED
 #    (sub-project C, final review, I7).
 #
