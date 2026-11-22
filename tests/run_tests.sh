@@ -40403,6 +40403,58 @@ for K10_M in ir legacy; do
     grep -q ': 48 89 45 00  mov \[rbp+0x00\], rax$' $A1_D/k10w.s 2> /dev/null || A1_BAD="$A1_BAD $K10_M: $(head -1 $A1_D/k10w.se | cut -c1-160);"
 done
 a1_row win_asm_mov_mem_rbp_base_allowed "--target=windows: mov [rbp], rax reads rbp: builds as 48 89 45 00"
+# win_asm_x86_mem_roundtrip (FT-K10, coordinator): the [reg] forms RUN in a
+# Windows PE -- store and load through r12/r13 (data rax, r15), through [rsp]
+# (save, store, load, restore in one block) and through [rbp] (the frame
+# pointer of a Windows function with asm; a load via [rbp] must equal the
+# same address loaded via rcx). Windows-only: a Linux IR function has no
+# frame pointer, so [rbp] there is not a pointer. IR and --legacy, under Wine
+# here and natively in the laptop batch (native_corpus.lst). Exit 42 = all
+# four round trips held; 1-4 name the one that did not. Red at 8a55d7fa: the
+# forms were refused ("unrecognized asm instruction").
+cat > $A1_D/k10rt.kr <<'K10EOF'
+static u64[4] buf
+fn rt_regs(u64 p, u64 v) -> u64 {
+    u64 q = p
+    u64 got = 0
+    asm { "mov [r12], rax"; "mov r15, [r13]" } in(p -> r12, q -> r13, v -> rax) out(r15 -> got)
+    return got
+}
+fn rt_rsp(u64 v) -> u64 {
+    u64 got = 0
+    asm { "mov rcx, [rsp]"; "mov [rsp], rax"; "mov rdx, [rsp]"; "mov [rsp], rcx" } in(v -> rax) out(rdx -> got) clobbers(rcx)
+    return got
+}
+fn rt_rbp() -> u64 {
+    u64 a = 0
+    u64 b = 0
+    asm { "mov rax, [rbp]"; "mov rcx, rbp"; "mov rdx, [rcx]" } out(rax -> a, rdx -> b) clobbers(rcx)
+    if a == b { return 1 }
+    return 0
+}
+fn main() {
+    u64 p = buf
+    if rt_regs(p, 0x1122334455667788) != 0x1122334455667788 { exit(1) }
+    if load64(p) != 0x1122334455667788 { exit(2) }
+    if rt_rsp(0x0123456789ABCDEF) != 0x0123456789ABCDEF { exit(3) }
+    if rt_rbp() != 1 { exit(4) }
+    exit(42)
+}
+K10EOF
+K10_WINE="$(wine_path)"
+TOTAL=$((TOTAL + 1))
+if [ -z "$K10_WINE" ]; then wine_na win_asm_x86_mem_roundtrip
+else
+    for K10_M in ir legacy; do
+        K10_L=""; [ $K10_M = legacy ] && K10_L=--legacy
+        rm -f $A1_D/k10rt.exe
+        ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $K10_L k10rt.kr -o k10rt.exe > k10rt.log 2>&1 )
+        if [ ! -f $A1_D/k10rt.exe ]; then A1_BAD="$A1_BAD $K10_M: did not build ($(grep -m1 error $A1_D/k10rt.log | cut -c1-120));"; continue; fi
+        ( cd $A1_D && WINEPREFIX="$A1_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$K10_WINE" k10rt.exe < /dev/null > /dev/null 2>&1 ); K10_RC=$?
+        [ $K10_RC = 42 ] || A1_BAD="$A1_BAD $K10_M: exit $K10_RC (1-2 r12/r13, 3 rsp, 4 rbp);"
+    done
+    TOTAL=$((TOTAL - 1)); a1_row win_asm_x86_mem_roundtrip "[r12]/[r13]/[rsp]/[rbp] round trips ran under Wine, IR and --legacy"
+fi
 # lang_doc_appendix_a_win64_first_arg_rdi / lang_doc_x86_mem_operand_forms.
 K10_DOC=$DIR/../docs/LANGUAGE.md
 K10_APPA=$(awk '/^## Appendix A\. /{s=1} /^## Appendix B\. /{s=0} s' $K10_DOC)

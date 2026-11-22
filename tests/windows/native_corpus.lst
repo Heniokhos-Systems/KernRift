@@ -478,3 +478,4 @@ win_asm_a64_yield_accepted
 win_asm_mov_rbp_from_mem_refused
 win_asm_mov_mem_rbp_base_allowed
 lang_doc_appendix_a_win64_first_arg_rdi
+win_asm_x86_mem_roundtrip
