@@ -91,6 +91,13 @@ if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then RUN_ARCH="arm64"; fi
 ARCH_QEMU_X86="$(qemu_bin x86_64)"
 ARCH_QEMU_A64="$(qemu_bin aarch64)"
 ARCH_QEMU_RV32="$(qemu_bin riscv32)"
+# xt_boot (tests/helpers/xtensa_boot.sh) is the one place qemu-system-xtensa
+# runs (#228: QEMU 10.2 no longer boots a plain `-kernel` ELF; see the
+# helper). xt_refusal OUT: "; <first line>" when a row's captured output is
+# the helper's refusal (status 99, `xt_boot: refused <elf>: <reason>`), for
+# the row's FAIL text; nothing otherwise.
+. "$DIR/helpers/xtensa_boot.sh"
+xt_refusal() { case "$1" in "xt_boot: "*) printf '; %s' "$(printf '%s\n' "$1" | head -1)" ;; esac; }
 arch_runner() {
     ARCH_RUNNER=""; ARCH_NORUN=""
     [ "$1" = "$RUN_ARCH" ] && return 0
@@ -101,6 +108,35 @@ arch_runner() {
     esac
     [ -n "$ARCH_RUNNER" ] && { ARCH_NORUN=""; return 0; }
     return 1
+}
+# arch_execs A: whether THIS kernel runs an --arch=A Linux binary by itself,
+# as execve() from a running program does. A row whose program runs ANOTHER
+# program (the kr runner exec()s the slice it extracted) needs this, not just
+# arch_runner: qemu-user runs the first program, but the kernel has to run the
+# second, and on another arch's host that takes an enabled binfmt_misc handler
+# (and binfmt_misc itself enabled); without one the exec fails (exit 127). CI
+# installs qemu-user without binfmt handlers (#272), which is how these rows
+# were found; a developer host with qemu-user-binfmt has them. Decided by
+# trying, not by reading /proc: a tiny static --arch=A program (exit 42) is
+# built with the compiler under test and exec'd directly, once per arch per
+# run (ARCH_EXECS_<A>: 1 yes, 0 no). The host's own arch is always yes.
+arch_execs() {
+    local v f
+    [ "$1" = "$RUN_ARCH" ] && return 0
+    case $1 in arm64|x86_64) ;; *) return 1 ;; esac
+    eval "v=\${ARCH_EXECS_$1:-}"
+    if [ -z "$v" ]; then
+        f="$SUITE_TMP/arch_execs_$1"
+        v=0
+        printf 'fn main() { exit(42) }\n' > "$f.kr"
+        if krc_raw --arch="$1" "$f.kr" -o "$f" > /dev/null 2>&1 && chmod +x "$f"; then
+            timeout 30 "$f" > /dev/null 2>&1
+            [ $? = 42 ] && v=1
+        fi
+        rm -f "$f" "$f.kr"
+        eval "ARCH_EXECS_$1=$v"
+    fi
+    [ "$v" = 1 ]
 }
 # krc_raw <args...>: the compiler under test with NO flags injected. `make
 # test`'s $KRC is a wrapper that always adds --arch=, and since C1 (#234) an
@@ -228,6 +264,20 @@ SUITE_EXIT_TRAP="rm -rf '$SUITE_TMP'; $SUITE_EXIT_TRAP"
 trap "$SUITE_EXIT_TRAP" EXIT
 : > "$SUITE_TMP/run_start.stamp"
 echo "scratch root: $SUITE_TMP ($KRT_SRC: $KRT_GIBS GiB, $KRT_INODES inodes free; floor $KRT_GIB GiB / $KRT_INO inodes; $KRT_NOTE)"
+# The host's qemu binfmt_misc handlers, for the log (#272): with a handler for
+# a foreign arch the kernel runs that arch's binaries itself, so a row meant
+# to run one only through qemu_bin, or to skip because the host cannot, would
+# exec it directly. A developer host may have them (qemu-user-binfmt); CI
+# fails on a foreign-arch handler (tests/helpers/ci_binfmt_check.sh).
+if [ -r /proc/sys/fs/binfmt_misc/status ]; then
+    KRT_BF=""
+    for KRT_F in /proc/sys/fs/binfmt_misc/qemu-*; do
+        [ -e "$KRT_F" ] && KRT_BF="$KRT_BF ${KRT_F##*/}=$(head -1 "$KRT_F")"
+    done
+    echo "binfmt: ${KRT_BF:- no qemu handler}"
+else
+    echo "binfmt: binfmt_misc not mounted"
+fi
 
 # Interrupted (make test's traps send TERM to the suite's process group; INT
 # and HUP the same way when run by hand): stop what SUITE_ABORT_HOOK names,
@@ -309,6 +359,25 @@ wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_
     if [ -n "$KR_WINE_BAD" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($KR_WINE_BAD)"
     else skip_row "$1" "no wine; set KR_WINE=<path to wine>"; fi
 }
+# Who runs the Windows programs (#229 guard): the native harness
+# (KR_WINE=tests/windows/native_exec.sh of this tree, by realpath), Wine, or
+# nobody. Printed once, here, before any row: tests/windows/native_judge.py
+# judges a log only when this header says native, so a Wine log can never be
+# judged as a native run; and tests/helpers/wine_unwind_chain.py gets it as
+# --runner (T10_RUNNER), so that only a native run can print the one failure
+# text the judge accepts as the expected native one. Row
+# wine_fault_text_not_native_accepted checks this is the header's only site.
+WINE_RUNNER_IS=none
+if [ -z "$KR_WINE_BAD" ] && [ -n "$(wine_path)" ]; then
+    if [ "$(realpath -- "$(wine_path)" 2> /dev/null)" = "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
+        WINE_RUNNER_IS=native
+    else
+        WINE_RUNNER_IS="wine ($(timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
+    fi
+fi
+echo "wine runner: $WINE_RUNNER_IS"
+T10_RUNNER=wine
+[ "$WINE_RUNNER_IS" = native ] && T10_RUNNER=native
 
 run_test() {
     local name="$1"
@@ -5811,6 +5880,148 @@ QRS_G=$(PATH="$QRS_P/none" qemu_bin $QRS_Z); QRS_RC=$?
 rm -rf "$QRS_P"
 if [ -z "$QRS_BAD" ]; then PASS=$((PASS + 1)); echo "  qemu_resolver_single_site: PASS (no literal -static site or other qemu-user probe in tests/**/*.sh, the diff scripts and count_insns.sh source qemu_bin, which prefers -static, falls back to the plain name and reports neither)"
 else FAIL=$((FAIL + 1)); echo "FAIL: qemu_resolver_single_site ($QRS_BAD)"; fi
+
+# --- #272/#260/#323: CI installs qemu-user, never qemu-user-static ----------
+# ubuntu-latest became ubuntu-26.04, which has no qemu-user-static package, so
+# the hard `install qemu-user-static` steps failed; on 24.04 that package
+# registers a binfmt handler for every foreign arch, and qemu-user recommends
+# qemu-user-binfmt, which does the same. With a foreign-arch handler a row
+# that means to run a foreign binary only through tests/helpers/qemu_bin.sh, or
+# to skip because the host cannot run it, would exec it directly. Over every
+# step of .github/workflows/*.yml, with `\`-continued lines joined:
+#   neither package name appears anywhere in a workflow file, comments
+#   included, and no qemu-*-static name in a non-comment line (the removed
+#   qemu-$a-static symlink loop of #260, qemu-<arch>-static binaries);
+#   every apt-get/apt install that names qemu-user (or installs a loop
+#   variable whose `for` list names it) has --no-install-recommends;
+#   every `$( ... qemu_bin ...)` assignment is followed by a loud `|| { ...
+#   exit 1; }` (a failing substitution would end a `bash -e` step silently);
+#   tests/helpers/ci_binfmt_check.sh runs after every qemu-user install (later
+#   in its step, or as the next step), and both Linux jobs' optional-tooling
+#   steps install qemu-user.
+# The same checker runs first on synthetic workflows, one per gap it must
+# catch (a step installing qemu-user-binfmt by name, qemu-user on a continued
+# install line, the static package in a step that never says qemu-user, a
+# loop install without the flag, no binfmt check, a silent qemu_bin), each of
+# which must be flagged, and a clean one, which must not.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row ci_qemu_user_names "no python3"
+else
+    CQU_O=$(python3 -B - "$DIR/.." <<'CQUEOF' 2>&1
+import glob, os, re, sys
+root = sys.argv[1]
+CHECK = 'tests/helpers/ci_binfmt_check.sh'
+BANNED = ('qemu-user' + '-static', 'qemu-user' + '-binfmt')
+QU = re.compile(r'(?<![\w-])qemu-user(?![\w-])')
+INSTALL = re.compile(r'\bapt(?:-get)?\b.*\binstall\b')
+def joined(lines):
+    """(first line number, text) per logical line: comments dropped, `\\`-continued lines joined."""
+    out, buf, at = [], '', 0
+    for i, l in enumerate(lines, 1):
+        if l.lstrip().startswith('#') and not buf:
+            continue
+        if not buf:
+            at = i
+        if l.rstrip().endswith('\\'):
+            buf += l.rstrip()[:-1] + ' '
+            continue
+        out.append((at, buf + l))
+        buf = ''
+    if buf:
+        out.append((at, buf))
+    return out
+def steps(lines):
+    sts, cur = [], None
+    for i, l in enumerate(lines, 1):
+        m = re.match(r'^\s*- name:\s*(.*)$', l)
+        if m:
+            cur = [m.group(1).strip(), i, []]
+            sts.append(cur)
+        if cur is not None:
+            cur[2].append(l)
+    return sts
+def check(name, text):
+    bad, tooling = [], 0
+    lines = text.split('\n')
+    for i, l in enumerate(lines, 1):
+        for b in BANNED:
+            if b in l:
+                bad.append('%s:%d names %s' % (name, i, b))
+    for i, l in joined(lines):
+        for m in re.finditer(r'qemu-[^\s"\'`;|&)]*-static', l):
+            if m.group(0) not in BANNED:
+                bad.append('%s:%d names %s' % (name, i, m.group(0)))
+        if re.search(r'=\$\([^)]*\bqemu_bin\b', l) and not re.search(r'\)\s*\|\|\s*\{[^}]*\bexit 1\s*;\s*\}', l):
+            bad.append('%s:%d assigns a qemu_bin substitution without || { ...; exit 1; }' % (name, i))
+    sts = steps(lines)
+    for k, (title, at, body) in enumerate(sts):
+        code = joined(body)
+        loops = {}
+        for _, l in code:
+            for m in re.finditer(r'\bfor\s+(\w+)\s+in\s+([^;]*?)\s*;\s*do\b', l):
+                loops[m.group(1)] = m.group(2)
+        installs = []
+        for i, l in code:
+            if not INSTALL.search(l):
+                continue
+            names_qu = bool(QU.search(l)) or any(QU.search(v) for var, v in loops.items()
+                                                  if re.search(r'"?\$\{?%s\}?"?' % var, l))
+            if names_qu:
+                installs.append(at + i - 1)
+                if '--no-install-recommends' not in l:
+                    bad.append('%s:%d step "%s" installs qemu-user without --no-install-recommends' % (name, at + i - 1, title))
+        if not installs:
+            continue
+        if title.startswith('Install optional cross-target tooling'):
+            tooling += 1
+        later = any(CHECK in l and at + i - 1 > max(installs) for i, l in code)
+        nxt = sts[k + 1] if k + 1 < len(sts) else None
+        if not later and not (nxt and any(CHECK in l for _, l in joined(nxt[2]))):
+            bad.append('%s:%d step "%s" installs qemu-user and %s does not run after it' % (name, at, title, CHECK))
+    return bad, tooling
+def wf(*stepdefs):
+    t = ['jobs:', '  j:', '    steps:']
+    for title, run in stepdefs:
+        t += ['      - name: ' + title, '        run: |'] + ['          ' + r for r in run.split('\n')]
+    return '\n'.join(t) + '\n'
+APT = 'sudo apt-get install -y '
+GOOD = ('Install optional cross-target tooling (x)',
+        'for p in qemu-system-misc \\\n    qemu-user llvm; do\n  ' + APT + '--no-install-recommends "$p"\ndone')
+BF = ('binfmt', 'bash ' + CHECK)
+mutants = [
+    ('clean', wf(GOOD, BF), 0),
+    ('qemu-user-binfmt installed by name', wf(GOOD, BF, ('x', APT + '--no-install-recommends ' + BANNED[1])), 1),
+    ('qemu-user on a continued install line', wf(GOOD, BF, ('x', APT + '\\\n  qemu-user\nbash ' + CHECK)), 1),
+    ('the static package in a step without qemu-user', wf(GOOD, BF, ('x', APT + '--no-install-recommends gcc ' + BANNED[0])), 1),
+    ('a loop install without the flag', wf(('Install optional cross-target tooling (x)',
+        'for p in qemu-user llvm; do\n  ' + APT + '"$p"\ndone'), BF), 1),
+    ('no binfmt check after a qemu-user install', wf(GOOD, ('x', APT + '--no-install-recommends qemu-user')), 1),
+    ('a silent qemu_bin substitution', wf(GOOD, BF, ('x', 'Q=$(. tests/helpers/qemu_bin.sh; qemu_bin aarch64)')), 1),
+    ('a qemu-<arch>-static binary', wf(GOOD, BF, ('x', 'qemu-aarch64' + '-static a.out')), 1),
+]
+bad = []
+for label, text, want in mutants:
+    got = check('synthetic', text)[0]
+    if bool(got) != bool(want):
+        bad.append('self-test "%s": %s' % (label, ('flagged: ' + got[0]) if got else 'not flagged'))
+tooling = 0
+for p in sorted(glob.glob(os.path.join(root, '.github', 'workflows', '*.yml'))):
+    b, t = check(os.path.basename(p), open(p, encoding='utf-8').read())
+    bad += b
+    tooling += t
+if tooling != 2:
+    bad.append('%d optional-tooling steps install qemu-user, want 2 (both Linux jobs)' % tooling)
+print('FAIL: ' + '; '.join(bad[:10]) + ('; ... %d more' % (len(bad) - 10) if len(bad) > 10 else '') if bad else
+      'PASS (%d synthetic gaps flagged, clean workflow accepted; no qemu-user-static/-binfmt or qemu-*-static name; '
+      'qemu-user installs --no-install-recommends; qemu_bin substitutions fail loudly; binfmt check after each '
+      'qemu-user install, both tooling steps)' % (len(mutants) - 1))
+CQUEOF
+)
+    case "$CQU_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  ci_qemu_user_names: ${CQU_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: ci_qemu_user_names ($(printf '%s' "${CQU_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
 
 # --- One scratch root: rows (#250, #262) --------------------------------------
 # suite_tmp_single_root: no test script writes under a literal /tmp any more.
@@ -21079,12 +21290,112 @@ else
     TOTAL=$((TOTAL + 1)); skip_row xtensa_call_disasm "xtensa-lx106-elf-objdump/readelf not installed"
 fi
 
+# --- #228: the xtensa boot helper (tests/helpers/xtensa_boot.sh) -------------
+# QEMU 10.2.0 (commit 18727804c065, upstream #321) writes xtfpga's -kernel boot
+# trampoline before the CPU is reset, so it never lands at the reset vector
+# 0xfe000000: a plain `qemu-system-xtensa -M lx60 -kernel <elf>` executes
+# zeros there forever and every boot row below timed out (status 124). xt_boot
+# keeps -kernel (xtfpga's MMU-translated ELF load) and adds a PC-only generic
+# loader, `-device loader,addr=<e_entry>,cpu-num=0`, which starts the CPU at
+# the image's entry point on every QEMU >= 2.9 (measured on 8.2.2 and 10.2.1).
+#  xtensa_boot_single_site: no non-comment line of tests/**/*.sh starts
+#    qemu-system-xtensa with an option except the helper's one line, and that
+#    line carries -M lx60, -kernel and the loader;
+#  xtensa_boot_entry_selftest: xt_boot on synthetic Elf32 headers, with a fake
+#    qemu-system-xtensa first on PATH that records its arguments: the hello
+#    image's entry 0xd00000b4 is passed to the loader and the emulator's status
+#    comes back; a non-ELF file, ELFCLASS64, big-endian and e_machine != 0x5e
+#    (EM_XTENSA) are refused with status 99 and an `xt_boot: refused` line on
+#    stdout, and the emulator is never started for them.
+echo ""
+echo "--- xtensa boot helper (#228) ---"
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row xtensa_boot_single_site "no python3"
+else
+    XBS_O=$(python3 -B - "$DIR" <<'XBSEOF' 2>&1
+import os, re, sys
+tests = sys.argv[1]
+helper = os.path.join(tests, 'helpers', 'xtensa_boot.sh')
+inv = re.compile(r'qemu-system-xtensa[ \t]+-')
+outside, inside = [], []
+for root, dirs, files in os.walk(tests):
+    dirs.sort()
+    for f in sorted(files):
+        if not f.endswith('.sh'):
+            continue
+        p = os.path.join(root, f)
+        for n, l in enumerate(open(p, encoding='utf-8', errors='replace'), 1):
+            if l.lstrip().startswith('#') or not inv.search(l):
+                continue
+            (inside if p == helper else outside).append(('tests/' + os.path.relpath(p, tests), n, l.strip()))
+bad = []
+if outside:
+    bad.append('%d invocation(s) outside the helper: %s' % (len(outside), ' '.join('%s:%d' % (p, n) for p, n, _ in outside[:8])))
+if not os.path.exists(helper):
+    bad.append('tests/helpers/xtensa_boot.sh is missing')
+elif len(inside) != 1:
+    bad.append('the helper starts qemu-system-xtensa %d times, want 1' % len(inside))
+else:
+    l = inside[0][2]
+    for need, rx in (('-M lx60', r'-M lx60\b'), ('-kernel', r'-kernel\s'),
+                     ('-device loader,addr=<e_entry>,cpu-num=0', r'-device\s+"?loader,addr=\$\{?[A-Za-z_]+\}?,cpu-num=0\b')):
+        if not re.search(rx, l):
+            bad.append('the helper line lacks %s: %s' % (need, l[:120]))
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (%s:%d is the one invocation)' % inside[0][:2])
+XBSEOF
+)
+    case "$XBS_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  xtensa_boot_single_site: ${XBS_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: xtensa_boot_single_site (${XBS_O#FAIL: })" ;;
+    esac
+fi
+TOTAL=$((TOTAL + 1))
+XBE_D="$SUITE_TMP/xbe_$$"
+mkdir -p "$XBE_D/bin"
+if [ ! -f "$DIR/helpers/xtensa_boot.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: xtensa_boot_entry_selftest (tests/helpers/xtensa_boot.sh is missing)"
+else
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$XBE_LOG"\nexit 42\n' > "$XBE_D/bin/qemu-system-xtensa"
+    chmod +x "$XBE_D/bin/qemu-system-xtensa"
+    # xbe_hdr <file> <EI_CLASS> <EI_DATA> <e_machine lo> <e_machine hi> <e_entry, 4 bytes LE>:
+    # a 52-byte Elf32 header (ET_EXEC, EV_CURRENT), every byte as two hex digits
+    xbe_hdr() {
+        printf "\\x7fELF\\x$2\\x$3\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x$4\\x$5\\x01\\x00\\x00\\x00\\x$6\\x$7\\x$8\\x$9" > "$1"
+        head -c 24 /dev/zero >> "$1"
+    }
+    xbe_hdr "$XBE_D/hello.elf" 01 01 5e 00 b4 00 00 d0
+    xbe_hdr "$XBE_D/elf64.elf" 02 01 5e 00 b4 00 00 d0
+    xbe_hdr "$XBE_D/msb.elf" 01 02 00 5e d0 00 00 b4
+    xbe_hdr "$XBE_D/x86.elf" 01 01 3e 00 b4 00 00 d0
+    printf '#!/bin/sh\necho this is not an ELF image, it is a shell script\n' > "$XBE_D/text.elf"
+    XBE_WHY=""
+    : > "$XBE_D/log"
+    XBE_OUT=$(PATH="$XBE_D/bin:$PATH" XBE_LOG="$XBE_D/log"; export XBE_LOG; . "$DIR/helpers/xtensa_boot.sh"; xt_boot 5 "$XBE_D/hello.elf"); XBE_RC=$?
+    XBE_WANT="-M lx60 -nographic -semihosting -kernel $XBE_D/hello.elf -device loader,addr=0xd00000b4,cpu-num=0"
+    [ "$XBE_RC" = 42 ] || XBE_WHY="$XBE_WHY hello: status $XBE_RC, want the emulator's 42;"
+    [ "$(cat "$XBE_D/log")" = "$XBE_WANT" ] || XBE_WHY="$XBE_WHY hello: emulator called with '$(tr '\n' '|' < "$XBE_D/log")', want '$XBE_WANT';"
+    [ -z "$XBE_OUT" ] || XBE_WHY="$XBE_WHY hello: stdout '$XBE_OUT', want the emulator's (empty);"
+    for XBE_C in "text.elf|not an ELF file" "elf64.elf|EI_CLASS 0x2 is not ELFCLASS32" "msb.elf|EI_DATA 0x2 is not ELFDATA2LSB" "x86.elf|e_machine 0x3e is not EM_XTENSA (0x5e)"; do
+        XBE_F="$XBE_D/${XBE_C%%|*}"; XBE_R="${XBE_C#*|}"
+        : > "$XBE_D/log"
+        XBE_OUT=$(PATH="$XBE_D/bin:$PATH" XBE_LOG="$XBE_D/log"; export XBE_LOG; . "$DIR/helpers/xtensa_boot.sh"; xt_boot 5 "$XBE_F" 2> /dev/null); XBE_RC=$?
+        [ "$XBE_RC" = 99 ] || XBE_WHY="$XBE_WHY ${XBE_C%%|*}: status $XBE_RC, want 99;"
+        [ "$XBE_OUT" = "xt_boot: refused $XBE_F: $XBE_R" ] || XBE_WHY="$XBE_WHY ${XBE_C%%|*}: stdout '$XBE_OUT', want 'xt_boot: refused <elf>: $XBE_R';"
+        [ ! -s "$XBE_D/log" ] || XBE_WHY="$XBE_WHY ${XBE_C%%|*}: the emulator was started;"
+    done
+    if [ -z "$XBE_WHY" ]; then PASS=$((PASS + 1)); echo "  xtensa_boot_entry_selftest: PASS (entry 0xd00000b4 -> -device loader,addr=0xd00000b4,cpu-num=0; non-ELF, ELFCLASS64, big-endian, e_machine 0x3e refused with 99, emulator not started)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: xtensa_boot_entry_selftest ($(printf '%s' "$XBE_WHY" | cut -c1-400))"; fi
+fi
+rm -rf "$XBE_D"
+
 # --- Xtensa LX6 freestanding UART hello (boots under qemu — MILESTONE 1) ---
 # Compiles examples/xtensa/hello.kr with --arch=xtensa --freestanding (Elf32
-# boot image, load base 0xd0000000), then boots it under
-# qemu-system-xtensa -M lx60 and greps stdout for "hello". qemu is a dev-only
-# toolchain: SKIP cleanly when absent so its absence can never fail the suite
-# (mirrors the riscv_hello_boot test above). Note: a later --arch= flag
+# boot image, load base 0xd0000000), then boots it on qemu-system-xtensa's
+# lx60 board through xt_boot (tests/helpers/xtensa_boot.sh: -kernel plus a
+# PC-only loader at e_entry, which QEMU 10.2 needs, #228) and greps stdout for
+# "hello". Every xtensa boot row below boots the same way. qemu is a dev-only
+# toolchain: a counted skip_row when absent (a FAIL under REQUIRE_FULL_RUN=1),
+# mirroring the riscv_hello_boot test above. Note: a later --arch= flag
 # overrides an earlier one, so this works through the `make test` wrapper that
 # bakes in --arch=x86_64.
 echo ""
@@ -21118,12 +21429,12 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
         # -semihosting is required or SIMCALL is a silent no-op and this
         # times out at 124 instead of asserting. Command substitution
         # captures the full stdout before qemu exits.
-        XT_OUT=$(timeout 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_HELLO_ELF" 2>/dev/null); XT_ST=$?
+        XT_OUT=$(xt_boot 10 "$XT_HELLO_ELF" 2>/dev/null); XT_ST=$?
         if [ "$XT_ST" = "30" ] && echo "$XT_OUT" | grep -q "hello"; then
             PASS=$((PASS + 1))
             echo "  xtensa_hello_boot: PASS (qemu printed hello, exited 30)"
         else
-            echo "FAIL: xtensa_hello_boot (status $XT_ST, output did not contain 'hello', or both)"
+            echo "FAIL: xtensa_hello_boot (status $XT_ST, output did not contain 'hello', or both$(xt_refusal "$XT_OUT"))"
             FAIL=$((FAIL + 1))
         fi
     else
@@ -21162,13 +21473,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
         # SIMCALL (-semihosting required) instead of running out the timeout.
         # fib(20) is ~21.9k calls — microseconds under qemu; 8s is ample headroom.
         # Strip CR so the compare is newline-exact regardless of UART line endings.
-        XT_ST_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_STRESS_ELF" 2>/dev/null); XT_ST_STATUS=$?
+        XT_ST_RAW=$(xt_boot 8 "$XT_STRESS_ELF" 2>/dev/null); XT_ST_STATUS=$?
         XT_ST_OUT=$(echo "$XT_ST_RAW" | tr -d '\r')
         if [ "$XT_ST_STATUS" = "31" ] && [ "$XT_ST_OUT" = "$XT_ST_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_stress_boot: PASS (recursion + spills + signed div all correct, exited 31)"
         else
-            echo "FAIL: xtensa_stress_boot (output mismatch or status $XT_ST_STATUS != 31)"
+            echo "FAIL: xtensa_stress_boot (output mismatch or status $XT_ST_STATUS != 31$(xt_refusal "$XT_ST_RAW"))"
             echo "    expected: $(echo "$XT_ST_EXP" | tr '\n' ' ')"
             echo "    got:      $(echo "$XT_ST_OUT" | tr '\n' ' ')"
             FAIL=$((FAIL + 1))
@@ -21200,13 +21511,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_STR_OK" = 1 ]; then
         XT_STR_EXP="xtensa strings ok"
-        XT_STR_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_STR_ELF" 2>/dev/null); XT_STR_STATUS=$?
+        XT_STR_RAW=$(xt_boot 8 "$XT_STR_ELF" 2>/dev/null); XT_STR_STATUS=$?
         XT_STR_OUT=$(echo "$XT_STR_RAW" | tr -d '\r')
         if [ "$XT_STR_STATUS" = "32" ] && [ "$XT_STR_OUT" = "$XT_STR_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_str_boot: PASS (string literal materialized + printed, exited 32)"
         else
-            echo "FAIL: xtensa_str_boot (output mismatch or status $XT_STR_STATUS != 32)"
+            echo "FAIL: xtensa_str_boot (output mismatch or status $XT_STR_STATUS != 32$(xt_refusal "$XT_STR_RAW"))"
             echo "    expected: $XT_STR_EXP"
             echo "    got:      $XT_STR_OUT"
             FAIL=$((FAIL + 1))
@@ -21240,13 +21551,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_GLB_OK" = 1 ]; then
         XT_GLB_EXP="42"
-        XT_GLB_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_GLB_ELF" 2>/dev/null); XT_GLB_STATUS=$?
+        XT_GLB_RAW=$(xt_boot 8 "$XT_GLB_ELF" 2>/dev/null); XT_GLB_STATUS=$?
         XT_GLB_OUT=$(echo "$XT_GLB_RAW" | tr -d '\r')
         if [ "$XT_GLB_STATUS" = "33" ] && [ "$XT_GLB_OUT" = "$XT_GLB_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_globals_boot: PASS (static load/store + print = 42, exited 33)"
         else
-            echo "FAIL: xtensa_globals_boot (output mismatch or status $XT_GLB_STATUS != 33)"
+            echo "FAIL: xtensa_globals_boot (output mismatch or status $XT_GLB_STATUS != 33$(xt_refusal "$XT_GLB_RAW"))"
             echo "    expected: $XT_GLB_EXP"
             echo "    got:      $XT_GLB_OUT"
             FAIL=$((FAIL + 1))
@@ -21279,13 +21590,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_FP_OK" = 1 ]; then
         XT_FP_EXP="42"
-        XT_FP_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_FP_ELF" 2>/dev/null); XT_FP_STATUS=$?
+        XT_FP_RAW=$(xt_boot 8 "$XT_FP_ELF" 2>/dev/null); XT_FP_STATUS=$?
         XT_FP_OUT=$(echo "$XT_FP_RAW" | tr -d '\r')
         if [ "$XT_FP_STATUS" = "34" ] && [ "$XT_FP_OUT" = "$XT_FP_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_fnptr_boot: PASS (fn_addr + call_ptr = 42, exited 34)"
         else
-            echo "FAIL: xtensa_fnptr_boot (output mismatch or status $XT_FP_STATUS != 34)"
+            echo "FAIL: xtensa_fnptr_boot (output mismatch or status $XT_FP_STATUS != 34$(xt_refusal "$XT_FP_RAW"))"
             echo "    expected: $XT_FP_EXP"
             echo "    got:      $XT_FP_OUT"
             FAIL=$((FAIL + 1))
@@ -21325,13 +21636,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_CI_OK" = 1 ]; then
         XT_CI_EXP="32529"
-        XT_CI_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_CI_ELF" 2>/dev/null); XT_CI_STATUS=$?
+        XT_CI_RAW=$(xt_boot 8 "$XT_CI_ELF" 2>/dev/null); XT_CI_STATUS=$?
         XT_CI_OUT=$(echo "$XT_CI_RAW" | tr -d '\r')
         if [ "$XT_CI_STATUS" = "35" ] && [ "$XT_CI_OUT" = "$XT_CI_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_callind_clobber_boot: PASS (8 live-across-callx0 values survive = 32529, exited 35)"
         else
-            echo "FAIL: xtensa_callind_clobber_boot (output mismatch or status $XT_CI_STATUS != 35 — CALL_IND missing from xt_seed_call_ceilings?)"
+            echo "FAIL: xtensa_callind_clobber_boot (output mismatch or status $XT_CI_STATUS != 35$(xt_refusal "$XT_CI_RAW") — CALL_IND missing from xt_seed_call_ceilings?)"
             echo "    expected: $XT_CI_EXP"
             echo "    got:      $XT_CI_OUT"
             FAIL=$((FAIL + 1))
@@ -21401,13 +21712,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_BSS_OK" = 1 ]; then
         XT_BSS_EXP="42 0 99"
-        XT_BSS_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_BSS_ELF" 2>/dev/null); XT_BSS_STATUS=$?
+        XT_BSS_RAW=$(xt_boot 8 "$XT_BSS_ELF" 2>/dev/null); XT_BSS_STATUS=$?
         XT_BSS_OUT=$(echo "$XT_BSS_RAW" | tr -d '\r')
         if [ "$XT_BSS_STATUS" = "36" ] && [ "$XT_BSS_OUT" = "$XT_BSS_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_bss_boot: PASS (real BSS gap + zero loop; marker/buf = 42 0 99, exited 36)"
         else
-            echo "FAIL: xtensa_bss_boot (output mismatch or status $XT_BSS_STATUS != 36)"
+            echo "FAIL: xtensa_bss_boot (output mismatch or status $XT_BSS_STATUS != 36$(xt_refusal "$XT_BSS_RAW"))"
             echo "    expected: $XT_BSS_EXP"
             echo "    got:      $XT_BSS_OUT"
             FAIL=$((FAIL + 1))
@@ -21450,13 +21761,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
 A
 1
 0"
-        XT_MS_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_MS_ELF" 2>/dev/null); XT_MS_STATUS=$?
+        XT_MS_RAW=$(xt_boot 8 "$XT_MS_ELF" 2>/dev/null); XT_MS_STATUS=$?
         XT_MS_OUT=$(echo "$XT_MS_RAW" | tr -d '\r')
         if [ "$XT_MS_STATUS" = "37" ] && [ "$XT_MS_OUT" = "$XT_MS_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_memstack_boot: PASS (stack array + memset/memcpy/memcmp, exited 37)"
         else
-            echo "FAIL: xtensa_memstack_boot (output mismatch or status $XT_MS_STATUS != 37)"
+            echo "FAIL: xtensa_memstack_boot (output mismatch or status $XT_MS_STATUS != 37$(xt_refusal "$XT_MS_RAW"))"
             echo "    expected: $XT_MS_EXP"
             echo "    got:      $XT_MS_OUT"
             FAIL=$((FAIL + 1))
@@ -21492,13 +21803,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
 1
 0
 60705"
-        XT_SI_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_SI_ELF" 2>/dev/null); XT_SI_STATUS=$?
+        XT_SI_RAW=$(xt_boot 8 "$XT_SI_ELF" 2>/dev/null); XT_SI_STATUS=$?
         XT_SI_OUT=$(echo "$XT_SI_RAW" | tr -d '\r')
         if [ "$XT_SI_STATUS" = "38" ] && [ "$XT_SI_OUT" = "$XT_SI_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_strfmt_boot: PASS (str_len/str_eq/fmt_uint = 4/1/0/60705, exited 38)"
         else
-            echo "FAIL: xtensa_strfmt_boot (output mismatch or status $XT_SI_STATUS != 38)"
+            echo "FAIL: xtensa_strfmt_boot (output mismatch or status $XT_SI_STATUS != 38$(xt_refusal "$XT_SI_RAW"))"
             echo "    expected: $XT_SI_EXP"
             echo "    got:      $XT_SI_OUT"
             FAIL=$((FAIL + 1))
@@ -21544,13 +21855,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_ASM_OK" = 1 ]; then
         XT_ASM_EXP="XY"
-        XT_ASM_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_ASM_ELF" 2>/dev/null); XT_ASM_STATUS=$?
+        XT_ASM_RAW=$(xt_boot 8 "$XT_ASM_ELF" 2>/dev/null); XT_ASM_STATUS=$?
         XT_ASM_OUT=$(echo "$XT_ASM_RAW" | tr -d '\r')
         if [ "$XT_ASM_STATUS" = "39" ] && [ "$XT_ASM_OUT" = "$XT_ASM_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_asm_boot: PASS (asm block assembled: nop present + output = XY, exited 39)"
         else
-            echo "FAIL: xtensa_asm_boot (output mismatch or status $XT_ASM_STATUS != 39)"
+            echo "FAIL: xtensa_asm_boot (output mismatch or status $XT_ASM_STATUS != 39$(xt_refusal "$XT_ASM_RAW"))"
             echo "    expected: $XT_ASM_EXP"
             echo "    got:      $XT_ASM_OUT"
             FAIL=$((FAIL + 1))
@@ -21587,13 +21898,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_CAP_OK" = 1 ]; then
         XT_CAP_EXP=$(printf 'xtensa capstone ok\n42\n0\n0\n10\nA\n4\n1\n0\n60705\n1\n0\n42\nXY')
-        XT_CAP_RAW=$(timeout 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_CAP_ELF" 2>/dev/null); XT_CAP_STATUS=$?
+        XT_CAP_RAW=$(xt_boot 10 "$XT_CAP_ELF" 2>/dev/null); XT_CAP_STATUS=$?
         XT_CAP_OUT=$(echo "$XT_CAP_RAW" | tr -d '\r')
         if [ "$XT_CAP_STATUS" = "40" ] && [ "$XT_CAP_OUT" = "$XT_CAP_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_capstone_boot: PASS (all freestanding ops: str_const/static/bss/stack+memset/memcpy/strlen/str_eq/fmt_uint/memcmp/fn_addr+call_ind/asm_block, exited 40)"
         else
-            echo "FAIL: xtensa_capstone_boot (output mismatch or status $XT_CAP_STATUS != 40)"
+            echo "FAIL: xtensa_capstone_boot (output mismatch or status $XT_CAP_STATUS != 40$(xt_refusal "$XT_CAP_RAW"))"
             echo "    expected: $XT_CAP_EXP"
             echo "    got:      $XT_CAP_OUT"
             FAIL=$((FAIL + 1))
@@ -21629,13 +21940,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_BF_OK" = 1 ]; then
         XT_BF_EXP=$(printf '61100\n5559680\n1499500\n928296122\n45353\n79800')
-        XT_BF_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_BF_ELF" 2>/dev/null); XT_BF_STATUS=$?
+        XT_BF_RAW=$(xt_boot 8 "$XT_BF_ELF" 2>/dev/null); XT_BF_STATUS=$?
         XT_BF_OUT=$(echo "$XT_BF_RAW" | tr -d '\r')
         if [ "$XT_BF_STATUS" = "41" ] && [ "$XT_BF_OUT" = "$XT_BF_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_bigframe_boot: PASS (1K/12K frames + deep spills + overflow params all correct, exited 41)"
         else
-            echo "FAIL: xtensa_bigframe_boot (output mismatch or status $XT_BF_STATUS != 41)"
+            echo "FAIL: xtensa_bigframe_boot (output mismatch or status $XT_BF_STATUS != 41$(xt_refusal "$XT_BF_RAW"))"
             echo "    expected: $(echo "$XT_BF_EXP" | tr '\n' ' ')"
             echo "    got:      $(echo "$XT_BF_OUT" | tr '\n' ' ')"
             FAIL=$((FAIL + 1))
@@ -21675,13 +21986,13 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_MA_OK" = 1 ]; then
         XT_MA_EXP=$(printf '319\n30\n385')
-        XT_MA_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_MA_ELF" 2>/dev/null); XT_MA_STATUS=$?
+        XT_MA_RAW=$(xt_boot 8 "$XT_MA_ELF" 2>/dev/null); XT_MA_STATUS=$?
         XT_MA_OUT=$(echo "$XT_MA_RAW" | tr -d '\r')
         if [ "$XT_MA_STATUS" = "42" ] && [ "$XT_MA_OUT" = "$XT_MA_EXP" ]; then
             PASS=$((PASS + 1))
             echo "  xtensa_many_args_boot: PASS (24-arg call + 1-slot and 0-slot reserves all correct, exited 42)"
         else
-            echo "FAIL: xtensa_many_args_boot (output mismatch or status $XT_MA_STATUS != 42)"
+            echo "FAIL: xtensa_many_args_boot (output mismatch or status $XT_MA_STATUS != 42$(xt_refusal "$XT_MA_RAW"))"
             echo "    expected: $(echo "$XT_MA_EXP" | tr '\n' ' ')"
             echo "    got:      $(echo "$XT_MA_OUT" | tr '\n' ' ')"
             FAIL=$((FAIL + 1))
@@ -22882,22 +23193,27 @@ if [ $XT_REFUSE_RC -ne 0 ] && echo "$XT_REFUSE_ERR" | grep -q "no OS to return a
 else
     echo "FAIL: xtensa_esp32_exit_refused (rc=$XT_REFUSE_RC, expected nonzero rc and an error mentioning 'no OS to return an exit status to')"; FAIL=$((FAIL + 1))
 fi
-# lx60 must terminate qemu with 42
+# lx60 must terminate qemu with 42. Counted (and a skip_row when qemu is
+# absent) like every other xtensa boot row: it used to be counted only inside
+# the `if`, so on a host without qemu-system-xtensa it vanished from the run
+# without a SKIP, and REQUIRE_FULL_RUN=1 could not see it was missing (#322).
+TOTAL=$((TOTAL + 1))
 if command -v qemu-system-xtensa >/dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
     XT_E_BIN="$SUITE_TMP/krc_xt_exit_$$.elf"
     if $KRC --arch=xtensa --freestanding "$XT_E_SRC" -o "$XT_E_BIN" >/dev/null 2>&1; then
-        timeout 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_E_BIN" >/dev/null 2>&1
+        XT_E_OUT=$(xt_boot 10 "$XT_E_BIN" 2>/dev/null)
         XT_E_ST=$?
         if [ "$XT_E_ST" = "42" ]; then
             PASS=$((PASS + 1)); echo "  xtensa_lx60_exit_42: PASS"
         else
-            echo "FAIL: xtensa_lx60_exit_42 (expected 42, got $XT_E_ST)"; FAIL=$((FAIL + 1))
+            echo "FAIL: xtensa_lx60_exit_42 (expected 42, got $XT_E_ST$(xt_refusal "$XT_E_OUT"))"; FAIL=$((FAIL + 1))
         fi
     else
         echo "FAIL: xtensa_lx60_exit_42 (compile failed)"; FAIL=$((FAIL + 1))
     fi
     rm -f "$XT_E_BIN"
+else
+    skip_row xtensa_lx60_exit_42 "qemu-system-xtensa not installed"
 fi
 rm -f "$XT_E_SRC"
 
@@ -37271,8 +37587,9 @@ peu_missing() { local t m=""; for t in "$@"; do command -v "$t" > /dev/null 2>&1
 # prefix that HANGS (measured: exit 124 after 120 s), on an initialised one it
 # prints a crash report on stdout. Disabling winedbg leaves exactly the
 # program's own output and the fault status (5 as a byte). It hides nothing:
-# an image WITHOUT tables still exits 0 under it (row
-# wine_crash_override_does_not_mask pins both).
+# an image WITHOUT tables still does not exit with the fault status under it
+# (0 or 1 depending on the host's Wine; never 5), row
+# wine_crash_override_does_not_mask pins both.
 T10_RETRY53=0
 t10_wine() {
     local o="$1" e="$2" t rc r53=0; shift 2
@@ -37844,10 +38161,17 @@ else
 fi
 # The Wine harness change (WINEDLLOVERRIDES=winedbg.exe=d, see t10_wine) must
 # not mask a failure: through t10_wine itself, the base compiler's table-less
-# image still exits 0 (#143's red stays visible), while the frame-pointer
-# prototype with tables exits 5 with stdout exactly "armed" -- without the
-# override it hangs in winedbg instead. Both images are committed
-# (tests/fixtures/pe_unwind_oracle/README.md).
+# image prints exactly "armed" and does NOT end with the fault status (#143's
+# red stays visible), while the frame-pointer prototype with tables exits 5
+# with stdout exactly "armed" -- without the override it hangs in winedbg
+# instead. Both images are committed (tests/fixtures/pe_unwind_oracle/README.md).
+# The base image's exit code is whatever Wine's walk over its garbage frames
+# ends in, not a property (#229): 0 under Wine 9.0 on one host, 1 under the
+# same 9.0 build in an ubuntu:24.04 container, 1 under Wine 10 (repeated
+# faults in ntdll until a stack overflow). So the row pins what it exists to
+# prove: not 5 (the override made a table-less image look like a correct
+# fault exit) and not 124 (a winedbg hang); natively it is 5, and the native
+# judge's `override` rule reclassifies exactly that.
 if [ -z "$T10_WINE" ]; then
     if [ -n "$KR_WINE_BAD" ]; then pe_row_bad wine_crash_override_does_not_mask "$KR_WINE_BAD"
     else pe_row_skip wine_crash_override_does_not_mask "no wine; set KR_WINE=<path to wine>"; fi
@@ -37857,12 +38181,13 @@ else
     cp "$DIR/fixtures/pe_unwind_oracle/alloc_guard_fault_fp.exe" "$T10_D/peu_proto.exe"
     printf 'armed\n' > "$T10_D/peu_armed.want"
     t10_wine "$T10_D/peu.out" "$T10_D/peu.err" peu_base.exe; PEU_RC=$?
-    [ "$PEU_RC" = 0 ] && cmp -s "$T10_D/peu.out" "$T10_D/peu_armed.want" \
-        || PEU_WHY="$PEU_WHY base image: rc=$PEU_RC stdout '$(tr '\n' '|' < "$T10_D/peu.out" | head -c 60)', want rc=0 'armed|';"
+    PEU_BRC=$PEU_RC
+    [ "$PEU_RC" != 5 ] && [ "$PEU_RC" != 124 ] && cmp -s "$T10_D/peu.out" "$T10_D/peu_armed.want" \
+        || PEU_WHY="$PEU_WHY base image: rc=$PEU_RC stdout '$(tr '\n' '|' < "$T10_D/peu.out" | head -c 60)', want rc other than 5 and 124, stdout 'armed|';"
     t10_wine "$T10_D/peu.out" "$T10_D/peu.err" peu_proto.exe; PEU_RC=$?
     [ "$PEU_RC" = 5 ] && cmp -s "$T10_D/peu.out" "$T10_D/peu_armed.want" \
         || PEU_WHY="$PEU_WHY prototype image: rc=$PEU_RC$([ "$PEU_RC" = 124 ] && printf ' (timed out: winedbg?)') stdout '$(tr '\n' '|' < "$T10_D/peu.out" | head -c 60)', want rc=5 'armed|';"
-    if [ -z "$PEU_WHY" ]; then pe_row_ok wine_crash_override_does_not_mask "base rc=0, prototype rc=5, stdout exactly 'armed'$(t10_note)"
+    if [ -z "$PEU_WHY" ]; then pe_row_ok wine_crash_override_does_not_mask "base rc=$PEU_BRC (not the fault status), prototype rc=5, stdout exactly 'armed'$(t10_note)"
     else pe_row_bad wine_crash_override_does_not_mask "$PEU_WHY"; fi
 fi
 # --test-no-unwind (hidden, test-only, #143): accepted, absent from --help.
@@ -39811,7 +40136,7 @@ peu_wine_fault() {
     t10_wine "$T10_D/win.out" "$T10_D/win.err" peu_w.exe; rc=$?
     got=$(tr -d '\r' < "$T10_D/win.out")
     (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_w.exe > /dev/null 2> "$T10_D/peu_w.trace")
-    ch=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" "$T10_D/peu_w.trace" "$T10_D/peu_w.lst" "$walk" 2>&1 | tail -1)
+    ch=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_w.trace" "$T10_D/peu_w.lst" "$walk" 2>&1 | tail -1)
     ck=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_w.exe" --listing "$T10_D/peu_w.lst" 2>&1)
     if [ "$(grep -c ': PASS' <<< "$ck")" = 9 ]; then ck="checker C0-C6 + C3b + C4b PASS"
     else ck="checker: $( { grep -m1 -e FAIL -e error <<< "$ck" || head -1 <<< "$ck"; } | cut -c1-160)"; fi
@@ -39858,6 +40183,165 @@ for peu_m in "pe_unwind_mixed_fault_windows_wine|" "pe_unwind_mixed_fault_legacy
     peu_mixed_classes "$peu_mr" "$T10_D/peu_mx.lst" || continue
     peu_wine_fault "$peu_mr" pe_unwind_mixed_fault "$(printf 'armed\nb')" c,b,a,main $peu_mf
 done
+# --- #229: tests/helpers/wine_unwind_chain.py and the native judge ---------
+# Wine 10 renamed the +unwind walk line (`RtlVirtualUnwind2 type 1 base B rip X
+# rva R rsp`; Wine <= 9 printed `RtlVirtualUnwind type 1 rip X rsp`), and the
+# fault rows above then failed with exactly the text native_judge.py's `fault`
+# rule accepts as the expected NATIVE failure: Wine evidence had silently
+# become native-equivalent. Both rows use synthetic inputs only (no Wine).
+#  wine_unwind_chain_formats: the helper walks both known shapes in both
+#    --runner modes; a Wine 10 line with rva != rip - base, an unknown shape,
+#    an empty trace and walks that never start in the image FAIL -- under
+#    --runner=wine each with its own text, under --runner=native with the one
+#    text the judge accepts (natively there is no trace at all);
+#  wine_fault_text_not_native_accepted: (a) no --runner=wine failure text,
+#    wrapped as peu_wine_fault reports it, is accepted by native_judge.fault_ok;
+#    (b) the native-mode text still is (the rule bites natively); (c) the judge
+#    exits 2 (input error) on a log whose runner header says wine, has none, or
+#    repeats the native header after a row, and not on a log with the native
+#    header; (d) run_tests.sh prints the runner header at exactly one site, in
+#    its preamble, and no other file under tests/ but native_judge.py spells it.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_unwind_chain_formats "no python3"
+else
+    WUC_O=$(python3 -B - "$DIR/helpers/wine_unwind_chain.py" "$SUITE_TMP/wuc_$$" <<'WUCEOF' 2>&1
+import os, shutil, subprocess, sys
+helper, d = sys.argv[1], sys.argv[2]
+os.makedirs(d, exist_ok=True)
+NATIVE = 'FAIL: no RtlVirtualUnwind type 1 walk starting in the image'
+lst = os.path.join(d, 'l.lst')
+open(lst, 'w').write('f2:\n  00000000: 55  push rbp\n  00000010: c3  ret\nf1:\n  00000020: 55  push rbp\n'
+                     '  00000030: c3  ret\nmain:\n  00000040: 55  push rbp\n  00000050: c3  ret\n'
+                     '; uw-code-end 00000060\n')
+info = '0128:trace:unwind:dump_unwind_info **** func 1000-1011\n'
+rips = [0x140001005, 0x140001025, 0x140001045, 0x6fffffb6a2e1]
+bases = [0x140000000] * 3 + [0x6fffffb40000]
+w9 = ''.join('0128:trace:unwind:RtlVirtualUnwind type 1 rip %x rsp 81fc00\n%s' % (r, info) for r in rips)
+w10 = ''.join('0128:trace:unwind:RtlVirtualUnwind2 type 1 base %x rip %x rva %x rsp 81fc00\n%s' % (b, r, r - b, info)
+              for b, r in zip(bases, rips))
+traces = {
+    'w9': w9, 'w10': w10,
+    'incons': w10.replace('rva 1025 ', 'rva 1026 '),
+    'unknown': '0128:trace:unwind:RtlVirtualUnwind3 type 1 frame 140001005\n' + info,
+    'empty': '',
+    'outside': '0128:trace:unwind:RtlVirtualUnwind2 type 1 base 6fffffb40000 rip 6fffffb6a2e1 rva 2a2e1 rsp 81ff80\n' + info,
+}
+for k, v in traces.items():
+    open(os.path.join(d, k), 'w').write(v)
+WALK = 'walk f2>f1>main > outside the image'
+cases = [
+    ('wine', 'w9', 'f2,f1,main', 0, WALK),
+    ('wine', 'w10', 'f2,f1,main', 0, WALK),
+    ('native', 'w9', 'f2,f1,main', 0, WALK),
+    ('native', 'w10', 'f2,f1,main', 0, WALK),
+    ('wine', 'w10', 'f2,main', 1, 'FAIL: walk f2>f1>main, want f2>main'),
+    ('wine', 'incons', 'f2,f1,main', 1, 'FAIL: inconsistent RtlVirtualUnwind2 line (rip - base != rva): '
+     '0128:trace:unwind:RtlVirtualUnwind2 type 1 base 140000000 rip 140001025 rva 1026 rsp 81fc00'),
+    ('wine', 'unknown', 'f2,f1,main', 1, 'FAIL: unrecognized Wine +unwind trace format: '
+     '0128:trace:unwind:RtlVirtualUnwind3 type 1 frame 140001005'),
+    ('native', 'unknown', 'f2,f1,main', 1, NATIVE),
+    ('wine', 'empty', 'f2,f1,main', 1, 'FAIL: Wine wrote no +unwind trace'),
+    ('native', 'empty', 'f2,f1,main', 1, NATIVE),
+    ('wine', 'outside', 'f2,f1,main', 1, "FAIL: Wine's type 1 walks never start in the image"),
+    ('native', 'outside', 'f2,f1,main', 1, NATIVE),
+]
+bad = []
+for mode, t, want, wrc, wout in cases:
+    p = subprocess.run([sys.executable, '-B', helper, '--runner=' + mode, os.path.join(d, t), lst, want],
+                       capture_output=True, text=True, timeout=60)
+    out = p.stdout.rstrip('\n')
+    if p.returncode != wrc or out != wout or 'Traceback' in p.stderr:
+        bad.append('%s/%s: rc=%d %r%s, want rc=%d %r' % (mode, t, p.returncode, out[:90],
+                   ' (traceback)' if 'Traceback' in p.stderr else '', wrc, wout[:60]))
+shutil.rmtree(d)
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (%d cases: both trace shapes in both modes; inconsistent, '
+      'unknown, empty and outside-the-image traces fail with the mode\'s text)' % len(cases))
+WUCEOF
+)
+    case "$WUC_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_unwind_chain_formats: ${WUC_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_unwind_chain_formats ($(printf '%s' "${WUC_O#FAIL: }" | cut -c1-500))" ;;
+    esac
+fi
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_fault_text_not_native_accepted "no python3"
+else
+    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" <<'WFNEOF' 2>&1
+import os, re, shutil, subprocess, sys
+tests, d = sys.argv[1], sys.argv[2]
+os.makedirs(d, exist_ok=True)
+sys.path.insert(0, os.path.join(tests, 'windows'))
+import native_judge
+helper = os.path.join(tests, 'helpers', 'wine_unwind_chain.py')
+judge = os.path.join(tests, 'windows', 'native_judge.py')
+MARK = 'wine' + ' runner:'          # built, so this file spells it at one site only
+bad = []
+lst = os.path.join(d, 'l.lst')
+open(lst, 'w').write('f1:\n  00000000: 55  push rbp\nmain:\n  00000010: c3  ret\n; uw-code-end 00000020\n')
+traces = {
+    'empty': '',
+    'unknown': '0128:trace:unwind:RtlVirtualUnwind3 type 1 frame 140001005\n',
+    'incons': '0128:trace:unwind:RtlVirtualUnwind2 type 1 base 140000000 rip 140001005 rva 1006 rsp 81fc00\n',
+    'outside': '0128:trace:unwind:RtlVirtualUnwind2 type 1 base 6fffffb40000 rip 6fffffb6a2e1 rva 2a2e1 rsp 81ff80\n',
+}
+def row_text(mode, t):
+    p = os.path.join(d, t)
+    open(p, 'w').write(traces[t])
+    r = subprocess.run([sys.executable, '-B', helper, '--runner=' + mode, p, lst, 'f1,main'],
+                       capture_output=True, text=True, timeout=60)
+    ch = r.stdout.rstrip('\n').split('\n')[-1]
+    if r.returncode != 1 or not ch.startswith('FAIL: ') or 'Traceback' in r.stderr:
+        bad.append('%s/%s: the helper gave rc=%d %r' % (mode, t, r.returncode, ch[:80]))
+    # exactly what peu_wine_fault prints after "<row>: FAIL "
+    return "(rc=5 stdout 'armed|f3|' want rc=5 'armed|f3|'; %s; checker C0-C6 + C3b + C4b PASS)" % ch
+for t in ('empty', 'unknown', 'incons', 'outside'):
+    if native_judge.fault_ok(row_text('wine', t)):
+        bad.append('(a) wine/%s: the judge accepts it as the native failure' % t)
+if not native_judge.fault_ok(row_text('native', 'empty')):
+    bad.append('(b) native/empty: the judge does not accept the native text')
+def judge_rc(lines):
+    o = os.path.join(d, 'out')
+    shutil.rmtree(o, ignore_errors=True)
+    os.makedirs(o)
+    open(os.path.join(o, 'suite.log'), 'w').write('\n'.join(lines) + '\n')
+    return subprocess.run([sys.executable, '-B', judge, o], capture_output=True, text=True, timeout=120).returncode
+body = ['  some_linux_row: PASS', '=== Results: 1/1 passed, 0 failed, 0 skipped ===']
+for name, lines in (('a wine runner header', ['scratch root: x', MARK + ' wine (wine-10.0)'] + body),
+                    ('no runner header', ['scratch root: x'] + body),
+                    ('a second native header after a row', [MARK + ' native', body[0], MARK + ' native', body[1]])):
+    rc = judge_rc(lines)
+    if rc != 2:
+        bad.append('(c) %s: judge rc=%d, want 2' % (name, rc))
+rc = judge_rc(['scratch root: x', MARK + ' native'] + body)
+if rc == 2:
+    bad.append('(c) the native header: judge rc=2 (refused a native log)')
+rt = open(os.path.join(tests, 'run_tests.sh'), encoding='utf-8', errors='replace').read().split('\n')
+sites = [i for i, l in enumerate(rt, 1) if MARK in l]
+first_row = next((i for i, l in enumerate(rt, 1) if l.startswith('run_test() {')), 0)
+if len(sites) != 1 or not re.match(r'^\s*echo "' + MARK, rt[sites[0] - 1]) or sites[0] > first_row:
+    bad.append('(d) run_tests.sh spells the runner header at lines %s, want one echo before run_test() (line %d)'
+               % (sites, first_row))
+others = []
+for root, dirs, files in os.walk(tests):
+    for f in files:
+        p = os.path.join(root, f)
+        if p in (os.path.join(tests, 'run_tests.sh'), judge) or '__pycache__' in p:
+            continue
+        if MARK.encode() in open(p, 'rb').read():
+            others.append(os.path.relpath(p, tests))
+if others:
+    bad.append('(d) also spelled in %s' % ', '.join(sorted(others)[:5]))
+shutil.rmtree(d)
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (4 Wine-mode failure texts rejected by the fault rule, the native '
+      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site)')
+WFNEOF
+)
+    case "$WFN_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_fault_text_not_native_accepted: ${WFN_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_fault_text_not_native_accepted ($(printf '%s' "${WFN_O#FAIL: }" | tr '\n' '|' | cut -c1-500))" ;;
+    esac
+fi
+
 # The arm64 variant (finding 17; static here, its run is the A18 job): a in
 # shape S2, b with an asm block, c an S1 leaf; IR and --legacy, C0-C6 + C3b +
 # C4b and the listing classes (arm64: set_fp/add_fp in b and main only).
@@ -40016,12 +40500,24 @@ fi
 # tests/helpers/krbo_slices.py (#143 A12, spec 6.3) reimplements the runner's
 # read path: the KRBOFAT v2 container, the LZ4 frames with LZ-Rift blocks, the
 # inverse BCJ filters. Self-check: the linux slices it extracts from a fat
-# binary must behave exactly as the runner itself executing that .krbo --
-# natively on x86_64 and, for arm64, the arm64 runner under qemu-aarch64
-# (the fat_slice_let_arm64 pattern) -- same stdout, same exit status.
+# binary must behave exactly as the runner itself executing that .krbo.
+#  krbo_slices_selftest: 8 slices extracted; on x86_64 the linux-x64 slice and
+#    the x86_64 runner running the .krbo give the same stdout and exit status;
+#    the linux-arm64 slice, run directly under qemu-aarch64, prints 285, slices
+#    and exits 23. None of this needs the kernel to run arm64 binaries itself;
+#  krbo_slices_arm64_runner_matches: the arm64 runner running the .krbo under
+#    qemu-aarch64 (the fat_slice_let_arm64 pattern) gives exactly what the
+#    linux-arm64 slice gives. The runner exec()s the slice it extracted, and
+#    qemu-user runs only the runner, so on another arch's host the kernel must
+#    run the arm64 slice itself (arch_execs: a qemu-aarch64 binfmt handler);
+#    without that it is a counted skip naming why (#272: CI installs no
+#    binfmt handlers).
 PEU_QA2="$(qemu_bin aarch64)"
-if ! command -v python3 > /dev/null 2>&1; then pe_row_skip krbo_slices_selftest "no python3"
-elif [ -z "$PEU_QA2" ]; then pe_row_skip krbo_slices_selftest "no qemu-aarch64"
+PEU_SLOK=0
+if ! command -v python3 > /dev/null 2>&1; then
+    pe_row_skip krbo_slices_selftest "no python3"; pe_row_skip krbo_slices_arm64_runner_matches "no python3"
+elif [ -z "$PEU_QA2" ]; then
+    pe_row_skip krbo_slices_selftest "no qemu-aarch64"; pe_row_skip krbo_slices_arm64_runner_matches "no qemu-aarch64"
 else
     PEU_WHY=""
     printf 'fn main() -> uint32 {\n    uint64 s = 0\n    uint64 i = 0\n    while i < 10 { s = s + i * i  i = i + 1 }\n    println(s)\n    println("slices")\n    return 23\n}\n' > "$T10_D/peu_fat.kr"
@@ -40033,6 +40529,7 @@ else
     elif ! python3 -B "$DIR/helpers/krbo_slices.py" "$T10_D/peu_fat.krbo" "$T10_D/peu_sl" > "$T10_D/peu_sl.txt" 2>&1; then
         PEU_WHY="extraction: $(tail -1 "$T10_D/peu_sl.txt")"
     else
+        PEU_SLOK=1
         chmod +x "$T10_D/peu_runx" "$T10_D/peu_runa" "$T10_D/peu_sl/linux-x64" "$T10_D/peu_sl/linux-arm64"
         PEU_A=""; PEU_B=""
         if [ "$(uname -m)" = x86_64 ]; then
@@ -40040,14 +40537,20 @@ else
             PEU_B="$(timeout 60 "$T10_D/peu_sl/linux-x64" 2>&1; echo "rc=$?")"
             [ "$PEU_A" = "$PEU_B" ] || PEU_WHY="$PEU_WHY x86_64: runner '$(tr '\n' '|' <<< "$PEU_A")' vs slice '$(tr '\n' '|' <<< "$PEU_B")';"
         fi
-        PEU_A="$(timeout 120 "$PEU_QA2" "$T10_D/peu_runa" "$T10_D/peu_fat.krbo" 2>&1; echo "rc=$?")"
-        PEU_B="$(timeout 120 "$PEU_QA2" "$T10_D/peu_sl/linux-arm64" 2>&1; echo "rc=$?")"
-        [ "$PEU_A" = "$PEU_B" ] || PEU_WHY="$PEU_WHY arm64: runner '$(tr '\n' '|' <<< "$PEU_A")' vs slice '$(tr '\n' '|' <<< "$PEU_B")';"
-        [ "$PEU_B" = "$(printf '285\nslices\nrc=23')" ] || PEU_WHY="$PEU_WHY arm64 slice printed '$(tr '\n' '|' <<< "$PEU_B")', want 285|slices|rc=23;"
+        PEU_SLB="$(timeout 120 "$PEU_QA2" "$T10_D/peu_sl/linux-arm64" 2>&1; echo "rc=$?")"
+        [ "$PEU_SLB" = "$(printf '285\nslices\nrc=23')" ] || PEU_WHY="$PEU_WHY arm64 slice printed '$(tr '\n' '|' <<< "$PEU_SLB")', want 285|slices|rc=23;"
         [ "$(grep -c '^' "$T10_D/peu_sl.txt")" = 8 ] || PEU_WHY="$PEU_WHY $(grep -c '^' "$T10_D/peu_sl.txt") slices extracted, want 8;"
     fi
-    if [ -z "$PEU_WHY" ]; then pe_row_ok krbo_slices_selftest "8 slices extracted; linux-x64 natively and linux-arm64 under qemu behave exactly as the runner running the .krbo"
+    if [ -z "$PEU_WHY" ]; then pe_row_ok krbo_slices_selftest "8 slices extracted;$([ "$(uname -m)" = x86_64 ] && printf ' linux-x64 natively behaves exactly as the runner running the .krbo;') linux-arm64 under qemu prints 285|slices, exit 23"
     else pe_row_bad krbo_slices_selftest "$PEU_WHY"; fi
+    if [ "$PEU_SLOK" != 1 ]; then pe_row_bad krbo_slices_arm64_runner_matches "the .krbo or its slices could not be made (krbo_slices_selftest: $PEU_WHY)"
+    elif ! arch_execs arm64; then
+        pe_row_skip krbo_slices_arm64_runner_matches "the arm64 runner exec()s the arm64 slice: needs an arm64 host or an enabled qemu-aarch64 binfmt handler"
+    else
+        PEU_A="$(timeout 120 "$PEU_QA2" "$T10_D/peu_runa" "$T10_D/peu_fat.krbo" 2>&1; echo "rc=$?")"
+        if [ "$PEU_A" = "$PEU_SLB" ]; then pe_row_ok krbo_slices_arm64_runner_matches "the arm64 runner under qemu running the .krbo = the extracted linux-arm64 slice ($(tr '\n' '|' <<< "$PEU_A"))"
+        else pe_row_bad krbo_slices_arm64_runner_matches "arm64: runner '$(tr '\n' '|' <<< "$PEU_A")' vs slice '$(tr '\n' '|' <<< "$PEU_SLB")'"; fi
+    fi
     rm -rf "$T10_D/peu_sl"
 fi
 
@@ -40193,19 +40696,139 @@ PEUNFEOF
     else pe_row_bad pe_unwind_obj_no_functions "$PEU_WHY"; fi
 fi
 
+# --- #327: probe frames are named relative to their module's load base -----
+# The linked COFF probe (pe_unwind_obj_link_windows_wine below) prints one line
+# per captured frame. Its image frames used to be named by looking their
+# ABSOLUTE address up in lld's /map, i.e. assuming the image loaded at its
+# preferred base: true under Wine, false natively (ASLR), where every image
+# frame came out as `main` (main,main,main,main,main,kernel32.dll,ntdll.dll)
+# and the linkprobe reclassification hid it. host.c now prints each frame's
+# module base too (`<pc> <module base | -> <module path>`), and
+# tests/helpers/probe_chain.py, used by that row and by native_probe.sh, maps
+# an image frame exactly: pc - module base + preferred base, then the /map
+# symbol containing it. Synthetic map (the real probe's layout) and outputs:
+# at the preferred base (Wine), shifted by an ASLR-style 64 KiB multiple
+# (Windows), and shifted by an amount that is NOT a 64 KiB multiple -- all
+# three name walk,d3,d2,main,start,kernel32.dll,ntdll.dll (KERNEL32,NTDLL in
+# native_probe.sh's --style=native-probe); the absolute rule (the pre-#327 row,
+# kept here as the mutant) must NOT name it on the shifted output. Refused with
+# one `FAIL:` line, exit 1 and no traceback: a map without its "Preferred load
+# address" line, a map without a .text symbol, a two-field probe line (a
+# host.c older than T1) and an image frame without a module base.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row probe_chain_aslr_selftest "no python3"
+else
+    PCA_O=$(python3 -B - "$DIR/helpers/probe_chain.py" "$SUITE_TMP/pca_$$" <<'PCAEOF' 2>&1
+import os, re, shutil, subprocess, sys
+helper, d = sys.argv[1], sys.argv[2]
+os.makedirs(d, exist_ok=True)
+PREF = 0x140000000
+syms = [('walk', 0x140001000, 'host.obj'), ('start', 0x140001160, 'host.obj'), ('main', 0x1400011f4, 'k.obj')]
+static = [('d3', 0x140001180, 'k.obj'), ('d2', 0x1400011ba, 'k.obj')]
+def mapf(pref_line=True, text=True):
+    m = [' p', '', ' Timestamp is 6afb0222 (Mon Nov 16 15:16:18 2026)', '']
+    if pref_line:
+        m += [' Preferred load address is %016x' % PREF, '']
+    m += [' Start         Length     Name                   Class',
+          ' 0001:00000000 00000228H .text                   CODE', '',
+          '  Address         Publics by Value              Rva+Base               Lib:Object', '']
+    if text:
+        m += [' 0001:%08x       %-26s %016x     %s' % (a - PREF - 0x1000, n, a, o) for n, a, o in syms]
+    m += [' 0002:00000060       __imp_ExitProcess          0000000140002060     k32:kernel32.dll', '',
+          ' entry point at         0001:00000160', '', ' Static symbols', '']
+    if text:
+        m += [' 0001:%08x       %-26s %016x     %s' % (a - PREF - 0x1000, n, a, o) for n, a, o in static]
+    return '\n'.join(m) + '\n'
+frames = [0x14000102b, 0x140001192, 0x1400011cc, 0x140001206, 0x140001169]
+def probe(delta, two_field=False, no_base=False):
+    out = []
+    for i, pc in enumerate(frames):
+        base = '-' if (no_base and i == 2) else '%016x' % (PREF + delta)
+        out.append('%016x %s C:\\Users\\x\\p.exe' % (pc + delta, base) if not two_field
+                   else '%016x C:\\Users\\x\\p.exe' % (pc + delta))
+    out.append('00007ffb0d6a2e1f 00007ffb0d690000 C:\\WINDOWS\\System32\\KERNEL32.DLL' if not two_field
+               else '00007ffb0d6a2e1f C:\\WINDOWS\\System32\\KERNEL32.DLL')
+    out.append('00007ffb0f1395db 00007ffb0f0e0000 C:\\WINDOWS\\SYSTEM32\\ntdll.dll' if not two_field
+               else '00007ffb0f1395db C:\\WINDOWS\\SYSTEM32\\ntdll.dll')
+    return '\n'.join(out) + '\n'
+def put(name, text):
+    p = os.path.join(d, name)
+    open(p, 'w').write(text)
+    return p
+good_map = put('p.map', mapf())
+WANT = 'walk,d3,d2,main,start,kernel32.dll,ntdll.dll'
+WANT_NP = 'walk,d3,d2,main,start,KERNEL32,NTDLL'
+ASLR = 0x7ff612340000 - PREF
+ODD = 0x7ff612345000 - PREF
+bad = []
+def run(m, o, *extra):
+    r = subprocess.run([sys.executable, '-B', helper, m, o, 'p.exe'] + list(extra), capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stdout.rstrip('\n'), r.stderr
+for label, delta in (('(a) preferred base', 0), ('(b) ASLR 64 KiB shift', ASLR), ('(c) unaligned shift', ODD)):
+    o = put('o%x' % delta, probe(delta))
+    rc, out, err = run(good_map, o)
+    if (rc, out) != (0, WANT) or err:
+        bad.append('%s: rc=%d %r %r, want %s' % (label, rc, out[:80], err[-80:], WANT))
+    rc, out, err = run(good_map, o, '--style=native-probe')
+    if (rc, out) != (0, WANT_NP) or err:
+        bad.append('%s native-probe style: rc=%d %r, want %s' % (label, rc, out[:80], WANT_NP))
+for label, m, o, why in (
+        ('no Preferred load address', put('nopref.map', mapf(pref_line=False)), probe(ASLR), 'Preferred load address'),
+        ('no .text symbol', put('notext.map', mapf(text=False)), probe(ASLR), 'symbol'),
+        ('a two-field probe line', good_map, probe(ASLR, two_field=True), 'module base'),
+        ('an image frame without a module base', good_map, probe(ASLR, no_base=True), 'module base')):
+    rc, out, err = run(m, put('bad', o))
+    if rc != 1 or len(out.split('\n')) != 1 or not out.startswith('FAIL: ') or why not in out or 'Traceback' in err:
+        bad.append('refusal "%s": rc=%d %r%s' % (label, rc, out[:100], ' (traceback)' if 'Traceback' in err else ''))
+# the mutant: the pre-#327 rule (absolute address in the map), on the shifted output
+ms = sorted((int(m.group(2), 16), m.group(1)) for m in
+            (re.match(r'^\s*0001:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+\S+\s*$', l) for l in open(good_map)) if m)
+mut = []
+for l in probe(ASLR).split('\n'):
+    if not l:
+        continue
+    pc, _, mod = l.split(' ', 2)
+    pc = int(pc, 16)
+    if mod.lower().endswith('\\p.exe'):
+        own = [n for a, n in ms if a <= pc]
+        mut.append(own[-1] if own else '?image')
+    else:
+        mut.append(mod.split('\\')[-1].lower())
+if ','.join(mut) == WANT:
+    bad.append('the absolute-address mutant names the shifted chain correctly (the selftest cannot tell the rules apart)')
+shutil.rmtree(d)
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (preferred, 64 KiB-shifted and unaligned-shifted probes all name %s; '
+      '4 refusals; the absolute rule gives %s on the shifted probe)' % (WANT, ','.join(mut)))
+PCAEOF
+)
+    case "$PCA_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  probe_chain_aslr_selftest: ${PCA_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: probe_chain_aslr_selftest ($(printf '%s' "${PCA_O#FAIL: }" | tr '\n' '|' | cut -c1-500))" ;;
+    esac
+fi
+
 # The KR COFF probe linked with a C host (#143 A13, spec 8.4/8.5; phase-4
 # ruling): tests/fixtures/pe_unwind_cprobe/k.kr as a --freestanding object,
 # host.c by clang, kernel32 imports by llvm-dlltool from k32.def, linked by
 # lld-link /nodefaultlib /entry:start with a /map.
 #  static:   the checker's --linked mode (the KR object's functions only, the
 #            listing shifted to where lld put KR's .text) passes C0-C6 + C3b + C4b;
-#  run-time: under Wine the probe exits 11 and walk() prints the chain
-#            walk > d3 > d2 > main > start (named through the /map) >
-#            kernel32.dll > ntdll.dll, then FOUR NULL entries. The NULLs are a
-#            Wine 9.0 quirk of RtlCaptureStackBackTrace (it counts slots past
-#            RtlUserThreadStart); they are pinned so a Wine change is noticed.
-#            Natively the count is 7 (Task D / A14b native scripts);
-#  control:  the same link with a --test-no-unwind object exits 32.
+#  run-time: the probe exits with RtlCaptureStackBackTrace's count and walk()
+#            prints the chain walk > d3 > d2 > main > start (named through
+#            the /map by tests/helpers/probe_chain.py, relative to the image's
+#            real load base: host.c prints it, #327) > kernel32.dll >
+#            ntdll.dll: exit 7, as natively (Task D / A14b native scripts) and
+#            under Wine 10. Wine <= 9's RtlCaptureStackBackTrace appended FOUR
+#            NULL slots past RtlUserThreadStart (exit 11); that quirk is the
+#            one other accepted form (#229), and only with exit 11 -- any other
+#            NULL count, order, or an exit that disagrees with the count fails;
+#  control:  the same link with a --test-no-unwind object: the walk does not
+#            recover through the table-less KR frames -- its exit is neither 7
+#            nor 11 and its chain does not begin walk,d3,d2,main (Wine 9 gave
+#            32 garbage slots, Wine 10 and Windows give 2: walk,d3). It must
+#            also have run: its chain starts at walk, and its exit is not 124
+#            (timeout) or 125 (the runner failed), so a launch or transport
+#            failure cannot pass as "did not recover".
 PEU_ROW=pe_unwind_obj_link_windows_wine
 if ! command -v python3 > /dev/null 2>&1 || ! command -v clang > /dev/null 2>&1 || ! command -v lld-link > /dev/null 2>&1 \
    || ! command -v llvm-dlltool > /dev/null 2>&1 || ! command -v llvm-readobj > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
@@ -40225,41 +40848,30 @@ else
     else
         PEU_O=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_p.exe" --listing "$T10_D/peu_k.lst" --linked "$T10_D/peu_p.map" 2>&1)
         [ "$(grep -c ': PASS' <<< "$PEU_O")" = 9 ] || PEU_WHY="$PEU_WHY checker --linked: $( { grep -m1 -e FAIL -e error <<< "$PEU_O" || head -1 <<< "$PEU_O"; } | cut -c1-160);"
-        for PEU_X in "peu_p:11:walk,d3,d2,main,start,kernel32.dll,ntdll.dll,NULL,NULL,NULL,NULL" "peu_pn:32:"; do
-            PEU_E=${PEU_X%%:*}; PEU_R=${PEU_X#*:}; PEU_WANT=${PEU_R#*:}; PEU_R=${PEU_R%%:*}
+        PEU_PCH="walk,d3,d2,main,start,kernel32.dll,ntdll.dll"
+        PEU_OKS=""
+        for PEU_E in peu_p peu_pn; do
             t10_wine "$T10_D/peu_w.out" "$T10_D/peu_w.err" "$PEU_E.exe"; PEU_RC=$?
-            [ "$PEU_RC" = "$PEU_R" ] || PEU_WHY="$PEU_WHY $PEU_E: Wine exit $PEU_RC, want $PEU_R;"
-            [ -n "$PEU_WANT" ] || continue
-            PEU_CH=$(python3 -B - "$T10_D/$PEU_E.map" "$T10_D/peu_w.out" "$PEU_E.exe" <<'PEULINKEOF'
-import re, sys
-syms = []
-for ln in open(sys.argv[1], encoding='latin-1'):
-    m = re.match(r'^\s*0001:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+\S+\s*$', ln)
-    if m:
-        syms.append((int(m.group(2), 16), m.group(1)))
-syms.sort()
-out = []
-for ln in open(sys.argv[2], encoding='latin-1', errors='replace'):
-    ln = ln.strip().replace('\r', '')
-    if not ln:
-        continue
-    pc, mod = ln.split(' ', 1)
-    pc = int(pc, 16)
-    if pc == 0:
-        out.append('NULL')
-    elif mod.lower().endswith('\\' + sys.argv[3]):
-        own = [n for a, n in syms if a <= pc]
-        out.append(own[-1] if own else '?image')
-    else:
-        out.append(mod.replace('/', '\\').split('\\')[-1].lower())
-print(','.join(out))
-PEULINKEOF
-)
-            [ "$PEU_CH" = "$PEU_WANT" ] || PEU_WHY="$PEU_WHY $PEU_E: chain $PEU_CH, want $PEU_WANT;"
+            PEU_CH=$(python3 -B "$DIR/helpers/probe_chain.py" "$T10_D/$PEU_E.map" "$T10_D/peu_w.out" "$PEU_E.exe" 2>&1 | tr '\n' ' ' | sed 's/ $//')
+            if [ "$PEU_E" = peu_p ]; then
+                if [ "$PEU_RC" = 7 ] && [ "$PEU_CH" = "$PEU_PCH" ]; then PEU_OKS="exit 7, chain $PEU_PCH"
+                elif [ "$PEU_RC" = 11 ] && [ "$PEU_CH" = "$PEU_PCH,NULL,NULL,NULL,NULL" ]; then PEU_OKS="exit 11, chain $PEU_PCH + Wine <= 9's 4 NULLs"
+                else PEU_WHY="$PEU_WHY peu_p: exit $PEU_RC, chain $PEU_CH; want exit 7 and chain $PEU_PCH (Windows, Wine >= 10), or exit 11 and that chain + 4 NULLs (Wine <= 9);"; fi
+            else
+                # the control must have RUN: a chain that starts at walk (the
+                # probe printed its frames), and not a launcher's or timeout's
+                # status (124 timeout, 125 the runner/transport failed)
+                case "$PEU_RC:$PEU_CH" in
+                    7:*|11:*|124:*|125:*|*:|*:FAIL*|*:walk,d3,d2,main|*:walk,d3,d2,main,*)
+                        PEU_WHY="$PEU_WHY peu_pn: exit $PEU_RC, chain '$PEU_CH'; want an exit other than 7, 11, 124 and 125 and a non-empty readable chain starting at walk but not walk,d3,d2,main (the walk must not recover without tables);" ;;
+                    *:walk|*:walk,*) PEU_OKS="$PEU_OKS; --test-no-unwind control exits $PEU_RC, chain $PEU_CH" ;;
+                    *) PEU_WHY="$PEU_WHY peu_pn: exit $PEU_RC, chain '$PEU_CH'; want a chain starting at walk (the probe's own frame);" ;;
+                esac
+            fi
         done
     fi
     rm -f "$T10_D"/peu_k.lst "$T10_D"/peu_k.obj "$T10_D"/peu_kn.obj "$T10_D"/peu_k32.lib "$T10_D"/peu_host.obj "$T10_D"/peu_p.* "$T10_D"/peu_pn.* "$T10_D"/peu_w.*
-    if [ -z "$PEU_WHY" ]; then pe_row_ok $PEU_ROW "checker --linked C0-C6 + C3b + C4b pass; Wine exit 11, chain walk>d3>d2>main>start>kernel32>ntdll + 4 Wine NULLs; --test-no-unwind control exits 32"
+    if [ -z "$PEU_WHY" ]; then pe_row_ok $PEU_ROW "checker --linked C0-C6 + C3b + C4b pass; $PEU_OKS"
     else pe_row_bad $PEU_ROW "$PEU_WHY"; fi
 fi
 
@@ -40409,7 +41021,11 @@ PEUMKEOF
             || PEU_WHY="$PEU_WHY the codegen.kr diff is not the mutant's one edit (6 lines removed);"
         python3 -B "$DIR/windows/m2b_mutant.py" "$PEU_M/src/src" > /dev/null 2>&1 && PEU_WHY="$PEU_WHY a second application did not refuse;"
         (cd "$PEU_M/src" && cat $PEU_SRCS | grep -v '^import "' > "$PEU_M/krc_m.kr")
-        if ! ( ulimit -v 4000000; timeout 120 $T10_KRC --arch=x86_64 "$PEU_M/krc_m.kr" -o "$PEU_M/krc_m" ) > "$PEU_M/build.log" 2>&1; then
+        # the mutant compiler is built for THIS host (RUN_ARCH), then run here:
+        # its x86_64 Windows backend is in every build of it. It was built
+        # --arch=x86_64 and so ran on the arm64 CI job only through a
+        # qemu-x86_64 binfmt handler, which CI no longer installs (#272).
+        if ! ( ulimit -v 4000000; timeout 120 $T10_KRC --arch=$RUN_ARCH "$PEU_M/krc_m.kr" -o "$PEU_M/krc_m" ) > "$PEU_M/build.log" 2>&1; then
             PEU_WHY="$PEU_WHY the mutant compiler does not build: $(grep -m1 error "$PEU_M/build.log" | cut -c1-120);"
         else
             for PEU_C in mutant real; do
@@ -40444,6 +41060,84 @@ else
     if [ "$PEU_RC" = 0 ] && grep -q ', 0 wrong$' <<< "$PEU_O"; then pe_row_ok native_judge_selftest "$(tail -1 <<< "$PEU_O")"
     else pe_row_bad native_judge_selftest "rc=$PEU_RC $(grep -m2 WRONG <<< "$PEU_O" | tr '\n' '|' | cut -c1-200)$(tail -1 <<< "$PEU_O")"; fi
 fi
+
+# --- #268: every native-run ssh/scp takes its options from ssh_opts.sh ------
+# OpenSSH 10.2 prints a post-quantum "WarnWeakCrypto" warning into the
+# forwarded stderr of every connection to a server without a PQ key exchange,
+# which failed the native rows that compare stderr. tests/windows/ssh_opts.sh
+# defines NATIVE_SSH_OPTS: -o BatchMode=yes, plus -o WarnWeakCrypto=no-pq-kex
+# when `ssh -G` (prints the configuration, never connects) accepts that value;
+# OpenSSH 9.6 rejects the option (rc 255), so it cannot be passed blindly. It
+# silences only the PQ warning: any other weak-crypto warning stays visible.
+#  native_ssh_opts_single_site: every ssh/scp call of tests/windows/*.sh passes
+#    "${NATIVE_SSH_OPTS[@]}", no script spells -o BatchMode itself, and each
+#    calling script sources ssh_opts.sh;
+#  native_ssh_weakcrypto_probe: with a fake ssh first on PATH that rejects the
+#    option (rc 255 + OpenSSH's message) NATIVE_SSH_OPTS omits it, with one that
+#    accepts it the option is there; the probe runs exactly once, with -G.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row native_ssh_opts_single_site "no python3"
+else
+    NSO_O=$(python3 -B - "$DIR/windows" <<'NSOEOF' 2>&1
+import glob, os, re, sys
+wd = sys.argv[1]
+call = re.compile(r'(?:^|[\s;&|({`])(ssh|scp)[ \t]+(?=[-"$])')
+src = re.compile(r'^\s*(?:\.|source)\s+"?\$\{?[A-Za-z_]+\}?/ssh_opts\.sh"?\s*(?:#.*)?$')
+bad, n, scripts = [], 0, 0
+for p in sorted(glob.glob(os.path.join(wd, '*.sh'))):
+    name = os.path.basename(p)
+    if name == 'ssh_opts.sh':
+        continue
+    calls, sourced = 0, False
+    for i, l in enumerate(open(p, encoding='utf-8', errors='replace'), 1):
+        if l.lstrip().startswith('#'):
+            continue
+        if src.match(l):
+            sourced = True
+        if 'BatchMode' in l:
+            bad.append('%s:%d spells BatchMode' % (name, i))
+        for m in call.finditer(l):
+            calls += 1
+            if not l[m.end():].startswith('"${NATIVE_SSH_OPTS[@]}"') and \
+               not (m.group(1) == 'scp' and l[m.end():].startswith('-q "${NATIVE_SSH_OPTS[@]}"')):
+                bad.append('%s:%d %s without "${NATIVE_SSH_OPTS[@]}" first' % (name, i, m.group(1)))
+    if calls:
+        scripts += 1
+        n += calls
+        if not sourced:
+            bad.append('%s calls ssh/scp but does not source ssh_opts.sh' % name)
+if n < 14:
+    bad.append('only %d ssh/scp calls found, want the 14 of the native scripts' % n)
+print('FAIL: ' + '; '.join(bad[:8]) if bad else 'PASS (%d ssh/scp calls in %d scripts, all through NATIVE_SSH_OPTS)' % (n, scripts))
+NSOEOF
+)
+    case "$NSO_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  native_ssh_opts_single_site: ${NSO_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: native_ssh_opts_single_site ($(printf '%s' "${NSO_O#FAIL: }" | tr '\n' '|' | cut -c1-500))" ;;
+    esac
+fi
+TOTAL=$((TOTAL + 1))
+NSW_D="$SUITE_TMP/nsw_$$"
+mkdir -p "$NSW_D/rej" "$NSW_D/acc"
+if [ ! -f "$DIR/windows/ssh_opts.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: native_ssh_weakcrypto_probe (tests/windows/ssh_opts.sh is missing)"
+else
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$NSW_LOG"\ncase " $* " in *WarnWeakCrypto*) echo "command-line: line 0: Bad configuration option: warnweakcrypto" >&2; exit 255 ;; esac\nexit 0\n' > "$NSW_D/rej/ssh"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$NSW_LOG"\necho "warnweakcrypto no"\nexit 0\n' > "$NSW_D/acc/ssh"
+    chmod +x "$NSW_D/rej/ssh" "$NSW_D/acc/ssh"
+    NSW_WHY=""
+    for NSW_C in "rej|-o BatchMode=yes" "acc|-o BatchMode=yes -o WarnWeakCrypto=no-pq-kex"; do
+        NSW_M=${NSW_C%%|*}; NSW_W=${NSW_C#*|}
+        : > "$NSW_D/log"
+        NSW_O=$(PATH="$NSW_D/$NSW_M:$PATH" NSW_LOG="$NSW_D/log" bash -c '. "$1" && echo "${NATIVE_SSH_OPTS[*]}"' nsw "$DIR/windows/ssh_opts.sh" 2>&1)
+        [ "$NSW_O" = "$NSW_W" ] || NSW_WHY="$NSW_WHY $NSW_M: NATIVE_SSH_OPTS '$NSW_O', want '$NSW_W';"
+        [ "$(wc -l < "$NSW_D/log")" = 1 ] || NSW_WHY="$NSW_WHY $NSW_M: ssh ran $(wc -l < "$NSW_D/log") times, want once;"
+        case " $(head -1 "$NSW_D/log") " in *" -G "*"WarnWeakCrypto=no-pq-kex"*) ;; *) NSW_WHY="$NSW_WHY $NSW_M: the probe was '$(head -1 "$NSW_D/log")', want ssh -G ... -o WarnWeakCrypto=no-pq-kex;" ;; esac
+    done
+    if [ -z "$NSW_WHY" ]; then PASS=$((PASS + 1)); echo "  native_ssh_weakcrypto_probe: PASS (one ssh -G probe; option omitted when rejected, -o WarnWeakCrypto=no-pq-kex when accepted)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: native_ssh_weakcrypto_probe ($(printf '%s' "$NSW_WHY" | cut -c1-400))"; fi
+fi
+rm -rf "$NSW_D"
 
 # C7 on the laptop (#143 A14b, spec 8.6 (a)): its ANSI code page is not 932,
 # so the native proof of the lead-byte logic is in-suite:
@@ -40543,10 +41237,20 @@ else
         [[ "$PEU_O" == "C1: FAIL no exception directory"* ]] || PEU_WHY="$PEU_WHY $PEU_B:C1 '$PEU_O';"
         if [ -n "$T10_WINE" ]; then
             (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_x.exe > /dev/null 2> "$T10_D/peu_x.trace")
-            PEU_CH=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" "$T10_D/peu_x.trace" "$T10_D/peu_x.lst" "$PEU_WALK" 2>&1 | tail -1)
+            PEU_CH=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_x.trace" "$T10_D/peu_x.lst" "$PEU_WALK" 2>&1 | tail -1)
+            # Wine 10 faults on in ntdll until a stack overflow and writes
+            # ~4.8 GB of trace per table-less image (#339): gone at once, so a
+            # run never holds it past this read
+            rm -f "$T10_D/peu_x.trace"
             [[ "$PEU_CH" == walk* ]] && PEU_WHY="$PEU_WHY $PEU_B:Wine walked it without tables ($PEU_CH);"
+            # the walk must be seen to break, not just be unreadable: with a
+            # trace the helper cannot read, this leg passed with nothing
+            # checked (Wine 10's renamed trace line, #229)
+            case "$PEU_CH" in "FAIL: Wine wrote no +unwind trace"*|"FAIL: unrecognized Wine +unwind trace format"*)
+                [ "$T10_RUNNER" = wine ] && PEU_WHY="$PEU_WHY $PEU_B:Wine's trace not read ($PEU_CH);" ;; esac
         fi
     done
+    rm -f "$T10_D/peu_x.trace" "$T10_D/peu_x.exe" "$T10_D/peu_x.lst"
     if [ -z "$T10_WINE" ] && [ -z "$PEU_WHY" ]; then pe_row_skip pe_unwind_no_unwind_switch "no wine (C1 half passed)"
     elif [ -z "$PEU_WHY" ]; then pe_row_ok pe_unwind_no_unwind_switch "3 images: C1 finds no exception directory, Wine's walk breaks"
     else pe_row_bad pe_unwind_no_unwind_switch "$PEU_WHY"; fi
@@ -42292,9 +42996,13 @@ fi
 # c1_f244_run_arm64 (#244): an arm64-only asm program fat-built for
 # --targets=linux-arm64 alone runs -- through an arm64 build of the kr runner
 # (src/runner.kr + src/bcj.kr), natively on an arm64 host, else under qemu.
+# The runner exec()s the slice, so on another arch's host the kernel must run
+# arm64 binaries itself (arch_execs): qemu-user runs the runner, not its exec.
 TOTAL=$((TOTAL + 1))
 if ! arch_runner arm64; then
     skip_row c1_f244_run_arm64 "$ARCH_NORUN"
+elif ! arch_execs arm64; then
+    skip_row c1_f244_run_arm64 "the arm64 runner exec()s the arm64 slice: needs an arm64 host or an enabled qemu-aarch64 binfmt handler"
 else
     c1_fresh
     cat "$DIR/../src/runner.kr" "$DIR/../src/bcj.kr" > "$C1_D/kr.kr"

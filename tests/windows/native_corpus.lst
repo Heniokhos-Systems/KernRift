@@ -474,3 +474,7 @@ legacy_struct_var_as_scalar_assign_windows_x86_64_wine
 legacy_struct_var_as_scalar_assign_global_windows_x86_64_wine
 legacy_struct_var_as_scalar_assign_ctl_windows_x86_64_wine
 legacy_scalar_param_method_windows_x86_64_wine
+
+# T1 (#229): host-side rows over synthetic inputs (no Wine); build-side, they run on the Linux host
+wine_unwind_chain_formats
+wine_fault_text_not_native_accepted
