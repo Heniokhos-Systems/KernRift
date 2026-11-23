@@ -125,9 +125,15 @@ fn ps2_drain() {
     }
 }
 
+// A POPPED SLOT IS ZEROED. The keyboard ring holds typed input as make/break
+// codes -- a one-to-one encoding of what was typed, a passphrase included --
+// and a pop that only moved the tail left every byte in RAM until about 128
+// later keystrokes overwrote it. The mouse ring below is not typed input and
+// keeps the plain pop.
 fn ps2_kbd_pop() -> u64 {
     if ps2_kbd_tail == ps2_kbd_head { return PS2_EMPTY }
     u64 b = load8(ps2_kbd_ring + ps2_kbd_tail)
+    store8(ps2_kbd_ring + ps2_kbd_tail, 0)
     ps2_kbd_tail = (ps2_kbd_tail + 1) % 256
     return b
 }

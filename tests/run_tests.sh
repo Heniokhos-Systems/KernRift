@@ -14783,6 +14783,37 @@ else
 fi
 rm -f "$DIR/../mou_tmp_$$.kr" $SUITE_TMP/mou_$$.img
 
+# std/ps2.kr: a popped keyboard-ring slot is ZEROED. The ring holds typed input
+# as make/break codes -- a one-to-one encoding of a passphrase -- and a pop that
+# only moved the tail left every byte in RAM until ~128 later keystrokes
+# overwrote it (ApexRift D1 Task 1 review I-1). Hosted: only the ring and its
+# pop are exercised, never the port. The ring is pre-filled with 0xA5, ten
+# codes are queued across the wrap (250..3), and each pop must return its code
+# and leave its slot 0; a slot outside the popped range keeps its 0xA5.
+run_test "ps2_kbd_pop_zeroes_the_popped_slot" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    u64 i = 0
+    while i < 256 { store8(ps2_kbd_ring + i, 0xA5)  i = i + 1 }
+    ps2_kbd_tail = 250
+    ps2_kbd_head = 250
+    u64 k = 0
+    while k < 10 {
+        store8(ps2_kbd_ring + ps2_kbd_head, 0x10 + k)
+        ps2_kbd_head = (ps2_kbd_head + 1) % 256
+        k = k + 1
+    }
+    k = 0
+    while k < 10 {
+        chk(ps2_kbd_pop(), 0x10 + k, 1)
+        chk(load8(ps2_kbd_ring + (250 + k) % 256), 0, 2)
+        k = k + 1
+    }
+    chk(ps2_kbd_pop(), PS2_EMPTY, 3)
+    chk(load8(ps2_kbd_ring + 4), 0xA5, 4)
+    exit(0)
+}' 0
+
 # --- std/x86.kr + std/cstr.kr: bare-metal support modules ---
 # Both must work under --target=none. cstr.kr exists because std/string.kr's
 # int_to_str/str_copy ALLOCATE their result, and alloc is refused on bare metal
