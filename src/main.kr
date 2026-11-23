@@ -3874,9 +3874,13 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
     emit_byte(0x0F)                         // mov %cr4,%eax
     emit_byte(0x20)
     emit_byte(0xE0)
-    emit_byte(0x83)                         // or $(1<<5),%eax   CR4.PAE
-    emit_byte(0xC8)
-    emit_byte(0x20)
+    // CR4 = PAE | OSFXSR | OSXMMEXCPT (F1, #340). OSFXSR is what lets SSE
+    // execute at all: without it the first SSE instruction -- any f64 the
+    // compiler emits -- is #UD, and with no IDT that is #GP -> #DF -> a
+    // triple fault (measured). OSXMMEXCPT makes an unmasked SIMD FP exception
+    // a #XM rather than a #UD. Intel SDM vol. 3 13.1.3.
+    emit_byte(0x0D)                         // or $0x620,%eax
+    emit_u32_le(0x620)
     emit_byte(0x0F)                         // mov %eax,%cr4
     emit_byte(0x22)
     emit_byte(0xE0)
@@ -3891,8 +3895,18 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
     emit_byte(0x0F)                         // mov %cr0,%eax
     emit_byte(0x20)
     emit_byte(0xC0)
-    emit_byte(0x0D)                         // or $0x80000001,%eax  PG|PE
-    emit_u32_le(0x80000001)
+    // CR0: clear EM (bit 2) and TS (bit 3), set MP (bit 1) along with PG|PE
+    // (F1, #340; SDM 13.1.3). Multiboot 0.6.96 3.2 defines only PE and PG, so
+    // EM and TS are cleared rather than assumed -- EM=1 makes SSE #UD, TS=1
+    // makes it #NM (boot gate L11's CR0 trapper legs set each one first).
+    // THIS IS THE STUB'S WHOLE FP CONTRACT: CR0.NE, the x87 control word, MXCSR
+    // and XCR0/AVX are left as the loader left them (LANGUAGE.md). KR emits no
+    // x87 and no VEX instructions, and its SSE code assumes MXCSR's reset value.
+    emit_byte(0x83)                         // and $0xfffffff3,%eax  ~(EM|TS)
+    emit_byte(0xE0)
+    emit_byte(0xF3)
+    emit_byte(0x0D)                         // or $0x80000003,%eax  PG|MP|PE
+    emit_u32_le(0x80000003)
     emit_byte(0x0F)                         // mov %eax,%cr0
     emit_byte(0x22)
     emit_byte(0xC0)
@@ -4177,9 +4191,12 @@ fn emit_x86_reset_vector_stage(uint64 sp) {
     emit_byte(0x0F)                      // mov %cr4,%eax
     emit_byte(0x20)
     emit_byte(0xE0)
-    emit_byte(0x83)                      // or $(1<<5),%eax   CR4.PAE
-    emit_byte(0xC8)
-    emit_byte(0x20)
+    // CR4 = PAE | OSFXSR | OSXMMEXCPT and, below, CR0.EM/TS cleared and MP set:
+    // the same SSE enable as emit_x86_image_stub, for the same reason (F1,
+    // #340). At reset EM = TS = 0 already, so the CR0 edits are for parity
+    // with the multiboot stub, whose loader guarantees neither.
+    emit_byte(0x0D)                      // or $0x620,%eax  PAE|OSFXSR|OSXMMEXCPT
+    emit_u32_le(0x620)
     emit_byte(0x0F)                      // mov %eax,%cr4
     emit_byte(0x22)
     emit_byte(0xE0)
@@ -4194,8 +4211,11 @@ fn emit_x86_reset_vector_stage(uint64 sp) {
     emit_byte(0x0F)                      // mov %cr0,%eax
     emit_byte(0x20)
     emit_byte(0xC0)
-    emit_byte(0x0D)                      // or $0x80000001,%eax  PG|PE
-    emit_u32_le(0x80000001)
+    emit_byte(0x83)                      // and $0xfffffff3,%eax  ~(EM|TS)
+    emit_byte(0xE0)
+    emit_byte(0xF3)
+    emit_byte(0x0D)                      // or $0x80000003,%eax  PG|MP|PE
+    emit_u32_le(0x80000003)
     emit_byte(0x0F)                      // mov %eax,%cr0
     emit_byte(0x22)
     emit_byte(0xC0)
