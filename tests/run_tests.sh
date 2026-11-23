@@ -12560,7 +12560,7 @@ for SB_M in "" --legacy; do
         esac
         SB_GOT=$(sb_run "$SB_M" $SB_V)
         if [ "$SB_GOT" = 0 ]; then
-            PASS=$((PASS + 1))
+            PASS=$((PASS + 1)); echo "  $SB_ROW: PASS (0 of $SB_N rounds both-zero; the unfenced control saw $SB_CTL)"
         else
             echo "FAIL: $SB_ROW (both-zero rounds: $SB_GOT of $SB_N, want 0 -- a load passed a store the variant should have ordered (a volatile fence, or atomic_store's SC xchg); the unfenced control saw $SB_CTL)"
             FAIL=$((FAIL + 1))
@@ -33134,10 +33134,13 @@ else
 fi
 rm -f "$FI_IMG"
 # ...and the short-slice half, which is the other way the same requirement is
-# missed: a real arm64 image so small it cannot even contain the header.
+# missed: a real arm64 image so small it cannot even contain the header. Built
+# WITHOUT --stack-top: since F1 (#340) the emitted stub alone is 100 bytes (20
+# FP/SIMD-enable words + 5), so a stubbed image can no longer be under 64; the
+# stubless `loop { }` image is 32 bytes and reaches the same refusal.
 TOTAL=$((TOTAL + 1))
 if $KRC --emit=image --arch=arm64 --target=none --load-addr=0x40010000 \
-        --stack-top=0x40800000 "$FI_SRC" -o "$FI_D/tiny.img" >/dev/null 2>&1 \
+        "$FI_SRC" -o "$FI_D/tiny.img" >/dev/null 2>&1 \
    && [ "$(wc -c < "$FI_D/tiny.img" | tr -d ' ')" -lt 64 ]; then
     fi_err=$($KRC --emit=fatimage --arch=x86_64,arm64 --target=none \
                   --slice=arm64:"$FI_D/tiny.img" "$FI_SRC" -o "$FI_IMG" 2>&1); fi_st=$?
