@@ -157,8 +157,10 @@ fn ast_init(uint64 max_nodes) {
         ast_count = 0
         return
     }
-    if ast_buf != 0 { dealloc(ast_buf) }
-    ast_buf = cg_alloc(max_nodes * 32)
+    // krc_arena_free / krc_arena_alloc (main.kr): dealloc / cg_alloc, or the
+    // KRC_TEST__GUARD_ARENAS hook's guard_free / guard_alloc.
+    if ast_buf != 0 { krc_arena_free(ast_buf, ast_capacity * 32) }
+    ast_buf = krc_arena_alloc(max_nodes * 32)
     ast_count = 0
     ast_capacity = max_nodes
 }

@@ -12884,7 +12884,9 @@ else
     TC_EX="$TC_D/exact.kr"
     if [ -n "$TC_TCAP" ] && python3 -I "$TC_GEN" static "$TC_TCAP" > "$TC_EX" 2> /dev/null; then
         rm -f "$TC_D/exact.img"
-        KRC_TEST__GUARD_ARENAS=1 timeout 120 "$KRC_RAW_CC" --arch=xtensa --freestanding "$TC_EX" -o "$TC_D/exact.img" > /dev/null 2> "$TC_D/exact.err"; TC_RC=$?
+        # A fault is the failure this row looks for: no core file, and the
+        # subshell keeps the shell's "Segmentation fault" notice out of the log.
+        ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 120 "$KRC_RAW_CC" --arch=xtensa --freestanding "$TC_EX" -o "$TC_D/exact.img" > /dev/null 2> "$TC_D/exact.err" ) 2> /dev/null; TC_RC=$?
         if [ "$TC_RC" = 0 ] && [ -s "$TC_D/exact.img" ] && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/exact.err"; then
             PASS=$((PASS + 1)); echo "  xtensa_pcbase_token_at_exact_cap: PASS ($TC_TCAP tokens, guarded, rc 0)"
         else
@@ -12907,7 +12909,7 @@ if [ "$TC_LINUX" != 1 ]; then
 else
     printf 'fn main() {\n    exit(0)\n}\n' > "$TC_D/sc.kr"
     rm -f "$TC_D/sc.bin"
-    KRC_TEST__GUARD_ARENAS=1 timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err"; TC_RC=$?
+    ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
     if [ "$TC_RC" = 0 ] && [ -s "$TC_D/sc.bin" ] \
        && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/sc.err" \
        && grep -qx 'krc: test hook: guarded arena released by guard_free' "$TC_D/sc.err"; then
