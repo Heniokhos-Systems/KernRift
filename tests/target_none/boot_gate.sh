@@ -3177,7 +3177,7 @@ rv_batch_positive() { [ "$RV_BATCH_POS" = RPL_SENTINEL ]; }
 #
 # ITS OWN PARSER, NOT build_image's. Two lines are printed, not one:
 #     image: arch=x86_64 entry=0 filesz=65536 memsz=65536 load=0
-#     reset-vector: payoff=304 paylen=1016 kentoff=676 stack=589824
+#     reset-vector: payoff=320 paylen=1016 kentoff=676 stack=589824
 # and build_image's `sed -n 's/^image: …'` cannot see the second one at all --
 # it would silently return the entry from the first while every number this leg
 # actually patches with went unread. build_uefi is a separate function for
