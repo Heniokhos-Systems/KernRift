@@ -29,12 +29,9 @@ static u64 HS_HEAP = 0x42000000
 
 fn relax() { asm("yield") }
 
-// TODO(#340, F1): the arm64 boot stub does not enable FP/SIMD; every CPU this
-// subject runs on enables it itself (CPACR_EL1.FPEN = 0b11) before compiled
-// code that may use the SIMD registers runs.
-fn fp_on() {
-    asm { "mrs x9, cpacr_el1"; "orr x9, x9, #0x300000"; "msr cpacr_el1, x9"; "isb" } clobbers(x9)
-}
+// FP/SIMD: the boot CPU's stub enables it (CPACR_EL1.FPEN, #340, F1). The
+// secondary CPUs enter at ap_entry below through PSCI, not through the stub,
+// so ap_entry enables it itself before any compiled code runs.
 
 @naked
 fn ctx_tramp() {
@@ -100,7 +97,6 @@ fn worker(u64 cpu) -> u64 {
 }
 
 fn main() -> u64 {
-    fp_on()
     pl011_init()
     heap_bump_init(HS_HEAP, 0x100000)
     u64 c = 1

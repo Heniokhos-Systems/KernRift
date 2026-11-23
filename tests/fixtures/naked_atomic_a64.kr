@@ -1,0 +1,78 @@
+// F1 NEW-B: the arm64 @naked colour file is x12-x15, and every atomic RMW used
+// x13 for the new value and w12 for the STLXR status -- two of those four --
+// so the pointer or the delta held there was destroyed (`stlxr w12, x13, [x13]`:
+// status == base, CONSTRAINED UNPREDICTABLE; SIGBUS measured). One live value
+// besides the result, so no body needs a spill (an arm64 @naked spill is #358).
+// IR only. Prints OK and exits 0, else prints and exits with the check number.
+static u64[1] cell
+static u64[1] out
+static u64 g = 5
+@naked
+fn n_add() {
+    u64 a = g + 1
+    u64 old = atomic_add(cell, a)
+    store64(out + 0, old * 10 + a)
+    asm { "ret" }
+}
+@naked
+fn n_sub() {
+    u64 a = g + 1
+    u64 old = atomic_sub(cell, a)
+    store64(out + 0, old * 10 + a)
+    asm { "ret" }
+}
+@naked
+fn n_and() {
+    u64 a = g + 1
+    u64 old = atomic_and(cell, a)
+    store64(out + 0, old * 10 + a)
+    asm { "ret" }
+}
+@naked
+fn n_or() {
+    u64 a = g + 1
+    u64 old = atomic_or(cell, a)
+    store64(out + 0, old * 10 + a)
+    asm { "ret" }
+}
+@naked
+fn n_xor() {
+    u64 a = g + 1
+    u64 old = atomic_xor(cell, a)
+    store64(out + 0, old * 10 + a)
+    asm { "ret" }
+}
+@naked
+fn n_cas() {
+    u64 a = g + 1
+    u64 ok = atomic_cas(cell, a, 9)
+    store64(out + 0, ok * 10 + a)
+    asm { "ret" }
+}
+fn bad(u64 n) { println(n)  exit(n) }
+fn main() {
+    store64(cell, 3)
+    n_add()
+    if load64(out) != 36 { bad(1) }
+    if load64(cell) != 9 { bad(2) }
+    n_sub()
+    if load64(out) != 96 { bad(3) }
+    if load64(cell) != 3 { bad(4) }
+    store64(cell, 15)
+    n_and()
+    if load64(out) != 156 { bad(5) }
+    if load64(cell) != 6 { bad(6) }
+    store64(cell, 1)
+    n_or()
+    if load64(out) != 16 { bad(7) }
+    if load64(cell) != 7 { bad(8) }
+    n_xor()
+    if load64(out) != 76 { bad(9) }
+    if load64(cell) != 1 { bad(10) }
+    store64(cell, 6)
+    n_cas()
+    if load64(out) != 16 { bad(11) }
+    if load64(cell) != 9 { bad(12) }
+    println_str("OK")
+    exit(0)
+}

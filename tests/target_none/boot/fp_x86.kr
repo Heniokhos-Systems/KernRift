@@ -1,0 +1,23 @@
+// Boot-gate leg L11 subject, x86_64 (F1, #340): a float in a bare boot.
+// main is FP-free on purpose: it prints the control registers the stub left
+// (FPSTATE), then FPPRE, then calls fp_work, so a trapping boot is told apart
+// from one that never ran. fp_work computes 7*3/2*1000 in f64 from a runtime
+// static; "10500" is not a literal anywhere here. See boot_gate.sh leg11.
+import "../std/uart_16550.kr"
+import "../std/x86.kr"
+static uint64 seed = 0
+fn fp_work() {
+    seed = 7
+    f64 a = int_to_f64(seed)
+    f64 b = a * int_to_f64(3) / int_to_f64(2)
+    print(f64_to_int(b * int_to_f64(1000)))
+    println_str(" FPOK")
+}
+fn main() -> uint64 {
+    uart16550_init()
+    print_str("FPSTATE cr0=") print(read_cr0()) print_str(" cr4=") print(read_cr4())
+    println_str("")
+    println_str("FPPRE")
+    fp_work()
+    return 0
+}

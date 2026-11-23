@@ -24,14 +24,9 @@ static u64 HS_HEAP = 0x1000000
 
 fn relax() { asm("pause") }
 
-// TODO(#340, F1): the multiboot stub does not enable SSE; the boot CPU sets
-// CR0.MP, clears CR0.EM and sets CR4.OSFXSR|OSXMMEXCPT itself. The APs'
-// trampoline below does the same (its `orl $0x620, %eax` into CR4 and the CR0
-// mask/or).
-fn fp_on() {
-    write_cr0((read_cr0() & 0xFFFFFFFFFFFFFFFB) | 2)
-    write_cr4(read_cr4() | 0x600)
-}
+// FP/SIMD: the boot CPU's multiboot stub enables SSE (#340, F1). The APs start
+// in this subject's own real-mode trampoline below, which enables it itself (its
+// `orl $0x620, %eax` into CR4 and the CR0 mask/or) before any compiled code.
 
 @naked
 fn ctx_tramp() {
@@ -97,7 +92,6 @@ fn worker(u64 cpu) -> u64 {
 }
 
 fn main() -> u64 {
-    fp_on()
     uart16550_init()
     heap_bump_init(HS_HEAP, 0x100000)
     wrmsr(0x1B, rdmsr(0x1B) | 0xC00)          // xAPIC enable + x2APIC

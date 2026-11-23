@@ -1,0 +1,50 @@
+// F1 (#351): atomic_cas whose POINTER operand is not in a register. The x86_64
+// IR backend reloaded a spilled pointer into rax and then overwrote rax with
+// the expected value, so `lock cmpxchg` ran on the expected value as an
+// address (SIGSEGV). Two shapes: register pressure (no loop; red under --O0
+// too) and a static's address hoisted out of a CAS loop by LICM.
+// Prints OK and exits 0, else prints and exits with the failing check number.
+static uint64[1] cell
+static uint64[1] lcell
+static uint64 g = 3
+static uint64 lim = 100
+fn pressure() -> uint64 {
+    uint64[5000] big
+    big[4999] = g
+    uint64 v0 = g + 1
+    uint64 v1 = g + 2
+    uint64 v2 = g + 3
+    uint64 v3 = g + 4
+    uint64 v4 = g + 5
+    uint64 v5 = g + 6
+    uint64 v6 = g + 7
+    uint64 v7 = g + 8
+    uint64 v8 = g + 9
+    uint64 v9 = g + 10
+    uint64 e = g + 37
+    uint64 n = g * 2
+    uint64 ok = atomic_cas(cell, e, n)
+    return ok * 1000000 + load64(cell) * 1000 + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + e + n + big[4999]
+}
+fn hoisted(uint64 n) -> uint64 {
+    while 1 {
+        uint64 cur = atomic_load(lcell)
+        uint64 a = lim - cur
+        uint64 b = a + n
+        uint64 c = b & 0xFFF0
+        uint64 end = cur + c
+        if end > lim { return 99 }
+        if atomic_cas(lcell, cur, end) != 0 { return cur }
+    }
+    return 0
+}
+fn bad(uint64 n) { println(n)  exit(n) }
+fn main() {
+    store64(cell, 40)
+    if pressure() != 1006134 { bad(1) }
+    store64(lcell, 1)
+    if hoisted(3) != 1 { bad(2) }
+    if load64(lcell) != 97 { bad(3) }
+    println_str("OK")
+    exit(0)
+}

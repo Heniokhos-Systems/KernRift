@@ -53,4 +53,13 @@ if "error" in r:
 m = re.search(r"(?:^|[^A-Za-z])(?:PC|RIP|EIP)=([0-9a-f]+)", r["return"])
 if not m:
     sys.exit(1)
-print(m.group(1).lstrip("0") or "0")
+pc = m.group(1).lstrip("0") or "0"
+# `--x9` (boot-gate leg L11, F1): also print arm64 X09, the register the stub's
+# EL3 park leaves CurrentEL in -- "<pc> <x9>", same hex form. Absent -> exit 1.
+if len(sys.argv) > 2 and sys.argv[2] == "--x9":
+    x = re.search(r"(?:^|[^A-Za-z])X09=([0-9a-f]+)", r["return"])
+    if not x:
+        sys.exit(1)
+    print(pc, x.group(1).lstrip("0") or "0")
+else:
+    print(pc)

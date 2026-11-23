@@ -115,15 +115,6 @@ fn heap_bump_used() -> uint64 {
     return atomic_load(heap_bump_total)
 }
 
-// TODO(#351, F1): x86_64 IR atomic_cas with a spilled pointer swaps through the
-// expected value. Keeping the CAS in this three-parameter function keeps its
-// pointer in a register (the AST inliner never inlines a body that calls, so it
-// stays a function on every backend). Fold it back into alloc() once F1 has
-// fixed #351.
-fn _heap_bump_try(uint64 cell, uint64 cur, uint64 end) -> uint64 {
-    return atomic_cas(cell, cur, end)
-}
-
 @builtin_override
 fn alloc(uint64 n) -> uint64 {
     // A CAS LOOP OVER A SNAPSHOT OF THE CURSOR (#335). Every check below is the
@@ -167,9 +158,7 @@ fn alloc(uint64 n) -> uint64 {
         if end < cur { heap_bump_halt(2, n) }
         if end > heap_bump_limit { heap_bump_halt(2, n) }
 
-        if _heap_bump_try(heap_bump_next, cur, end) != 0 {
-            // TODO(#101, F1): x86 atomic_add reuses its delta register. `need`
-            // is not used after this call and its result is ignored.
+        if atomic_cas(heap_bump_next, cur, end) != 0 {
             atomic_add(heap_bump_total, need)
             return cur
         }

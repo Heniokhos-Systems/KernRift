@@ -330,6 +330,12 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #     *_windows_obj;
 #   #302 (--legacy float values): probe_io.kr's f32/f64 conversions and float
 #     negation -- the probe_* --legacy and object rows.
+# F1 (#340): the bare-metal entry stubs enable FP/SIMD, so the six stub rows
+#   bm_image_stub_{arm64,x86_64}_{arith,bmarr} and bm_resetvec_x86_64_{arith,bmarr}
+#   move again (already listed above, from L1). Measured against F1's own base
+#   (TN_BASE=9371dbe6, G1_MOVED_WANT=those six): exactly those six move, exit
+#   statuses unchanged; F1's atomics lowering moves nothing here (no gate-1 input
+#   uses an atomic).
 # FT-K2 (#353, the arm64 --emit=asm listing names flag-setting add/sub), 3 rows
 # more, listing text only: probe_io.kr's `eb0a001f` was listed as
 # `sub sp, x0, x10` and is now `cmp x0, x10` -- probe_arm64_{android,linux,

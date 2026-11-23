@@ -69,7 +69,7 @@ reasoning for anything non-obvious.
 
 | Operation                               | Status   | Notes |
 |-----------------------------------------|----------|-------|
-| `atomic_load` / `atomic_store` (aligned, same size) | Defined | Sequential consistency on both x86 and ARM64. ARM64 uses the acquire/release forms `LDAR` / `STLR` — **not** a `DMB ISH`, which earlier revisions of this table claimed; x86 uses `lock` / `mfence`. |
+| `atomic_load` / `atomic_store` (aligned, same size) | Defined | Sequential consistency on both x86 and ARM64. ARM64 uses the acquire/release forms `LDAR` / `STLR` — **not** a `DMB ISH`, which earlier revisions of this table claimed; x86 uses an `xchg` store (implicitly locked: a full barrier) and a `mov` + `mfence` load. |
 | `atomic_cas` success path               | Defined  | `atomic_cas(addr, expected, desired)` — three arguments, no out-parameter. Returns **1** when the swap happened and **0** when it did not; it does **not** return the previous value. Read the current value with a separate `atomic_load` if you need it. An earlier revision of this table described an out-param that has never existed. |
 | `atomic_add` / `sub` / `and` / `or` / `xor` | Defined | Return the previous value. Sequentially consistent — an `LDAXR`/`STLXR` retry loop on ARM64, a `lock`-prefixed instruction on x86. (The `--emit=asm` disassembler labels those two encodings `ldxr`/`stxr`; the encodings themselves have the acquire/release bit set.) |
 | Data race (non-atomic concurrent access) | **Undefined** | Torn reads / writes observable. |
