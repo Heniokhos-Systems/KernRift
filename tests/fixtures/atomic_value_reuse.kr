@@ -1,0 +1,51 @@
+// F1 (#101): an atomic RMW must leave its delta operand unchanged and return
+// the OLD value. Each helper reuses the delta after the call; under #101 the
+// x86_64 IR backend's `lock xadd` wrote the old value into the delta's own
+// register, so fadd returned 40*100+40 = 4040 instead of 6*100+40 = 640.
+// Prints OK and exits 0, else prints and exits with the failing check number.
+static u64 g3 = 3
+fn fadd(u64 p) -> u64 {
+    u64 v = g3 * 2
+    u64 old = atomic_add(p, v)
+    return v * 100 + old
+}
+fn fsub(u64 p) -> u64 {
+    u64 v = g3 * 2
+    u64 old = atomic_sub(p, v)
+    return v * 100 + old
+}
+fn fand(u64 p) -> u64 {
+    u64 v = g3 * 2
+    u64 old = atomic_and(p, v)
+    return v * 100 + old
+}
+fn forr(u64 p) -> u64 {
+    u64 v = g3 * 2
+    u64 old = atomic_or(p, v)
+    return v * 100 + old
+}
+fn fxor(u64 p) -> u64 {
+    u64 v = g3 * 2
+    u64 old = atomic_xor(p, v)
+    return v * 100 + old
+}
+fn bad(u64 n) { println(n)  exit(n) }
+fn main() {
+    u64 p = alloc(16)
+    store64(p, 40)
+    if fadd(p) != 640 { bad(1) }
+    if load64(p) != 46 { bad(2) }
+    if fsub(p) != 646 { bad(3) }
+    if load64(p) != 40 { bad(4) }
+    store64(p, 254)
+    if fand(p) != 854 { bad(5) }
+    if load64(p) != 6 { bad(6) }
+    store64(p, 16)
+    if forr(p) != 616 { bad(7) }
+    if load64(p) != 22 { bad(8) }
+    store64(p, 19)
+    if fxor(p) != 619 { bad(9) }
+    if load64(p) != 21 { bad(10) }
+    println_str("OK")
+    exit(0)
+}

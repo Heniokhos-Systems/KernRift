@@ -3719,6 +3719,277 @@ leg9() {
 # with L9_control_gdt_08_64bit_no_protected_mode -- the second of the two
 # triple-fault classes Task 2 measured, which until then had static coverage
 # only.
+# =============================================================================
+# L11 -- a float in a bare boot (F1, #340). The stubs enabled no FP/SIMD: the
+#        x86_64 multiboot and reset-vector trampolines set only CR4.PAE, so the
+#        first SSE instruction was #UD -> #GP -> #DF -> triple fault; the arm64
+#        stub left CPACR_EL1.FPEN = 0 (and never looked at EL2), so the first
+#        FP/SIMD instruction -- any d8-d15 save -- trapped with EC 0x07.
+#        Subjects boot/fp_x86.kr and boot/fp_a64.kr: an FP-free main prints
+#        FPSTATE (the control registers the stub left), FPPRE, then fp_work
+#        prints "10500 FPOK".
+#
+#        QEMU ENTERS SEVERAL OF THESE STATES UNTRAPPED, so the leg creates the
+#        trap itself where it must: multiboot enters with CR0.EM = CR0.TS = 0
+#        (boot/make_x86_cr0_trapper.py sets one of them first), and EL2 with
+#        E2H = 0 and CPTR_EL2 = 0 (boot/make_fp_trapper.py sets TFP, or E2H with
+#        FPEN = 0, and records what it set in a mailbox the subject prints --
+#        so a harness that failed to create the trap is a FAIL).
+#
+#        BOUNDED, AND JUDGED ON EVIDENCE (fp_boot): x86 runs -no-reboot with
+#        -d int,cpu_reset, arm64 with -d int; the wait ends at FPOK, at the
+#        terminal log marker (x86 `Triple fault`, written after the whole
+#        chain; arm64 the first `ESR 0x` line -- its trap loop never ends), at
+#        qemu's exit, or at the 10 s deadline. A red is the logged chain, never
+#        qemu's timing: x86 `new V`, `old 0xffffffff new 0xd`, `old 0xd new
+#        0xd`, `old 0x8 new 0xd`, `Triple fault` as an ordered subsequence;
+#        arm64 the first exception taken from the leg's EL with ESR EC 0x7.
+#        Each control (a patched copy of a passing image) must show its own
+#        red, so the leg cannot pass a boot that never discriminated.
+#        EL3 entry is refused by the stub: it parks at stub+0x38/+0x3c with
+#        x9 = CurrentEL (0xc) and never calls the entry function.
+# =============================================================================
+FP_WAITED=0; FP_RC=0; FP_QMP=""
+fp_boot() {   # <x86|a64> <serial> <intlog> <qmp socket or -> [qemu args...]
+    local arch="$1" ser="$2" log="$3" sock="$4"; shift 4
+    local qemu="qemu-system-aarch64" term='ESR 0x' limit="$BOOT_DEADLINE_TICKS" q="" n=0 i g
+    local dbg="-d int"
+    if [ "$arch" = x86 ]; then qemu="qemu-system-x86_64"; term='^Triple fault'; dbg="-no-reboot -d int,cpu_reset"; fi
+    rm -f "$ser" "$ser.err" "$log"
+    if [ "$sock" != - ]; then rm -f "$sock"; q="-qmp unix:$sock,server,nowait"; limit="$BOOT_SILENCE_TICKS"; fi
+    # shellcheck disable=SC2086
+    timeout "$BOOT_TIMEOUT" "$qemu" -display none -serial "file:$ser" $dbg -D "$log" $q "$@" >/dev/null 2>"$ser.err" &
+    local pid=$!
+    while [ "$n" -lt "$limit" ]; do
+        grep -q FPOK "$ser" 2>/dev/null && break
+        grep -qE "$term" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep "$BOOT_TICK"; n=$((n + 1))
+    done
+    FP_WAITED=$n
+    FP_QMP=""
+    if [ "$sock" != - ]; then
+        for i in 1 2 3; do
+            FP_QMP="$FP_QMP|$(python3 "$BOOT/qmp_pc.py" "$sock" --x9 2>>"$WORK/qmp_err.txt" || echo QMPFAIL)"
+            sleep "$BOOT_QMP_GAP"
+        done
+    fi
+    # x86: once the chain is logged, give qemu <= 2 s to exit by itself (it
+    # does, under -no-reboot) so the reap is clean; the verdict never needs it.
+    g=0
+    while [ "$arch" = x86 ] && [ "$g" -lt 40 ] && kill -0 "$pid" 2>/dev/null && grep -q '^Triple fault' "$log" 2>/dev/null; do
+        sleep "$BOOT_TICK"; g=$((g + 1))
+    done
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    FP_RC=$?
+    [ -f "$ser" ] || return 1
+    [ "$FP_RC" != 1 ] || return 1
+    return 0
+}
+fp_state() { tr -d '\r' < "$1" 2>/dev/null | grep -aoE 'FPSTATE .*' | head -1; }
+fp_field() { printf '%s\n' "$1" | grep -oE "(^| )$2=[0-9]+" | head -1 | sed 's/.*=//'; }
+# fp_ok <serial> <intlog> <arch>: FPPRE then "10500 FPOK", and no exception logged.
+fp_ok() {
+    local s; s=$(tr -d '\r' < "$1" 2>/dev/null)
+    printf '%s\n' "$s" | grep -qx 'FPPRE' || return 1
+    printf '%s\n' "$s" | grep -qx '10500 FPOK' || return 1
+    if [ "$3" = x86 ]; then ! grep -q 'check_exception' "$2" 2>/dev/null
+    else ! grep -q 'Taking exception' "$2" 2>/dev/null; fi
+}
+# fp_red <serial> <intlog> <x86 vector hex | a64 EL digit> <arch>: FPPRE, no
+# FPOK, and the measured trap evidence. Prints the reason when it is not.
+fp_red() {
+    local s; s=$(tr -d '\r' < "$1" 2>/dev/null)
+    printf '%s\n' "$s" | grep -qx 'FPPRE' || { echo "no FPPRE (the subject never reached the float)"; return 1; }
+    printf '%s\n' "$s" | grep -q 'FPOK' && { echo "FPOK printed: the float ran"; return 1; }
+    python3 - "$2" "$3" "$4" <<'PY'
+import sys
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+want, arch = sys.argv[2], sys.argv[3]
+if arch == "x86":
+    exc = [l for l in lines if l.startswith("check_exception")]
+    if not exc or exc[0] != "check_exception old: 0xffffffff new 0x%s" % want:
+        sys.exit(print("first exception is %r, want new 0x%s" % (exc[0] if exc else None, want)) or 1)
+    chain = ["check_exception old: 0xffffffff new 0x%s" % want, "check_exception old: 0xffffffff new 0xd",
+             "check_exception old: 0xd new 0xd", "check_exception old: 0x8 new 0xd", "Triple fault"]
+    k = 0
+    for l in lines:
+        if k < len(chain) and l == chain[k]:
+            k += 1
+    if k != len(chain):
+        sys.exit(print("the logged chain stops before %r" % chain[k]) or 1)
+else:
+    for i, l in enumerate(lines):
+        if l.startswith("Taking exception"):
+            blk = lines[i + 1:i + 4]
+            if ("...from EL%s to EL%s" % (want, want)) not in blk or not any(b.startswith("...with ESR 0x7/") for b in blk):
+                sys.exit(print("first exception %r is not EC 0x7 from EL%s" % (" ".join([l] + blk), want)) or 1)
+            break
+    else:
+        sys.exit(print("no exception was logged") or 1)
+PY
+}
+fp_check_pos() {   # <check> <arch> <serial> <log> <extra ok-reason>
+    if fp_ok "$3" "$4" "$2"; then ok "$1" "$(fp_state "$3"); 10500 FPOK in ${FP_WAITED} ticks${5:+; $5}"
+    else bad "$1" "serial '$(tr -d '\r' < "$3" | tr '\n' '|' | head -c 160)', first log lines: $(grep -m3 -E 'check_exception|Taking exception|ESR|from EL' "$4" 2>/dev/null | tr '\n' ' ' | head -c 200)"; fi
+}
+fp_check_red() {   # <check> <arch> <serial> <log> <vector|EL>
+    local why
+    if why=$(fp_red "$3" "$4" "$5" "$2"); then ok "$1" "trapped as required ($( [ "$2" = x86 ] && echo "new 0x$5 ... Triple fault" || echo "EC 0x7 from EL$5"), ${FP_WAITED} ticks)"
+    else bad "$1" "$why; serial '$(tr -d '\r' < "$3" | tr '\n' '|' | head -c 120)'"; fi
+}
+leg11() {
+    echo "--- L11: a float in a bare boot (F1, #340) ---"
+    local mbox; mbox=$(printf 0x%x $(( A64_STUB + 0x100 )))
+    cp "$BOOT/fp_x86.kr" "$WORK/fp_x86.kr"
+    sed "s/@MAILBOX@/$mbox/g" "$BOOT/fp_a64.kr" > "$WORK/fp_a64.kr"
+    local xe ae xi="$WORK/fp_x86.img" ri="$WORK/fp_rv.img" ai="$WORK/fp_a64.img" st cr0 cr4 c
+    # ---------------- x86_64 -------------------------------------------------
+    if ! xe=$(build_image x86 "$WORK/fp_x86.kr" "$xi" "$X86_STACK_TOP"); then
+        for c in L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em L11_control_x86_multiboot_no_osfxsr \
+                 L11_control_x86_cr0_and_nopped_ts L11_control_x86_cr0_and_nopped_em; do bad "$c" "fp_x86.kr did not compile"; done
+    else
+        fp_boot x86 "$WORK/l11_mb.txt" "$WORK/l11_mb.log" - -kernel "$xi" || true
+        st=$(fp_state "$WORK/l11_mb.txt"); cr4=$(fp_field "$st" cr4)
+        if [ -n "$cr4" ] && [ $(( cr4 & 0x600 )) = $(( 0x600 )) ]; then fp_check_pos L11_fp_x86_multiboot x86 "$WORK/l11_mb.txt" "$WORK/l11_mb.log"
+        else bad L11_fp_x86_multiboot "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_mb.txt" | tr '\n' '|' | head -c 120)'"; fi
+        for c in ts em; do
+            if ! python3 "$BOOT/make_x86_cr0_trapper.py" $c "$xi" "$X86_LOAD" "$WORK/cr0_$c.bin" 2>"$WORK/cr0_$c.err"; then
+                bad "L11_fp_x86_cr0_$c" "trapper refused: $(cat "$WORK/cr0_$c.err")"; continue
+            fi
+            fp_boot x86 "$WORK/l11_$c.txt" "$WORK/l11_$c.log" - -kernel "$WORK/cr0_$c.bin" \
+                -device loader,file="$xi",addr=$(printf 0x%x "$X86_LOAD"),force-raw=on || true
+            st=$(fp_state "$WORK/l11_$c.txt"); cr0=$(fp_field "$st" cr0)
+            if [ -n "$cr0" ] && [ $(( cr0 & 0xE )) = 2 ]; then fp_check_pos "L11_fp_x86_cr0_$c" x86 "$WORK/l11_$c.txt" "$WORK/l11_$c.log" "EM/TS clear, MP set"
+            else bad "L11_fp_x86_cr0_$c" "CR0 left with EM/TS/MP = $(( ${cr0:-0} & 0xE )): '$st'"; fi
+        done
+        # Controls: the passing image with ONE byte site patched, located by
+        # anchor inside the trampoline (its header entry_addr onward).
+        local off
+        off=$(python3 -c "
+import struct,sys; d=open(sys.argv[1],'rb').read(); s=struct.unpack_from('<I',d,28)[0]-int(sys.argv[2],0)
+p=bytes.fromhex(sys.argv[3]); i=d.find(p,s,s+512); print(i if i>=0 and d.find(p,i+1,s+512)<0 else -1)" "$xi" "$X86_LOAD" 0d20060000)
+        if [ "$off" -lt 0 ] || ! img_patch "$xi" "$WORK/fp_nofx.img" "hexwas:$off:0d20060000:0d20000000" 2>"$WORK/p.err"; then
+            bad L11_control_x86_multiboot_no_osfxsr "the CR4 or \$0x620 site was not found exactly once -- the control never ran"
+        else
+            fp_boot x86 "$WORK/l11_c1.txt" "$WORK/l11_c1.log" - -kernel "$WORK/fp_nofx.img" || true
+            fp_check_red L11_control_x86_multiboot_no_osfxsr x86 "$WORK/l11_c1.txt" "$WORK/l11_c1.log" 6
+        fi
+        off=$(python3 -c "
+import struct,sys; d=open(sys.argv[1],'rb').read(); s=struct.unpack_from('<I',d,28)[0]-int(sys.argv[2],0)
+p=bytes.fromhex(sys.argv[3]); i=d.find(p,s,s+512); print(i if i>=0 and d.find(p,i+1,s+512)<0 else -1)" "$xi" "$X86_LOAD" 83e0f30d03000080)
+        for c in ts em; do
+            if [ "$off" -lt 0 ] || [ ! -f "$WORK/cr0_$c.bin" ] || ! img_patch "$xi" "$WORK/fp_noand.img" "hexwas:$off:83e0f3:909090" 2>"$WORK/p.err"; then
+                bad "L11_control_x86_cr0_and_nopped_$c" "the CR0 and-mask site (or the $c trapper) is missing -- the control never ran"; continue
+            fi
+            fp_boot x86 "$WORK/l11_n$c.txt" "$WORK/l11_n$c.log" - -kernel "$WORK/cr0_$c.bin" \
+                -device loader,file="$WORK/fp_noand.img",addr=$(printf 0x%x "$X86_LOAD"),force-raw=on || true
+            if [ $c = ts ]; then fp_check_red L11_control_x86_cr0_and_nopped_ts x86 "$WORK/l11_n$c.txt" "$WORK/l11_n$c.log" 7
+            else
+                st=$(fp_state "$WORK/l11_n$c.txt"); cr4=$(fp_field "$st" cr4)
+                if [ -n "$cr4" ] && [ $(( cr4 & 0x200 )) != 0 ]; then fp_check_red L11_control_x86_cr0_and_nopped_em x86 "$WORK/l11_n$c.txt" "$WORK/l11_n$c.log" 6
+                else bad L11_control_x86_cr0_and_nopped_em "CR4.OSFXSR is not set ('$st'), so a #UD would not be EM's"; fi
+            fi
+        done
+    fi
+    if ! "$KRC" --arch=x86_64 --target=none --emit=image --reset-vector --stack-top=$X86_STACK_TOP \
+            "$WORK/fp_x86.kr" -o "$ri" > "$ri.rep" 2>&1; then
+        bad L11_fp_x86_reset_vector "fp_x86.kr did not compile with --reset-vector"
+        bad L11_control_x86_reset_vector_no_osfxsr "no image -- the control never ran"
+    else
+        fp_boot x86 "$WORK/l11_rv.txt" "$WORK/l11_rv.log" - -bios "$ri" || true
+        st=$(fp_state "$WORK/l11_rv.txt"); cr4=$(fp_field "$st" cr4)
+        if [ -n "$cr4" ] && [ $(( cr4 & 0x600 )) = $(( 0x600 )) ]; then fp_check_pos L11_fp_x86_reset_vector x86 "$WORK/l11_rv.txt" "$WORK/l11_rv.log"
+        else bad L11_fp_x86_reset_vector "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_rv.txt" | tr '\n' '|' | head -c 120)'"; fi
+        off=$(python3 -c "
+import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.find(p); print(i if 0<=i<1024 and d.find(p,i+1,1024)<0 else -1)" "$ri")
+        if [ "$off" -lt 0 ] || ! img_patch "$ri" "$WORK/rv_nofx.img" "hexwas:$off:0d20060000:0d20000000" 2>"$WORK/p.err"; then
+            bad L11_control_x86_reset_vector_no_osfxsr "the stage's CR4 site was not found exactly once -- the control never ran"
+        else
+            fp_boot x86 "$WORK/l11_c2.txt" "$WORK/l11_c2.log" - -bios "$WORK/rv_nofx.img" || true
+            fp_check_red L11_control_x86_reset_vector_no_osfxsr x86 "$WORK/l11_c2.txt" "$WORK/l11_c2.log" 6
+        fi
+    fi
+    # ---------------- arm64 --------------------------------------------------
+    if ! ae=$(build_image a64 "$WORK/fp_a64.kr" "$ai" "$A64_STACK_TOP"); then
+        for c in L11_fp_a64_el1 L11_fp_a64_el2_tfp_a57 L11_fp_a64_el2_tfp_max L11_fp_a64_el2_e2h_max L11_fp_a64_el3_refused \
+                 L11_control_a64_el1_block_nopped L11_control_a64_el2_tfp_block_nopped L11_control_a64_el2_e2h_block_nopped; do
+            bad "$c" "fp_a64.kr did not compile"; done
+        return
+    fi
+    local stub=$(( A64_LOAD + ae )) ld; ld=$(printf 0x%x "$A64_LOAD")
+    local blk="494238d53f3100f1800100543f2100f18101005409113cd5890010b649113cd529056cb2030000144911"
+    blk="${blk}3cd529f9759249111cd5060000145f2003d5ffffff17491038d529056cb2491018d5df3f03d5"
+    local nops; nops=$(printf 'd503201f%.0s' $(seq 20) | sed 's/d503201f/1f2003d5/g')
+    if ! img_patch "$ai" "$WORK/fp_a64_nop.img" "hexwas:$ae:$blk:$nops" 2>"$WORK/p.err"; then
+        rm -f "$WORK/fp_a64_nop.img"   # the controls below then report "never ran"
+    fi
+    for c in tfp e2h; do
+        python3 "$BOOT/make_fp_trapper.py" $c "$stub" "$mbox" "$WORK/tr_$c.bin" 2>"$WORK/tr_$c.err" || rm -f "$WORK/tr_$c.bin"
+    done
+    fp_boot a64 "$WORK/l11_e1.txt" "$WORK/l11_e1.log" - -M virt -cpu cortex-a57 \
+        -device loader,file="$ai",addr=$ld,force-raw=on -device loader,addr=$(printf 0x%x $stub),cpu-num=0 || true
+    st=$(fp_state "$WORK/l11_e1.txt"); c=$(fp_field "$st" cpacr_el1)
+    if [ "$(fp_field "$st" el)" = 1 ] && [ -n "$c" ] && [ $(( (c >> 20) & 3 )) = 3 ]; then fp_check_pos L11_fp_a64_el1 a64 "$WORK/l11_e1.txt" "$WORK/l11_e1.log"
+    else bad L11_fp_a64_el1 "not EL1 with CPACR_EL1.FPEN = 3: '$st'; first log: $(grep -m2 -E 'from EL|ESR' "$WORK/l11_e1.log" | tr '\n' ' ')"; fi
+    local name cpu tr
+    for name in el2_tfp_a57:cortex-a57:tfp el2_tfp_max:max:tfp el2_e2h_max:max:e2h; do
+        cpu=${name#*:}; tr=${cpu#*:}; cpu=${cpu%%:*}; name=${name%%:*}
+        if [ ! -f "$WORK/tr_$tr.bin" ]; then bad "L11_fp_a64_$name" "trapper $tr not generated: $(cat "$WORK/tr_$tr.err")"; continue; fi
+        fp_boot a64 "$WORK/l11_$name.txt" "$WORK/l11_$name.log" - -M virt,virtualization=on -cpu $cpu \
+            -device loader,file="$ai",addr=$ld,force-raw=on -device loader,file="$WORK/tr_$tr.bin",addr=$(printf 0x%x "$A64_STUB"),force-raw=on \
+            -device loader,addr=$(printf 0x%x "$A64_STUB"),cpu-num=0 || true
+        st=$(fp_state "$WORK/l11_$name.txt")
+        local pre cptr e2h; pre=$(fp_field "$st" pre_cptr); cptr=$(fp_field "$st" cptr_el2); e2h=$(fp_field "$st" e2h)
+        if [ "$(fp_field "$st" el)" != 2 ] || [ -z "$pre" ] || [ -z "$cptr" ]; then
+            bad "L11_fp_a64_$name" "no EL2 FPSTATE: '$st'; first log: $(grep -m2 -E 'from EL|ESR' "$WORK/l11_$name.log" | tr '\n' ' ')"
+        elif [ $tr = tfp ] && { [ "$e2h" != 0 ] || [ $(( pre & 0x400 )) = 0 ]; }; then
+            bad "L11_fp_a64_$name" "the harness did not create the TFP trap (e2h=$e2h pre_cptr=$pre)"
+        elif [ $tr = e2h ] && { [ "$e2h" != 1 ] || [ $(( (pre >> 20) & 3 )) != 0 ]; }; then
+            bad "L11_fp_a64_$name" "the harness did not create the E2H=1 FPEN=0 trap (e2h=$e2h pre_cptr=$pre)"
+        elif [ $tr = tfp ] && [ $(( cptr & 0x400 )) != 0 ]; then
+            bad "L11_fp_a64_$name" "CPTR_EL2.TFP still set after the stub: '$st'"
+        elif [ $tr = e2h ] && [ $(( (cptr >> 20) & 3 )) != 3 ]; then
+            bad "L11_fp_a64_$name" "CPTR_EL2.FPEN != 3 after the stub: '$st'"
+        else
+            fp_check_pos "L11_fp_a64_$name" a64 "$WORK/l11_$name.txt" "$WORK/l11_$name.log" "the trapper created the trap"
+        fi
+    done
+    # EL3: the stub must refuse -- no entry function, a park with x9 = 0xc.
+    local q3="${QMPD:-$(mktemp -d /tmp/krcqmp.XXXXXX)}"; QMPD="$q3"
+    fp_boot a64 "$WORK/l11_el3.txt" "$WORK/l11_el3.log" "$q3/qmp.sock" -M virt,secure=on -cpu cortex-a57 \
+        -device loader,file="$ai",addr=$ld,force-raw=on -device loader,addr=$(printf 0x%x $stub),cpu-num=0 || true
+    local p1 p2 s3 okp=1 smp
+    p1=$(printf %x $(( stub + 0x38 ))); p2=$(printf %x $(( stub + 0x3c )))
+    s3=$(printf '%s' "$FP_QMP" | tr '|' '\n' | grep -c .)
+    while IFS= read -r smp; do
+        [ -z "$smp" ] && continue
+        case "$smp" in "$p1 c"|"$p2 c") ;; *) okp=0 ;; esac
+    done <<< "$(printf '%s' "$FP_QMP" | tr '|' '\n')"
+    if [ -s "$WORK/l11_el3.txt" ]; then
+        bad L11_fp_a64_el3_refused "the entry ran at EL3: serial '$(tr -d '\r' < "$WORK/l11_el3.txt" | tr '\n' '|' | head -c 120)'"
+    elif [ "$s3" != 3 ] || [ "$okp" != 1 ]; then
+        bad L11_fp_a64_el3_refused "QMP samples '$FP_QMP', want pc in {$p1,$p2} with x9 = c in all three"
+    else
+        ok L11_fp_a64_el3_refused "serial empty; parked at the stub's EL3 loop with x9 = 0xc (samples$(printf '%s' "$FP_QMP" | tr '|' ' '))"
+    fi
+    # Controls: the passing image with its 20-word block nopped must trap.
+    if [ ! -f "$WORK/fp_a64_nop.img" ]; then
+        for c in el1 el2_tfp el2_e2h; do bad "L11_control_a64_${c}_block_nopped" "the 20-word FP/SIMD block was not at the stub offset $ae -- the control never ran"; done
+        return
+    fi
+    fp_boot a64 "$WORK/l11_n1.txt" "$WORK/l11_n1.log" - -M virt -cpu cortex-a57 \
+        -device loader,file="$WORK/fp_a64_nop.img",addr=$ld,force-raw=on -device loader,addr=$(printf 0x%x $stub),cpu-num=0 || true
+    fp_check_red L11_control_a64_el1_block_nopped a64 "$WORK/l11_n1.txt" "$WORK/l11_n1.log" 1
+    for tr in tfp e2h; do
+        if [ ! -f "$WORK/tr_$tr.bin" ]; then bad "L11_control_a64_el2_${tr}_block_nopped" "trapper $tr not generated"; continue; fi
+        fp_boot a64 "$WORK/l11_n$tr.txt" "$WORK/l11_n$tr.log" - -M virt,virtualization=on -cpu max \
+            -device loader,file="$WORK/fp_a64_nop.img",addr=$ld,force-raw=on -device loader,file="$WORK/tr_$tr.bin",addr=$(printf 0x%x "$A64_STUB"),force-raw=on \
+            -device loader,addr=$(printf 0x%x "$A64_STUB"),cpu-num=0 || true
+        fp_check_red "L11_control_a64_el2_${tr}_block_nopped" a64 "$WORK/l11_n$tr.txt" "$WORK/l11_n$tr.log" 2
+    done
+}
+
 run_leg leg0 L0_deadboot_x86 L0_deadboot_a64 L0_liveboot_not_flagged L0_alarm_not_a_dead_boot
 run_leg leg1 L1_multiboot_header L1_no_header_image_refused L1_self_boot_sentinel \
              L1_halt_parked L1_control_entry_addr_honoured L1_control_no_return \
@@ -3751,6 +4022,13 @@ run_leg leg9 L9_reset_vector_report_and_anchors L9_reset_vector_boots L9_halt_pa
              L9_control_reset_jmp_spins_silent \
              L9_control_zeroed_payload L9_control_kentoff_steers_the_call \
              L9_stack_top_above_2_31_boots
+run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
+              L11_control_x86_multiboot_no_osfxsr L11_control_x86_cr0_and_nopped_ts \
+              L11_control_x86_cr0_and_nopped_em L11_fp_x86_reset_vector \
+              L11_control_x86_reset_vector_no_osfxsr L11_fp_a64_el1 L11_fp_a64_el2_tfp_a57 \
+              L11_fp_a64_el2_tfp_max L11_fp_a64_el2_e2h_max L11_fp_a64_el3_refused \
+              L11_control_a64_el1_block_nopped L11_control_a64_el2_tfp_block_nopped \
+              L11_control_a64_el2_e2h_block_nopped
 
 echo ""
 echo "boot gate: $PASS pass, $FAIL FAIL, $SKIP SKIP"

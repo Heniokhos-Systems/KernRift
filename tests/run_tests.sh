@@ -12503,6 +12503,9 @@ done
 #             width W at a third address (its barrier is the fence)
 #   bldW/bstW the same with the vloadW / vstoreW builtins
 #   cmp       around a `volatile { *(z as u16) += 1 }`
+#   atomic    atomic_store(mine, 1); r = atomic_load(other) -- the SC pair
+#             LANGUAGE.md §12 promises (F1, #341: the x86_64 IR store was a
+#             plain mov, so this variant read both-zero on every round)
 # IR and --legacy, on x86_64 only: the arm64 and riscv32 runs here are qemu
 # user mode, whose TCG memory model is not the hardware's, so a red row there
 # would prove nothing about the hardware either way (arm64 needs a real core).
@@ -12525,6 +12528,8 @@ sb_body() {
         bld*) printf '%s\n            u64 zz = vload%s(zp)\n%s' "$SB_P" "${1#bld}" "$SB_Q" ;;
         bst*) printf '%s\n            vstore%s(zp, 0)\n%s' "$SB_P" "${1#bst}" "$SB_Q" ;;
         cmp) printf '%s\n            volatile { *(zp as u16) += 1 }\n%s' "$SB_P" "$SB_Q" ;;
+        # F1 (#341): the language's own SC pair -- atomic_store then atomic_load.
+        atomic) printf '            atomic_store(@S, 1)\n            u64 r = atomic_load(@L)' ;;
     esac
 }
 # sb_run FLAGS VARIANT -> both-zero count, or "no binary"
@@ -12541,13 +12546,13 @@ sb_run() {
 for SB_M in "" --legacy; do
     SB_MN=${SB_M:+ $SB_M}
     if [ "$ARCH" != x86_64 ]; then
-        for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp; do
+        for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp atomic; do
             TOTAL=$((TOTAL + 1)); skip_row "store_buffering_litmus $SB_V x86_64$SB_MN" "host is $ARCH, not x86_64 hardware"
         done
         continue
     fi
     SB_CTL=$(sb_run "$SB_M" plain)
-    for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp; do
+    for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp atomic; do
         TOTAL=$((TOTAL + 1))
         SB_ROW="store_buffering_litmus $SB_V x86_64$SB_MN"
         case $SB_CTL in
@@ -12557,7 +12562,7 @@ for SB_M in "" --legacy; do
         if [ "$SB_GOT" = 0 ]; then
             PASS=$((PASS + 1))
         else
-            echo "FAIL: $SB_ROW (both-zero rounds: $SB_GOT of $SB_N, want 0 -- a load passed a store the volatile access should have fenced; the unfenced control saw $SB_CTL)"
+            echo "FAIL: $SB_ROW (both-zero rounds: $SB_GOT of $SB_N, want 0 -- a load passed a store the variant should have ordered (a volatile fence, or atomic_store's SC xchg); the unfenced control saw $SB_CTL)"
             FAIL=$((FAIL + 1))
         fi
     done
@@ -12621,6 +12626,155 @@ for VR_K in cse poll; do
         done
     done
 done
+# --- F1: atomics keep their operands, and atomic_store is SC (#351 #101 #341,
+# NEW-A/B/C) ----------------------------------------------------------------
+# Each fixture prints OK and exits 0, or prints and exits with the number of
+# the first failing check, so a red line names its shape. Every family runs on
+# x86_64 and arm64 under IR, --legacy and --O0 (arm64 through qemu on an
+# x86_64 host, natively on an arm64 one), plus one Windows PE leg under Wine.
+#   atomic_value_reuse      #101: lock xadd wrote the old value into the
+#                           delta's own register (x86_64 IR, --O0).
+#   atomic_cas_spilled_ptr  #351: a spilled CAS pointer was reloaded into rax
+#                           and then overwritten by the expected value.
+#   atomic_store_value_kept the xchg store keeps the value register (#102's
+#                           hazard): guards on every leg at the F1 base.
+#   atomic_cas_far_spill_slots  NEW-C: arm64 CAS operands in spill slots past
+#                           32 KiB (x11 was both the expected value and the far
+#                           slot's address scratch); x86_64 is #351 again. The
+#                           fixture is generated (tests/helpers/gen_cas_far_slots.py).
+# --legacy (and therefore --emit=obj/lkm) was correct throughout; its legs
+# are guards. The guards' mutation proofs are in the F1 report.
+f1_rows_on() {   # ARCH NAME FILE
+    for F1_M in "" --legacy --O0; do
+        TOTAL=$((TOTAL + 1))
+        F1_ROW="$2 $1${F1_M:+ $F1_M}"
+        or_runner $1 "$F1_ROW" || continue
+        F1_GOT=$(RUN_TEST_TIMEOUT=60 vx_run $1 "$F1_M" "$3")
+        if [ "$F1_GOT" = 0 ]; then
+            PASS=$((PASS + 1)); echo "  $F1_ROW: PASS"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: $F1_ROW (exit $F1_GOT, want 0 -- a nonzero exit is the failing check's number)"
+        fi
+    done
+}
+f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively on the laptop run)
+    TOTAL=$((TOTAL + 1))
+    F1_W="$(wine_path)"
+    if [ -z "$F1_W" ]; then wine_na "$1"; return; fi
+    F1_D=$(mktemp -d "$SUITE_TMP/krf1pe_XXXXXX")
+    if ! $KRC --arch=x86_64 --target=windows --emit=pe "$2" -o "$F1_D/a.exe" > "$F1_D/b.log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (build: $(grep -m1 error "$F1_D/b.log"))"; rm -rf "$F1_D"; return
+    fi
+    mkdir -p "$F1_D/pfx"
+    for F1_T in 1 2; do
+        (cd "$F1_D" && WINEPREFIX="$F1_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$F1_W" a.exe > "$F1_D/out" 2>/dev/null); F1_RC=$?
+        # status 53 with no output = Wine's fresh-prefix kernel32 load race
+        # (see t10_wine); one retry on a new prefix, anything else is final.
+        if [ "$F1_RC" = "53" ] && [ ! -s "$F1_D/out" ] && [ "$F1_T" = "1" ]; then
+            WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
+            rm -rf "$F1_D/pfx"; mkdir -p "$F1_D/pfx"; continue
+        fi
+        break
+    done
+    if [ "$F1_RC" = 0 ] && [ "$(tr -d '\r' < "$F1_D/out")" = "OK" ]; then
+        PASS=$((PASS + 1)); echo "  $1: PASS"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$F1_RC stdout '$(tr -d '\r' < "$F1_D/out" | tr '\n' ' ' | head -c 40)', want OK and 0)"
+    fi
+    WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
+    rm -rf "$F1_D"
+}
+for F1_N in atomic_value_reuse atomic_cas_spilled_ptr atomic_store_value_kept; do
+    for F1_A in x86_64 arm64; do f1_rows_on $F1_A $F1_N "$DIR/fixtures/$F1_N.kr"; done
+    f1_pe_leg ${F1_N}_windows_wine "$DIR/fixtures/$F1_N.kr"
+done
+F1_FAR="$VX_T/f1_far.kr"
+if python3 "$DIR/helpers/gen_cas_far_slots.py" 6000 200 24 > "$F1_FAR" 2> /dev/null; then
+    for F1_A in x86_64 arm64; do f1_rows_on $F1_A atomic_cas_far_spill_slots "$F1_FAR"; done
+else
+    for F1_A in x86_64 arm64; do for F1_M in "" " --legacy" " --O0"; do
+        TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1)); echo "FAIL: atomic_cas_far_spill_slots $F1_A$F1_M (the fixture generator failed)"
+    done; done
+fi
+# NEW-A / NEW-B: atomics inside @naked bodies, whose colour files are the
+# scratch-free caller-saved registers the old lowerings used as temporaries.
+# IR only: --legacy @naked is #359's (legacy-naked) territory.
+for F1_A in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
+    F1_ROW="naked_atomic_keeps_live_regs $F1_A"
+    or_runner $F1_A "$F1_ROW" || continue
+    if [ $F1_A = x86_64 ]; then F1_FX="$DIR/fixtures/naked_atomic_x86.kr"; else F1_FX="$DIR/fixtures/naked_atomic_a64.kr"; fi
+    F1_GOT=$(RUN_TEST_TIMEOUT=60 vx_run $F1_A "" "$F1_FX")
+    if [ "$F1_GOT" = 0 ]; then PASS=$((PASS + 1)); echo "  $F1_ROW: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $F1_ROW (exit $F1_GOT, want 0 -- a nonzero exit is the failing check's number)"; fi
+done
+# F1 (#340): the bare-metal entry stubs enable FP/SIMD in every image form
+# that carries them. Byte evidence for the two forms the boot gate does not
+# boot (--emit=fatimage's slices, and the reset-vector stage's own CR0 site,
+# which the gate's CR0 trapper legs cannot reach): the x86_64 CR4 `or
+# $0x620,%eax` (0d 20 06 00 00) and CR0 `and $~(EM|TS); or $PG|MP|PE`
+# (83 e0 f3 0d 03 00 00 80) exactly once each, and the arm64 20-word
+# EL1/EL2/EL3 block exactly once. The boot runs are boot gate leg L11.
+TOTAL=$((TOTAL + 1))
+F1_SD=$(mktemp -d "$SUITE_TMP/krf1stub_XXXXXX")
+printf 'static u64 seed = 0\nfn main() -> u64 {\n    seed = 7\n    return seed + 1\n}\n' > "$F1_SD/p.kr"
+F1_WHY=""
+if ! $KRC --arch=x86_64,arm64 --target=none --emit=fatimage "$F1_SD/p.kr" -o "$F1_SD/fat.img" > "$F1_SD/f.log" 2>&1; then
+    F1_WHY="fatimage build failed: $(grep -m1 error "$F1_SD/f.log")"
+elif ! $KRC --arch=x86_64 --target=none --emit=image --reset-vector --stack-top=0x90000 "$F1_SD/p.kr" -o "$F1_SD/rv.img" > "$F1_SD/r.log" 2>&1; then
+    F1_WHY="reset-vector build failed: $(grep -m1 error "$F1_SD/r.log")"
+else
+    F1_WHY=$(python3 - "$F1_SD/fat.img" "$F1_SD/rv.img" <<'PY'
+import struct, sys
+fat = open(sys.argv[1], "rb").read(); rv = open(sys.argv[2], "rb").read()
+cr4 = bytes.fromhex("0d20060000"); cr0 = bytes.fromhex("83e0f30d03000080")
+a64 = struct.pack("<20I", 0xd5384249, 0xf100313f, 0x54000180, 0xf100213f, 0x54000181,
+                  0xd53c1109, 0xb6100089, 0xd53c1149, 0xb26c0529, 0x14000003,
+                  0xd53c1149, 0x9275f929, 0xd51c1149, 0x14000006, 0xd503205f,
+                  0x17ffffff, 0xd5381049, 0xb26c0529, 0xd5181049, 0xd5033fdf)
+bad = []
+for name, img in (("fatimage", fat), ("reset-vector", rv)):
+    for what, pat in (("CR4 or $0x620", cr4), ("CR0 and/or", cr0)):
+        n = img.count(pat)
+        if n != 1: bad.append("%s: %s found %d times, want 1" % (name, what, n))
+n = fat.count(a64)
+if n != 1: bad.append("fatimage: arm64 FP/SIMD block found %d times, want 1" % n)
+print("; ".join(bad))
+PY
+)
+fi
+if [ -z "$F1_WHY" ]; then PASS=$((PASS + 1)); echo "  fatimage_stubs_enable_fp: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: fatimage_stubs_enable_fp ($F1_WHY)"; fi
+rm -rf "$F1_SD"
+# F1: LANGUAGE.md states the lowering and the stub contract F1 made true --
+# x86_64 atomic_store is an xchg (the old text called every x86 atomic
+# LOCK-prefixed), and the self-booting stubs' FP/SIMD enable, EL2 E2H rule and
+# EL3 refusal are documented.
+TOTAL=$((TOTAL + 1))
+F1_WHY=$(python3 - "$DIR/../docs/LANGUAGE.md" <<'PY'
+import sys
+t = open(sys.argv[1], encoding="utf-8").read()
+def sect(a, b):
+    i = t.find(a)
+    if i < 0: return None
+    j = t.find(b, i + len(a))
+    return t[i:j if j >= 0 else len(t)]
+bad = []
+at = sect("### Atomic operations", "\n## 13.")
+if at is None: bad.append("no '### Atomic operations' section")
+else:
+    if "xchg" not in at: bad.append("§12 atomics does not name xchg for x86_64 atomic_store")
+    if "**x86_64**: `LOCK`-prefixed instructions." in at: bad.append("§12 still says every x86_64 atomic is LOCK-prefixed")
+sb = sect("#### Self-booting images", "#### arm64 boot header")
+if sb is None: bad.append("no '#### Self-booting images' section")
+else:
+    for w in ("CPACR_EL1", "HCR_EL2.E2H", "CPTR_EL2", "EL3", "OSFXSR", "CR0.EM"):
+        if w not in sb: bad.append("Self-booting section does not mention %s" % w)
+print("; ".join(bad))
+PY
+)
+if [ -z "$F1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_f1_atomics_fp: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_f1_atomics_fp ($F1_WHY)"; fi
 # 5. Alignment. A volatile access must be naturally aligned (LANGUAGE.md,
 # UNDEFINED_BEHAVIOR.md): arm64 IR lowers it to LDAR/STLR, which fault on a
 # misaligned address, so a misaligned one is undefined on every backend and
