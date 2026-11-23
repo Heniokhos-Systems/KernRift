@@ -12841,7 +12841,10 @@ tc_overflow_row() {   # ROW SRC-TO-COMPILE FILE-THE-ERROR-NAMES
 TC_OV="$TC_D/over.kr"
 if [ -n "$TC_TCAP" ] && TC_LOC=$(python3 -I "$TC_GEN" static $((TC_TCAP + 2000)) --locate "$TC_TCAP" 2>&1 > "$TC_OV"); then
     tc_overflow_row token_cap_overflow_is_located "$TC_OV" "$TC_OV"
-    printf 'import "over.kr"\n' > "$TC_D/imp_main.kr"
+    # The importer has a body of its own, so the source map has two real
+    # entries; the imported file's text comes first in the combined buffer,
+    # so the overflowing token, and the location, are the same as above.
+    printf 'import "over.kr"\nfn tc_helper() -> uint64 {\n    return 1\n}\n' > "$TC_D/imp_main.kr"
     tc_overflow_row token_cap_overflow_in_import_names_the_import "$TC_D/imp_main.kr" "$TC_OV"
 else
     for TC_N in token_cap_overflow_is_located token_cap_overflow_in_import_names_the_import; do
@@ -12934,9 +12937,9 @@ for p in ('src/inliner.kr', 'src/ir_xtensa.kr', 'docs/ARCHITECTURE.md', 'tests/r
     t = open(p, encoding='utf-8', errors='replace').read()
     if p == 'tests/run_tests.sh':   # minus this TC block, which names the old cap
         a = t.find('# --- TC: the token and AST caps (#338)')
-        b = t.find('\n# 5. Align' + 'ment. A volatile', a)   # split: this line must not match itself
+        b = t.find('\n# --- end ' + 'TC ---\n', a)   # split: this line must not match itself
         if a < 0 or b < 0:
-            bad.append('tests/run_tests.sh: the TC block markers are missing')
+            bad.append('tests/run_tests.sh: the TC block start or its "# --- end TC ---" marker is missing')
         else:
             t = t[:a] + t[b:]
     if '524288' in t or '524,288' in t:
@@ -13096,6 +13099,7 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_nested_run (rc $TC_RC, want 2; FATAL $(grep -q 'is already running' "$TC_NR/err" && echo present || echo absent); banner $(grep -q '^=== ' "$TC_NR/out" && echo printed || echo absent); scratch ${TC_LEFT:+left behind}${TC_LEFT:-clean})"
 fi
 rm -rf "$TC_D"
+# --- end TC ---
 # 5. Alignment. A volatile access must be naturally aligned (LANGUAGE.md,
 # UNDEFINED_BEHAVIOR.md): arm64 IR lowers it to LDAR/STLR, which fault on a
 # misaligned address, so a misaligned one is undefined on every backend and
