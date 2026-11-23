@@ -433,7 +433,7 @@ is false; it is still present in MLRift's copy of this document.)*
 
 - **`IR_FFMA` is a misnomer.** It emits `mulsd` + `addsd` on x86_64
   (verified by disassembly: no `vfmadd`) and `FMUL d0` + `FADD` on arm64
-  (`src/ir_aarch64.kr:3299`/`3301`). Two roundings, not one — results differ
+  (`src/ir_aarch64.kr:3314`/`3316`). Two roundings, not one — results differ
   from a true FMA. The source says so at `src/ir.kr:14773`: *"The current
   FFMA emit isn't actually a hardware FMA instruction — it just inlines
   mulsd+addsd back-to-back."* Its value is skipping the GPR round-trip
@@ -441,7 +441,7 @@ is false; it is still present in MLRift's copy of this document.)*
 - **`IR_FTOI` saturates.** Verified on both arches: `1e21 → 9223372036854775807`,
   `NaN → 0`. The two arches agree.
 - **105/106 are not x86-only** (a claim the old text made). arm64 implements
-  both as software bit manipulation, `src/ir_aarch64.kr:3328` and `3368`.
+  both as software bit manipulation, `src/ir_aarch64.kr:3343` and `3383`.
 - **Float literals are materialised at runtime.** `1.5` lowers to
   `itof(1) + itof(5)/itof(10)`, and `ir_opt_const_fold` does not fold float
   ops, so the `cvtsi2sd`/`divsd` survive to codegen. Verified by disassembly:
@@ -771,11 +771,11 @@ Note that `IR_SYSCALL_RAW` (85) is a *different* opcode, emitted through plain
 | 70 `IR_ALLOC` | `src/ir.kr:10701`, `src/ir.kr:10761` | `src/ir_aarch64.kr:2103`, `src/ir_aarch64.kr:2139` | Windows → `VirtualAlloc(NULL, size+8, 0x3000, 4)` through the IAT; elsewhere inline `mmap` with flags `0x22` (Linux/Android) vs `0x1002` (macOS) |
 | 71 `IR_DEALLOC` | `src/ir.kr:10813` | `src/ir_aarch64.kr:2176` | `VirtualFree(ptr-8,0,MEM_RELEASE)` vs `munmap` |
 | 85 `IR_SYSCALL_RAW` | — | `src/ir_aarch64.kr:2507` | syscall-number register is **x16 on macOS, x8 elsewhere** |
-| 113/114 `IR_EXEC*` | `src/ir.kr:12124`/`src/ir.kr:12231` | `src/ir_aarch64.kr:2841`/`src/ir_aarch64.kr:2934` | `CreateProcessA` + `WaitForSingleObject` + `ExitProcess` vs `execve` |
-| 115 `IR_SET_EXEC` | `src/ir.kr:12282` | `src/ir_aarch64.kr:2976` | **emits nothing on Windows**; `fchmodat` on Linux/Android, `chmod` nr 15 on macOS |
-| 119 `IR_TIME_NS` | `src/ir.kr:12359`/`src/ir.kr:12392` | `src/ir_aarch64.kr:3033`/`src/ir_aarch64.kr:3050`/`src/ir_aarch64.kr:3073` | QPC/QPF on Windows, `gettimeofday` on macOS, `clock_gettime(CLOCK_MONOTONIC)` on Linux/Android |
-| 131 `IR_ARR_CHECK` | `src/ir.kr:12503` | `src/ir_aarch64.kr:3186` | trap sequence differs per OS; **on arm64 + Windows the check is skipped entirely** (`if target_os == 2 { return }`, `src/ir_aarch64.kr:3175`) |
-| 146 `IR_MODULE_PATH` | `src/ir.kr:12302` | `src/ir_aarch64.kr:3011` | `GetModuleFileNameA` on Windows; otherwise the emitter loads 0 |
+| 113/114 `IR_EXEC*` | `src/ir.kr:12124`/`src/ir.kr:12231` | `src/ir_aarch64.kr:2856`/`src/ir_aarch64.kr:2949` | `CreateProcessA` + `WaitForSingleObject` + `ExitProcess` vs `execve` |
+| 115 `IR_SET_EXEC` | `src/ir.kr:12282` | `src/ir_aarch64.kr:2991` | **emits nothing on Windows**; `fchmodat` on Linux/Android, `chmod` nr 15 on macOS |
+| 119 `IR_TIME_NS` | `src/ir.kr:12359`/`src/ir.kr:12392` | `src/ir_aarch64.kr:3048`/`src/ir_aarch64.kr:3065`/`src/ir_aarch64.kr:3088` | QPC/QPF on Windows, `gettimeofday` on macOS, `clock_gettime(CLOCK_MONOTONIC)` on Linux/Android |
+| 131 `IR_ARR_CHECK` | `src/ir.kr:12503` | `src/ir_aarch64.kr:3201` | trap sequence differs per OS; **on arm64 + Windows the check is skipped entirely** (`if target_os == 2 { return }`, `src/ir_aarch64.kr:3190`) |
+| 146 `IR_MODULE_PATH` | `src/ir.kr:12302` | `src/ir_aarch64.kr:3026` | `GetModuleFileNameA` on Windows; otherwise the emitter loads 0 |
 
 Verified concretely — `alloc(64)` on Linux x86_64 emits an inline `mmap` and
 stores the size in an 8-byte header below the returned pointer:
@@ -818,7 +818,7 @@ Under `--emit=pe` the same program's binary contains `VirtualAlloc` and
 
 | Op | Divergence |
 |---|---|
-| 126 `IR_ISB` | real `ISB` on arm64 (`src/ir_aarch64.kr:3130`); **complete no-op on x86_64**, zero bytes emitted (`src/ir.kr:12437`) |
+| 126 `IR_ISB` | real `ISB` on arm64 (`src/ir_aarch64.kr:3145`); **complete no-op on x86_64**, zero bytes emitted (`src/ir.kr:12437`) |
 | 128 `IR_ICACHE_INV` | `IC IVAU; DSB ISH; ISB` on arm64; **no-op on x86_64** (`src/ir.kr:12464`) |
 | 129 / 130 `IR_DSB` / `IR_DMB` | distinct instructions on arm64 (`DSB SY` / `DMB ISH`); **both collapse to the same `MFENCE`** on x86 — two IR ops, one instruction |
 | 127 `IR_DCACHE_FLUSH` | `CLFLUSH; MFENCE` on x86 vs `DC CIVAC; DSB ISH; ISB` to Point of Coherency on arm64 — different reach; the arm64 form needs EL1+ on real hardware |
@@ -904,7 +904,7 @@ document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:13456`, written only at
 `src/main.kr:10970`) and each backend skips the whole call
-(`src/ir.kr:15631`, `src/ir_aarch64.kr:3683`, `src/ir_riscv.kr:2412`,
+(`src/ir.kr:15631`, `src/ir_aarch64.kr:3698`, `src/ir_riscv.kr:2412`,
 `src/ir_xtensa.kr:2834`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
@@ -1342,7 +1342,7 @@ fixup sequences and macOS's syscall-number register) and x18
 `IR_ASM_BLOCK` (op 96) anywhere in its body, or it is `@naked`.
 `ir_x86_fn_wide_ok` (`src/ir.kr:6721`) / `ir_a64_fn_wide_ok`
 (`src/ir_aarch64.kr:452`) test only the former; the call sites
-(`src/ir.kr:15667`, `src/ir_aarch64.kr:3703`) add `&& is_naked == 0`. The asm
+(`src/ir.kr:15667`, `src/ir_aarch64.kr:3718`) add `&& is_naked == 0`. The asm
 check must stay a **whole-body scan, not a constraint-list scan** — the
 comment at `src/ir.kr:6701` records a real case where a CPUID block wrote r13
 with no constraint naming it. `@naked` is excluded because it gets
@@ -1456,7 +1456,7 @@ it as well.
 
 **Slots are vreg-indexed, one per vreg**, not a compacted set of spilled
 values: `ir_spill_count = ir_vreg_next - 1` (`src/ir.kr:15697`,
-`src/ir_aarch64.kr:3727`). The comments at `src/ir.kr:8782` and
+`src/ir_aarch64.kr:3742`). The comments at `src/ir.kr:8782` and
 `src/ir_aarch64.kr:517` explain why the older `vreg - IR_NUM_REGS - 1`
 mapping was removed: it assumed a low-numbered vreg could never spill, but a
 colour ceiling can spill **any** vreg, and the subtraction underflowed. Found
@@ -1468,7 +1468,7 @@ first on xtensa.
 - **arm64:** `IR_A64_OVERFLOW_RESERVE + (vreg-1)*8`
   (`ir_a64_spill_offset`, `src/ir_aarch64.kr:515`). The reserve is **not** a constant 128 — it is
   sized per function to the actual outgoing overflow-arg need
-  (`src/ir_aarch64.kr:3787`), with 128 kept only as a floor for asm-block and
+  (`src/ir_aarch64.kr:3802`), with 128 kept only as a floor for asm-block and
   Windows functions.
 - **The 32760-byte limit is real.** `ir_a64_ldr_sp` / `ir_a64_str_sp`
   (`src/ir_aarch64.kr:862`/`872`) emit the imm12-scaled form when
@@ -1649,10 +1649,10 @@ removed; do not re-add them without re-verifying.
    the `--debug` artifact is byte-identical to the non-debug one, and an OOB
    store compiles clean and runs. Legacy x86_64 does emit the check;
    IR arm64 does (`src/ir.kr:4214`/`5408` + trap at
-   `src/ir_aarch64.kr:3191`). `arr_count_lookup` is simply absent from
+   `src/ir_aarch64.kr:3206`). `arr_count_lookup` is simply absent from
    `src/codegen_aarch64.kr`. Pre-existing, all targets.
 10. **`IR_ARR_CHECK` is skipped entirely on arm64 + Windows**
-    (`src/ir_aarch64.kr:3175`, `if target_os == 2 { return }`). Deliberate —
+    (`src/ir_aarch64.kr:3190`, `if target_os == 2 { return }`). Deliberate —
     the comment says the `ExitProcess`-via-IAT sequence does not fit the
     short-jump pattern — but it means `--debug` bounds checking does not
     exist on that pair.

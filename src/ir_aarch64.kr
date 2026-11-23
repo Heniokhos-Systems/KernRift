@@ -2627,6 +2627,14 @@ fn ir_emit_arm64_insn(uint64 ii) {
     }
 
     // ----- IR_ATOMIC_ADD (92): ldaxr/add/stlxr retry loop -----
+    // SCRATCH SET OF EVERY ATOMIC RMW / CAS BELOW (F1 NEW-B): x9 old value,
+    // x10/x11 operand reloads, x16 new value (or CAS desired reload), w17 the
+    // STLXR status. x16/x17 are never colours (see the wide file's exclusions);
+    // the new value used to be x13 and the status w12, which are colours 1 and
+    // 0 of the @naked file (x12-x15): `stlxr w12, x13, [x13]` (status == base,
+    // CONSTRAINED UNPREDICTABLE) overwrote a naked body's pointer and delta
+    // (row naked_atomic_keeps_live_regs arm64). STLXR also needs status !=
+    // data and status != base; w17 can be neither.
     if op == 92 {
         uint64 ptr_r = ir_a64_resolve_src(s1_v, 10)
         uint64 val_r = ir_a64_resolve_src(s2_v, 11)
@@ -2634,15 +2642,15 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 aa_retry = out_len
         // LDAXR x9, [ptr_r] — x9 holds the OLD value (what we must return)
         emit_a64(0xC85FFC00 | (ptr_r << 5) | 9)
-        // Compute new value in x13. x86's `xadd` returns the pre-add value;
+        // Compute new value in x16. x86's `xadd` returns the pre-add value;
         // the old code wrote the new value into x9 and returned that,
         // flipping the semantic (atomic_add(40,10) returned 50 instead of 40).
-        emit_a64_add(13, 9, val_r)
-        // STLXR w12, x13, [ptr_r] — store the NEW value back
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | 13)
-        // CBNZ w12, retry (32-bit CBNZ for status register)
+        emit_a64_add(16, 9, val_r)
+        // STLXR w17, x16, [ptr_r] — store the NEW value back
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | 16)
+        // CBNZ w17, retry (32-bit CBNZ for status register)
         uint64 aa_back = aa_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(aa_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(aa_back) << 5) | 17)
         // x9 still holds the old value — that's the return.
         if dst_r != 0xFFFFFFFF {
             emit_a64_mov(dst_r, 9)
@@ -2654,13 +2662,20 @@ fn ir_emit_arm64_insn(uint64 ii) {
 
     // ----- IR_ATOMIC_CAS (93): ldaxr/cmp/b.ne/stlxr retry loop -----
     if op == 93 {
+        // Resolve order is load-bearing (F1 NEW-C): ptr -> x10, desired -> x16,
+        // expected -> x11 LAST. A spill slot past 32760 B is addressed through
+        // x11 (ir_a64_ldr_sp), so any reload emitted after expected's would
+        // overwrite it with that slot's address. Expected used to be resolved
+        // before desired: a far desired reload then turned the compare into
+        // `cmp x9, <address>` (row atomic_cas_far_spill_slots: 22 of 24 CASes
+        // failed).
         uint64 ptr_r = ir_a64_resolve_src(s1_v, 10)
-        uint64 exp_r = ir_a64_resolve_src(s2_v, 11)
         // desired is in imm (vreg index)
         uint64 des_r = 0
         if imm > 0 && imm < ir_vreg_next {
-            des_r = ir_a64_resolve_src(imm, 13)
+            des_r = ir_a64_resolve_src(imm, 16)
         }
+        uint64 exp_r = ir_a64_resolve_src(s2_v, 11)
         // retry:
         uint64 cas_retry = out_len
         // LDAXR x9, [ptr_r]                                    (+0)
@@ -2673,11 +2688,11 @@ fn ir_emit_arm64_insn(uint64 ii) {
         // exactly on "Success: MOVZ d=1" — so CAS always reported
         // success, even when the compare mismatched.
         emit_a64(0x540000A1)                                    // (+2)
-        // STLXR w12, des_r, [ptr_r]                            (+3)
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | des_r)
-        // CBNZ w12, retry                                      (+4)
+        // STLXR w17, des_r, [ptr_r]                            (+3)
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | des_r)
+        // CBNZ w17, retry                                      (+4)
         uint64 cas_back = cas_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(cas_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(cas_back) << 5) | 17)
         // Success: result = 1                                  (+5)
         uint64 cas_d = dst_r
         if cas_d == 0xFFFFFFFF { cas_d = 9 }
@@ -2769,10 +2784,10 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 val_r = ir_a64_resolve_src(s2_v, 11)
         uint64 as_retry = out_len
         emit_a64(0xC85FFC00 | (ptr_r << 5) | 9)       // LDAXR x9 (= old)
-        emit_a64_sub(13, 9, val_r)                    // x13 = new
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | 13)  // STLXR w12, x13
+        emit_a64_sub(16, 9, val_r)                    // x16 = new
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | 16)  // STLXR w17, x16
         uint64 as_back = as_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(as_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(as_back) << 5) | 17)
         if dst_r != 0xFFFFFFFF {
             emit_a64_mov(dst_r, 9)
         } else {
@@ -2787,10 +2802,10 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 val_r = ir_a64_resolve_src(s2_v, 11)
         uint64 aand_retry = out_len
         emit_a64(0xC85FFC00 | (ptr_r << 5) | 9)       // LDAXR x9 (= old)
-        emit_a64_and(13, 9, val_r)                    // x13 = new
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | 13)
+        emit_a64_and(16, 9, val_r)                    // x16 = new
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | 16)
         uint64 aand_back = aand_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(aand_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(aand_back) << 5) | 17)
         if dst_r != 0xFFFFFFFF {
             emit_a64_mov(dst_r, 9)
         } else {
@@ -2805,10 +2820,10 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 val_r = ir_a64_resolve_src(s2_v, 11)
         uint64 aor_retry = out_len
         emit_a64(0xC85FFC00 | (ptr_r << 5) | 9)       // LDAXR x9 (= old)
-        emit_a64_orr(13, 9, val_r)                    // x13 = new
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | 13)
+        emit_a64_orr(16, 9, val_r)                    // x16 = new
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | 16)
         uint64 aor_back = aor_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(aor_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(aor_back) << 5) | 17)
         if dst_r != 0xFFFFFFFF {
             emit_a64_mov(dst_r, 9)
         } else {
@@ -2823,10 +2838,10 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 val_r = ir_a64_resolve_src(s2_v, 11)
         uint64 axor_retry = out_len
         emit_a64(0xC85FFC00 | (ptr_r << 5) | 9)       // LDAXR x9 (= old)
-        emit_a64_eor(13, 9, val_r)                    // x13 = new
-        emit_a64(0xC800FC00 | (12 << 16) | (ptr_r << 5) | 13)
+        emit_a64_eor(16, 9, val_r)                    // x16 = new
+        emit_a64(0xC800FC00 | (17 << 16) | (ptr_r << 5) | 16)
         uint64 axor_back = axor_retry - out_len
-        emit_a64(0x35000000 | (a64_check_b19(axor_back) << 5) | 12)
+        emit_a64(0x35000000 | (a64_check_b19(axor_back) << 5) | 17)
         if dst_r != 0xFFFFFFFF {
             emit_a64_mov(dst_r, 9)
         } else {
