@@ -1,0 +1,96 @@
+// F1 NEW-A: in an @naked body the x86_64 colour file is r10, r11, rsi, rdi,
+// r8, r9, and atomic_sub/and/or/xor used to load the pointer into rdi -- a
+// colour -- destroying whatever value lived there. Each @naked function keeps
+// four values live across one atomic and folds them into `out`; main checks
+// `out` and the cell. add and cas are guards of the new code. IR only.
+// Prints OK and exits 0, else prints and exits with the failing check number.
+static u64[1] cell
+static u64[1] out
+static u64 g = 5
+@naked
+fn n_add() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 old = atomic_add(cell, a)
+    store64(out + 0, ((old * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+@naked
+fn n_sub() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 old = atomic_sub(cell, a)
+    store64(out + 0, ((old * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+@naked
+fn n_and() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 old = atomic_and(cell, a)
+    store64(out + 0, ((old * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+@naked
+fn n_or() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 old = atomic_or(cell, a)
+    store64(out + 0, ((old * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+@naked
+fn n_xor() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 old = atomic_xor(cell, a)
+    store64(out + 0, ((old * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+@naked
+fn n_cas() {
+    u64 a = g + 1
+    u64 b = g + 2
+    u64 c = g + 3
+    u64 d = g + 4
+    u64 ok = atomic_cas(cell, a, b)
+    store64(out + 0, ((ok * 10 + b) * 10 + c) * 10 + d)
+    asm { "ret" }
+}
+fn bad(u64 n) { println(n)  exit(n) }
+fn main() {
+    store64(cell, 2)
+    n_add()
+    if load64(out) != 2789 { bad(1) }
+    if load64(cell) != 8 { bad(2) }
+    n_sub()
+    if load64(out) != 8789 { bad(3) }
+    if load64(cell) != 2 { bad(4) }
+    store64(cell, 15)
+    n_and()
+    if load64(out) != 15789 { bad(5) }
+    if load64(cell) != 6 { bad(6) }
+    store64(cell, 1)
+    n_or()
+    if load64(out) != 1789 { bad(7) }
+    if load64(cell) != 7 { bad(8) }
+    n_xor()
+    if load64(out) != 7789 { bad(9) }
+    if load64(cell) != 1 { bad(10) }
+    store64(cell, 6)
+    n_cas()
+    if load64(out) != 1789 { bad(11) }
+    if load64(cell) != 7 { bad(12) }
+    println_str("OK")
+    exit(0)
+}

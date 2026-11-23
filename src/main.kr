@@ -3874,9 +3874,13 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
     emit_byte(0x0F)                         // mov %cr4,%eax
     emit_byte(0x20)
     emit_byte(0xE0)
-    emit_byte(0x83)                         // or $(1<<5),%eax   CR4.PAE
-    emit_byte(0xC8)
-    emit_byte(0x20)
+    // CR4 = PAE | OSFXSR | OSXMMEXCPT (F1, #340). OSFXSR is what lets SSE
+    // execute at all: without it the first SSE instruction -- any f64 the
+    // compiler emits -- is #UD, and with no IDT that is #GP -> #DF -> a
+    // triple fault (measured). OSXMMEXCPT makes an unmasked SIMD FP exception
+    // a #XM rather than a #UD. Intel SDM vol. 3 13.1.3.
+    emit_byte(0x0D)                         // or $0x620,%eax
+    emit_u32_le(0x620)
     emit_byte(0x0F)                         // mov %eax,%cr4
     emit_byte(0x22)
     emit_byte(0xE0)
@@ -3891,8 +3895,18 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
     emit_byte(0x0F)                         // mov %cr0,%eax
     emit_byte(0x20)
     emit_byte(0xC0)
-    emit_byte(0x0D)                         // or $0x80000001,%eax  PG|PE
-    emit_u32_le(0x80000001)
+    // CR0: clear EM (bit 2) and TS (bit 3), set MP (bit 1) along with PG|PE
+    // (F1, #340; SDM 13.1.3). Multiboot 0.6.96 3.2 defines only PE and PG, so
+    // EM and TS are cleared rather than assumed -- EM=1 makes SSE #UD, TS=1
+    // makes it #NM (boot gate L11's CR0 trapper legs set each one first).
+    // THIS IS THE STUB'S WHOLE FP CONTRACT: CR0.NE, the x87 control word, MXCSR
+    // and XCR0/AVX are left as the loader left them (LANGUAGE.md). KR emits no
+    // x87 and no VEX instructions, and its SSE code assumes MXCSR's reset value.
+    emit_byte(0x83)                         // and $0xfffffff3,%eax  ~(EM|TS)
+    emit_byte(0xE0)
+    emit_byte(0xF3)
+    emit_byte(0x0D)                         // or $0x80000003,%eax  PG|MP|PE
+    emit_u32_le(0x80000003)
     emit_byte(0x0F)                         // mov %eax,%cr0
     emit_byte(0x22)
     emit_byte(0xC0)
@@ -4177,9 +4191,12 @@ fn emit_x86_reset_vector_stage(uint64 sp) {
     emit_byte(0x0F)                      // mov %cr4,%eax
     emit_byte(0x20)
     emit_byte(0xE0)
-    emit_byte(0x83)                      // or $(1<<5),%eax   CR4.PAE
-    emit_byte(0xC8)
-    emit_byte(0x20)
+    // CR4 = PAE | OSFXSR | OSXMMEXCPT and, below, CR0.EM/TS cleared and MP set:
+    // the same SSE enable as emit_x86_image_stub, for the same reason (F1,
+    // #340). At reset EM = TS = 0 already, so the CR0 edits are for parity
+    // with the multiboot stub, whose loader guarantees neither.
+    emit_byte(0x0D)                      // or $0x620,%eax  PAE|OSFXSR|OSXMMEXCPT
+    emit_u32_le(0x620)
     emit_byte(0x0F)                      // mov %eax,%cr4
     emit_byte(0x22)
     emit_byte(0xE0)
@@ -4194,8 +4211,11 @@ fn emit_x86_reset_vector_stage(uint64 sp) {
     emit_byte(0x0F)                      // mov %cr0,%eax
     emit_byte(0x20)
     emit_byte(0xC0)
-    emit_byte(0x0D)                      // or $0x80000001,%eax  PG|PE
-    emit_u32_le(0x80000001)
+    emit_byte(0x83)                      // and $0xfffffff3,%eax  ~(EM|TS)
+    emit_byte(0xE0)
+    emit_byte(0xF3)
+    emit_byte(0x0D)                      // or $0x80000003,%eax  PG|MP|PE
+    emit_u32_le(0x80000003)
     emit_byte(0x0F)                      // mov %eax,%cr0
     emit_byte(0x22)
     emit_byte(0xC0)
@@ -5377,6 +5397,46 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         uint64 stb_lo = stack_top & 0xFFFF
         uint64 stb_w0 = 0xD2A00000 | (stb_hi << 5)      // movz x0, #hi, lsl 16
         uint64 stb_w1 = 0xF2800000 | (stb_lo << 5)      // movk x0, #lo
+        // FP/SIMD ENABLE, FIRST (F1, #340): twenty words before the SP setup.
+        // Without them CPACR_EL1.FPEN is 0 at reset and the first FP/SIMD
+        // instruction -- any function saving d8-d15 -- traps with EC 0x07.
+        // x9 only, so x0 (the FDT pointer under --image-header) is untouched
+        // until the movz below. Every write is a read-modify-write, so RES1
+        // bits and UNKNOWN fields are kept as found; HCR_EL2 is read, never
+        // written. Encodings from llvm-mc -triple=aarch64.
+        //   EL1: CPACR_EL1.FPEN = 0b11.
+        //   EL2: HCR_EL2.E2H decides CPTR_EL2's layout -- its reset value is
+        //        UNKNOWN and VHE cores (QEMU -cpu max) exist -- so it is READ:
+        //        E2H = 1 -> FPEN (21:20) = 0b11 (the CPACR layout); E2H = 0 ->
+        //        TFP (bit 10) = 0. CPACR_EL1 is not written at EL2 (with E2H = 1
+        //        an EL2 access to it is redirected to CPTR_EL2 anyway).
+        //   EL3: unsupported. The stub parks on its own `wfe; b` loop (stub +
+        //        0x38/0x3c, x9 = CurrentEL = 0xc) and never calls the entry,
+        //        rather than run it with CPTR_EL3 unconfigured. Not `b .`, so
+        //        the stub's unique halt word stays unique.
+        // Validated under QEMU (virt; cortex-a57 and max; EL1, EL2 with E2H 0
+        // and 1, EL3 -- boot gate leg L11); real hardware is reasoned, not run.
+        emit_a64(0xD5384249)                            // mrs  x9, CurrentEL
+        emit_a64(0xF100313F)                            // cmp  x9, #12      EL3?
+        emit_a64(0x54000180)                            // b.eq el3
+        emit_a64(0xF100213F)                            // cmp  x9, #8       EL2?
+        emit_a64(0x54000181)                            // b.ne el1
+        emit_a64(0xD53C1109)                            // mrs  x9, hcr_el2
+        emit_a64(0xB6100089)                            // tbz  x9, #34, nvhe
+        emit_a64(0xD53C1149)                            // mrs  x9, cptr_el2   E2H=1
+        emit_a64(0xB26C0529)                            // orr  x9, x9, #0x300000
+        emit_a64(0x14000003)                            // b    wr2
+        emit_a64(0xD53C1149)                            // nvhe: mrs x9, cptr_el2
+        emit_a64(0x9275F929)                            // and  x9, x9, #~0x400
+        emit_a64(0xD51C1149)                            // wr2: msr cptr_el2, x9
+        emit_a64(0x14000006)                            // b    sync
+        emit_a64(0xD503205F)                            // el3: wfe
+        emit_a64(0x17FFFFFF)                            // b    el3
+        emit_a64(0xD5381049)                            // el1: mrs x9, cpacr_el1
+        emit_a64(0xB26C0529)                            // orr  x9, x9, #0x300000
+        emit_a64(0xD5181049)                            // msr  cpacr_el1, x9
+        emit_a64(0xD5033FDF)                            // sync: isb
+
         emit_a64(stb_w0)
         emit_a64(stb_w1)
         emit_a64(0x9100001F)                            // mov sp, x0

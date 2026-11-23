@@ -330,6 +330,12 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #     *_windows_obj;
 #   #302 (--legacy float values): probe_io.kr's f32/f64 conversions and float
 #     negation -- the probe_* --legacy and object rows.
+# F1 (#340): the bare-metal entry stubs enable FP/SIMD, so the six stub rows
+#   bm_image_stub_{arm64,x86_64}_{arith,bmarr} and bm_resetvec_x86_64_{arith,bmarr}
+#   move again (already listed above, from L1). Measured against F1's own base
+#   (TN_BASE=9371dbe6, G1_MOVED_WANT=those six): exactly those six move, exit
+#   statuses unchanged; F1's atomics lowering moves nothing here (no gate-1 input
+#   uses an atomic).
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir

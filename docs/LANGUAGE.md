@@ -1176,7 +1176,16 @@ which no single-threaded test can see.
 
 What is emitted, measured with `--emit=asm` and by decoding the raw words:
 
-- **x86_64**: `LOCK`-prefixed instructions.
+- **x86_64**, IR backend (the default):
+  - `atomic_store` is **`xchg [ptr], reg`** through a scratch register. An
+    `xchg` with memory is implicitly locked, i.e. a full barrier, so a later
+    load cannot pass the store (the `store_buffering_litmus atomic` row measures
+    it). The register holding the value you stored is not changed.
+  - `atomic_load` is a `mov` followed by `mfence`.
+  - `atomic_add` / `atomic_sub` are `lock xadd`; `atomic_cas` is
+    `lock cmpxchg`; `atomic_and` / `or` / `xor` are a `lock cmpxchg` retry loop.
+- **x86_64, `--legacy`** (and therefore `--emit=obj`/`--emit=lkm`): the same
+  instructions (`lock xchg`, `mov` + `mfence`, `lock xadd`, `lock cmpxchg`).
 - **ARM64**: `atomic_cas` and the read-modify-writes become **`LDAXR`/`STLXR`**
   retry loops — the *acquire/release* exclusive forms, not plain `LDXR`/`STXR`.
   `atomic_load` and `atomic_store` become **`LDAR`** and **`STLR`**.
@@ -1184,6 +1193,22 @@ What is emitted, measured with `--emit=asm` and by decoding the raw words:
 That the ARM64 forms carry acquire/release ordering is not incidental: it is
 what lets a lock built from `atomic_cas` and `atomic_store` publish the writes
 made inside its critical section without an explicit `dmb`.
+
+**Every atomic is sequentially consistent on both architectures**, including
+the store→load pattern (store your flag, then load another thread's): on
+x86_64 because `atomic_store` is an `xchg`, on ARM64 because a later `LDAR`
+cannot pass an earlier `STLR`. **No atomic changes its value operand**: after
+`atomic_store(p, v)` or `old = atomic_add(p, v)` the variable `v` still holds
+what it held before the call.
+
+**What the `mfence` after an x86_64 `atomic_load` does — and does not.** For
+ordinary (write-back) memory it adds nothing: x86 never reorders a load with a
+later load or a later store. What it still orders is a load from
+write-combining or otherwise weakly-ordered memory before the accesses after
+it. It does **not** make an earlier plain store (`store64`, or a store inside
+an `asm` block) visible before the load — the fence comes after the load. If a
+plain store must be ordered before a later load, make the store an
+`atomic_store` or put `dmb()` between them.
 
 ---
 
@@ -2256,14 +2281,46 @@ something else has to set up the stack and branch to `load + entry`.
 `--stack-top=` opts into an emitted entry stub, and the image becomes
 self-sufficient:
 
-* **arm64** — `movz`/`movk` the stack top into `x0`, `mov sp, x0`, `bl` the
-  entry function, then `b .`. Boot it by parking the reset PC on
-  `load + entry`.
+* **arm64** — first enables FP/SIMD (below), then `movz`/`movk` the stack top
+  into `x0`, `mov sp, x0`, `bl` the entry function, then `b .` — which sits at
+  `entry + 96`. Boot it by parking the reset PC on `load + entry`.
 * **x86_64** — a multiboot header followed by a 32-bit trampoline that builds
-  an identity map of the first 1 GiB, enables PAE + long mode, loads a 64-bit
-  GDT, sets RSP and calls the entry function, then `hlt; jmp .`. The header
-  carries the load and entry addresses, so `qemu-system-x86_64 -kernel` is
-  the whole command line.
+  an identity map of the first 1 GiB, enables PAE + long mode and SSE (below),
+  loads a 64-bit GDT, sets RSP and calls the entry function, then `hlt; jmp .`.
+  The header carries the load and entry addresses, so
+  `qemu-system-x86_64 -kernel` is the whole command line.
+
+**Floating point in a bare image.** Both stubs enable the FP/SIMD unit before
+the entry function runs, so `f32`/`f64` code — and any function the compiler
+gives a `d8`–`d15` save — works from the first instruction:
+
+* **x86_64** sets `CR4.OSFXSR` and `CR4.OSXMMEXCPT` and, in the same `CR0`
+  write that enables paging, sets `CR0.MP` and clears `CR0.EM` and `CR0.TS`.
+  **Nothing else**: `CR0.NE`, the x87 control word (no `fninit`), `MXCSR` (no
+  `ldmxcsr`) and `XCR0` / AVX are left as reset or the loader left them. KR
+  emits no x87 and no VEX instructions, and its SSE code assumes `MXCSR`'s
+  reset value (round to nearest, every exception masked).
+* **arm64** reads `CurrentEL`:
+  * **EL1** — sets `CPACR_EL1.FPEN` to `0b11`.
+  * **EL2** — reads `HCR_EL2.E2H` (its reset value is architecturally UNKNOWN,
+    and VHE cores exist), and then sets `CPTR_EL2.FPEN` to `0b11` when E2H = 1
+    (`CPTR_EL2` has the `CPACR_EL1` layout then) or clears `CPTR_EL2.TFP` when
+    E2H = 0. `HCR_EL2` is never written, `CPACR_EL1` is not set at EL2, and the
+    entry function runs at EL2.
+  * **EL3** — unsupported, and refused loudly rather than run in an
+    unconfigured state: the stub parks on its own `wfe` loop at
+    `entry + 0x38` with `x9` = `0xc` (`CurrentEL`) and never calls the entry
+    function.
+
+  Every write is a read-modify-write, so reserved and unknown fields keep the
+  values found. The stub uses `x9` only, so `x0` is untouched until the stack
+  setup. **Validated under QEMU** (`virt`, Cortex-A57 and `max`; EL1, EL2 with
+  E2H = 0 and 1, EL3 — boot gate leg L11); real hardware is reasoned from the
+  architecture, not run.
+
+`--emit=uefi` needs neither: UEFI firmware enters with FP/SSE (x86_64) and
+FP/SIMD (AArch64) already enabled. An image built **without** `--stack-top=`
+has no stub, so enabling FP is whoever-loads-it's job.
 
 The stub's trailing halt is the entry function's **return** site: when the
 entry function returns, the machine parks there rather than running off the
@@ -2457,7 +2514,9 @@ the flag surface only: `--reset-vector` now emits a self-contained
 payload after it, zero-fills to exactly 65536 bytes and plants the 3-byte
 reset `jmp` at `0xFFF0`. The artifact has been booted with
 `qemu-system-x86_64 -bios` on one machine and printed `RPL` followed by its
-payload's own computed output. It does
+payload's own computed output. The stage enables SSE exactly as the
+`--stack-top=` stub does (`CR4.OSFXSR`/`OSXMMEXCPT`, `CR0.MP`, `CR0.EM` and
+`CR0.TS` clear — see *Floating point in a bare image* above). It does
 **not claim** real hardware, real firmware, or any BIOS other than QEMU's
 `-bios` mapping behaviour.
 
@@ -2465,7 +2524,7 @@ The build prints a second report line:
 
 ```
 image: arch=x86_64 entry=0 filesz=65536 memsz=65536 load=0
-reset-vector: payoff=304 paylen=1016 kentoff=676 stack=589824
+reset-vector: payoff=320 paylen=1016 kentoff=676 stack=589824
 ```
 
 `entry=0` is the stage's own first byte — the CPU resets to `CS=f000:IP=fff0`
@@ -2692,8 +2751,8 @@ address of its own choosing, and enters directly. *Places*, not *relocates*:
 there is no `.reloc` section and no fixup is ever applied to the image — see
 `ImageBase` below.
 Unlike `--emit=image` it needs no loader of yours and no
-entry stub: firmware enters in long mode with paging on and a stack already
-set up, so there is nothing for a trampoline to do. Consequently
+entry stub: firmware enters in long mode with paging on, FP/SSE enabled and a
+stack already set up, so there is nothing for a trampoline to do. Consequently
 `--load-addr=`, `--stack-top=` and `--image-header` are all **refused** with
 this mode — they describe a flat image somebody else has to place, and
 firmware places this one itself. The build prints a report line:

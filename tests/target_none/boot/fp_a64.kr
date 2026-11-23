@@ -1,0 +1,39 @@
+// Boot-gate leg L11 subject, arm64 (F1, #340): a float in a bare boot, at EL1
+// or EL2. main is FP-free on purpose (KR saves d8-d15 in a function that uses
+// them, so FP in main would trap in its prologue before anything prints): it
+// prints the state the stub left (FPSTATE) -- CurrentEL, and CPACR_EL1 at EL1
+// or HCR_EL2.E2H, CPTR_EL2 and the trapper's mailbox (the state it CREATED)
+// at EL2 -- then FPPRE, then calls fp_work. "10500" is not a literal here.
+// @MAILBOX@ is substituted by the gate (A64_STUB + 0x100) so the address the
+// trapper writes and the address this reads cannot drift apart.
+import "../std/uart_pl011.kr"
+static uint64 seed = 0
+fn fp_work() {
+    seed = 7
+    f64 a = int_to_f64(seed)
+    f64 b = a * int_to_f64(3) / int_to_f64(2)
+    print(f64_to_int(b * int_to_f64(1000)))
+    println_str(" FPOK")
+}
+fn main() -> uint64 {
+    pl011_init()
+    uint64 el = 0
+    asm { "mrs x9, currentel" } out(x9 -> el)
+    print_str("FPSTATE el=") print(el >> 2)
+    if el == 8 {
+        uint64 h = 0
+        uint64 c = 0
+        asm { "mrs x9, hcr_el2" } out(x9 -> h)
+        asm { "mrs x9, cptr_el2" } out(x9 -> c)
+        print_str(" e2h=") print((h >> 34) & 1) print_str(" cptr_el2=") print(c)
+        print_str(" pre_cptr=") print(load64(@MAILBOX@)) print_str(" pre_hcr=") print(load64(@MAILBOX@ + 8))
+    } else {
+        uint64 c = 0
+        asm { "mrs x9, cpacr_el1" } out(x9 -> c)
+        print_str(" cpacr_el1=") print(c)
+    }
+    println_str("")
+    println_str("FPPRE")
+    fp_work()
+    return 0
+}

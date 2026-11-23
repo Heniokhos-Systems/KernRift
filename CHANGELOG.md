@@ -6,6 +6,34 @@ All notable changes to `kernriftc` are documented in this file.
 
 ### Fixed — correctness
 
+**`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
+operand was not in a register -- a static's address hoisted out of a CAS loop, or plain register
+pressure, also under `--O0` -- the default IR backend loaded it into rax and then overwrote rax with
+the expected value, so `lock cmpxchg` operated on the expected value as an address (a crash, or a
+write somewhere else). `--legacy`, `--emit=obj`/`lkm` and arm64 were correct.
+
+**`atomic_add` changed its delta operand (#101, x86_64).** `lock xadd` returned the old value in
+the delta's own register, so code that used the delta after the call read the old value instead
+(`v = 6; old = atomic_add(p, v); v * 100 + old` was 4040, not 640). Also fixed in the same pass:
+in a `@naked` function `atomic_sub`/`and`/`or`/`xor` destroyed a value held in rdi (and on Windows
+clobbered rdi, which the caller owns); on arm64 every atomic read-modify-write and `atomic_cas` in a
+`@naked` function used two of its four registers as scratch (a crash, measured); and an arm64
+`atomic_cas` whose operands lived in stack slots more than 32 KiB up compared against an address
+and reported failure. No atomic now changes any of its operands.
+
+**`atomic_store` is sequentially consistent on x86_64 (#341).** It was a plain `mov`, so a later
+`atomic_load` of another word could complete before it (the Dekker / store-buffering pattern),
+contrary to LANGUAGE.md. It is now `xchg` through a scratch register: a full barrier, and the
+register holding the stored value is unchanged. arm64 (`STLR` then `LDAR`) already was.
+
+**Bare-metal entry stubs enable floating point (#340).** Images built with `--stack-top=` (both
+arches), `--reset-vector`, `--image-header` or `--emit=fatimage` now enable SSE (x86_64:
+`CR4.OSFXSR`/`OSXMMEXCPT`, `CR0.MP`, `CR0.EM`/`TS` cleared) or FP/SIMD (arm64: `CPACR_EL1` at EL1;
+at EL2 `CPTR_EL2` in the layout `HCR_EL2.E2H` selects) before the entry function runs. Previously
+the first floating-point instruction -- or any function saving `d8`-`d15` -- trapped (x86: a triple
+fault). An arm64 image entered at EL3 now parks in its stub instead of running the entry function
+in an unconfigured state. Rebuild bare-metal images; the arm64 stub's halt moved to `entry + 96`.
+
 **Fixed: an unused memory read was silently deleted (#199).** On every architecture the default IR
 backend removed a `load8`..`load64`, an `unsafe { *(p as T) -> v }` read, a struct-field or
 array/slice read through a pointer, a `str_len`/`str_eq` or a struct `==` whenever its value was not
