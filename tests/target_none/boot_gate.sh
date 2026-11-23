@@ -450,6 +450,10 @@ X86_LOAD=0x400000
 # x86_64: BELOW the image (0x90000 < 0x400000) and below the 1 GiB identity
 # map — both preconditions Task 4 validates and refuses on.
 A64_STACK_TOP=0x40800000
+# Offset of the arm64 stub's halt (`b .`) from its reported entry: 20 words of
+# FP/SIMD enable (F1, #340: EL1 / EL2 by HCR_EL2.E2H / EL3 park) + movz, movk,
+# mov sp, bl = 24 words = 96 bytes. Every halt cross-check below reads this.
+A64_STUB_HALT=96
 X86_STACK_TOP=0x90000
 
 # Compile a gate program to a RAW HEADERLESS IMAGE and echo the ENTRY FILE
@@ -491,7 +495,8 @@ X86_STACK_TOP=0x90000
 #
 # THE OPTIONAL 4th ARGUMENT IS `--stack-top=<v>`, and it is what makes the
 # artifact SELF-SUFFICIENT (B2 tasks 3 and 4): with it the compiler emits its
-# own entry stub — arm64 `movz/movk/mov sp,x0; bl <entry>; b .`, x86_64 a
+# own entry stub — arm64 the FP/SIMD enable (F1), then `movz/movk/mov sp,x0;
+# bl <entry>; b .`, x86_64 a
 # multiboot header plus a 32-bit long-mode trampoline — and the reported
 # `entry` is the STUB, not the entry function. Without it the output is B1's
 # bare blob for somebody else's loader, which is what L3 still uses.
@@ -1459,11 +1464,11 @@ leg1() {
 #      PL011 base, `str w20,[x19]` through a garbage x0/x1 pair, then `ret` to
 #      an x30 the reset never set. No formatted digits can come out of it.
 #
-#      D5, THE RETURN-TO-HALT: `L2_halt_parked`. The stub's fifth word is
+#      D5, THE RETURN-TO-HALT: `L2_halt_parked`. The stub's last word is
 #      `b .`, so after `main` returns the PC must PARK on it. The address is
 #      not written down — it is the UNIQUE 0x14000000 in the image, found by
 #      the same `loop_offset_a64` L3 uses, and cross-checked against
-#      `entry + 16` so that a stub whose halt moved cannot pass by accident.
+#      `entry + A64_STUB_HALT` so that a stub whose halt moved cannot pass by accident.
 # =============================================================================
 leg2() {
     echo "--- L2: arm64 self-boot (no stub file) + computed sentinel ---"
@@ -1482,8 +1487,8 @@ leg2() {
     if ! halt=$(loop_offset_a64 "$img"); then
         bad "L2_halt_parked" "self-branch count: $halt"; return
     fi
-    if [ "$halt" != $(( entry + 16 )) ]; then
-        bad "L2_halt_parked" "the unique 'b .' is at $halt, but the stub's halt must be at entry + 16 = $(( entry + 16 ))"; return
+    if [ "$halt" != $(( entry + A64_STUB_HALT )) ]; then
+        bad "L2_halt_parked" "the unique 'b .' is at $halt, but the stub's halt must be at entry + $A64_STUB_HALT = $(( entry + A64_STUB_HALT ))"; return
     fi
     want_pc=$(printf %x $(( A64_LOAD + halt )))
     # ---- the subject, and D5 ----------------------------------------------
@@ -1497,7 +1502,7 @@ leg2() {
         bad "L2_self_boot_sentinel" "serial held: '$(tr '\n' ' ' <"$WORK/l2_ser.txt")'"
     fi
     if [ "$PARKED_PC" = "$want_pc" ]; then
-        ok "L2_halt_parked" "PC parked at 0x$want_pc == load + entry + 16, the stub's own 'b .' — so main RETURNED into it (D5)"
+        ok "L2_halt_parked" "PC parked at 0x$want_pc == load + entry + $A64_STUB_HALT, the stub's own 'b .' — so main RETURNED into it (D5)"
     else
         bad "L2_halt_parked" "pc=$PARKED_PC want=$want_pc"
     fi
@@ -1815,7 +1820,7 @@ leg4() {
 #      sentinel on the wire proves the program ran; it does not prove control
 #      arrived through `bl <entry>` from the stub. Parking on the stub's own
 #      `b .` after main returns does — the PC is read over QMP and cross-checked
-#      against `entry + 16`, so a stub whose halt moved cannot pass by accident.
+#      against `entry + A64_STUB_HALT`, so a stub whose halt moved cannot pass by accident.
 #      That `b .` is also still the UNIQUE 0x14000000 in the image, which is a
 #      standing obligation on code0 — but NOT because the placeholder is the
 #      same word. It is not: the placeholder is 0 (`udf #0`), and 0x14000000
@@ -1856,8 +1861,8 @@ leg5() {
         # itself, which is a different defect from the one L2 guards.
         bad "L5_halt_parked" "self-branch count: $halt (AMBIG:2 means code0 was patched to branch to ITSELF)"; return
     fi
-    if [ "$halt" != $(( entry + 16 )) ]; then
-        bad "L5_halt_parked" "the unique 'b .' is at $halt, but the stub's halt must be at entry + 16 = $(( entry + 16 ))"; return
+    if [ "$halt" != $(( entry + A64_STUB_HALT )) ]; then
+        bad "L5_halt_parked" "the unique 'b .' is at $halt, but the stub's halt must be at entry + $A64_STUB_HALT = $(( entry + A64_STUB_HALT ))"; return
     fi
     want_pc=$(printf %x $(( A64_LOAD + halt )))
     # ---- the subject: enter at the HEADER, not at the stub -----------------
@@ -1871,7 +1876,7 @@ leg5() {
         bad "L5_header_boots_from_offset0" "serial held: '$(tr '\n' ' ' <"$WORK/l5_ser.txt")'"
     fi
     if [ "$PARKED_PC" = "$want_pc" ]; then
-        ok "L5_halt_parked" "PC parked at 0x$want_pc == load + entry + 16, the stub's own 'b .' — so code0 branched to the stub and main RETURNED into it"
+        ok "L5_halt_parked" "PC parked at 0x$want_pc == load + entry + $A64_STUB_HALT, the stub's own 'b .' — so code0 branched to the stub and main RETURNED into it"
     else
         bad "L5_halt_parked" "pc=$PARKED_PC want=$want_pc"
     fi
@@ -2088,8 +2093,8 @@ leg6() {
     if ! halt=$(loop_offset_a64 "$img"); then
         bad "L6_kernel_boots" "self-branch count: $halt (no address to read a load base through)"; return
     fi
-    if [ "$halt" != $(( entry + 16 )) ]; then
-        bad "L6_kernel_boots" "the unique 'b .' is at $halt, but the stub's halt must be at entry + 16 = $(( entry + 16 ))"; return
+    if [ "$halt" != $(( entry + A64_STUB_HALT )) ]; then
+        bad "L6_kernel_boots" "the unique 'b .' is at $halt, but the stub's halt must be at entry + $A64_STUB_HALT = $(( entry + A64_STUB_HALT ))"; return
     fi
     # The two code0 mutants below are derived from the WORD THAT IS IN THE FILE,
     # not from the compiler's reported entry: `b <stub>` is asserted here so

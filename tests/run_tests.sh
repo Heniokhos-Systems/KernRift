@@ -27440,7 +27440,8 @@ stb_build() {
     echo "$o" | sed -n 's/^image: .* entry=\([0-9]*\) filesz=\([0-9]*\) .*/\1 \2/p'
 }
 
-# Decode the five words at <off> and check them against the spec-D2 encodings.
+# Decode the stub at <off> and check it against the spec-D2 encodings: the 20
+# FP/SIMD-enable words F1 (#340) put first, exactly, then the five words.
 # $1 image, $2 stub offset, $3 stack top, $4 expected BL target offset.
 # Prints every mismatch it finds (not just the first) and exits nonzero.
 #
@@ -27475,12 +27476,18 @@ stb_check_py() {
 import struct, sys
 img, off, sp, want = sys.argv[1], int(sys.argv[2]), int(sys.argv[3], 0), int(sys.argv[4])
 d = open(img, "rb").read()
-if off + 20 > len(d):
+if off + 100 > len(d):
     print("stub at %d does not fit in a %d-byte image" % (off, len(d))); sys.exit(1)
+FP = (0xd5384249, 0xf100313f, 0x54000180, 0xf100213f, 0x54000181, 0xd53c1109, 0xb6100089,
+      0xd53c1149, 0xb26c0529, 0x14000003, 0xd53c1149, 0x9275f929, 0xd51c1149, 0x14000006,
+      0xd503205f, 0x17ffffff, 0xd5381049, 0xb26c0529, 0xd5181049, 0xd5033fdf)
+fw = struct.unpack("<20I", d[off:off + 80])
+fp_bad = ["fp word%d %08x != %08x" % (i, a, b) for i, (a, b) in enumerate(zip(fw, FP)) if a != b]
+off = off + 80
 w = list(struct.unpack("<5I", d[off:off + 20]))
 e0 = 0xd2a00000 | (((sp >> 16) & 0xffff) << 5)      # movz x0, #sp[31:16], lsl 16
 e1 = 0xf2800000 | ((sp & 0xffff) << 5)              # movk x0, #sp[15:0]
-bad = []
+bad = fp_bad
 if w[0] != e0: bad.append("word0 %08x != movz %08x" % (w[0], e0))
 if w[1] != e1: bad.append("word1 %08x != movk %08x" % (w[1], e1))
 if w[2] != 0x9100001f: bad.append("word2 %08x != mov sp,x0 9100001f" % w[2])
