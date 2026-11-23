@@ -12913,7 +12913,15 @@ else
     if [ "$TC_RC" = 0 ] && [ -s "$TC_D/sc.bin" ] \
        && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/sc.err" \
        && grep -qx 'krc: test hook: guarded arena released by guard_free' "$TC_D/sc.err"; then
-        PASS=$((PASS + 1)); echo "  guard_arenas_hook_self_check: PASS"
+        # Negative leg: the flag without the hook is refused (exit 1), so
+        # it can never shrink a real compile's arena.
+        rm -f "$TC_D/sc.bin"
+        ( ulimit -c 0; env -u KRC_TEST__GUARD_ARENAS timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
+        if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/sc.bin" ] && grep -q -- '--test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1' "$TC_D/sc.err"; then
+            PASS=$((PASS + 1)); echo "  guard_arenas_hook_self_check: PASS (and --test-ast-realloc without the hook is refused)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (--test-ast-realloc without the hook: rc $TC_RC, want 1 and the refusal; stderr: $(head -c 200 "$TC_D/sc.err" | tr '\n' '|'))"
+        fi
     else
         FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (rc $TC_RC, want 0; stderr: $(head -c 300 "$TC_D/sc.err" | tr '\n' '|'))"
     fi

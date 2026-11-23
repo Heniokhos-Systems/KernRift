@@ -4580,15 +4580,24 @@ fn guard_round(uint64 len) -> uint64 {
 fn guard_alloc(uint64 len) -> uint64 {
     uint64 r = guard_round(len)
     uint64 m = 0
+    uint64 pr = 1
     if get_target_os() != 2 {
         m = syscall_raw(guard_nr(0), 0, r + 4096, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
         if m <= 0xFFFFFFFFFFFFF000 && m != 0 {
-            syscall_raw(guard_nr(1), m + r, 4096, 0, 0, 0, 0)
+            pr = syscall_raw(guard_nr(1), m + r, 4096, 0, 0, 0, 0)
         }
     }
     if m > 0xFFFFFFFFFFFFF000 || m == 0 {
         uint64 om = "krc: test hook KRC_TEST__GUARD_ARENAS: mmap failed\n"
         write(2, om, str_len(om))
+        fatal_exit()
+    }
+    // Without the guard page the witness would pass vacuously: an
+    // out-of-bounds write would land in the extra page and nothing would
+    // fault.
+    if pr != 0 {
+        uint64 pm = "krc: test hook KRC_TEST__GUARD_ARENAS: mprotect of the guard page failed\n"
+        write(2, pm, str_len(pm))
         fatal_exit()
     }
     if krc_guard_banner == 0 {
@@ -11210,6 +11219,13 @@ fn main() {
                 // capacity, which takes ast_init's "capacity differs" branch.
                 // Under KRC_TEST__GUARD_ARENAS that branch must release the
                 // guarded arena with guard_free (guard_arenas_hook_self_check).
+                // Refused without the hook: it exists only to exercise that
+                // branch, and a half-size arena is no use to anything else.
+                if krc_guard_arenas == 0 {
+                    uint64 tam = "krc: --test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1\n"
+                    write(2, tam, str_len(tam))
+                    fatal_exit()
+                }
                 krc_test_ast_realloc = 1
             } else if str_eq_full(arg, "--test-out-audit") != 0 {
                 // Internal, undocumented in --help, test-only (#143 option C,
