@@ -12932,8 +12932,13 @@ for p, t in src.items():
             bad.append('%s:%d: numeric cap at an allocation site: %s' % (p, n, l.strip()))
 for p in ('src/inliner.kr', 'src/ir_xtensa.kr', 'docs/ARCHITECTURE.md', 'tests/run_tests.sh'):
     t = open(p, encoding='utf-8', errors='replace').read()
-    if p == 'tests/run_tests.sh':
-        t = t.replace('past the old 524288', '')   # this block's own comment
+    if p == 'tests/run_tests.sh':   # minus this TC block, which names the old cap
+        a = t.find('# --- TC: the token and AST caps (#338)')
+        b = t.find('\n# 5. Align' + 'ment. A volatile', a)   # split: this line must not match itself
+        if a < 0 or b < 0:
+            bad.append('tests/run_tests.sh: the TC block markers are missing')
+        else:
+            t = t[:a] + t[b:]
     if '524288' in t or '524,288' in t:
         bad.append('%s still quotes 524288 (name the constant)' % p)
 print('; '.join(bad))
@@ -12945,9 +12950,11 @@ else FAIL=$((FAIL + 1)); echo "FAIL: token_caps_single_definition ($TC_WHY)"; fi
 # 8. fat_build_address_space_floor (guard): the default (fat) build re-inits
 # the AST arena once per slice, and --emit=fatimage runs compile() once per
 # slice. Each must reuse its arena and token buffer, or a 2^21 cap costs
-# ~420 MB of address space per fat compile (measured: 649 / 717 MB). Limits:
-# fat tiny 300 MB, fat self-compile 400 MB, fatimage 300 MB (base floors 226,
-# 298, 179 MB). Linux only: ulimit -v means something else elsewhere.
+# ~420 MB more address space per fat compile. Measured floors (fat tiny / fat
+# self-compile / fatimage): base (524288, fresh per slice) 229 / 298 / 183 MB;
+# reuse at 2^21 188 / 257 / 206 MB; no AST reuse 649 / 717 MB; no token-buffer
+# reuse ~271 MB for the fatimage. Limits 300 / 400 / 240 MB sit between.
+# Linux only: ulimit -v means something else elsewhere.
 TOTAL=$((TOTAL + 1))
 if [ "$TC_LINUX" != 1 ]; then
     skip_row fat_build_address_space_floor "ulimit -v address-space limits are Linux-only here ($(uname -s))"
@@ -12961,8 +12968,8 @@ else
     else
         TC_WHY="$TC_WHY [build/krc.kr missing -- run make build/krc.kr]"
     fi
-    ( ulimit -v 300000; timeout 120 "$KRC_RAW_CC" --emit=fatimage --arch=x86_64,arm64 --target=none "$TC_D/fb.kr" -o "$TC_D/fb.img" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fatimage under 300 MB failed]"
-    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  fat_build_address_space_floor: PASS (fat tiny < 300 MB, fat self < 400 MB, fatimage < 300 MB)"
+    ( ulimit -v 240000; timeout 120 "$KRC_RAW_CC" --emit=fatimage --arch=x86_64,arm64 --target=none "$TC_D/fb.kr" -o "$TC_D/fb.img" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fatimage under 240 MB failed]"
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  fat_build_address_space_floor: PASS (fat tiny < 300 MB, fat self < 400 MB, fatimage < 240 MB)"
     else FAIL=$((FAIL + 1)); echo "FAIL: fat_build_address_space_floor ($TC_WHY)"; fi
     rm -f "$TC_D"/ft.* "$TC_D"/fb.* "$TC_D"/fs.bin
 fi
@@ -21143,7 +21150,8 @@ rm -f "$REPO_ROOT/test_tmp_$$.kr"
 # Regression: inline_walk's Index (kind 37) case walked `data1`, which for that
 # kind is the array NAME TOKEN, and handed it to a function that indexes the
 # AST arena -- a token index used as a node index. It never faulted (both
-# arenas are 524288 entries, so the number is always in bounds) and it never
+# arenas are the same size, KRC_TOKEN_CAP == KRC_AST_NODE_CAP, so the number
+# is always in bounds) and it never
 # produced a wrong answer (a body containing a call is not inlinable, so the
 # only context-dependent guard -- the recursion check -- can never be reached
 # through that edge). It simply walked an unrelated subtree while the field

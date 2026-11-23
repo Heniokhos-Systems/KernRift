@@ -141,6 +141,15 @@ static uint64 tok_buf = 0       // pointer to token output buffer
 static uint64 tok_count = 0     // number of tokens emitted
 static uint64 tok_capacity = 0  // max tokens in buffer
 
+// The most tokens one compilation unit (a file with all its imports) may have
+// (#338). The ONE definition: every token buffer is sized from it (main.kr,
+// krc_token_buffer: KRC_TOKEN_CAP + 1 slots -- the spare slot is where the
+// xtensa backend parks its synthetic __xt_pcbase token, ir_xtensa.kr), and
+// tests/helpers/cap_headroom.sh reads it from this line for `make check`'s
+// headroom gate. Raising it costs address space, not memory: the buffer is
+// lazily mapped and only the slots the lexer fills are touched.
+static uint64 KRC_TOKEN_CAP = 2097152
+
 // Language profile (versioned surface layer from the Living Compiler blueprint)
 // 0 = stable  — default; production-safe features only
 // 1 = experimental — allows features under active development
@@ -378,6 +387,20 @@ fn lexer_run() -> uint64 {
 fn lex_report(uint64 start, uint64 tok_line, uint64 msg_a, uint64 txt, uint64 txt_len, uint64 msg_b) {
     lex_err_count = lex_err_count + 1
     if lex_err_count > 20 { return }
+    lex_report_head(start, tok_line)
+    write(2, msg_a, str_len(msg_a))
+    if txt_len != 0 {
+        write(2, "'", 1)
+        write(2, txt, txt_len)
+        write(2, "'", 1)
+        write(2, msg_b, str_len(msg_b))
+    }
+    write(2, "\n", 1)
+}
+
+// The "file:line:col: error: " head of lex_report, on its own for the token
+// cap's fatal error (emit_token), which formats its own message.
+fn lex_report_head(uint64 start, uint64 tok_line) {
     uint64 l = tok_line
     if src_ptr == import_buf && srcmap_count > 0 {
         uint64 fp = srcmap_file(start)
@@ -402,14 +425,6 @@ fn lex_report(uint64 start, uint64 tok_line, uint64 msg_a, uint64 txt, uint64 tx
     uint64 n2 = fmt_uint(nb, start - ls + 1)
     write(2, nb, n2)
     write(2, ": error: ", 9)
-    write(2, msg_a, str_len(msg_a))
-    if txt_len != 0 {
-        write(2, "'", 1)
-        write(2, txt, txt_len)
-        write(2, "'", 1)
-        write(2, msg_b, str_len(msg_b))
-    }
-    write(2, "\n", 1)
 }
 
 // A number must END where its digits end. Called with pos just past a complete
@@ -526,7 +541,16 @@ fn emit_token(uint64 kind, uint64 start, uint64 len, uint64 tok_line) {
         // Fatal, never silent: a dropped token (incl. the final Eof) would
         // truncate the program and "successfully" compile a different one —
         // catastrophic for a compiler that must self-compile bit-identically.
-        write(2, "error: too many tokens (lexer buffer full)\n", 43)
+        // Located at the first token that does not fit, so the message
+        // names the (imported) file it is in.
+        lex_report_head(start, tok_line)
+        uint64 tm_a = "too many tokens: the compiler holds "
+        write(2, tm_a, str_len(tm_a))
+        uint8[24] tnb
+        uint64 tnl = fmt_uint(tnb, tok_capacity)
+        write(2, tnb, tnl)
+        uint64 tm_b = " per compilation unit (this file with all its imports); split the program or raise KRC_TOKEN_CAP (src/lexer.kr)\n"
+        write(2, tm_b, str_len(tm_b))
         fatal_exit()
     }
     uint64 base = tok_count * 16

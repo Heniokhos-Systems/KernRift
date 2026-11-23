@@ -133,11 +133,31 @@ static uint64 ast_buf = 0       // pointer to node arena
 static uint64 ast_count = 0     // number of nodes allocated
 static uint64 ast_capacity = 0  // max nodes
 
+// The most AST nodes one compilation unit may have (#338). The ONE definition:
+// every ast_init in main.kr passes it, and tests/helpers/cap_headroom.sh reads
+// it from this line for `make check`'s headroom gate. Equal to KRC_TOKEN_CAP
+// (lexer.kr): source can build more nodes than tokens (`x += 1` is 3 tokens and
+// 5 nodes), so the node cap stays reachable, and testable, from source.
+static uint64 KRC_AST_NODE_CAP = 2097152
+
 // Node size in bytes
 // const uint64 NODE_SIZE = 32  -- can't use const with uint64 yet, hardcode 32
 
 @export
 fn ast_init(uint64 max_nodes) {
+    // A fat build re-inits the arena once per slice (compile_fat), and
+    // --emit=fatimage runs compile() once per slice. A fresh arena each time
+    // used to be 8 more 16 MiB mappings per fat compile, never freed; at the
+    // 2^21 cap that would be ~420 MB more address space (and commit charge on
+    // Windows). So an arena of the same capacity is reused: only the count is
+    // reset. That is safe because ast_alloc zero-fills every node it hands
+    // out, and no node index outlives its slice (compile_fat parses each slice
+    // into its own root; nothing is carried across an ast_init).
+    if ast_buf != 0 && ast_capacity == max_nodes {
+        ast_count = 0
+        return
+    }
+    if ast_buf != 0 { dealloc(ast_buf) }
     ast_buf = cg_alloc(max_nodes * 32)
     ast_count = 0
     ast_capacity = max_nodes
@@ -148,9 +168,9 @@ fn ast_init(uint64 max_nodes) {
 fn ast_alloc(uint64 kind) -> uint64 {
     if ast_count >= ast_capacity {
         // Fatal: returning 0 here let parsing continue against a truncated
-        // AST (node 0 also writes 32 bytes before the arena). Fail loud.
-        write(2, "error: AST node arena exhausted\n", 32)
-        fatal_exit()
+        // AST (node 0 also writes 32 bytes before the arena). Fail loud,
+        // located at the parser's current token (parser.kr).
+        ast_overflow_report(ast_capacity)
     }
     ast_count = ast_count + 1
     uint64 idx = ast_count
