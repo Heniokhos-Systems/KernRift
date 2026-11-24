@@ -40,20 +40,26 @@ dc() {
     local d=$(out_one arm64 "--legacy" lga)
     # The baseline is the first leg that ran (IR-x86, legacy-x86, IR-a64,
     # legacy-a64); a case whose every leg skipped neither agrees nor diverges.
-    local base="" have=0 bad=0
+    # Which legs skipped is the runner's decision (diff_skips), the same one
+    # out_one made -- never the leg's output text, which a program can print.
+    local sx=0 sa=0
+    diff_skips x86_64 && sx=1
+    diff_skips arm64 && sa=1
+    local base="" have=0 bad=0 i=0
     for v in "$a" "$b" "$c" "$d"; do
-        if [ "$v" = "<SKIP>" ]; then DIFF_SKIPPED=$((DIFF_SKIPPED+1)); elif [ "$have" = 0 ]; then base=$v; have=1; fi
+        i=$((i+1))
+        if { [ $i -le 2 ] && [ $sx = 1 ]; } || { [ $i -ge 3 ] && [ $sa = 1 ]; }; then
+            DIFF_SKIPPED=$((DIFF_SKIPPED+1)); continue
+        fi
+        if [ "$have" = 0 ]; then base=$v; have=1
+        elif [ "$v" != "$base" ]; then bad=1; fi
+        # A hung leg is a divergence even when every leg hung alike.
+        case "$v" in *"<TIMEOUT>") bad=1 ;; esac
     done
     if [ "$have" = 0 ]; then
         DIFF_ALLSKIP=$((DIFF_ALLSKIP+1))
     else
         [ "$base" = "<CERR>" ] && bad=1
-        # A hung leg is a divergence even when every leg hung alike.
-        case "$a$b$c$d" in *"<TIMEOUT>"*) bad=1 ;; esac
-        for v in "$a" "$b" "$c" "$d"; do
-            [ "$v" = "<SKIP>" ] && continue
-            [ "$v" != "$base" ] && bad=1
-        done
     fi
     if [ "$bad" = "1" ]; then
         DIV=$((DIV+1))

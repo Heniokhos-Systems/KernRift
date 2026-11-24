@@ -12877,6 +12877,12 @@ for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
         [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC with every leg exiting 200]"
     fi
 done
+# ...and a leg whose OUTPUT is the text <SKIP> is output, not a skip: runners
+# that print <SKIP> and exit 0 make the stdout harness agree, 0 legs skipped.
+printf '#!/bin/sh\necho "<SKIP>"\nexit 0\n' > "$S1_D/ptskip.sh"; chmod +x "$S1_D/ptskip.sh"
+s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_X86="$S1_D/ptskip.sh" KR_DIFF__RUNNER_A64="$S1_D/ptskip.sh" KR_DIFF__ONLY=print_str REQUIRE_FULL_RUN=1
+grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [stdout: legs printing <SKIP> were counted as skipped]"
+grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [stdout: legs printing <SKIP> not compared ($(grep -m1 -E 'agree' "$S1_D/dh.out"))]"
 if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_counts_skipped_legs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_counts_skipped_legs ($S1_WHY)"; fi
 
