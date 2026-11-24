@@ -12942,6 +12942,12 @@ doc = open('docs/LANGUAGE.md', encoding='utf-8').read()
 lex = open('src/lexer.kr', encoding='utf-8').read()
 real = set(re.findall(r'match_keyword\(start, len, "([a-z0-9_]+)"', lex))
 bad = []
+# Every call site, whatever its shape (other argument names, the string on the
+# next line), must be one the extraction above saw: count the calls, minus the
+# definition, and compare with the extracted set.
+calls = len(re.findall(r'match_keyword\(', lex)) - len(re.findall(r'(?m)^fn match_keyword\(', lex))
+if calls != len(real):
+    bad.append('%d match_keyword( call sites but %d extracted keywords: a call in another shape is invisible to this row' % (calls, len(real)))
 m = re.search(r'(?m)^### Reserved words\n(.*?)(?=^#{1,3} )', doc, re.S)
 if not m:
     bad.append('no "### Reserved words" section')
