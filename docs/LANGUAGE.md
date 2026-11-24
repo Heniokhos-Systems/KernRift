@@ -1790,6 +1790,15 @@ has no `let` keyword, and under `--target=amdgpu-native` it redirects a
 Circular imports are detected and rejected. Each file is compiled at most
 once regardless of how many files import it.
 
+**A compilation unit -- the file named on the command line with everything it
+imports -- holds at most 2 097 152 tokens and 2 097 152 AST nodes**
+(`KRC_TOKEN_CAP` in `src/lexer.kr`, `KRC_AST_NODE_CAP` in `src/ast.kr`). Going
+past either is a located error, never a truncated program: `file:line:col:
+error: too many tokens: the compiler holds 2097152 per compilation unit (this
+file with all its imports); ...` at the first token that does not fit, in the
+imported file it is in, and `too many AST nodes: ...` at the token the parser
+had reached. The compiler itself is about a fifth of that.
+
 ---
 
 ## 18. Built-in functions
