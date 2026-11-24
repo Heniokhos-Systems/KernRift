@@ -13113,6 +13113,14 @@ PY
 #      run_tests.sh, which must refuse at once (KR_SUITE_ACTIVE, inherited);
 #      the same final line, rc 1, all within 60 s. Without the nesting guard
 #      it would start a whole suite (killed by the timeout: rc 124).
+#  (c) a TERM to make's pid while a step runs: check-test-fake-sleep (a 600 s
+#      sleep whose command line carries a marker unique to this run) as the
+#      test step, `timeout --foreground -s TERM 5` (the signal goes to make
+#      only, as from a gate harness or a watchdog; plain timeout signals the
+#      whole group and would hide an orphan) inside an outer KILL at 20 s.
+#      check must be gone within ~15 s and nothing with the marker may be
+#      left. A step run in the foreground keeps running (the shell defers its
+#      trap until the step ends); anything left is killed by pid here.
 # Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
 if [ -z "$TC_WHY" ]; then
     TC_RR="$DIR/.."
@@ -13137,11 +13145,23 @@ if [ -z "$TC_WHY" ]; then
     grep -q '^=== KernRift Self-Hosted Compiler Test Suite ===' "$TC_MC.b" && TC_WHY="$TC_WHY [(b) the nested suite started]"
     grep -qx 'check: FAILED steps: test' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test' line (last: '$(tail -1 "$TC_MC.b")')]"
     [ "$TC_RB" != 124 ] && [ "$TC_RB" != 0 ] || TC_WHY="$TC_WHY [(b) rc $TC_RB]"
+    TC_MARK="tc_fake_sleep_marker_$$_$RANDOM"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout -s KILL 20 timeout --foreground -s TERM 5 $TC_MK CHECK_TEST_TARGET=check-test-fake-sleep CHECK_FAKE_MARKER="$TC_MARK" ) > "$TC_MC.c" 2>&1 < /dev/null
+    TC_TC=$((SECONDS - TC_T0))
+    sleep 1
+    TC_LEFT=$(ps -eo pid=,args= | grep -F -- "$TC_MARK" | grep -v -e 'grep -F' -e "ps -eo" | awk '{print $1}')
+    grep -qF 'check-test-fake-sleep ran' "$TC_MC.c" || TC_WHY="$TC_WHY [(c) the sleeping test step never started]"
+    [ "$TC_TC" -le 15 ] || TC_WHY="$TC_WHY [(c) check took ${TC_TC}s to end after the TERM at 5 s]"
+    if [ -n "$TC_LEFT" ]; then
+        TC_WHY="$TC_WHY [(c) a TERM to make left the step running: pids $(echo $TC_LEFT)]"
+        kill -KILL $TC_LEFT 2> /dev/null
+    fi
     [ "$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)" = "$TC_K2" ] || TC_WHY="$TC_WHY [build/krc2 of the tree under test changed]"
     [ "$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)" = "$TC_GS" ] || TC_WHY="$TC_WHY [git status of the tree under test changed]"
-    rm -rf "$TC_MC" "$TC_MC.a" "$TC_MC.b"
+    rm -rf "$TC_MC" "$TC_MC.a" "$TC_MC.b" "$TC_MC.c"
 fi
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static; fake test target: every step ran; override dropped: nested suite refused in ${TC_TB}s)"
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static; fake test target: every step ran; override dropped: nested suite refused in ${TC_TB}s; TERM to make: gone in ${TC_TC}s, nothing left)"
 else FAIL=$((FAIL + 1)); echo "FAIL: make_check_runs_every_step ($TC_WHY)"; fi
 
 # 12. suite_refuses_nested_run: a suite started while one is running
