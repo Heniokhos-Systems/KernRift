@@ -310,6 +310,15 @@ u8       u16      u32      u64      uint8    uint16   uint32   uint64
 unsafe   volatile while
 ```
 
+A function also may not be named after a built-in -- one of the compiler's own
+intrinsics (`alloc`, `write`, `load64`, …; GRAMMAR.md "Reserved / built-in
+identifiers" lists them all, as `is_builtin` in `src/analysis.kr` defines them).
+That is an error at the definition, unless `@builtin_override` marks the
+shadowing as deliberate. A *variable* may use a built-in's name. Words that only
+mean something after `@` or inside `asm` -- `naked`, `section`, `packed`,
+`export`, `out`, `clobbers` and the like -- are not reserved at all: they work as
+variable and function names.
+
 Most of these look like keywords. A few do not, and they are the ones that
 cost time: **`at`** (used by `device` blocks), **`in`**, **`let`**, **`type`**,
 **`match`**, **`char`**, **`float`** and **`double`**. Naming a variable after
