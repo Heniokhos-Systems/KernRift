@@ -14814,6 +14814,133 @@ fn main() {
     exit(0)
 }' 0
 
+# std/ps2.kr's TRANSLATOR, through ps2_feed (ps2_poll is drain + pop + ps2_feed;
+# ps2_feed is the half a host can run). Right Ctrl (E0 1D / E0 9D) counts as
+# Ctrl, and Alt is tracked -- left 0x38/0xB8 and right E0 38/E0 B8 -- and read
+# with ps2_alt_held(); each modifier per key, so releasing one side while the
+# other is held keeps it. Alt never changes the returned code. Every row below
+# was red before that change (ps2_alt_held stubbed to 0: exits 2, 3, 7, 5).
+# Left and right Alt make/break, overlapping, and Alt+q is still `q`.
+run_test "ps2_alt_left_and_right_make_break" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x38), 0, 1)
+    chk(ps2_alt_held(), 1, 2)
+    chk(ps2_feed(0x10), 113, 3)
+    chk(ps2_feed(0xB8), 0, 4)
+    chk(ps2_alt_held(), 0, 5)
+    chk(ps2_feed(0xE0), 0, 6)
+    chk(ps2_feed(0x38), 0, 7)
+    chk(ps2_alt_held(), 1, 8)
+    chk(ps2_feed(0xE0), 0, 9)
+    chk(ps2_feed(0xB8), 0, 10)
+    chk(ps2_alt_held(), 0, 11)
+    chk(ps2_feed(0x38), 0, 12)
+    chk(ps2_feed(0xE0), 0, 13)
+    chk(ps2_feed(0x38), 0, 14)
+    chk(ps2_feed(0xE0), 0, 15)
+    chk(ps2_feed(0xB8), 0, 16)
+    chk(ps2_alt_held(), 1, 17)
+    chk(ps2_feed(0xB8), 0, 18)
+    chk(ps2_alt_held(), 0, 19)
+    chk(ps2_ctrl_held(), 0, 20)
+    chk(ps2_feed(0x10), 113, 21)
+    exit(0)
+}' 0
+
+# E0 1D is Ctrl (Ctrl+c = 3), E0 9D releases it, and left/right overlap.
+run_test "ps2_right_ctrl_counts_as_ctrl" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0xE0), 0, 1)
+    chk(ps2_feed(0x1D), 0, 2)
+    chk(ps2_ctrl_held(), 1, 3)
+    chk(ps2_feed(0x2E), 3, 4)
+    chk(ps2_feed(0xE0), 0, 5)
+    chk(ps2_feed(0x9D), 0, 6)
+    chk(ps2_ctrl_held(), 0, 7)
+    chk(ps2_feed(0x2E), 99, 8)
+    chk(ps2_feed(0x1D), 0, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x1D), 0, 11)
+    chk(ps2_feed(0xE0), 0, 12)
+    chk(ps2_feed(0x9D), 0, 13)
+    chk(ps2_ctrl_held(), 1, 14)
+    chk(ps2_feed(0x2E), 3, 15)
+    chk(ps2_feed(0x9D), 0, 16)
+    chk(ps2_ctrl_held(), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Typematic repeat: a held key repeats its make code with no break; a held
+# right Ctrl or left Alt repeats its make code too and stays held.
+run_test "ps2_typematic_repeat" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x1E), 97, 1)
+    chk(ps2_feed(0x1E), 97, 2)
+    chk(ps2_feed(0x1E), 97, 3)
+    chk(ps2_feed(0x9E), 0, 4)
+    u64 i = 0
+    while i < 3 { chk(ps2_feed(0xE0), 0, 5)  chk(ps2_feed(0x1D), 0, 6)  i = i + 1 }
+    chk(ps2_ctrl_held(), 1, 7)
+    chk(ps2_feed(0x2E), 3, 8)
+    chk(ps2_feed(0x2E), 3, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x9D), 0, 11)
+    chk(ps2_ctrl_held(), 0, 12)
+    chk(ps2_feed(0x2E), 99, 13)
+    i = 0
+    while i < 3 { chk(ps2_feed(0x38), 0, 14)  i = i + 1 }
+    chk(ps2_alt_held(), 1, 15)
+    chk(ps2_feed(0x10), 113, 16)
+    chk(ps2_feed(0xB8), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Through the ring across its wrap (253..5), with an E0 prefix and its code on
+# either side of the boundary.
+run_test "ps2_ring_wrap_with_prefix_split" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn put(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn main() {
+    ps2_init()
+    ps2_kbd_tail = 253
+    ps2_kbd_head = 253
+    put(0x10)
+    put(0xE0)
+    put(0x38)
+    put(0x10)
+    put(0xE0)
+    put(0xB8)
+    put(0xE0)
+    put(0x1D)
+    put(0x2E)
+    chk(ps2_kbd_head, 6, 1)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 2)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 3)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 4)
+    chk(ps2_alt_held(), 1, 5)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 6)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 7)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 8)
+    chk(ps2_alt_held(), 0, 9)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 10)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 11)
+    chk(ps2_feed(ps2_kbd_pop()), 3, 12)
+    chk(ps2_kbd_pop(), PS2_EMPTY, 13)
+    chk(ps2_kbd_tail, 6, 14)
+    exit(0)
+}' 0
+
 # --- std/x86.kr + std/cstr.kr: bare-metal support modules ---
 # Both must work under --target=none. cstr.kr exists because std/string.kr's
 # int_to_str/str_copy ALLOCATE their result, and alloc is refused on bare metal
@@ -15497,6 +15624,7 @@ fn main() -> uint32 {
     if serial_has_data(COM1) != 0 { u64 _g = serial_getc() }
     if ps2_shift_held() != 0 { }
     if ps2_ctrl_held() != 0 { }
+    if ps2_alt_held() != 0 { }
     if ps2_caps_lock() != 0 { }
     u64 _k = ps2_poll()
     if _k == PS2_KEY_UP { ps2_reboot() }
