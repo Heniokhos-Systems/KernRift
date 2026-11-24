@@ -18,7 +18,7 @@ SRCS = src/lexer.kr src/ast.kr src/parser.kr src/codegen.kr \
        std/sha256.kr src/format_espimage.kr \
        src/runtime.kr src/formatter.kr src/x86_len_tables.kr src/main.kr
 
-.PHONY: all build kr-runner test gate install dist clean bootstrap check pe-gate
+.PHONY: all build kr-runner test gate install dist clean bootstrap check check-test-fake-red pe-gate
 
 all: build kr-runner
 
@@ -168,30 +168,51 @@ pe-gate: build/krc2 build/kr-bin
 gate:
 	@REQUIRE_FULL_RUN=1 $(MAKE) --no-print-directory test
 
-# The pre-PR check: bootstrap fixed point + suite + both IR-vs-legacy
-# differential harnesses (x86_64 + arm64 via qemu). Any failure aborts (each
-# step exits non-zero on failure); wire this into CI, not just `make test`.
+# The pre-PR check: bootstrap fixed point, the suite, both IR-vs-legacy
+# differential harnesses (x86_64 + arm64 via qemu), the token/AST cap
+# headroom gate, the used-before-init invariant and the differential fuzz.
 # It runs the suite as `make test` does, so a row that cannot run is a SKIP;
 # for merge and release gating use `make gate`, which makes every skip a FAIL.
-check: build/krc2 bootstrap test
-	@echo "=== IR vs legacy differential (exit codes) ==="
-	@KRC=./build/krc2 bash tests/diff_ir_legacy.sh
-	@echo "=== IR vs legacy differential (stdout) ==="
-	@KRC=./build/krc2 bash tests/diff_ir_legacy_stdout.sh
-	@echo "=== Token/AST cap headroom (fail >80%) ==="
-	@toks=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -oE '^[0-9]+ tokens' | grep -oE '^[0-9]+'); \
-	 cap=524288; pct=$$(( toks * 100 / cap )); \
-	 echo "self-compile: $$toks / $$cap tokens ($$pct%)"; \
-	 if [ "$$pct" -ge 80 ]; then echo "FAIL: token cap >80% — raise max_tok"; exit 1; fi
-	@echo "=== Self-host warning invariant (no spurious used-before-init) ==="
-	@uninit=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization" || true); \
+#
+# EVERY step runs, and check fails at the end naming the steps that failed
+# (#373): `test` used to be a prerequisite, so one red suite row (a known red
+# included) silently skipped every gate after it. One shell for the whole
+# sequence, set +e, each step's status read right after it; the INT, TERM
+# and HUP traps end the sequence instead of moving on to the next step (the
+# nested `make test` keeps its own traps for the suite it runs).
+# `bootstrap` stays a prerequisite: without a fixed point the later steps
+# mean nothing.
+#
+# CHECK_TEST_TARGET is an internal hook for the suite's
+# make_check_runs_every_step row, which runs check with the
+# check-test-fake-red target below instead of the suite (a suite must not
+# start another suite; tests/run_tests.sh also refuses that on its own,
+# KR_SUITE_ACTIVE).
+CHECK_TEST_TARGET ?= test
+check: build/krc2 bootstrap
+	@set +e; failed=; \
+	 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	 $(MAKE) --no-print-directory $(CHECK_TEST_TARGET); [ $$? -eq 0 ] || failed="$$failed test"; \
+	 echo "=== IR vs legacy differential (exit codes) ==="; \
+	 KRC=./build/krc2 bash tests/diff_ir_legacy.sh; [ $$? -eq 0 ] || failed="$$failed diff_ir_legacy"; \
+	 echo "=== IR vs legacy differential (stdout) ==="; \
+	 KRC=./build/krc2 bash tests/diff_ir_legacy_stdout.sh; [ $$? -eq 0 ] || failed="$$failed diff_ir_legacy_stdout"; \
+	 echo "=== Token/AST cap headroom (fail at 80% of a cap, 95% of the bootstrap pin's) ==="; \
+	 bash tests/helpers/cap_headroom.sh ./build/krc2 build/krc.kr; [ $$? -eq 0 ] || failed="$$failed cap_headroom"; \
+	 echo "=== Self-host warning invariant (no spurious used-before-init) ==="; \
+	 uninit=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization"); \
 	 echo "used-before-init warnings on self-compile: $$uninit"; \
-	 if [ "$$uninit" -ne 0 ]; then echo "FAIL: spurious used-before-init warnings — a working compiler never reads an uninitialized local"; exit 1; fi
-	@echo "=== Differential fuzz (deterministic seed, 20 programs + regressions) ==="
-	@if command -v python3 >/dev/null 2>&1; then \
-		KRC=./build/krc2 FUZZ_COUNT=20 bash tests/fuzz/run.sh; \
-	else echo "  (skipped: python3 not found)"; fi
-	@echo "=== check: all gates passed ==="
+	 if [ "$$uninit" -ne 0 ]; then echo "FAIL: spurious used-before-init warnings -- a working compiler never reads an uninitialized local"; failed="$$failed used_before_init"; fi; \
+	 echo "=== Differential fuzz (deterministic seed, 20 programs + regressions) ==="; \
+	 if command -v python3 > /dev/null 2>&1; then \
+	     KRC=./build/krc2 FUZZ_COUNT=20 bash tests/fuzz/run.sh; [ $$? -eq 0 ] || failed="$$failed fuzz"; \
+	 else echo "  (skipped: python3 not found)"; fi; \
+	 if [ -n "$$failed" ]; then echo "check: FAILED steps:$$failed"; exit 1; fi; \
+	 echo "=== check: all gates passed ==="
+
+# Internal (make_check_runs_every_step): stands in for `test` in check.
+check-test-fake-red:
+	@echo "check-test-fake-red ran"; exit 1
 
 # Verify bootstrap convergence
 # One recipe line (#264): a private mktemp -d directory under the test

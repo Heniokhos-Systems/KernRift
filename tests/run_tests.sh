@@ -194,6 +194,18 @@ SUMMARY_DONE=0
 SUITE_EXIT_TRAP='[ "$SUMMARY_DONE" = 1 ] || { echo "FAIL: suite_exit (the suite exited before its summary)"; exit 1; }'
 trap "$SUITE_EXIT_TRAP" EXIT
 
+# A suite never starts inside another suite. KR_SUITE_ACTIVE is exported
+# below to this run's pid and inherited by everything it starts, so a nested
+# `bash tests/run_tests.sh` -- `make check`'s test step reached from a row, say
+# -- refuses at once, before it creates anything, whatever started it. The one
+# deliberate nested run (suite_tmp_headroom_refuses) unsets it. native_exec.sh
+# forwards KR_* to the Windows laptop, where nothing runs this suite.
+if [ -n "${KR_SUITE_ACTIVE:-}" ]; then
+    echo "FATAL: tests/run_tests.sh is already running (KR_SUITE_ACTIVE=$KR_SUITE_ACTIVE); a suite must not start another suite" >&2
+    SUMMARY_DONE=1; exit 2
+fi
+export KR_SUITE_ACTIVE=$$
+
 # Whitespace in the checkout path is refused up front: rows pass paths
 # unquoted in hundreds of places ($KRC/$MLRC, $DIR, mktemp results), so such a
 # run would fail rows at random rather than say why. (The scratch root has the
@@ -6083,7 +6095,8 @@ for f in files:
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
 for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh'):
+          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+          'tests/helpers/cap_headroom.sh'):
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
@@ -6209,13 +6222,15 @@ fi
 # root, the source (quota/statvfs) and what is short. Legs: a byte floor no
 # disk meets; an inode floor no disk meets; a floor that is not an integer.
 # The child gets KRC=/bin/false and KRC_ALLOW_STALE=1: it must never get as
-# far as a compile.
+# far as a compile. It is the suite's one deliberate nested run, so it unsets
+# KR_SUITE_ACTIVE (the nesting guard); left set, the child would refuse with
+# the nesting FATAL instead and this row would go red.
 TOTAL=$((TOTAL + 1))
 KHR_BAD=""; KHR_N=0
 for KHR_LEG in "bytes|KR_TEST_MIN_FREE_GIB=999999|too full" "inodes|KR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|KR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
     KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
     KHR_D=$(mktemp -d "$SUITE_TMP/khr.XXXXXX")
-    env KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    env -u KR_SUITE_ACTIVE KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
     KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
     if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
         && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
@@ -13086,7 +13101,47 @@ if not re.search(r'(?m)^check-test-fake-red:\s*\n\t@echo "check-test-fake-red ra
 print('; '.join(bad))
 PY
 )
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static)"
+# Live legs, in a copy of the tree under test (the working-tree content of the
+# tracked files -- not git archive, which would drop uncommitted edits -- plus
+# build/krc2, build/krc.kr and build/kr-bin), run with -o build/krc2 -o
+# build/krc.kr -o bootstrap so make rebuilds nothing; the tree under test is
+# checked unchanged afterwards (build/krc2's md5, git status).
+#  (a) CHECK_TEST_TARGET=check-test-fake-red: the fake target's banner, every
+#      later step's banner, no suite banner, `check: FAILED steps: test`
+#      (only test failed), rc != 0.
+#  (b) the override dropped: check's real test step reaches a nested
+#      run_tests.sh, which must refuse at once (KR_SUITE_ACTIVE, inherited);
+#      the same final line, rc 1, all within 60 s. Without the nesting guard
+#      it would start a whole suite (killed by the timeout: rc 124).
+# Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
+if [ -z "$TC_WHY" ]; then
+    TC_RR="$DIR/.."
+    TC_MC=$(mktemp -d "$SUITE_TMP/krc_mcr.XXXXXX")
+    TC_K2=$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)
+    TC_GS=$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)
+    ( cd "$TC_RR" && git ls-files -z | tar --null -T - -cf - 2> /dev/null ) | tar -xf - -C "$TC_MC" 2> /dev/null
+    mkdir -p "$TC_MC/build"
+    for TC_F in krc2 krc.kr kr-bin; do [ -f "$TC_RR/build/$TC_F" ] && cp -p "$TC_RR/build/$TC_F" "$TC_MC/build/"; done
+    TC_MK="make --no-print-directory -C $TC_MC -o build/krc2 -o build/krc.kr -o build/kr-bin -o bootstrap check"
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 300 $TC_MK CHECK_TEST_TARGET=check-test-fake-red ) > "$TC_MC.a" 2>&1 < /dev/null; TC_RA=$?
+    for TC_B in 'check-test-fake-red ran' '=== IR vs legacy differential (exit codes) ===' '=== IR vs legacy differential (stdout) ===' 'Token/AST cap headroom' 'used-before-init' 'Differential fuzz'; do
+        grep -qF -- "$TC_B" "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no '$TC_B' line]"
+    done
+    grep -qE '^=== (Running test suite|KernRift Self-Hosted Compiler Test Suite) ===' "$TC_MC.a" && TC_WHY="$TC_WHY [(a) a suite banner appeared: the fake target was not used]"
+    grep -qx 'check: FAILED steps: test' "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no 'check: FAILED steps: test' line (last: '$(tail -1 "$TC_MC.a")')]"
+    [ "$TC_RA" != 0 ] || TC_WHY="$TC_WHY [(a) rc 0]"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 60 $TC_MK ) > "$TC_MC.b" 2>&1 < /dev/null; TC_RB=$?
+    TC_TB=$((SECONDS - TC_T0))
+    grep -q 'is already running (KR_SUITE_ACTIVE=' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no nesting FATAL from the nested suite (rc $TC_RB after ${TC_TB}s)]"
+    grep -q '^=== KernRift Self-Hosted Compiler Test Suite ===' "$TC_MC.b" && TC_WHY="$TC_WHY [(b) the nested suite started]"
+    grep -qx 'check: FAILED steps: test' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test' line (last: '$(tail -1 "$TC_MC.b")')]"
+    [ "$TC_RB" != 124 ] && [ "$TC_RB" != 0 ] || TC_WHY="$TC_WHY [(b) rc $TC_RB]"
+    [ "$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)" = "$TC_K2" ] || TC_WHY="$TC_WHY [build/krc2 of the tree under test changed]"
+    [ "$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)" = "$TC_GS" ] || TC_WHY="$TC_WHY [git status of the tree under test changed]"
+    rm -rf "$TC_MC" "$TC_MC.a" "$TC_MC.b"
+fi
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static; fake test target: every step ran; override dropped: nested suite refused in ${TC_TB}s)"
 else FAIL=$((FAIL + 1)); echo "FAIL: make_check_runs_every_step ($TC_WHY)"; fi
 
 # 12. suite_refuses_nested_run: a suite started while one is running
