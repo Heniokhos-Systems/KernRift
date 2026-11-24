@@ -9,9 +9,16 @@
 # exec'd an x86_64 ELF, the kernel refused it, execvp fell back to /bin/sh and
 # the "result" was a shell syntax error, rc 2.
 #
-# Every leg runs under `timeout 10` (DIFF_LEG_TIMEOUT); a leg that times out
-# reports TIMEOUT, which diverges from any real result. The slowest leg
-# measured is 0.012 s (qemu-x86_64 on the Pi).
+# Every leg runs under `timeout 10` (DIFF_LEG_TIMEOUT). A leg that was killed
+# by it reports TIMEOUT, and a TIMEOUT on any leg is a divergence (like a
+# compile error): four hung legs must not agree with each other. "Killed by
+# the timeout" is rc 124 AND at least DIFF_LEG_TIMEOUT - 1 seconds elapsed, so
+# a program that itself exits 124 is just exit 124. The slowest leg measured is
+# 0.012 s (qemu-x86_64 on the Pi).
+#
+# A leg is SKIP when its arch has no runner here -- decided from the runner
+# before anything runs, never from an exit status (a program may exit with
+# any value).
 #
 # Test-only inputs, read once here and unset (the suite's S1 rows use them):
 #   KR_DIFF__HOST_ARCH   stands in for `uname -m` (x86_64 / aarch64)
@@ -45,15 +52,19 @@ diff_why_skipped() {
     [ "$DIFF_RUN_A64" = SKIP ] && diff_w="${diff_w:+$diff_w, }no arm64 runner on this $diff_host host"
     echo "${diff_w:-skipped}"
 }
-# diff_exec ARCH BINARY: run it with ARCH's runner; prints SKIP, or runs it
-# (its stdout passes through) and returns its exit status, 124 on timeout.
+# diff_skips ARCH: whether ARCH's legs are skipped on this host.
+diff_skips() {
+    if [ "$1" = arm64 ]; then [ "$DIFF_RUN_A64" = SKIP ]; else [ "$DIFF_RUN_X86" = SKIP ]; fi
+}
+# diff_exec ARCH BINARY: run it with ARCH's runner (its stdout passes through)
+# and set DIFF_RC to its exit status, or to TIMEOUT when the timeout killed it.
+# Call only for an arch that diff_skips says runs.
 diff_exec() {
     if [ "$1" = arm64 ]; then diff_r=$DIFF_RUN_A64; else diff_r=$DIFF_RUN_X86; fi
-    case "$diff_r" in
-        SKIP) return 200 ;;
-        direct) timeout "$DIFF_LEG_TIMEOUT" "$2" ;;
-        *) timeout "$DIFF_LEG_TIMEOUT" "$diff_r" "$2" ;;
-    esac
+    diff_t0=$(date +%s)
+    if [ "$diff_r" = direct ]; then timeout "$DIFF_LEG_TIMEOUT" "$2"; else timeout "$DIFF_LEG_TIMEOUT" "$diff_r" "$2"; fi
+    DIFF_RC=$?
+    if [ "$DIFF_RC" = 124 ] && [ $(( $(date +%s) - diff_t0 )) -ge $((DIFF_LEG_TIMEOUT - 1)) ]; then DIFF_RC=TIMEOUT; fi
 }
 # diff_summary_skips: the shared tail of both summaries.
 diff_summary_skips() {

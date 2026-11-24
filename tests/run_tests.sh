@@ -12856,15 +12856,26 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_x86_legs_skipped ($S1_WHY)"; fi
 fi
 
-# 3. Skipped arm64 legs are counted, not silently agreeing.
+# 3. Skipped arm64 legs are counted, not silently agreeing. A skip comes from
+# the runner, never from an exit status: legs that all exit 200 (runners that
+# run the program and then exit 200) are compared, with 0 legs skipped.
 TOTAL=$((TOTAL + 1))
 S1_WHY=""
+printf '#!/bin/sh\n"$1" > /dev/null 2>&1\nexit 200\n' > "$S1_D/x200.sh"
+printf '#!/bin/sh\n%s "$1" > /dev/null 2>&1\nexit 200\n' "${S1_QA}" > "$S1_D/a200.sh"
+chmod +x "$S1_D/x200.sh" "$S1_D/a200.sh"
 for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
     set -- $s1_p
     s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
     grep -q '2 legs skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '2 legs skipped']"
     s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
     [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 under REQUIRE_FULL_RUN=1 with skipped legs]"
+    if [ -n "$S1_QA" ] || [ "$RUN_ARCH" = arm64 ]; then
+        s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/x200.sh" KR_DIFF__RUNNER_A64="$S1_D/a200.sh" KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+        grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: legs exiting 200 were counted as skipped]"
+        grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: legs exiting 200 not compared ($(grep -m1 -E 'agree|DIVERGE' "$S1_D/dh.out"))]"
+        [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC with every leg exiting 200]"
+    fi
 done
 if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_counts_skipped_legs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_counts_skipped_legs ($S1_WHY)"; fi
@@ -12881,10 +12892,21 @@ done
 if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_all_legs_skipped: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_all_legs_skipped ($S1_WHY)"; fi
 
-# 5. A hung leg is bounded (timeout 10 per leg) and reported as TIMEOUT.
+# 5. A hung leg is bounded (timeout 10 per leg) and reported as TIMEOUT; a
+# TIMEOUT diverges even when every leg hung; a program that merely exits 124
+# is not a timeout.
 TOTAL=$((TOTAL + 1))
 S1_WHY=""
 printf '#!/bin/sh\nsleep 30\n' > "$S1_D/hang.sh"; chmod +x "$S1_D/hang.sh"
+printf '#!/bin/sh\nexit 124\n' > "$S1_D/rc124.sh"; chmod +x "$S1_D/rc124.sh"
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    ( cd "$S1_D" && env KR_DIFF__RUNNER_X86="$S1_D/hang.sh" KR_DIFF__RUNNER_A64="$S1_D/hang.sh" KR_DIFF__ONLY="$2" KRC="$KRC_RAW_CC" timeout 80 bash "$DIR/$1" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+    grep -q 'DIVERGE' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: every leg hung and nothing diverged (rc $S1_RC)]"
+    [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 with every leg hung]"
+    s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/rc124.sh" KR_DIFF__RUNNER_A64="$S1_D/rc124.sh" KR_DIFF__ONLY="$2"
+    grep -q 'TIMEOUT' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: a quick exit 124 was reported as a TIMEOUT]"
+done
 for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
     set -- $s1_p
     s1_t0=$SECONDS

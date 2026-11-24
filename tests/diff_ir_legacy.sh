@@ -32,10 +32,11 @@ TMP=$KRT_R/difftest_$$
 DIV=0; TOTAL=0; KNOWN=0
 run_one() { # arch tag flags -> echoes the exit code, CERR, SKIP or TIMEOUT
     local out="$TMP.$2"
+    if diff_skips "$1"; then echo SKIP; return; fi
     if $KRC --arch="$1" $3 "$TMP.kr" -o "$out" >/dev/null 2>&1; then
         chmod +x "$out"
-        diff_exec "$1" "$out" >/dev/null 2>&1; local rc=$?
-        case $rc in 200) echo SKIP ;; 124) echo TIMEOUT ;; *) echo $rc ;; esac
+        diff_exec "$1" "$out" >/dev/null 2>&1
+        echo "$DIFF_RC"
     else echo "CERR"; fi
 }
 # The four legs of the current case, in baseline order: IR-x86, legacy-x86,
@@ -66,6 +67,8 @@ diff_case() {
             [ "$v" != "$base" ] && bad=1
         done
         [ "$base" = "CERR" ] && bad=1
+        # A hung leg is a divergence even when every leg hung alike.
+        case " $ir_x $lg_x $ir_a $lg_a " in *" TIMEOUT "*) bad=1 ;; esac
     fi
     if [ "$bad" = "1" ]; then
         DIV=$((DIV+1))

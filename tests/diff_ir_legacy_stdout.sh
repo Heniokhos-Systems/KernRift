@@ -22,10 +22,11 @@ DIV=0; TOTAL=0
 # (rc 2) came to look like a timeout.
 out_one() {
     local arch="$1"; local flags="$2"; local o="$TMP.$3"
+    if diff_skips "$arch"; then echo "<SKIP>"; return; fi
     if $KRC --arch="$arch" $flags "$TMP.kr" -o "$o" >/dev/null 2>&1; then
         chmod +x "$o"
-        diff_exec "$arch" "$o" 2>/dev/null; local rc=$?
-        case $rc in 0) ;; 200) echo "<SKIP>" ;; 124) echo "<TIMEOUT>" ;; *) echo "<RC $rc>" ;; esac
+        diff_exec "$arch" "$o" 2>/dev/null
+        case $DIFF_RC in 0) ;; TIMEOUT) echo "<TIMEOUT>" ;; *) echo "<RC $DIFF_RC>" ;; esac
     else echo "<CERR>"; fi
 }
 dc() {
@@ -47,6 +48,8 @@ dc() {
         DIFF_ALLSKIP=$((DIFF_ALLSKIP+1))
     else
         [ "$base" = "<CERR>" ] && bad=1
+        # A hung leg is a divergence even when every leg hung alike.
+        case "$a$b$c$d" in *"<TIMEOUT>"*) bad=1 ;; esac
         for v in "$a" "$b" "$c" "$d"; do
             [ "$v" = "<SKIP>" ] && continue
             [ "$v" != "$base" ] && bad=1
