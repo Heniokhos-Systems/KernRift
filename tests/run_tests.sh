@@ -12880,10 +12880,10 @@ python3 -I "$TC_GEN" nodes 21 20000 > "$TC_NS" 2> /dev/null || : > "$TC_NS"
 timeout 300 "$KRC_RAW_CC" --arch=x86_64 "$TC_NS" -o "$TC_D/nodes.bin" > /dev/null 2> "$TC_D/nodes.err"; TC_RC=$?
 TC_GOT=$(grep -m1 -E 'too many|exhausted' "$TC_D/nodes.err")
 if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/nodes.bin" ] \
-   && printf '%s\n' "$TC_GOT" | grep -qE "^$TC_NS:[0-9]+:[0-9]+: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit"; then
+   && printf '%s\n' "$TC_GOT" | grep -qxE "$TC_NS:[0-9]+:[0-9]+: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit \(this file with all its imports\); split the program"; then
     PASS=$((PASS + 1)); echo "  ast_cap_overflow_is_located: PASS (${TC_GOT%% error:*})"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: ast_cap_overflow_is_located (rc $TC_RC, want 1; got '$TC_GOT', want '$TC_NS:L:C: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit ...')"
+    FAIL=$((FAIL + 1)); echo "FAIL: ast_cap_overflow_is_located (rc $TC_RC, want 1; got '$TC_GOT', want exactly '$TC_NS:L:C: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit (this file with all its imports); split the program')"
 fi
 rm -f "$TC_NS" "$TC_D/nodes.bin" "$TC_D/nodes.err"
 

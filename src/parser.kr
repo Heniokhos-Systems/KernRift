@@ -3350,7 +3350,9 @@ fn ast_overflow_report(uint64 cap) {
     uint8[24] anb
     uint64 anl = fmt_uint(anb, cap)
     write(2, anb, anl)
-    uint64 am_b = " per compilation unit (this file with all its imports); split the program or raise KRC_AST_NODE_CAP (src/ast.kr)\n"
+    // No compiler-specific names in the text, as for the token cap
+    // (lexer.kr): MLRift prints the same line.
+    uint64 am_b = " per compilation unit (this file with all its imports); split the program\n"
     write(2, am_b, str_len(am_b))
     fatal_exit()
 }
