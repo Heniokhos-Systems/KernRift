@@ -13109,11 +13109,14 @@ PY
 # build/krc.kr -o bootstrap so make rebuilds nothing; the tree under test is
 # checked unchanged afterwards (build/krc2's md5, git status).
 #  (a) CHECK_TEST_TARGET=check-test-fake-red: the fake target's banner, every
-#      later step's banner, no suite banner, `check: FAILED steps: test`
-#      (only test failed), rc != 0.
+#      later step's banner, no suite banner, a `check: FAILED steps: test ...`
+#      line naming test first, rc != 0. The later steps are the real ones, so
+#      on a host where one of them fails as well (on the Pi the x86_64 halves
+#      of the IR-vs-legacy differentials time out under qemu) the list names
+#      it too; the row is about every step running, not about the host.
 #  (b) the override dropped: check's real test step reaches a nested
 #      run_tests.sh, which must refuse at once (KR_SUITE_ACTIVE, inherited);
-#      the same final line, rc 1, all within 60 s. Without the nesting guard
+#      the same `FAILED steps: test ...` line, rc 1, all within 60 s. Without the nesting guard
 #      it would start a whole suite (killed by the timeout: rc 124).
 #  (c) a TERM to make's pid while a step runs: check-test-fake-sleep (a 600 s
 #      sleep whose command line carries a marker unique to this run) as the
@@ -13138,14 +13141,14 @@ if [ -z "$TC_WHY" ]; then
         grep -qF -- "$TC_B" "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no '$TC_B' line]"
     done
     grep -qE '^=== (Running test suite|KernRift Self-Hosted Compiler Test Suite) ===' "$TC_MC.a" && TC_WHY="$TC_WHY [(a) a suite banner appeared: the fake target was not used]"
-    grep -qx 'check: FAILED steps: test' "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no 'check: FAILED steps: test' line (last: '$(tail -1 "$TC_MC.a")')]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.a")')]"
     [ "$TC_RA" != 0 ] || TC_WHY="$TC_WHY [(a) rc 0]"
     TC_T0=$SECONDS
     ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 60 $TC_MK ) > "$TC_MC.b" 2>&1 < /dev/null; TC_RB=$?
     TC_TB=$((SECONDS - TC_T0))
     grep -q 'is already running (KR_SUITE_ACTIVE=' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no nesting FATAL from the nested suite (rc $TC_RB after ${TC_TB}s)]"
     grep -q '^=== KernRift Self-Hosted Compiler Test Suite ===' "$TC_MC.b" && TC_WHY="$TC_WHY [(b) the nested suite started]"
-    grep -qx 'check: FAILED steps: test' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test' line (last: '$(tail -1 "$TC_MC.b")')]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.b")')]"
     [ "$TC_RB" != 124 ] && [ "$TC_RB" != 0 ] || TC_WHY="$TC_WHY [(b) rc $TC_RB]"
     TC_MARK="tc_fake_sleep_marker_$$_$RANDOM"
     TC_T0=$SECONDS
