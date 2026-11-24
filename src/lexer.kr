@@ -549,7 +549,9 @@ fn emit_token(uint64 kind, uint64 start, uint64 len, uint64 tok_line) {
         uint8[24] tnb
         uint64 tnl = fmt_uint(tnb, tok_capacity)
         write(2, tnb, tnl)
-        uint64 tm_b = " per compilation unit (this file with all its imports); split the program or raise KRC_TOKEN_CAP (src/lexer.kr)\n"
+        // No compiler-specific names in the text: lexer diagnostics are the
+        // same text in KernRift and MLRift (LANGUAGE.md 17).
+        uint64 tm_b = " per compilation unit (this file with all its imports); split the program\n"
         write(2, tm_b, str_len(tm_b))
         fatal_exit()
     }

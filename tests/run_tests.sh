@@ -12836,8 +12836,10 @@ done
 rm -f "$TC_600" "$TC_D"/t600.*
 
 # 2-3. Overflow of the token cap is a located error: `FILE:LINE:COL: error:
-# too many tokens: the compiler holds CAP per compilation unit ...`, at the
-# first token that does not fit, and no output file. The generator places
+# too many tokens: the compiler holds CAP per compilation unit (this file with
+# all its imports); split the program` -- the whole line, which names nothing
+# compiler-specific because MLRift prints the same text (LANGUAGE.md 17) --
+# at the first token that does not fit, and no output file. The generator places
 # that token (--locate CAP); with CAP + 2000 tokens it is inside the long
 # initializer on line 1. Row 3 puts the overflow in an imported file,
 # which the error must name. Red at the base: the message has no location.
@@ -12845,12 +12847,12 @@ tc_overflow_row() {   # ROW SRC-TO-COMPILE FILE-THE-ERROR-NAMES
     TOTAL=$((TOTAL + 1))
     rm -f "$TC_D/ov.bin"
     timeout 120 "$KRC_RAW_CC" --arch=x86_64 "$2" -o "$TC_D/ov.bin" > /dev/null 2> "$TC_D/ov.err"; TC_RC=$?
-    TC_WANT="$3:$TC_LOC: error: too many tokens: the compiler holds $TC_TCAP per compilation unit"
+    TC_WANT="$3:$TC_LOC: error: too many tokens: the compiler holds $TC_TCAP per compilation unit (this file with all its imports); split the program"
     TC_GOT=$(grep -m1 'too many tokens' "$TC_D/ov.err")
-    if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/ov.bin" ] && [ "${TC_GOT#"$TC_WANT"}" != "$TC_GOT" ]; then
+    if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/ov.bin" ] && [ "$TC_GOT" = "$TC_WANT" ]; then
         PASS=$((PASS + 1)); echo "  $1: PASS ($3:$TC_LOC)"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc $TC_RC, want 1; output file $([ -e "$TC_D/ov.bin" ] && echo written || echo absent); got '$TC_GOT', want a line starting '$TC_WANT')"
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc $TC_RC, want 1; output file $([ -e "$TC_D/ov.bin" ] && echo written || echo absent); got '$TC_GOT', want exactly '$TC_WANT')"
     fi
 }
 TC_OV="$TC_D/over.kr"
