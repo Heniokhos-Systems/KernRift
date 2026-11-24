@@ -1,0 +1,11 @@
+# The bootstrap pin of tests/helpers/cap_headroom.sh (`make check`, #338).
+# CI (ci.yml, cross-platform.yml) and release.yml bootstrap from this released
+# compiler with `--legacy --arch=x86_64 build/krc.kr`, so its own caps bind
+# until the pin moves to a release with the current caps (a K10 release-
+# checklist item: move the three workflow URLs and this line together; row
+# cap_headroom_pin_matches_workflows keeps them in step).
+# margin_* = the pin's count minus the current compiler's count for the same
+# build/krc.kr, measured 2026-11-23 on main 10dbec29 and on tc-token-cap
+# (lexers agree exactly; v2.9.0's parser builds 6 more nodes). cap_headroom.sh
+# fails if a measured run finds another margin.
+bootstrap_pin v2.9.0 sha256 d278c07613948c484146e66b36efd66b79739cf54e6fcf2f68d47e82befb1b6e tokens 524288 nodes 524288 margin_tokens 0 margin_nodes 6

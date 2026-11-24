@@ -194,6 +194,18 @@ SUMMARY_DONE=0
 SUITE_EXIT_TRAP='[ "$SUMMARY_DONE" = 1 ] || { echo "FAIL: suite_exit (the suite exited before its summary)"; exit 1; }'
 trap "$SUITE_EXIT_TRAP" EXIT
 
+# A suite never starts inside another suite. KR_SUITE_ACTIVE is exported
+# below to this run's pid and inherited by everything it starts, so a nested
+# `bash tests/run_tests.sh` -- `make check`'s test step reached from a row, say
+# -- refuses at once, before it creates anything, whatever started it. The one
+# deliberate nested run (suite_tmp_headroom_refuses) unsets it. native_exec.sh
+# forwards KR_* to the Windows laptop, where nothing runs this suite.
+if [ -n "${KR_SUITE_ACTIVE:-}" ]; then
+    echo "FATAL: tests/run_tests.sh is already running (KR_SUITE_ACTIVE=$KR_SUITE_ACTIVE); a suite must not start another suite" >&2
+    SUMMARY_DONE=1; exit 2
+fi
+export KR_SUITE_ACTIVE=$$
+
 # Whitespace in the checkout path is refused up front: rows pass paths
 # unquoted in hundreds of places ($KRC/$MLRC, $DIR, mktemp results), so such a
 # run would fail rows at random rather than say why. (The scratch root has the
@@ -6083,7 +6095,8 @@ for f in files:
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
 for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh'):
+          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+          'tests/helpers/cap_headroom.sh'):
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
@@ -6209,13 +6222,15 @@ fi
 # root, the source (quota/statvfs) and what is short. Legs: a byte floor no
 # disk meets; an inode floor no disk meets; a floor that is not an integer.
 # The child gets KRC=/bin/false and KRC_ALLOW_STALE=1: it must never get as
-# far as a compile.
+# far as a compile. It is the suite's one deliberate nested run, so it unsets
+# KR_SUITE_ACTIVE (the nesting guard); left set, the child would refuse with
+# the nesting FATAL instead and this row would go red.
 TOTAL=$((TOTAL + 1))
 KHR_BAD=""; KHR_N=0
 for KHR_LEG in "bytes|KR_TEST_MIN_FREE_GIB=999999|too full" "inodes|KR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|KR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
     KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
     KHR_D=$(mktemp -d "$SUITE_TMP/khr.XXXXXX")
-    env KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    env -u KR_SUITE_ACTIVE KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
     KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
     if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
         && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
@@ -12775,6 +12790,406 @@ PY
 )
 if [ -z "$F1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_f1_atomics_fp: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_f1_atomics_fp ($F1_WHY)"; fi
+# --- TC: the token and AST caps (#338), located overflow, the xtensa slot
+# (NEW-X), the headroom gate with the v2.9.0 bootstrap pin, `make check`
+# running every step (#373), and the suite's nesting guard. --------------
+# The caps are read from their single definitions (KRC_TOKEN_CAP in
+# src/lexer.kr, KRC_AST_NODE_CAP in src/ast.kr); a tree without them (the
+# base) falls back to the literal its compile() uses, so each row is red at
+# the base for the reason it names, not because a number is missing.
+# Sources come from tests/helpers/gen_token_cap.py: at most 1024 functions
+# (#354's 1024-entry tables) and at most 30000 statements per function (the
+# per-function vreg limit), so nothing but the cap under test is reached.
+TC_D=$(mktemp -d "$SUITE_TMP/krc_tc.XXXXXX")
+TC_GEN="$DIR/helpers/gen_token_cap.py"
+tc_cap() {   # NAME FILE FALLBACK-REGEX -> the cap, or empty
+    tc_v=$(grep -E "^static uint64 $1 = [0-9]+\$" "$DIR/../src/$2" 2> /dev/null | grep -oE '[0-9]+$')
+    [ -n "$tc_v" ] || tc_v=$(grep -oE "$3" "$DIR/../src/main.kr" | head -1 | grep -oE '[0-9]+')
+    echo "$tc_v"
+}
+TC_TCAP=$(tc_cap KRC_TOKEN_CAP lexer.kr 'max_tok = [0-9]+')
+TC_NCAP=$(tc_cap KRC_AST_NODE_CAP ast.kr 'ast_init\([0-9]+\)')
+TC_LINUX=0; [ "$(uname -s)" = Linux ] && TC_LINUX=1
+
+# 1. token_cap_past_old_cap_builds: 600143 tokens -- past the old 524288,
+# well inside 2^21 -- in 6 functions; builds and runs on x86_64 and arm64,
+# exit (6 * 20000) & 255 = 192. Red at the base: `too many tokens`.
+TC_600="$TC_D/t600.kr"
+python3 -I "$TC_GEN" funcs 6 20000 > "$TC_600" 2> /dev/null || : > "$TC_600"
+for TC_A in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
+    TC_ROW="token_cap_past_old_cap_builds $TC_A"
+    or_runner $TC_A "$TC_ROW" || continue
+    rm -f "$TC_D/t600.$TC_A"
+    if ! [ -s "$TC_600" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (the generator failed)"; continue
+    fi
+    TC_E=$(timeout 300 "$KRC_RAW_CC" --arch=$TC_A "$TC_600" -o "$TC_D/t600.$TC_A" 2>&1 > /dev/null | grep -m1 -E '^error|error:')
+    if ! [ -s "$TC_D/t600.$TC_A" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (600143 tokens did not build: $TC_E)"; continue
+    fi
+    chmod +x "$TC_D/t600.$TC_A"
+    ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R "$TC_D/t600.$TC_A" < /dev/null > /dev/null 2>&1 ); TC_RC=$?
+    if [ "$TC_RC" = 192 ]; then PASS=$((PASS + 1)); echo "  $TC_ROW: PASS (600143 tokens built and ran, exit 192)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (ran, exit $TC_RC, want 192)"; fi
+done
+rm -f "$TC_600" "$TC_D"/t600.*
+
+# 2-3. Overflow of the token cap is a located error: `FILE:LINE:COL: error:
+# too many tokens: the compiler holds CAP per compilation unit (this file with
+# all its imports); split the program` -- the whole line, which names nothing
+# compiler-specific because MLRift prints the same text (LANGUAGE.md 17) --
+# at the first token that does not fit, and no output file. The generator places
+# that token (--locate CAP); with CAP + 2000 tokens it is inside the long
+# initializer on line 1. Row 3 puts the overflow in an imported file,
+# which the error must name. Red at the base: the message has no location.
+tc_overflow_row() {   # ROW SRC-TO-COMPILE FILE-THE-ERROR-NAMES
+    TOTAL=$((TOTAL + 1))
+    rm -f "$TC_D/ov.bin"
+    timeout 120 "$KRC_RAW_CC" --arch=x86_64 "$2" -o "$TC_D/ov.bin" > /dev/null 2> "$TC_D/ov.err"; TC_RC=$?
+    TC_WANT="$3:$TC_LOC: error: too many tokens: the compiler holds $TC_TCAP per compilation unit (this file with all its imports); split the program"
+    TC_GOT=$(grep -m1 'too many tokens' "$TC_D/ov.err")
+    if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/ov.bin" ] && [ "$TC_GOT" = "$TC_WANT" ]; then
+        PASS=$((PASS + 1)); echo "  $1: PASS ($3:$TC_LOC)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc $TC_RC, want 1; output file $([ -e "$TC_D/ov.bin" ] && echo written || echo absent); got '$TC_GOT', want exactly '$TC_WANT')"
+    fi
+}
+TC_OV="$TC_D/over.kr"
+if [ -n "$TC_TCAP" ] && TC_LOC=$(python3 -I "$TC_GEN" static $((TC_TCAP + 2000)) --locate "$TC_TCAP" 2>&1 > "$TC_OV"); then
+    tc_overflow_row token_cap_overflow_is_located "$TC_OV" "$TC_OV"
+    # The importer has a body of its own, so the source map has two real
+    # entries; the imported file's text comes first in the combined buffer,
+    # so the overflowing token, and the location, are the same as above.
+    printf 'import "over.kr"\nfn tc_helper() -> uint64 {\n    return 1\n}\n' > "$TC_D/imp_main.kr"
+    tc_overflow_row token_cap_overflow_in_import_names_the_import "$TC_D/imp_main.kr" "$TC_OV"
+else
+    for TC_N in token_cap_overflow_is_located token_cap_overflow_in_import_names_the_import; do
+        TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1)); echo "FAIL: $TC_N (no token cap found in src/, or the generator failed)"
+    done
+fi
+rm -f "$TC_OV" "$TC_D/imp_main.kr" "$TC_D/ov.err" "$TC_D/ov.bin"
+
+# 4. ast_cap_overflow_is_located: `x += 1` is 3 tokens and 5 nodes, so 21 x
+# 20000 of them cross the node cap (2.1M) with 1.26M tokens, inside the token
+# cap. The error is located at the parser's token. Red at the base: the token
+# cap fires first there, and the node message has no location.
+TOTAL=$((TOTAL + 1))
+TC_NS="$TC_D/nodes.kr"
+python3 -I "$TC_GEN" nodes 21 20000 > "$TC_NS" 2> /dev/null || : > "$TC_NS"
+timeout 300 "$KRC_RAW_CC" --arch=x86_64 "$TC_NS" -o "$TC_D/nodes.bin" > /dev/null 2> "$TC_D/nodes.err"; TC_RC=$?
+TC_GOT=$(grep -m1 -E 'too many|exhausted' "$TC_D/nodes.err")
+if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/nodes.bin" ] \
+   && printf '%s\n' "$TC_GOT" | grep -qxE "$TC_NS:[0-9]+:[0-9]+: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit \(this file with all its imports\); split the program"; then
+    PASS=$((PASS + 1)); echo "  ast_cap_overflow_is_located: PASS (${TC_GOT%% error:*})"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ast_cap_overflow_is_located (rc $TC_RC, want 1; got '$TC_GOT', want exactly '$TC_NS:L:C: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit (this file with all its imports); split the program')"
+fi
+rm -f "$TC_NS" "$TC_D/nodes.bin" "$TC_D/nodes.err"
+
+# 5. xtensa_pcbase_token_at_exact_cap (NEW-X): --arch=xtensa --freestanding
+# parks a synthetic token at index lexer_token_count(); with exactly CAP
+# tokens that is one slot past a CAP-slot buffer. The Linux test hook
+# KRC_TEST__GUARD_ARENAS=1 puts a PROT_NONE page right after the token
+# buffer and the AST arena, so an out-of-bounds write faults instead of
+# landing in a neighbouring mapping. PASS: the hook's banner, rc 0, an image.
+# Red at the base: no hook (no banner), and the write is unguarded.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row xtensa_pcbase_token_at_exact_cap "the guard hook is Linux-only ($(uname -s))"
+else
+    TC_EX="$TC_D/exact.kr"
+    if [ -n "$TC_TCAP" ] && python3 -I "$TC_GEN" static "$TC_TCAP" > "$TC_EX" 2> /dev/null; then
+        rm -f "$TC_D/exact.img"
+        # A fault is the failure this row looks for: no core file, and the
+        # subshell keeps the shell's "Segmentation fault" notice out of the log.
+        ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 120 "$KRC_RAW_CC" --arch=xtensa --freestanding "$TC_EX" -o "$TC_D/exact.img" > /dev/null 2> "$TC_D/exact.err" ) 2> /dev/null; TC_RC=$?
+        if [ "$TC_RC" = 0 ] && [ -s "$TC_D/exact.img" ] && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/exact.err"; then
+            PASS=$((PASS + 1)); echo "  xtensa_pcbase_token_at_exact_cap: PASS ($TC_TCAP tokens, guarded, rc 0)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: xtensa_pcbase_token_at_exact_cap (rc $TC_RC, want 0; banner $(grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/exact.err" && echo present || echo absent); image $([ -s "$TC_D/exact.img" ] && echo written || echo absent))"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: xtensa_pcbase_token_at_exact_cap (no token cap found in src/, or the generator failed)"
+    fi
+    rm -f "$TC_EX" "$TC_D/exact.img" "$TC_D/exact.err"
+fi
+
+# 6. guard_arenas_hook_self_check: a guarded arena has no alloc header and
+# must never reach dealloc. --test-ast-realloc makes compile() re-init the
+# AST arena at half the capacity right after the first ast_init, which takes
+# ast_init's "capacity differs" branch; under the hook that branch must
+# release the old arena with guard_free, which says so on stderr.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row guard_arenas_hook_self_check "the guard hook is Linux-only ($(uname -s))"
+else
+    printf 'fn main() {\n    exit(0)\n}\n' > "$TC_D/sc.kr"
+    rm -f "$TC_D/sc.bin"
+    ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
+    if [ "$TC_RC" = 0 ] && [ -s "$TC_D/sc.bin" ] \
+       && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/sc.err" \
+       && grep -qx 'krc: test hook: guarded arena released by guard_free' "$TC_D/sc.err"; then
+        # Negative leg: the flag without the hook is refused (exit 1), so
+        # it can never shrink a real compile's arena.
+        rm -f "$TC_D/sc.bin"
+        ( ulimit -c 0; env -u KRC_TEST__GUARD_ARENAS timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
+        if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/sc.bin" ] && grep -q -- '--test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1' "$TC_D/sc.err"; then
+            PASS=$((PASS + 1)); echo "  guard_arenas_hook_self_check: PASS (and --test-ast-realloc without the hook is refused)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (--test-ast-realloc without the hook: rc $TC_RC, want 1 and the refusal; stderr: $(head -c 200 "$TC_D/sc.err" | tr '\n' '|'))"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (rc $TC_RC, want 0; stderr: $(head -c 300 "$TC_D/sc.err" | tr '\n' '|'))"
+    fi
+    rm -f "$TC_D/sc.kr" "$TC_D/sc.bin" "$TC_D/sc.err"
+fi
+
+# 7. token_caps_single_definition: one definition per cap, and no numeric cap
+# at the allocation sites or in the comments that used to quote 524288.
+TOTAL=$((TOTAL + 1))
+TC_WHY=$(cd "$DIR/.." && python3 -I - <<'PY'
+import re, glob
+bad = []
+src = {p: open(p, encoding='utf-8', errors='replace').read() for p in sorted(glob.glob('src/*.kr'))}
+for name, home in (('KRC_TOKEN_CAP', 'src/lexer.kr'), ('KRC_AST_NODE_CAP', 'src/ast.kr')):
+    hits = [(p, m.group(0)) for p, t in src.items() for m in re.finditer(r'(?m)^static uint64 %s = [0-9]+$' % name, t)]
+    if len(hits) != 1 or hits[0][0] != home:
+        bad.append('%s: want exactly one definition, in %s; found %s' % (name, home, [h[0] for h in hits] or 'none'))
+for p, t in src.items():
+    for n, l in enumerate(t.split('\n'), 1):
+        if re.search(r'max_tok = [0-9]', l) or re.search(r'ast_init\([0-9]', l):
+            bad.append('%s:%d: numeric cap at an allocation site: %s' % (p, n, l.strip()))
+for p in ('src/inliner.kr', 'src/ir_xtensa.kr', 'docs/ARCHITECTURE.md', 'tests/run_tests.sh'):
+    t = open(p, encoding='utf-8', errors='replace').read()
+    if p == 'tests/run_tests.sh':   # minus this TC block, which names the old cap
+        a = t.find('# --- TC: the token and AST caps (#338)')
+        b = t.find('\n# --- end ' + 'TC ---\n', a)   # split: this line must not match itself
+        if a < 0 or b < 0:
+            bad.append('tests/run_tests.sh: the TC block start or its "# --- end TC ---" marker is missing')
+        else:
+            t = t[:a] + t[b:]
+    if '524288' in t or '524,288' in t:
+        bad.append('%s still quotes 524288 (name the constant)' % p)
+print('; '.join(bad))
+PY
+)
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  token_caps_single_definition: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: token_caps_single_definition ($TC_WHY)"; fi
+
+# 8. fat_build_address_space_floor (guard): the default (fat) build re-inits
+# the AST arena once per slice, and --emit=fatimage runs compile() once per
+# slice. Each must reuse its arena and token buffer, or a 2^21 cap costs
+# ~420 MB more address space per fat compile. Measured floors (fat tiny / fat
+# self-compile / fatimage): base (524288, fresh per slice) 229 / 298 / 183 MB;
+# reuse at 2^21 188 / 257 / 206 MB; no AST reuse 649 / 717 MB; no token-buffer
+# reuse ~271 MB for the fatimage. Limits 300 / 400 / 240 MB sit between.
+# Linux only: ulimit -v means something else elsewhere.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row fat_build_address_space_floor "ulimit -v address-space limits are Linux-only here ($(uname -s))"
+else
+    TC_WHY=""
+    printf 'fn main() {\n    exit(0)\n}\n' > "$TC_D/ft.kr"
+    printf 'fn main() {\n    loop { }\n}\n' > "$TC_D/fb.kr"
+    ( ulimit -v 300000; timeout 120 "$KRC_RAW_CC" "$TC_D/ft.kr" -o "$TC_D/ft.bin" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fat tiny under 300 MB failed]"
+    if [ -f "$DIR/../build/krc.kr" ]; then
+        ( ulimit -v 400000; timeout 300 "$KRC_RAW_CC" "$DIR/../build/krc.kr" -o "$TC_D/fs.bin" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fat self-compile under 400 MB failed]"
+    else
+        TC_WHY="$TC_WHY [build/krc.kr missing -- run make build/krc.kr]"
+    fi
+    ( ulimit -v 240000; timeout 120 "$KRC_RAW_CC" --emit=fatimage --arch=x86_64,arm64 --target=none "$TC_D/fb.kr" -o "$TC_D/fb.img" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fatimage under 240 MB failed]"
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  fat_build_address_space_floor: PASS (fat tiny < 300 MB, fat self < 400 MB, fatimage < 240 MB)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: fat_build_address_space_floor ($TC_WHY)"; fi
+    rm -f "$TC_D"/ft.* "$TC_D"/fb.* "$TC_D"/fs.bin
+fi
+
+# 9. cap_headroom_gate_judges: tests/helpers/cap_headroom.sh KRC KRC_KR, run
+# against fake compilers that print the count line the real ones print, with
+# its inputs pointed at fixtures: KR_CAP_SRC_DIR (where the cap definitions
+# are read), KR_CAP_PIN_FILE (token_caps.txt), KR_PIN_COMPILER (the pinned
+# compiler; unset and KR_PIN_CACHE_DIR empty = not cached). Exit 0 = pass, 1 =
+# FAIL; a `WARN:` line for the pin's 80 % mark. Caps here are 1000 so the
+# percentages read directly.
+TOTAL=$((TOTAL + 1))
+TC_H="$DIR/helpers/cap_headroom.sh"
+TC_HD="$TC_D/hr"; mkdir -p "$TC_HD/src" "$TC_HD/src2" "$TC_HD/nocache"
+printf 'static uint64 KRC_TOKEN_CAP = 1000\n' > "$TC_HD/src/lexer.kr"
+printf 'static uint64 KRC_AST_NODE_CAP = 1000\n' > "$TC_HD/src/ast.kr"
+printf 'static uint64 KRC_TOKEN_CAP = 1000\nstatic uint64 KRC_TOKEN_CAP = 1000\n' > "$TC_HD/src2/lexer.kr"
+cp "$TC_HD/src/ast.kr" "$TC_HD/src2/ast.kr"
+printf '#!/bin/sh\necho "${FAKE_T} tokens, ${FAKE_N} nodes, 64 bytes -> /dev/null  (1.00 ms)"\n' > "$TC_HD/krc"
+printf '#!/bin/sh\necho "${FAKE_PT} tokens, ${FAKE_PN} nodes, 64 bytes -> /dev/null  (1.00 ms)"\n' > "$TC_HD/pin"
+chmod +x "$TC_HD/krc" "$TC_HD/pin"
+TC_PSHA=$(sha256sum "$TC_HD/pin" | cut -c1-64)
+tc_pinfile() {   # TOKCAP NODECAP MARGIN_T MARGIN_N SHA
+    printf 'bootstrap_pin vtest sha256 %s tokens %s nodes %s margin_tokens %s margin_nodes %s\n' "$5" "$1" "$2" "$3" "$4" > "$TC_HD/caps.txt"
+}
+tc_hr() {   # WANT-RC WANT-GREP LEG-NAME  (env set by the caller)
+    TC_O=$(KR_CAP_SRC_DIR="${TC_SRC:-$TC_HD/src}" KR_CAP_PIN_FILE="$TC_HD/caps.txt" KR_PIN_CACHE_DIR="$TC_HD/nocache" \
+           timeout 60 bash "$TC_H" "$TC_HD/krc" "$TC_HD/dummy.kr" 2>&1); TC_R=$?
+    if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qE "$2"; then
+        TC_WHY="$TC_WHY [$3: rc $TC_R want $1, output lacks /$2/: $(printf '%s' "$TC_O" | tr '\n' '|' | head -c 200)]"
+    fi
+}
+: > "$TC_HD/dummy.kr"
+TC_WHY=""
+if ! [ -f "$TC_H" ]; then TC_WHY="tests/helpers/cap_headroom.sh is missing"
+else
+    tc_pinfile 1000 1000 0 6 "$TC_PSHA"
+    FAKE_T=790 FAKE_N=100 FAKE_PT=790 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 0 'self-compile: 790 / 1000 tokens' own-79
+    FAKE_T=800 FAKE_N=100 FAKE_PT=800 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*token' own-tok-80
+    FAKE_T=100 FAKE_N=800 FAKE_PT=100 FAKE_PN=806 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*node' own-node-80
+    printf 'static uint64 KRC_TOKEN_CAP = 100000\n' > "$TC_HD/src/lexer.kr"
+    printf 'static uint64 KRC_AST_NODE_CAP = 100000\n' > "$TC_HD/src/ast.kr"
+    FAKE_T=949 FAKE_N=100 FAKE_PT=949 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 0 'WARN:.*pin' pin-94.9
+    FAKE_T=950 FAKE_N=100 FAKE_PT=950 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*pin' pin-95
+    tc_pinfile 1000 1000 5 6 "$TC_PSHA"
+    FAKE_T=945 FAKE_N=100 tc_hr 1 'estimated' pin-absent-uses-margin
+    FAKE_T=945 FAKE_N=100 tc_hr 1 'FAIL:.*pin' pin-absent-judged-950
+    tc_pinfile 1000 1000 0 6 0000000000000000000000000000000000000000000000000000000000000000
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*sha' pin-sha-mismatch
+    tc_pinfile 1000 1000 0 6 "$TC_PSHA"
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=120 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*margin' margin-stale
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" TC_SRC="$TC_HD/src2" tc_hr 1 'FAIL:.*KRC_TOKEN_CAP' two-definitions
+fi
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_gate_judges: PASS (10 legs)"
+else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_gate_judges ($TC_WHY)"; fi
+rm -rf "$TC_HD"
+
+# 10. cap_headroom_pin_matches_workflows: the pin recorded in
+# tests/helpers/token_caps.txt is the release every workflow bootstraps from.
+TOTAL=$((TOTAL + 1))
+TC_PF="$DIR/helpers/token_caps.txt"
+TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | awk '{print $2}')
+TC_WHY=""
+[ -n "$TC_PT" ] || TC_WHY="tests/helpers/token_caps.txt has no bootstrap_pin line"
+for TC_WF in ci.yml cross-platform.yml release.yml; do
+    TC_WT=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$DIR/../.github/workflows/$TC_WF" 2> /dev/null | sort -u)
+    TC_WN=$(printf '%s\n' "$TC_WT" | grep -c .)
+    TC_WV=$(printf '%s' "$TC_WT" | grep -oE 'v[0-9.]+' | head -1)
+    if [ "$TC_WN" != 1 ]; then TC_WHY="$TC_WHY [$TC_WF: want one bootstrap download URL, found $TC_WN]"
+    elif [ -n "$TC_PT" ] && [ "$TC_WV" != "$TC_PT" ]; then TC_WHY="$TC_WHY [$TC_WF bootstraps from $TC_WV, token_caps.txt says $TC_PT]"; fi
+done
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT)"
+else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
+
+# 11. make_check_runs_every_step (#373), static leg: `check` no longer has
+# `test` as a prerequisite, runs its steps in one shell with set +e, takes
+# its test step from CHECK_TEST_TARGET, uses cap_headroom.sh, and the fake
+# red test target exists. (The live legs run `make check` in an isolated copy;
+# they arrive with the Makefile change, because on the base `check` would run
+# the real suite from inside this one.)
+TOTAL=$((TOTAL + 1))
+TC_WHY=$(cd "$DIR/.." && python3 -I - <<'PY'
+import re
+mk = open('Makefile', encoding='utf-8').read()
+bad = []
+m = re.search(r'(?m)^check:([^\n]*)\n((?:\t[^\n]*\n|[ \t]*#[^\n]*\n)*)', mk)
+if not m:
+    bad.append('no check: target')
+else:
+    pre, body = m.group(1).split(), m.group(2)
+    if 'test' in pre:
+        bad.append('check: still has test as a prerequisite (#373: one red suite row hides every later step)')
+    if 'set +e' not in body:
+        bad.append('the check recipe has no set +e')
+    if 'CHECK_TEST_TARGET' not in body:
+        bad.append('the check recipe does not take its test step from CHECK_TEST_TARGET')
+    if 'cap_headroom.sh' not in body:
+        bad.append('the check recipe does not run tests/helpers/cap_headroom.sh')
+if not re.search(r'(?m)^check-test-fake-red:\s*\n\t@echo "check-test-fake-red ran"; exit 1$', mk):
+    bad.append('no check-test-fake-red target printing its banner and exiting 1')
+print('; '.join(bad))
+PY
+)
+# Live legs, in a copy of the tree under test (the working-tree content of the
+# tracked files -- not git archive, which would drop uncommitted edits -- plus
+# build/krc2, build/krc.kr and build/kr-bin), run with -o build/krc2 -o
+# build/krc.kr -o bootstrap so make rebuilds nothing; the tree under test is
+# checked unchanged afterwards (build/krc2's md5, git status).
+#  (a) CHECK_TEST_TARGET=check-test-fake-red: the fake target's banner, every
+#      later step's banner, no suite banner, a `check: FAILED steps: test ...`
+#      line naming test first, rc != 0. The later steps are the real ones, so
+#      on a host where one of them fails as well (on the Pi the x86_64 halves
+#      of the IR-vs-legacy differentials time out under qemu) the list names
+#      it too; the row is about every step running, not about the host.
+#  (b) the override dropped: check's real test step reaches a nested
+#      run_tests.sh, which must refuse at once (KR_SUITE_ACTIVE, inherited);
+#      the same `FAILED steps: test ...` line, rc 1, all within 60 s. Without the nesting guard
+#      it would start a whole suite (killed by the timeout: rc 124).
+#  (c) a TERM to make's pid while a step runs: check-test-fake-sleep (a 600 s
+#      sleep whose command line carries a marker unique to this run) as the
+#      test step, `timeout --foreground -s TERM 5` (the signal goes to make
+#      only, as from a gate harness or a watchdog; plain timeout signals the
+#      whole group and would hide an orphan) inside an outer KILL at 20 s.
+#      check must be gone within ~15 s and nothing with the marker may be
+#      left. A step run in the foreground keeps running (the shell defers its
+#      trap until the step ends); anything left is killed by pid here.
+# Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
+if [ -z "$TC_WHY" ]; then
+    TC_RR="$DIR/.."
+    TC_MC=$(mktemp -d "$SUITE_TMP/krc_mcr.XXXXXX")
+    TC_K2=$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)
+    TC_GS=$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)
+    ( cd "$TC_RR" && git ls-files -z | tar --null -T - -cf - 2> /dev/null ) | tar -xf - -C "$TC_MC" 2> /dev/null
+    mkdir -p "$TC_MC/build"
+    for TC_F in krc2 krc.kr kr-bin; do [ -f "$TC_RR/build/$TC_F" ] && cp -p "$TC_RR/build/$TC_F" "$TC_MC/build/"; done
+    TC_MK="make --no-print-directory -C $TC_MC -o build/krc2 -o build/krc.kr -o build/kr-bin -o bootstrap check"
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 300 $TC_MK CHECK_TEST_TARGET=check-test-fake-red ) > "$TC_MC.a" 2>&1 < /dev/null; TC_RA=$?
+    for TC_B in 'check-test-fake-red ran' '=== IR vs legacy differential (exit codes) ===' '=== IR vs legacy differential (stdout) ===' 'Token/AST cap headroom' 'used-before-init' 'Differential fuzz'; do
+        grep -qF -- "$TC_B" "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no '$TC_B' line]"
+    done
+    grep -qE '^=== (Running test suite|KernRift Self-Hosted Compiler Test Suite) ===' "$TC_MC.a" && TC_WHY="$TC_WHY [(a) a suite banner appeared: the fake target was not used]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.a")')]"
+    [ "$TC_RA" != 0 ] || TC_WHY="$TC_WHY [(a) rc 0]"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 60 $TC_MK ) > "$TC_MC.b" 2>&1 < /dev/null; TC_RB=$?
+    TC_TB=$((SECONDS - TC_T0))
+    grep -q 'is already running (KR_SUITE_ACTIVE=' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no nesting FATAL from the nested suite (rc $TC_RB after ${TC_TB}s)]"
+    grep -q '^=== KernRift Self-Hosted Compiler Test Suite ===' "$TC_MC.b" && TC_WHY="$TC_WHY [(b) the nested suite started]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.b")')]"
+    [ "$TC_RB" != 124 ] && [ "$TC_RB" != 0 ] || TC_WHY="$TC_WHY [(b) rc $TC_RB]"
+    TC_MARK="tc_fake_sleep_marker_$$_$RANDOM"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout -s KILL 20 timeout --foreground -s TERM 5 $TC_MK CHECK_TEST_TARGET=check-test-fake-sleep CHECK_FAKE_MARKER="$TC_MARK" ) > "$TC_MC.c" 2>&1 < /dev/null
+    TC_TC=$((SECONDS - TC_T0))
+    sleep 1
+    TC_LEFT=$(ps -eo pid=,args= | grep -F -- "$TC_MARK" | grep -v -e 'grep -F' -e "ps -eo" | awk '{print $1}')
+    grep -qF 'check-test-fake-sleep ran' "$TC_MC.c" || TC_WHY="$TC_WHY [(c) the sleeping test step never started]"
+    [ "$TC_TC" -le 15 ] || TC_WHY="$TC_WHY [(c) check took ${TC_TC}s to end after the TERM at 5 s]"
+    if [ -n "$TC_LEFT" ]; then
+        TC_WHY="$TC_WHY [(c) a TERM to make left the step running: pids $(echo $TC_LEFT)]"
+        kill -KILL $TC_LEFT 2> /dev/null
+    fi
+    [ "$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)" = "$TC_K2" ] || TC_WHY="$TC_WHY [build/krc2 of the tree under test changed]"
+    [ "$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)" = "$TC_GS" ] || TC_WHY="$TC_WHY [git status of the tree under test changed]"
+    rm -rf "$TC_MC" "$TC_MC.a" "$TC_MC.b" "$TC_MC.c"
+fi
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static; fake test target: every step ran; override dropped: nested suite refused in ${TC_TB}s; TERM to make: gone in ${TC_TC}s, nothing left)"
+else FAIL=$((FAIL + 1)); echo "FAIL: make_check_runs_every_step ($TC_WHY)"; fi
+
+# 12. suite_refuses_nested_run: a suite started while one is running
+# (KR_SUITE_ACTIVE set) refuses at once, exit 2, before its banner and before
+# it creates anything -- the hard guard that keeps `make check`'s test step
+# from starting a suite inside a suite whatever CHECK_TEST_TARGET says. The
+# nesting check comes first, before the headroom check; the impossible
+# headroom floor here makes a suite WITHOUT the guard (the base) stop at its
+# headroom FATAL instead of running rows, which is red for this row (wrong
+# message) and does no harm.
+TOTAL=$((TOTAL + 1))
+TC_NR="$TC_D/nr"; mkdir -p "$TC_NR/root"
+env KR_SUITE_ACTIVE=424242 KR_TEST_TMP="$TC_NR/root" KR_TEST_MIN_FREE_GIB=999999 KRC=/bin/false KRC_ALLOW_STALE=1 \
+    timeout 20 bash "$DIR/run_tests.sh" > "$TC_NR/out" 2> "$TC_NR/err" < /dev/null; TC_RC=$?
+TC_LEFT=$(find "$TC_NR/root" -mindepth 1 | head -1)
+if [ "$TC_RC" = 2 ] && grep -q 'is already running (KR_SUITE_ACTIVE=424242)' "$TC_NR/err" \
+   && ! grep -q '^=== ' "$TC_NR/out" && [ -z "$TC_LEFT" ]; then
+    PASS=$((PASS + 1)); echo "  suite_refuses_nested_run: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_nested_run (rc $TC_RC, want 2; FATAL $(grep -q 'is already running' "$TC_NR/err" && echo present || echo absent); banner $(grep -q '^=== ' "$TC_NR/out" && echo printed || echo absent); scratch ${TC_LEFT:+left behind}${TC_LEFT:-clean})"
+fi
+rm -rf "$TC_D"
+# --- end TC ---
 # 5. Alignment. A volatile access must be naturally aligned (LANGUAGE.md,
 # UNDEFINED_BEHAVIOR.md): arm64 IR lowers it to LDAR/STLR, which fault on a
 # misaligned address, so a misaligned one is undefined on every backend and
@@ -20829,7 +21244,8 @@ rm -f "$REPO_ROOT/test_tmp_$$.kr"
 # Regression: inline_walk's Index (kind 37) case walked `data1`, which for that
 # kind is the array NAME TOKEN, and handed it to a function that indexes the
 # AST arena -- a token index used as a node index. It never faulted (both
-# arenas are 524288 entries, so the number is always in bounds) and it never
+# arenas are the same size, KRC_TOKEN_CAP == KRC_AST_NODE_CAP, so the number
+# is always in bounds) and it never
 # produced a wrong answer (a body containing a call is not inlinable, so the
 # only context-dependent guard -- the recursion check -- can never be reached
 # through that edge). It simply walked an unrelated subtree while the field

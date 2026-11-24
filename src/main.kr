@@ -4481,6 +4481,159 @@ fn pe_finalize_a64(uint64 header_size, uint64 text_start, uint64 text_size) {
     pe_check_header_room(pe_num_sections(), header_size)
 }
 
+// The lexer's token buffer, KRC_TOKEN_CAP + 1 slots of 16 bytes (lexer.kr).
+// The lexer stops at KRC_TOKEN_CAP; the one spare slot is where the xtensa
+// backend parks its synthetic __xt_pcbase token, at index
+// lexer_token_count() (ir_xtensa.kr) -- with exactly KRC_TOKEN_CAP tokens
+// that write used to land one slot past the buffer. Allocated once and
+// reused: --emit=fatimage runs compile() once per slice, and the buffer is
+// rewritten from slot 0 by every lexer_run.
+static uint64 krc_tok_buf = 0
+fn krc_token_buffer() -> uint64 {
+    if krc_tok_buf == 0 { krc_tok_buf = krc_arena_alloc((KRC_TOKEN_CAP + 1) * 16) }
+    return krc_tok_buf
+}
+
+// Test hook KRC_TEST__GUARD_ARENAS=1 (Linux only; internal, test-only, like
+// the --test-* flags). The token buffer and the AST arena are then mapped by
+// guard_alloc instead of alloc: the bytes asked for end exactly where a
+// PROT_NONE page begins, so a write one byte past either faults (exit 139)
+// instead of landing silently in a neighbouring mapping. That is how
+// xtensa_pcbase_token_at_exact_cap proves the synthetic token stays inside the
+// buffer. Read once at start from /proc/self/environ; the only accepted value
+// is 1. Elsewhere there is no /proc/self/environ and the hook stays off.
+static uint64 krc_guard_arenas = 0
+static uint64 krc_guard_banner = 0
+static uint64 krc_test_ast_realloc = 0
+
+fn guard_hook_init() {
+    if get_target_os() != 0 { return }
+    uint64 v = proc_environ_value("KRC_TEST__GUARD_ARENAS=", 23)
+    if v == 0 { return }
+    if str_eq_full(v, "1") == 0 {
+        uint64 gm = "krc: KRC_TEST__GUARD_ARENAS accepts only 1 (it is a test hook)\n"
+        write(2, gm, str_len(gm))
+        fatal_exit()
+    }
+    krc_guard_arenas = 1
+}
+
+// The value of one NAME= entry of /proc/self/environ (a fresh copy), or 0.
+fn proc_environ_value(uint64 prefix, uint64 plen) -> uint64 {
+    uint64 fd = file_open("/proc/self/environ", 0)
+    if fd >= 0xFFFFFFFF { return 0 }
+    uint64 cap = 4096
+    uint64 buf = cg_alloc(cap + 1)
+    uint64 total = 0
+    uint64 reading = 1
+    while reading != 0 {
+        if total == cap {
+            buf = grow_buf(buf, total, cap * 2 + 1)
+            cap = cap * 2
+        }
+        uint64 n = file_read(fd, buf + total, cap - total)
+        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
+    }
+    file_close(fd)
+    uint64 endp = buf + total
+    uint8 ez = 0
+    unsafe { *(endp as uint8) = ez }
+    uint64 pos = 0
+    while pos < total {
+        uint64 e = buf + pos
+        uint64 elen = str_len(e)
+        uint64 same = 0
+        if elen >= plen {
+            same = 1
+            uint64 k = 0
+            while k < plen && same != 0 {
+                if load8(e + k) != load8(prefix + k) { same = 0 }
+                k = k + 1
+            }
+        }
+        if same != 0 {
+            uint64 vcopy = cg_alloc(elen - plen + 1)
+            memcpy(vcopy, e + plen, elen - plen + 1)
+            return vcopy
+        }
+        pos = pos + elen + 1
+    }
+    return 0
+}
+
+// Linux syscall numbers: op 0 mmap, 1 mprotect, 2 munmap.
+fn guard_nr(uint64 op) -> uint64 {
+    uint64 a = get_arch_id()
+    if a == 1 || a == 3 || a == 5 || a == 8 { return 9 + op }
+    if op == 0 { return 222 }
+    if op == 1 { return 226 }
+    return 215
+}
+
+fn guard_round(uint64 len) -> uint64 {
+    return (len + 4095) & ~4095
+}
+
+// The literal `get_target_os() != 2` around the raw syscalls keeps them out
+// of every Windows slice (the compiler refuses a reachable syscall_raw there;
+// see stk_guard_init). The hook is only ever on under Linux (guard_hook_init).
+fn guard_alloc(uint64 len) -> uint64 {
+    uint64 r = guard_round(len)
+    uint64 m = 0
+    uint64 pr = 1
+    if get_target_os() != 2 {
+        m = syscall_raw(guard_nr(0), 0, r + 4096, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
+        if m <= 0xFFFFFFFFFFFFF000 && m != 0 {
+            pr = syscall_raw(guard_nr(1), m + r, 4096, 0, 0, 0, 0)
+        }
+    }
+    if m > 0xFFFFFFFFFFFFF000 || m == 0 {
+        uint64 om = "krc: test hook KRC_TEST__GUARD_ARENAS: mmap failed\n"
+        write(2, om, str_len(om))
+        fatal_exit()
+    }
+    // Without the guard page the witness would pass vacuously: an
+    // out-of-bounds write would land in the extra page and nothing would
+    // fault.
+    if pr != 0 {
+        uint64 pm = "krc: test hook KRC_TEST__GUARD_ARENAS: mprotect of the guard page failed\n"
+        write(2, pm, str_len(pm))
+        fatal_exit()
+    }
+    if krc_guard_banner == 0 {
+        krc_guard_banner = 1
+        uint64 bm = "krc: test hook KRC_TEST__GUARD_ARENAS active\n"
+        write(2, bm, str_len(bm))
+    }
+    return m + r - len
+}
+
+// Release a guard_alloc mapping. A guarded arena has no alloc header, so it
+// must never reach dealloc (ast_init).
+fn guard_free(uint64 p, uint64 len) {
+    uint64 r = guard_round(len)
+    if get_target_os() != 2 {
+        syscall_raw(guard_nr(2), p - (r - len), r + 4096, 0, 0, 0, 0)
+    }
+    uint64 fm = "krc: test hook: guarded arena released by guard_free\n"
+    write(2, fm, str_len(fm))
+}
+
+// The token buffer's and the AST arena's allocation and release, through the
+// guard hook when it is on.
+fn krc_arena_alloc(uint64 len) -> uint64 {
+    if krc_guard_arenas != 0 { return guard_alloc(len) }
+    return cg_alloc(len)
+}
+
+fn krc_arena_free(uint64 p, uint64 len) {
+    if krc_guard_arenas != 0 {
+        guard_free(p, len)
+        return
+    }
+    dealloc(p)
+}
+
 fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode) {
     uint64 t_start = time_ns()
     set_target_arch(arch)
@@ -4500,12 +4653,12 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     uint64 source = import_buf
     uint64 size = import_buf_len
 
-    uint64 max_tok = 524288
-    uint64 my_tokens = cg_alloc(max_tok * 16)
-    lexer_init(source, size, my_tokens, max_tok)
+    uint64 my_tokens = krc_token_buffer()
+    lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
     uint64 tcount = lexer_run()
 
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
+    if krc_test_ast_realloc != 0 { ast_init(KRC_AST_NODE_CAP / 2) }
     codegen_init(4194304, source, my_tokens)
     parser_init(my_tokens, tcount)
     asm_seen_reset()
@@ -7416,9 +7569,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     uint64 source = import_buf
     uint64 size = import_buf_len
 
-    uint64 max_tok = 524288
-    uint64 my_tokens = cg_alloc(max_tok * 16)
-    lexer_init(source, size, my_tokens, max_tok)
+    uint64 my_tokens = krc_token_buffer()
+    lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
     uint64 tcount = lexer_run()
 
     // Save token count for reuse
@@ -7457,7 +7609,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     target_os = 0
     set_target_arch(0)
     fat_pass_reset(0)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     codegen_init(4194304, source, my_tokens)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
@@ -7653,7 +7805,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(0)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root2 = parse_module()
@@ -7741,7 +7893,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     if uw_test_no_unwind == 0 && fat_slice_wanted(2, 0) != 0 { uw_emit_tables = 1 }
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root3 = parse_module()
@@ -7819,7 +7971,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     if uw_test_no_unwind == 0 && fat_slice_wanted(2, 1) != 0 { uw_emit_tables = 1 }
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root4 = parse_module()
@@ -7893,7 +8045,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(1)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root5 = parse_module()
@@ -7971,7 +8123,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(1)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root6 = parse_module()
@@ -8084,7 +8236,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(3)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root8 = parse_module()
@@ -8181,7 +8333,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(3)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root7 = parse_module()
@@ -10405,6 +10557,7 @@ fn main() {
     // Out of stack is a clean error on Linux and Android (stk_guard_init).
     uint8[8] stk_probe
     stk_guard_init(stk_probe)
+    guard_hook_init()
     // Windows: parse raw GetCommandLineA result into argc/argv. DEAD on the IR
     // backend since spec C7 -- the emitted Windows `main` prologue parses the
     // command line itself (UCRT rules) and cli_argc is never the 0xFFFFFFFF
@@ -11060,6 +11213,20 @@ fn main() {
                 // Internal, undocumented in --help, test-only (#143 option C):
                 // check ir_x86_win_op_sp_neutral case by case and exit.
                 ir_x86_win_sp_neutral_selftest()
+            } else if str_eq_full(arg, "--test-ast-realloc") != 0 {
+                // Internal, undocumented in --help, test-only (#338): after
+                // compile()'s first ast_init, re-init the arena at half the
+                // capacity, which takes ast_init's "capacity differs" branch.
+                // Under KRC_TEST__GUARD_ARENAS that branch must release the
+                // guarded arena with guard_free (guard_arenas_hook_self_check).
+                // Refused without the hook: it exists only to exercise that
+                // branch, and a half-size arena is no use to anything else.
+                if krc_guard_arenas == 0 {
+                    uint64 tam = "krc: --test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1\n"
+                    write(2, tam, str_len(tam))
+                    fatal_exit()
+                }
+                krc_test_ast_realloc = 1
             } else if str_eq_full(arg, "--test-out-audit") != 0 {
                 // Internal, undocumented in --help, test-only (#143 option C,
                 // A19d): in every Windows legacy function the pre-scan judged
@@ -12406,11 +12573,10 @@ fn main() {
         import_process(input_path)
         uint64 source = import_buf
         uint64 size = import_buf_len
-        uint64 max_tok = 524288
-        uint64 my_tokens = cg_alloc(max_tok * 16)
-        lexer_init(source, size, my_tokens, max_tok)
+        uint64 my_tokens = krc_token_buffer()
+        lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
         uint64 tcount = lexer_run()
-        ast_init(524288)
+        ast_init(KRC_AST_NODE_CAP)
         codegen_init(1048576, source, my_tokens)
         parser_init(my_tokens, tcount)
         asm_seen_reset()
@@ -12481,11 +12647,10 @@ fn main() {
         import_process(input_path)
         uint64 source = import_buf
         uint64 size = import_buf_len
-        uint64 max_tok = 524288
-        uint64 my_tokens = cg_alloc(max_tok * 16)
-        lexer_init(source, size, my_tokens, max_tok)
+        uint64 my_tokens = krc_token_buffer()
+        lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
         uint64 tcount = lexer_run()
-        ast_init(524288)
+        ast_init(KRC_AST_NODE_CAP)
         codegen_init(1048576, source, my_tokens)
         parser_init(my_tokens, tcount)
         asm_seen_reset()

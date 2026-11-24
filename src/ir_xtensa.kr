@@ -1241,8 +1241,10 @@ static uint64 xt_bss_hi_pool_off = 0
 // real_fn) is always false (length mismatch) while tok_text_eq(pcbase, pcbase)
 // is trivially true — every `call0 __xt_pcbase` resolves to THIS registration
 // and nothing else, and no real call ever mis-resolves to it. The token is
-// parked in the spare tail of the lexer's over-allocated token buffer (only
-// lexer_token_count() of its 524288 slots are used).
+// parked in the token buffer's spare slot: krc_token_buffer (main.kr) holds
+// KRC_TOKEN_CAP + 1 slots and the lexer stops at KRC_TOKEN_CAP, so index
+// lexer_token_count() is inside the buffer even when the source has exactly
+// KRC_TOKEN_CAP tokens (it used to be one slot past it then).
 fn xt_setup_pcbase_tok() {
     uint64 tidx = lexer_token_count()
     uint64 te = cg_tokens + tidx * 16

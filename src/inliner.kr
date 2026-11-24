@@ -865,7 +865,8 @@ fn inline_walk(uint64 node, uint64 root) {
         // Index (see ast.kr): data1 is the ARRAY NAME **TOKEN**, not a node —
         // walking it fed a token index into a function that indexes the AST
         // arena, so the walk left this tree entirely and traversed whatever
-        // node happened to share that number. Both arenas hold 524288 entries
+        // node happened to share that number. Both arenas hold the same number of
+        // entries (KRC_TOKEN_CAP == KRC_AST_NODE_CAP)
         // and a source file has more tokens than nodes, so the index is
         // in-bounds either way and nothing faults: it silently walks an
         // unrelated subtree (106 of 132 Index nodes across this repo's .kr

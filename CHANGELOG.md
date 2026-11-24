@@ -204,6 +204,24 @@ from a function declared `-> u64`, `f(s)` into a `u64` parameter (also of a meth
 crashed) instead of its address, which is what the default backend does. `examples/linked_list.kr --legacy`
 crashed for this reason.
 
+**Programs past 524 288 tokens build; the caps are 2^21 and overflowing one is a located error
+(#338).** One compilation unit (a file with all its imports) could hold 524 288 tokens and as many
+AST nodes, and the compiler itself was at 79% of that. Both caps are now 2 097 152, defined once
+(`KRC_TOKEN_CAP`, `src/lexer.kr`; `KRC_AST_NODE_CAP`, `src/ast.kr`). Going past either used to print
+`error: too many tokens (lexer buffer full)` or `error: AST node arena exhausted` with no location.
+It is now `file:line:col: error: too many tokens: ...` at the first token that does not fit, in the
+imported file it is in, or `too many AST nodes: ...` at the parser's token. The cost is address
+space, not memory: the arenas are mapped once and reused. A fat build used to map a fresh AST arena
+per slice, never freed, and `--emit=fatimage` a fresh token buffer per slice. A fat build now needs
+*less* address space than before (measured `ulimit -v` floors: a small program 229 -> 188 MB, the
+self-compile 298 -> 257 MB). A single-arch compile needs ~72 MiB more (113 -> 188 MB), and RSS is
+unchanged.
+
+**The xtensa backend wrote one token slot past the token buffer at exactly the cap.**
+`--arch=xtensa --freestanding` parks a synthetic `__xt_pcbase` token at index
+`lexer_token_count()`. With a source of exactly the cap that index was one slot past the buffer, a
+silent 16-byte write into a neighbouring mapping. The buffer now has one spare slot.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -338,6 +356,24 @@ ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground change
 building.
 
 ### Tests / infrastructure
+
+**`make check` runs every step and fails at the end (#373).** `test` was a prerequisite, so one red
+suite row (a known red included) silently skipped the IR-vs-legacy differentials, the cap headroom
+gate, the used-before-init invariant and the fuzz run. `check` now runs them all and fails naming the
+steps that failed. Each step runs in its own process group: a TERM, INT or HUP to `make check` (a
+timeout, a gate harness, a watchdog) stops the running step instead of leaving it, possibly a whole
+suite, running after `check` is gone.
+
+**The cap headroom gate judges both caps and the bootstrap pin (#338).**
+`tests/helpers/cap_headroom.sh` fails at 80% of the token or the node cap; before, only tokens were
+gated, against a second copy of the number. CI and `release.yml` bootstrap from the v2.9.0 release,
+whose own caps stay 524 288, so the gate also fails at 95% (warns at 80%) of those.
+`tests/helpers/token_caps.txt` records the pin, its sha256 and the measured margin between its
+counts and the current compiler's.
+
+**A suite never starts inside a suite.** `tests/run_tests.sh` refuses at once (exit 2) when
+`KR_SUITE_ACTIVE` is set, and sets it for everything it runs.
+
 
 **The suite runs cleanly on an arm64 host and on hosts with an address that has no broadcast
 (#211, #212, #213).** One helper (`arch_runner` in `tests/run_tests.sh`) now decides how a row
