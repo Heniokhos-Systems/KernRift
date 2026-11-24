@@ -1,0 +1,9 @@
+// S1 #356 fixture: two statics with distinctive 8-byte values. main WRITES one
+// of them, so a static left in a read-only segment faults instead of passing.
+// Exit (0x5A5A5A5A12345678 + 0x0123456789ABCDEF) & 255 = 103.
+static uint64 s1_tca = 0x5A5A5A5A12345678
+static uint64 s1_tcb = 0x0123456789ABCDEF
+fn main() {
+    s1_tca = s1_tca + s1_tcb
+    exit(s1_tca & 255)
+}
