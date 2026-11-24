@@ -26,36 +26,48 @@ fi
 KRT_R=$(kr_test_root "$(dirname "$0")/..") || exit 2
 # ...and every plain mktemp (no template) of this script lands there too.
 export TMPDIR="$KRT_R"
-# arm64 natively on an aarch64 host ("env" is a no-op prefix), else qemu (#227).
-if [ "$(uname -m)" = aarch64 ]; then QEMU=env; else QEMU="$(qemu_bin aarch64)"; fi
+# Leg runners, skips, the per-leg timeout and the test hooks (#379).
+. "$(dirname "$0")/helpers/diff_runner.sh"
 TMP=$KRT_R/difftest_$$
 DIV=0; TOTAL=0; KNOWN=0
-run_one() { # arch flags -> echoes exit code or "CERR"
+run_one() { # arch tag flags -> echoes the exit code, CERR, SKIP or TIMEOUT
     local out="$TMP.$2"
     if $KRC --arch="$1" $3 "$TMP.kr" -o "$out" >/dev/null 2>&1; then
-        if [ "$1" = "arm64" ]; then
-            [ -n "$QEMU" ] || { echo "SKIP"; return; }
-            chmod +x "$out"; $QEMU "$out" >/dev/null 2>&1; echo $?
-        else
-            chmod +x "$out"; "$out" >/dev/null 2>&1; echo $?
-        fi
+        chmod +x "$out"
+        diff_exec "$1" "$out" >/dev/null 2>&1; local rc=$?
+        case $rc in 200) echo SKIP ;; 124) echo TIMEOUT ;; *) echo $rc ;; esac
     else echo "CERR"; fi
+}
+# The four legs of the current case, in baseline order: IR-x86, legacy-x86,
+# IR-a64, legacy-a64. legs_run sets ir_x lg_x ir_a lg_a, counts their skips,
+# and sets base to the first leg that ran (empty when every leg skipped, which
+# is counted in DIFF_ALLSKIP: such a case neither agrees nor diverges).
+legs_run() {
+    ir_x=$(run_one x86_64 irx "")
+    lg_x=$(run_one x86_64 lgx "--legacy")
+    ir_a=$(run_one arm64 ira "")
+    lg_a=$(run_one arm64 lga "--legacy")
+    base=""
+    for v in "$ir_x" "$lg_x" "$ir_a" "$lg_a"; do
+        if [ "$v" = SKIP ]; then DIFF_SKIPPED=$((DIFF_SKIPPED+1)); elif [ -z "$base" ]; then base=$v; fi
+    done
+    [ -n "$base" ] || DIFF_ALLSKIP=$((DIFF_ALLSKIP+1))
 }
 diff_case() {
     local name="$1"; local src="$2"
+    [ -z "$DIFF_ONLY" ] || [ "$name" = "$DIFF_ONLY" ] || return 0
     TOTAL=$((TOTAL+1))
     printf '%s\n' "$src" > "$TMP.kr"
-    local ir_x=$(run_one x86_64 irx "")
-    local lg_x=$(run_one x86_64 lgx "--legacy")
-    local ir_a=$(run_one arm64 ira "")
-    local lg_a=$(run_one arm64 lga "--legacy")
-    # Compare all non-SKIP results against the IR-x86 baseline
-    local base="$ir_x"; local bad=0
-    for v in "$lg_x" "$ir_a" "$lg_a"; do
-        [ "$v" = "SKIP" ] && continue
-        [ "$v" != "$base" ] && bad=1
-    done
-    if [ "$bad" = "1" ] || [ "$base" = "CERR" ]; then
+    legs_run
+    local bad=0
+    if [ -n "$base" ]; then
+        for v in "$ir_x" "$lg_x" "$ir_a" "$lg_a"; do
+            [ "$v" = "SKIP" ] && continue
+            [ "$v" != "$base" ] && bad=1
+        done
+        [ "$base" = "CERR" ] && bad=1
+    fi
+    if [ "$bad" = "1" ]; then
         DIV=$((DIV+1))
         printf "DIVERGE  %-26s IRx86=%s legx86=%s IRa64=%s lega64=%s\n" "$name" "$ir_x" "$lg_x" "$ir_a" "$lg_a"
     fi
@@ -68,12 +80,10 @@ diff_case() {
 # moves together. value_case pins the number.
 value_case() { # name src expected
     local name="$1"; local src="$2"; local exp="$3"
+    [ -z "$DIFF_ONLY" ] || [ "$name" = "$DIFF_ONLY" ] || return 0
     TOTAL=$((TOTAL+1))
     printf '%s\n' "$src" > "$TMP.kr"
-    local ir_x=$(run_one x86_64 irx "")
-    local lg_x=$(run_one x86_64 lgx "--legacy")
-    local ir_a=$(run_one arm64 ira "")
-    local lg_a=$(run_one arm64 lga "--legacy")
+    legs_run
     local bad=0
     for v in "$ir_x" "$lg_x" "$ir_a" "$lg_a"; do
         [ "$v" = "SKIP" ] && continue
@@ -97,24 +107,26 @@ value_case() { # name src expected
 # No case needs it right now: the evaluation-order split it was written for
 # was closed by making the order left-to-right, address-before-value, and the
 # three rows moved to value_case. Kept for the next real split.
+#
+# Every leg that ran is compared with its backend's pinned value; a skipped
+# leg is left out (#379: on an aarch64 host without qemu-x86_64 the x86_64
+# legs skip, and before this the IR-x86 leg was compared unconditionally).
 known_div_case() { # name src expected_ir expected_legacy
     local name="$1"; local src="$2"; local exp_ir="$3"; local exp_lg="$4"
+    [ -z "$DIFF_ONLY" ] || [ "$name" = "$DIFF_ONLY" ] || return 0
     TOTAL=$((TOTAL+1))
     printf '%s\n' "$src" > "$TMP.kr"
-    local ir_x=$(run_one x86_64 irx "")
-    local lg_x=$(run_one x86_64 lgx "--legacy")
-    local ir_a=$(run_one arm64 ira "")
-    local lg_a=$(run_one arm64 lga "--legacy")
+    legs_run
     local bad=0
-    [ "$ir_x" != "$exp_ir" ] && bad=1
-    [ "$lg_x" != "$exp_lg" ] && bad=1
+    [ "$ir_x" != "SKIP" ] && [ "$ir_x" != "$exp_ir" ] && bad=1
+    [ "$lg_x" != "SKIP" ] && [ "$lg_x" != "$exp_lg" ] && bad=1
     [ "$ir_a" != "SKIP" ] && [ "$ir_a" != "$exp_ir" ] && bad=1
     [ "$lg_a" != "SKIP" ] && [ "$lg_a" != "$exp_lg" ] && bad=1
     if [ "$bad" = "1" ]; then
         DIV=$((DIV+1))
         printf "DIVERGE  %-26s IRx86=%s legx86=%s IRa64=%s lega64=%s (pinned known-divergent case CHANGED; expected IR=%s legacy=%s)\n" \
             "$name" "$ir_x" "$lg_x" "$ir_a" "$lg_a" "$exp_ir" "$exp_lg"
-    else
+    elif [ -n "$base" ]; then
         KNOWN=$((KNOWN+1))
         printf "KNOWN-DIVERGE  %-20s IR=%s legacy=%s (evaluation-order split, pinned)\n" \
             "$name" "$exp_ir" "$exp_lg"
@@ -486,5 +498,8 @@ fn f() -> uint64 { P p; p.a = 1; p.b = 2; return p.go() }
 fn main() { exit(f()) }' 3
 
 echo "----"
-echo "Differential: $((TOTAL-DIV-KNOWN))/$TOTAL agree across backends, $KNOWN known-divergent (pinned), $DIV diverged."
-if [ "$DIV" = "0" ]; then echo "PARITY OK"; else echo "PARITY GAPS FOUND"; exit 1; fi
+echo "Differential: $((TOTAL-DIV-KNOWN-DIFF_ALLSKIP))/$TOTAL agree across backends, $KNOWN known-divergent (pinned), $DIV diverged."
+diff_summary_skips
+if [ "$DIV" != "0" ]; then echo "PARITY GAPS FOUND"; exit 1; fi
+if diff_skip_fails; then echo "PARITY INCOMPLETE: REQUIRE_FULL_RUN=1 and $DIFF_SKIPPED legs skipped"; exit 1; fi
+echo "PARITY OK"
