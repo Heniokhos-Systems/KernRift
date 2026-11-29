@@ -850,7 +850,9 @@ are supported and indexing is scaled automatically — `counters[5]` reads
 8 bytes from offset `5*8`. (In compilers older than 2.6.3, wider element
 types silently miscompiled; upgrade if you see garbage reads.)
 
-Static arrays are zero-initialized by the loader.
+Static arrays are zero-initialized by the loader. They have no initializer
+form: `static u64[4] a = [1, 2, 3, 4]` is a compile error (§10), so assign the
+elements in code.
 
 ### Struct arrays
 
@@ -963,6 +965,20 @@ call site:
 What an initializer still cannot be is a **function call** or a string literal —
 a call has no compile-time value, and a string initializer has its own separate
 fixup. Set those at startup.
+
+**Everything else is a compile error at the token after `=`**, never a silently
+dropped value (#383; before 2.11.1 each of these compiled and left the static
+0, or worse):
+
+| Initializer | Error |
+|---|---|
+| on a static array, `static u64[4] a = [1, 2, 3, 4]` (or `= 1`) | `static array initialisers are not implemented (the array would be silently zero-filled)` |
+| on a struct static, `static Point p = [1, 2]` (or `= 5`) | `struct static initialisers are not implemented (the struct would be silently zero-filled)` |
+| an integer into a float static, `static f64 x = 5` | `an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5` |
+| a float into an integer static, `static u64 n = 7.0` | `a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)` |
+| anything else: a `[..]` or `{..}` list on a scalar, `&name`, … | `a static initialiser must be an integer, character or float literal, or a constant expression of them` |
+
+Arrays and structs are zero-filled; assign their elements and fields in code.
 
 ### const
 

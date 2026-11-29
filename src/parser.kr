@@ -599,6 +599,34 @@ fn str_static_init_die(uint64 tok) {
     p_err_count = p_err_count + 1
 }
 
+// Every static initialiser the compiler cannot store is refused here, located at
+// the token after `=` (#383). They used to be accepted and silently dropped or
+// misread: an array or struct initialiser skipped to the next declaration and
+// left the storage zero (tests/diff/corpus/static_arr.kr summed zeros on every
+// backend, and both agreed); `= &y` stored nothing; a float literal stored its
+// IEEE-754 bits in an integer static; an integer stored its bits in a float
+// static. The wording is MLRift's (its static_init_unsupported, 6a7c78f), plus
+// the struct case it does not have; the catch-all names constant expressions,
+// which this compiler folds and MLRift does not. Real array/struct initialisers
+// are #383b.
+fn static_init_unsupported(uint64 tok, uint64 msg) {
+    if parse_err_should_report() != 0 {
+        p_err_reported = p_err_reported + 1
+        diag_loc_head(tok, 0)
+        write(2, msg, str_len(msg))
+        write(2, "\n", 1)
+        diag_span_of(tok)
+    }
+    p_err_count = p_err_count + 1
+}
+
+// Skip the rest of a refused static initialiser, up to the next declaration.
+fn static_init_skip_rest() {
+    while cur_kind() != 60 && cur_kind() != 71 && cur_kind() != 72 && cur_kind() != 73 && cur_kind() != 21 && cur_kind() != 89 && cur_kind() != 0 {
+        advance_tok()
+    }
+}
+
 // Asm return instructions parsed so far, and the @naked-ness of the function
 // they landed in is checked against this when its body closes.
 //
@@ -3931,11 +3959,11 @@ fn parse_module() -> uint64 {
                     else if wstk == 95 { static_set_fkind_last(2) }
                     else if wstk == 94 { static_set_fkind_last(3) }
                 }
-                // Optional initializer — skip for now (zero-initialized by BSS)
+                // An array has no initialiser form: its storage is zero-filled
+                // and assigned in code (#383).
                 if eat(34) != 0 {
-                    while cur_kind() != 60 && cur_kind() != 71 && cur_kind() != 72 && cur_kind() != 73 && cur_kind() != 21 && cur_kind() != 89 && cur_kind() != 0 {
-                        advance_tok()
-                    }
+                    static_init_unsupported(p_tok_pos, "static array initialisers are not implemented (the array would be silently zero-filled)")
+                    static_init_skip_rest()
                 }
             } else {
                 // Name token
@@ -3977,7 +4005,15 @@ fn parse_module() -> uint64 {
                     else if wstk_s == 94 { static_set_fkind_last(3) }
                 }
                 // Capture literal initializer if present
-                if eat(34) != 0 {
+                if sstruct_si != 0xFFFFFFFF && eat(34) != 0 {
+                    // A struct static is a 1-element struct array: no
+                    // initialiser form either (#383).
+                    static_init_unsupported(p_tok_pos, "struct static initialisers are not implemented (the struct would be silently zero-filled)")
+                    static_init_skip_rest()
+                } else if eat(34) != 0 {
+                    uint64 sinit_tok = p_tok_pos
+                    uint64 sinit_float = 0
+                    if wstk_s == 94 || wstk_s == 95 || wstk_s == 96 { sinit_float = 1 }
                     uint64 sinit_neg = 0
                     uint64 sinit_inv = 0
                     if cur_kind() == 31 { sinit_neg = 1; advance_tok() }
@@ -3990,13 +4026,29 @@ fn parse_module() -> uint64 {
                     // expression dropped on the floor.
                     // 255 = TokenKind.Error, as in the const branch above.
                     if sinit_kind == 3 { str_static_init_die(p_tok_pos) }
-                    if sinit_kind == 2 || sinit_kind == 4 || sinit_kind == 77 || sinit_kind == 78 || sinit_kind == 1 || sinit_kind == 10 || sinit_kind == 97 || sinit_kind == 27 || sinit_kind == 255 {
+                    if sinit_float != 0 && (sinit_kind == 2 || sinit_kind == 4) {
+                        // An integer stored into a float static is read back
+                        // as IEEE-754 bits: `static f64 F = 5` read as 2.5e-323.
+                        static_init_unsupported(sinit_tok, "an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5")
+                        static_init_skip_rest()
+                    } else if sinit_kind == 2 || sinit_kind == 4 || sinit_kind == 77 || sinit_kind == 78 || sinit_kind == 1 || sinit_kind == 10 || sinit_kind == 97 || sinit_kind == 27 || sinit_kind == 255 {
+                        uint64 sinit_errs = p_err_count
                         uint64 sinit_val = parse_const_expr()
+                        // A fold that failed without saying why (no new
+                        // error) would store nothing; name the rule instead.
+                        if pce_ok == 0 && p_err_count == sinit_errs {
+                            static_init_unsupported(sinit_tok, "a static initialiser must be an integer, character or float literal, or a constant expression of them")
+                        }
                         if pce_ok != 0 {
                             if sinit_neg != 0 { sinit_val = 0 - sinit_val }
                             if sinit_inv != 0 { sinit_val = ~sinit_val }
                             p_static_init(sdup, name_tok, sinit_val)
                         }
+                    } else if sinit_kind == 5 && sinit_float == 0 {
+                        // A float literal stored into an integer static kept
+                        // its IEEE-754 bits: `static u64 X = 7.0` held 0x401C....
+                        static_init_unsupported(sinit_tok, "a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)")
+                        static_init_skip_rest()
                     } else if sinit_kind == 5 {
                         // FloatLit: parse digits+dot into int_val, frac_val,
                         // frac_divisor; compute as f64; pack bits via the
@@ -4097,9 +4149,11 @@ fn parse_module() -> uint64 {
                         }
                         p_static_init(sdup, name_tok, fbits)
                     } else {
-                        while cur_kind() != 60 && cur_kind() != 71 && cur_kind() != 72 && cur_kind() != 73 && cur_kind() != 21 && cur_kind() != 89 && cur_kind() != 0 {
-                            advance_tok()
-                        }
+                        // Anything else -- a list, `&name`, a call the folder
+                        // did not reach -- used to be skipped and the static
+                        // left 0 (#383).
+                        static_init_unsupported(sinit_tok, "a static initialiser must be an integer, character or float literal, or a constant expression of them")
+                        static_init_skip_rest()
                     }
                 }
             }

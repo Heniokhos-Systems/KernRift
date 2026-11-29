@@ -105,7 +105,7 @@ reasoning for anything non-obvious.
 | Stack overflow                          | Unspecified | Platform-dependent — usually SIGSEGV on the guard page. |
 | Allocator exhaustion                    | Defined  | `alloc` returns 0. Callers must check. See [Allocation failure](#allocation-failure) for what each target tests. |
 | `dealloc(0)`                            | Defined  | No-op. The guard precedes the size-header load, so freeing a failed allocation is safe. |
-| `static` array initializer              | Defined  | Zero-initialized, and **an initializer on a static ARRAY is silently dropped** — `static uint64[4] A = 1` leaves every element 0, with no warning. This is a separate thing from the scalar case that used to share issue #53 with it: a scalar initializer *does* fold now (`static uint64 X = 16 * 1024` is 16384, see §10 of LANGUAGE.md), and #53 is closed on that basis. The array form is still open, and it is the silence that makes it worth listing here rather than the behaviour. The array's SIZE is a folded constant expression and always was. |
+| `static` array initializer              | Defined  | A compile error at the token after `=` (`static array initialisers are not implemented ...`), like every other initializer the compiler cannot store: a struct static's, an integer into a float static, a float into an integer static, a list or `&name` on a scalar (#383). Before 2.11.1 an initializer on a static ARRAY was silently dropped, leaving every element 0. A scalar initializer folds as a constant expression (`static uint64 X = 16 * 1024` is 16384, LANGUAGE.md §10). Real array and struct initializers are #383b. |
 
 ### Allocation failure
 
