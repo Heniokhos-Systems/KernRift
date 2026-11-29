@@ -3720,7 +3720,7 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
-| Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only — see [LKM.md](LKM.md) |
+| Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
 | IR dump | `--emit=ir` | Text on **stdout**; no file is written |
 | Raw flat image | `--emit=image` | Bare metal, no container — needs `--target=none` |

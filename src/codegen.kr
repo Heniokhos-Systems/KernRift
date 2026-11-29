@@ -234,6 +234,10 @@ static uint64 static_array_sizes = 0
 // and tests/helpers/lkm_check.py asserts these exact sizes for that reason.
 static uint64 LINUX_FILE_OPERATIONS_SIZE = 272   // struct file_operations
 static uint64 LINUX_MISCDEVICE_SIZE = 80         // struct miscdevice
+// Every --emit=lkm function starts with endbr64 (f3 0f 1e fa), the
+// generated init_module/cleanup_module too: an IBT kernel calls them
+// indirectly (#370). Offsets inside the generated bodies count from after it.
+static uint64 LKM_ENDBR_LEN = 4
 
 static uint64 struct_table = 0
 // Struct table geometry. Entry = 16-byte header + struct_fields_max * 16.
@@ -15825,6 +15829,7 @@ fn gen_function(uint64 fn_node) {
 
     // Register function at current offset
     fn_register(name_tok, out_len)
+    if cg_emit_mode == 7 { emit_byte(0xf3); emit_byte(0x0f); emit_byte(0x1e); emit_byte(0xfa) }   // endbr64 (#370)
 
     // @export (bit 2): opt this function's symbol into STB_GLOBAL so other
     // translation units (e.g. C via --emit=obj) can link against it.
@@ -18825,7 +18830,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
             fatal_exit()
         }
         // The PCI cleanup_module relocations sit at fixed offsets
-        // (misc_exit_text_off+19/+24) that assume cleanup has NO prepended
+        // (misc_exit_body+19/+24) that assume cleanup has NO prepended
         // @module_exit hook. Enforce that invariant rather than leave it a
         // comment — combining the two would shift those offsets by 5 and
         // silently corrupt the .ko.
@@ -18906,7 +18911,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     }
 
     // Compute size extensions from misc-device mode.
-    // - text: two auto-generated functions, 21 bytes each = 42 bytes
+    // - text: two auto-generated functions, 25 bytes each = 50 bytes
+    //         (each starts with a 4-byte endbr64, #370)
     // - data: struct miscdevice (80) + struct file_operations (272) +
     //         device name string (name_len + 1 for NUL)
     uint64 misc_text_extra = 0
@@ -18923,16 +18929,20 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 hook_extra = 0
     if has_exit_hook != 0 { hook_extra = 5 }
     uint64 misc_init_text_off = text_len   // where auto-init lands in .text
-    // cleanup_module follows init_module; init is (21 + pci_init_extra) bytes.
-    uint64 misc_exit_text_off = text_len + 21 + pci_init_extra
+    // cleanup_module follows init_module; init is (25 + pci_init_extra) bytes.
+    // Each starts with endbr64 (4 bytes, #370); misc_*_body is the byte after
+    // it, which every relocation offset below is measured from.
+    uint64 misc_exit_text_off = text_len + 21 + LKM_ENDBR_LEN + pci_init_extra
+    uint64 misc_init_body = misc_init_text_off + LKM_ENDBR_LEN
+    uint64 misc_exit_body = misc_exit_text_off + LKM_ENDBR_LEN
     uint64 misc_miscdev_data_off = data_len    // where miscdev lands in .data
     uint64 misc_fops_data_off = data_len + 80  // file_operations follows
     uint64 misc_name_data_off = data_len + LINUX_MISCDEVICE_SIZE + LINUX_FILE_OPERATIONS_SIZE
     if misc_dev_mode != 0 {
-        // init = 21 + pci_init_extra, cleanup = 21 + hook_extra + pci_cleanup_extra.
+        // init = 25 + pci_init_extra, cleanup = 25 + hook_extra + pci_cleanup_extra.
         // A teardown hook prepends a 5-byte `call` to cleanup_module (+5).
         // PCI-driver mode adds 26 to init and 12 to cleanup.
-        misc_text_extra = (21 + pci_init_extra) + (21 + hook_extra + pci_cleanup_extra)
+        misc_text_extra = (21 + LKM_ENDBR_LEN + pci_init_extra) + (21 + LKM_ENDBR_LEN + hook_extra + pci_cleanup_extra)
         misc_data_extra = LINUX_MISCDEVICE_SIZE + LINUX_FILE_OPERATIONS_SIZE + misc_dev_name_len + 1
         // After adding our extras, init_code_off/exit_code_off point at
         // our auto-generated bodies — used later when emitting symbols.
@@ -19598,12 +19608,15 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         ci = ci + 1
     }
     if misc_dev_mode != 0 {
-        // Auto-generated init_module (21 bytes):
+        // Auto-generated init_module (25 bytes):
+        //   endbr64                           ; f3 0f 1e fa (#370: an IBT kernel
+        //                                       calls it indirectly)
         //   sub rsp, 8                        ; 48 83 ec 08
         //   lea rdi, [rip + miscdev_disp]     ; 48 8d 3d 00 00 00 00 — reloc
         //   call misc_register                ; e8 00 00 00 00 — reloc
         //   add rsp, 8                        ; 48 83 c4 08
         //   ret                               ; c3
+        emit_byte(0xf3); emit_byte(0x0f); emit_byte(0x1e); emit_byte(0xfa)  // endbr64
         emit_byte(0x48); emit_byte(0x83); emit_byte(0xec); emit_byte(0x08)  // sub rsp, 8
         if pci_drv_mode != 0 {
             // PCI-driver mode: register the pci_driver before misc_register.
@@ -19630,13 +19643,14 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // Auto-generated cleanup_module: same shape, calls
         // misc_deregister. If a @module_exit teardown hook is present, a
         // `call <hook>` (intra-.text direct rel32, no relocation) is
-        // prepended after the stack adjust, giving 26 bytes total.
+        // prepended after the stack adjust, giving 30 bytes total.
+        emit_byte(0xf3); emit_byte(0x0f); emit_byte(0x1e); emit_byte(0xfa)  // endbr64
         emit_byte(0x48); emit_byte(0x83); emit_byte(0xec); emit_byte(0x08)  // sub rsp, 8
         if has_exit_hook != 0 {
             // call <exit hook>: e8 rel32, rel32 = target - next_insn_addr.
-            // call opcode is at misc_exit_text_off+4; next insn at +9.
+            // call opcode is at misc_exit_body+4; next insn at +9.
             emit_byte(0xe8)
-            uint64 hook_rel = exit_hook_code_off - (misc_exit_text_off + 9)
+            uint64 hook_rel = exit_hook_code_off - (misc_exit_body + 9)
             emit_u32_le(hook_rel)
         }
         emit_byte(0x48); emit_byte(0x8d); emit_byte(0x3d)                   // lea rdi, [rip+miscdev]
@@ -20107,7 +20121,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     // Misc-device mode: 4 extra .rela.text entries for the auto-
     // generated init_module + cleanup_module bodies' lea + call
-    // instructions. Layout per function (21 bytes):
+    // instructions. Layout per function (25 bytes; offsets from misc_*_body,
+    // the byte after the 4-byte endbr64):
     //   offset 0..4:  sub rsp, 8
     //   offset 4..6:  lea rdi opcode
     //   offset 7..11: imm32 displacement → _lkm_miscdev (R_X86_64_PC32, -4)
@@ -20122,11 +20137,11 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // call) before the misc_register lea/call, shifting those two from
         // +7/+12 to +33/+38. Compute the misc displacement-field offsets
         // accordingly. (PCI mode never co-occurs with @module_exit hooks.)
-        uint64 mi_lea_off = misc_init_text_off + 7
-        uint64 mi_call_off = misc_init_text_off + 12
+        uint64 mi_lea_off = misc_init_body + 7
+        uint64 mi_call_off = misc_init_body + 12
         if pci_drv_mode != 0 {
-            mi_lea_off = misc_init_text_off + 33
-            mi_call_off = misc_init_text_off + 38
+            mi_lea_off = misc_init_body + 33
+            mi_call_off = misc_init_body + 38
         }
         // init_module: lea rdi → _lkm_miscdev (PC32)
         emit_u64_le(mi_lea_off)
@@ -20138,13 +20153,13 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // cleanup_module lea → _lkm_miscdev (PC32) and call →
         // misc_deregister (PLT32). A teardown hook prepends a 5-byte
-        // call, shifting both displacement fields by 5. (misc_exit_text_off
+        // call, shifting both displacement fields by 5. (misc_exit_body
         // is already shifted by the init body's pci_init_extra.)
-        uint64 cu_lea_off = misc_exit_text_off + 7
-        uint64 cu_call_off = misc_exit_text_off + 12
+        uint64 cu_lea_off = misc_exit_body + 7
+        uint64 cu_call_off = misc_exit_body + 12
         if has_exit_hook != 0 {
-            cu_lea_off = misc_exit_text_off + 12
-            cu_call_off = misc_exit_text_off + 17
+            cu_lea_off = misc_exit_body + 12
+            cu_call_off = misc_exit_body + 17
         }
         emit_u64_le(cu_lea_off)
         emit_u64_le((lkm_miscdev_sym_idx << 32) | 2)
@@ -20154,13 +20169,13 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
     }
     // PCI-driver mode: 6 extra .rela.text entries.
-    //   init body (after sub rsp,8):
+    //   init body (offsets from misc_init_body, after endbr64; sub rsp,8 first):
     //     +7  lea rdi → _lkm_pci_drv      (PC32)
     //     +14 lea rsi → __this_module     (PC32)
     //     +21 lea rdx → _lkm_pci_name     (PC32)
     //     +26 call    → __pci_register_driver (PLT32)
     //   cleanup body (appended after call misc_deregister, which with
-    //   sub rsp,8(4)+lea(7)+call(5) ends at misc_exit_text_off+16):
+    //   sub rsp,8(4)+lea(7)+call(5) ends at misc_exit_body+16):
     //     +19 lea rdi → _lkm_pci_drv      (PC32)
     //     +24 call    → pci_unregister_driver (PLT32)
     if pci_drv_mode != 0 {
@@ -20170,27 +20185,27 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // cleanup_module, so its symbol index is cleanup_module_sym_idx + 1.
         uint64 pci_this_module_sym_idx = cleanup_module_sym_idx + 1
         // init: lea rdi → _lkm_pci_drv
-        emit_u64_le(misc_init_text_off + 7)
+        emit_u64_le(misc_init_body + 7)
         emit_u64_le((lkm_pci_drv_sym_idx << 32) | 2)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // init: lea rsi → __this_module
-        emit_u64_le(misc_init_text_off + 14)
+        emit_u64_le(misc_init_body + 14)
         emit_u64_le((pci_this_module_sym_idx << 32) | 2)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // init: lea rdx → _lkm_pci_name
-        emit_u64_le(misc_init_text_off + 21)
+        emit_u64_le(misc_init_body + 21)
         emit_u64_le((lkm_pci_name_sym_idx << 32) | 2)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // init: call __pci_register_driver
-        emit_u64_le(misc_init_text_off + 26)
+        emit_u64_le(misc_init_body + 26)
         emit_u64_le((preg_sym_idx << 32) | 4)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // cleanup: lea rdi → _lkm_pci_drv
-        emit_u64_le(misc_exit_text_off + 19)
+        emit_u64_le(misc_exit_body + 19)
         emit_u64_le((lkm_pci_drv_sym_idx << 32) | 2)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
         // cleanup: call pci_unregister_driver
-        emit_u64_le(misc_exit_text_off + 24)
+        emit_u64_le(misc_exit_body + 24)
         emit_u64_le((punreg_sym_idx << 32) | 4)
         emit_u64_le(0xFFFFFFFFFFFFFFFC)
     }
