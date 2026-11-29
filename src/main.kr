@@ -4634,6 +4634,19 @@ fn krc_arena_free(uint64 p, uint64 len) {
     dealloc(p)
 }
 
+// The containers whose finalizer lays the statics out in a writable region of
+// their own and re-resolves every static reference there: PE arm64
+// (pe_finalize_a64's .data), Mach-O arm64 (__DATA) and Android on both arches
+// (the PF_W PT_LOAD). For these the generic emission after .text would only be
+// a second, dead copy of the static block inside the read-only text (#356), so
+// compile() and the matching fat slices skip it. Everything else uses the
+// generic block (or, for .o/LKM, a separate section) as before.
+fn static_data_separate(uint64 emit_mode, uint64 arch) -> uint64 {
+    if emit_mode == 4 { return 1 }                  // Android, x86_64 and arm64
+    if arch == 1 && (emit_mode == 1 || emit_mode == 2) { return 1 }   // Mach-O / PE arm64
+    return 0
+}
+
 fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode) {
     uint64 t_start = time_ns()
     set_target_arch(arch)
@@ -6092,7 +6105,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2) {
         codegen_set_vzero_ok(1)
     }
-    emit_static_data()
+    // The finalizer emits the statics itself for these containers (#356).
+    uint64 sds = static_data_separate(emit_mode, arch)
+    if sds == 0 { emit_static_data() }
     codegen_set_vzero_ok(0)
     // For LKM output (emit_mode 7), DON'T bake static-var displacements
     // here — static vars live in a separate .data section that loads at
@@ -6107,7 +6122,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // LKM output (#294), so the displacements are left 0 here.
     uint64 elf_obj_data = 0
     if emit_mode == 3 && (arch == 0 || arch == 1) && target_os != 1 { elf_obj_data = 1 }   // ELF and COFF (#149)
-    if emit_mode != 7 && elf_obj_data == 0 {
+    if emit_mode != 7 && elf_obj_data == 0 && sds == 0 {
         if arch == 0 {
             resolve_static_fixups(data_start)
         } else if arch == 1 {
@@ -8011,9 +8026,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fnaddr_fixups_a64()
         uw_fn_end(codegen_output_len())     // #143 A12: end of code (Mi1)
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start4 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start4)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start4 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start4)
@@ -8162,9 +8176,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fixups_a64()
         resolve_fnaddr_fixups_a64()
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start6 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start6)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start6 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start6)
@@ -8275,9 +8288,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fixups()
         resolve_fnaddr_fixups()
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start8 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups(data_start8)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start8 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups(str_start8)
@@ -8375,9 +8387,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         // data LDR (imm12 scaled by 8) can encode any slot offset exactly.
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start7 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start7)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start7 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start7)
