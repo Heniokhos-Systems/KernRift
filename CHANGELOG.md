@@ -222,6 +222,20 @@ unchanged.
 `lexer_token_count()`. With a source of exactly the cap that index was one slot past the buffer, a
 silent 16-byte write into a neighbouring mapping. The buffer now has one spare slot.
 
+**Statics are emitted once in arm64 PE, arm64 Mach-O and Android output (#356).** These containers'
+finalizers lay the statics out in their writable region (PE `.data`, Mach-O `__DATA`, Android's
+`PF_W` `PT_LOAD`) and point every reference there, but the generic block after the code was emitted
+too and stayed behind as a dead copy inside the read-only text. It is no longer emitted for them,
+single-arch or in the win-arm64, mac-arm64, android-x64 and android-arm64 fat slices: each code
+region is shorter by the static block. Every other output is byte-identical.
+
+**Every `--emit=lkm` function starts with `endbr64` (#370).** A kernel built with
+`CONFIG_X86_KERNEL_IBT` on a CPU that enforces it raises `#CP` when an indirect branch lands on
+anything else, and the kernel reaches every module entry indirectly (`init_module`, the
+`file_operations` handlers, PCI probe/remove). User functions (`@naked` included) and the generated
+misc-device/PCI `init_module`/`cleanup_module` now begin with `f3 0f 1e fa`; the relocations inside
+the generated bodies moved with it. Non-LKM output is unchanged. See docs/LKM.md.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -370,6 +384,23 @@ gate, the used-before-init invariant and the fuzz run. `check` now runs them all
 steps that failed. Each step runs in its own process group: a TERM, INT or HUP to `make check` (a
 timeout, a gate harness, a watchdog) stops the running step instead of leaving it, possibly a whole
 suite, running after `check` is gone.
+
+**The differential harnesses run each foreign leg under qemu, and count what they skip (#379).**
+`tests/diff_ir_legacy.sh` and `diff_ir_legacy_stdout.sh` ran the x86_64 legs directly on every
+host. On an arm64 host the kernel refused them, the shell's fallback printed a syntax error and
+exited 2, and the stdout harness labelled that `<TIMEOUT/2>` although nothing timed out. Each
+foreign leg now runs under qemu-user when it is installed. A leg with no way to run is a SKIP,
+decided from the runner and never from an exit code or the program's output; each harness prints
+how many legs and how many whole cases it skipped, and with `REQUIRE_FULL_RUN=1` any skip fails the
+run. Every leg is bounded by a timeout, a leg that hangs is reported as `TIMEOUT` and always
+diverges, and the stdout harness labels a nonzero exit `<RC n>`.
+
+**LANGUAGE.md's reserved-word list is pinned to the lexer (#357).** §3 now also states the
+built-in-name rule: a function may not be named after a built-in (unless `@builtin_override`
+marks it deliberate), a variable may, and words that only mean something after `@` or inside `asm`
+are not reserved. A row compares §3's reserved-word block with every `match_keyword` call in
+`src/lexer.kr`, so a keyword added in any call shape and not documented (or documented and not
+real) fails the suite.
 
 **The cap headroom gate judges both caps and the bootstrap pin (#338).**
 `tests/helpers/cap_headroom.sh` fails at 80% of the token or the node cap; before, only tokens were

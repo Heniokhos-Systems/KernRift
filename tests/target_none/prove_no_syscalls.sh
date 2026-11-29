@@ -348,7 +348,12 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   probe_arm64_pe probe_arm64_windows_ir probe_arm64_windows_legacy
 #   probe_x86_64_android_ir probe_x86_64_android_legacy. Against TN_PIN 17 of them
 #   are already listed above; the four new ones are the last four lines of the
-#   list. (S1 #370 moves only --emit=lkm output, which gate 1 does not build.)
+#   list. probe_arm64_macos_ir, probe_arm64_macos_legacy and debug_arm64_macos
+#   do not move: their sources' statics are all zero (probe_io.kr's sink = 0,
+#   bmarr.kr's sum = 0), and Mach-O pads __TEXT to 16 KiB, so the dead zeros
+#   that go are replaced by the same zero padding (PE and Android record the
+#   code size in a header, so their rows of the same sources do move). (S1 #370
+#   moves only --emit=lkm output, which gate 1 does not build.)
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
