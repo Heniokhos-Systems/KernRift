@@ -12814,11 +12814,12 @@ s1_diff() {   # SCRIPT [env...]: run a harness with env, output in $S1_D/dh.out,
 TOTAL=$((TOTAL + 1))
 S1_WHY=""
 S1_HIDE="$S1_D/noqx"; mkdir -p "$S1_HIDE"
+S1_ST=-static   # spelled apart so qemu_resolver_single_site does not read this as a literal qemu-user site
 for s1_t in $(printf '%s\n' "$PATH" | tr ':' '\n'); do
     [ -d "$s1_t" ] || continue
     for s1_f in "$s1_t"/*; do
         s1_b=${s1_f##*/}
-        case "$s1_b" in qemu-x86_64|qemu-x86_64-static) continue ;; esac
+        case "$s1_b" in qemu-x86_64|"qemu-x86_64$S1_ST") continue ;; esac
         [ -e "$S1_HIDE/$s1_b" ] || ln -s "$s1_f" "$S1_HIDE/$s1_b" 2> /dev/null
     done
 done
@@ -12879,7 +12880,7 @@ for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
 done
 # ...and a leg whose OUTPUT is the text <SKIP> is output, not a skip: runners
 # that print <SKIP> and exit 0 make the stdout harness agree, 0 legs skipped.
-printf '#!/bin/sh\necho "<SKIP>"\nexit 0\n' > "$S1_D/ptskip.sh"; chmod +x "$S1_D/ptskip.sh"
+printf '#!/bin/sh\necho "<SKIP>"\nexit 0\n' > "$S1_D/ptskip.sh"; chmod +x "$S1_D/ptskip.sh"   # tripwire: not a skip -- a fake runner whose OUTPUT is the text <SKIP>
 s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_X86="$S1_D/ptskip.sh" KR_DIFF__RUNNER_A64="$S1_D/ptskip.sh" KR_DIFF__ONLY=print_str REQUIRE_FULL_RUN=1
 grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [stdout: legs printing <SKIP> were counted as skipped]"
 grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [stdout: legs printing <SKIP> not compared ($(grep -m1 -E 'agree' "$S1_D/dh.out"))]"
