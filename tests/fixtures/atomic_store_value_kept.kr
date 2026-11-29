@@ -1,0 +1,47 @@
+// F1 (#341 / #102): atomic_store is a sequentially consistent `xchg` on x86_64,
+// and xchg SWAPS -- it must go through a scratch register, never the stored
+// value's own home, or every later use of the value reads the OLD memory word
+// (MLRift's #102, and KernRift's own pre-6fe15b4e bug). Checks the value after
+// the call AND the stored word, in three shapes: a value reused as the return
+// (the downstream crash-record shape), the suite's preserves-value body, and a
+// stored value under register pressure. Prints OK and exits 0, else prints and
+// exits with the failing check number.
+static u64[8] buf
+static u64 g = 3
+fn put(u64 p, u64 s) -> u64 {
+    store64(p + 24, 0)
+    atomic_store(p + 24, s)
+    u64 head = s
+    return head
+}
+fn pressure(u64 p) -> u64 {
+    u64 v0 = g + 1
+    u64 v1 = g + 2
+    u64 v2 = g + 3
+    u64 v3 = g + 4
+    u64 v4 = g + 5
+    u64 v5 = g + 6
+    u64 v6 = g + 7
+    u64 v7 = g + 8
+    u64 v8 = g + 9
+    u64 v9 = g + 10
+    u64 v10 = g + 11
+    u64 v11 = g + 12
+    store64(p, 99)
+    atomic_store(p, v5)
+    return v0 + v1 + v2 + v3 + v4 + v5 * 1000 + v6 + v7 + v8 + v9 + v10 + v11
+}
+fn bad(u64 n) { println(n)  exit(n) }
+fn main() {
+    if put(buf, 42) != 42 { bad(1) }
+    if load64(buf + 24) != 42 { bad(2) }
+    u64 q = alloc(64)
+    store64(q, 99)
+    u64 s = 7
+    atomic_store(q, s)
+    if s + load64(q) != 14 { bad(3) }
+    if pressure(q + 8) != 9105 { bad(4) }
+    if load64(q + 8) != 9 { bad(5) }
+    println_str("OK")
+    exit(0)
+}

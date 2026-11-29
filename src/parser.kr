@@ -3337,6 +3337,26 @@ fn parse_fn_decl() -> uint64 {
 }
 
 @export
+// ast_alloc's fatal error when the node arena is full (#338), located at the
+// token the parser is on -- for a node made after parsing (a desugar, the
+// inliner) that is the last token, but the message names the cause either
+// way. cap is the arena's capacity (KRC_AST_NODE_CAP).
+fn ast_overflow_report(uint64 cap) {
+    uint64 ov_tok = p_tok_pos
+    if p_tok_count > 0 && ov_tok >= p_tok_count { ov_tok = p_tok_count - 1 }
+    diag_loc_head(ov_tok, 0)
+    uint64 am_a = "too many AST nodes: the compiler holds "
+    write(2, am_a, str_len(am_a))
+    uint8[24] anb
+    uint64 anl = fmt_uint(anb, cap)
+    write(2, anb, anl)
+    // No compiler-specific names in the text, as for the token cap
+    // (lexer.kr): MLRift prints the same line.
+    uint64 am_b = " per compilation unit (this file with all its imports); split the program\n"
+    write(2, am_b, str_len(am_b))
+    fatal_exit()
+}
+
 fn parse_module() -> uint64 {
     uint64 mod_node = ast_alloc(AstKind.Module)
 

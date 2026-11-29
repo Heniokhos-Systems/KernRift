@@ -6,6 +6,34 @@ All notable changes to `kernriftc` are documented in this file.
 
 ### Fixed — correctness
 
+**`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
+operand was not in a register -- a static's address hoisted out of a CAS loop, or plain register
+pressure, also under `--O0` -- the default IR backend loaded it into rax and then overwrote rax with
+the expected value, so `lock cmpxchg` operated on the expected value as an address (a crash, or a
+write somewhere else). `--legacy`, `--emit=obj`/`lkm` and arm64 were correct.
+
+**`atomic_add` changed its delta operand (#101, x86_64).** `lock xadd` returned the old value in
+the delta's own register, so code that used the delta after the call read the old value instead
+(`v = 6; old = atomic_add(p, v); v * 100 + old` was 4040, not 640). Also fixed in the same pass:
+in a `@naked` function `atomic_sub`/`and`/`or`/`xor` destroyed a value held in rdi (and on Windows
+clobbered rdi, which the caller owns); on arm64 every atomic read-modify-write and `atomic_cas` in a
+`@naked` function used two of its four registers as scratch (a crash, measured); and an arm64
+`atomic_cas` whose operands lived in stack slots more than 32 KiB up compared against an address
+and reported failure. No atomic now changes any of its operands.
+
+**`atomic_store` is sequentially consistent on x86_64 (#341).** It was a plain `mov`, so a later
+`atomic_load` of another word could complete before it (the Dekker / store-buffering pattern),
+contrary to LANGUAGE.md. It is now `xchg` through a scratch register: a full barrier, and the
+register holding the stored value is unchanged. arm64 (`STLR` then `LDAR`) already was.
+
+**Bare-metal entry stubs enable floating point (#340).** Images built with `--stack-top=` (both
+arches), `--reset-vector`, `--image-header` or `--emit=fatimage` now enable SSE (x86_64:
+`CR4.OSFXSR`/`OSXMMEXCPT`, `CR0.MP`, `CR0.EM`/`TS` cleared) or FP/SIMD (arm64: `CPACR_EL1` at EL1;
+at EL2 `CPTR_EL2` in the layout `HCR_EL2.E2H` selects) before the entry function runs. Previously
+the first floating-point instruction -- or any function saving `d8`-`d15` -- trapped (x86: a triple
+fault). An arm64 image entered at EL3 now parks in its stub instead of running the entry function
+in an unconfigured state. Rebuild bare-metal images; the arm64 stub's halt moved to `entry + 96`.
+
 **Fixed: an unused memory read was silently deleted (#199).** On every architecture the default IR
 backend removed a `load8`..`load64`, an `unsafe { *(p as T) -> v }` read, a struct-field or
 array/slice read through a pointer, a `str_len`/`str_eq` or a struct `==` whenever its value was not
@@ -176,6 +204,24 @@ from a function declared `-> u64`, `f(s)` into a `u64` parameter (also of a meth
 crashed) instead of its address, which is what the default backend does. `examples/linked_list.kr --legacy`
 crashed for this reason.
 
+**Programs past 524 288 tokens build; the caps are 2^21 and overflowing one is a located error
+(#338).** One compilation unit (a file with all its imports) could hold 524 288 tokens and as many
+AST nodes, and the compiler itself was at 79% of that. Both caps are now 2 097 152, defined once
+(`KRC_TOKEN_CAP`, `src/lexer.kr`; `KRC_AST_NODE_CAP`, `src/ast.kr`). Going past either used to print
+`error: too many tokens (lexer buffer full)` or `error: AST node arena exhausted` with no location.
+It is now `file:line:col: error: too many tokens: ...` at the first token that does not fit, in the
+imported file it is in, or `too many AST nodes: ...` at the parser's token. The cost is address
+space, not memory: the arenas are mapped once and reused. A fat build used to map a fresh AST arena
+per slice, never freed, and `--emit=fatimage` a fresh token buffer per slice. A fat build now needs
+*less* address space than before (measured `ulimit -v` floors: a small program 229 -> 188 MB, the
+self-compile 298 -> 257 MB). A single-arch compile needs ~72 MiB more (113 -> 188 MB), and RSS is
+unchanged.
+
+**The xtensa backend wrote one token slot past the token buffer at exactly the cap.**
+`--arch=xtensa --freestanding` parks a synthetic `__xt_pcbase` token at index
+`lexer_token_count()`. With a source of exactly the cap that index was one slot past the buffer, a
+silent 16-byte write into a neighbouring mapping. The buffer now has one spare slot.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -310,6 +356,24 @@ ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground change
 building.
 
 ### Tests / infrastructure
+
+**`make check` runs every step and fails at the end (#373).** `test` was a prerequisite, so one red
+suite row (a known red included) silently skipped the IR-vs-legacy differentials, the cap headroom
+gate, the used-before-init invariant and the fuzz run. `check` now runs them all and fails naming the
+steps that failed. Each step runs in its own process group: a TERM, INT or HUP to `make check` (a
+timeout, a gate harness, a watchdog) stops the running step instead of leaving it, possibly a whole
+suite, running after `check` is gone.
+
+**The cap headroom gate judges both caps and the bootstrap pin (#338).**
+`tests/helpers/cap_headroom.sh` fails at 80% of the token or the node cap; before, only tokens were
+gated, against a second copy of the number. CI and `release.yml` bootstrap from the v2.9.0 release,
+whose own caps stay 524 288, so the gate also fails at 95% (warns at 80%) of those.
+`tests/helpers/token_caps.txt` records the pin, its sha256 and the measured margin between its
+counts and the current compiler's.
+
+**A suite never starts inside a suite.** `tests/run_tests.sh` refuses at once (exit 2) when
+`KR_SUITE_ACTIVE` is set, and sets it for everything it runs.
+
 
 **The suite runs cleanly on an arm64 host and on hosts with an address that has no broadcast
 (#211, #212, #213).** One helper (`arch_runner` in `tests/run_tests.sh`) now decides how a row

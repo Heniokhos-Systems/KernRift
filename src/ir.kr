@@ -94,9 +94,9 @@ static uint64 IR_FN_ADDR = 86        // dest = lea function address; imm = strin
 static uint64 IR_CALL_IND = 87       // dest = indirect call result; src1 = fn pointer vreg
 static uint64 IR_MEMCMP = 88         // dest = (memcmp(src1, src2, imm) == 0) ? 1 : 0
 
-static uint64 IR_ATOMIC_STORE = 90   // atomic_store(ptr, val): mov [ptr], val (release)
+static uint64 IR_ATOMIC_STORE = 90   // atomic_store(ptr, val): x86 xchg via a scratch (SC), arm64 stlr
 static uint64 IR_ATOMIC_LOAD = 91    // atomic_load(ptr): mov + mfence
-static uint64 IR_ATOMIC_ADD = 92     // atomic_add(ptr, val): lock xadd [ptr], val → old value
+static uint64 IR_ATOMIC_ADD = 92     // atomic_add(ptr, val): lock xadd [ptr], scratch → old value
 static uint64 IR_ATOMIC_CAS = 93     // atomic_cas(ptr, expected, desired): lock cmpxchg
 static uint64 IR_VSTORE = 94         // volatile store: mfence + store
 static uint64 IR_VLOAD = 95          // volatile load: load + mfence
@@ -8096,6 +8096,26 @@ fn ir_x86_modrm_rr(uint64 reg, uint64 rm) -> uint8 {
     return r
 }
 
+// [F0] REX.W [0F] opc modrm for `op [ptr_r], reg` / `op reg, [ptr_r]`, the
+// memory form every x86 atomic uses (F1). lock != 0 emits the F0 prefix; opc >
+// 0xFF is a 0F-prefixed opcode (its low byte follows 0F). A ptr_r of rsp/r12
+// needs a SIB byte and rbp/r13 a zero disp8 -- mod 00 with those bases means
+// something else. Parenthesised throughout: `&` and `|` bind tighter than `<<`.
+fn ir_x86_memop(uint64 lock, uint64 opc, uint64 reg, uint64 ptr_r) {
+    if lock != 0 { emit_byte(0xF0) }
+    uint8 mo_rex = 0x48
+    if reg >= 8 { mo_rex = mo_rex | 4 }
+    if ptr_r >= 8 { mo_rex = mo_rex | 1 }
+    emit_byte(mo_rex)
+    if opc > 0xFF { emit_byte(0x0F) }
+    uint8 mo_op = opc & 0xFF
+    emit_byte(mo_op)
+    uint8 mo_m = ((reg & 7) << 3) | (ptr_r & 7)
+    if (ptr_r & 7) == 4 { emit_byte(mo_m); emit_byte(0x24) }
+    else if (ptr_r & 7) == 5 { uint8 mo_m5 = mo_m | 0x40; emit_byte(mo_m5); emit_byte(0) }
+    else { emit_byte(mo_m) }
+}
+
 fn ir_emit_mov_r64_r64(uint64 dst, uint64 src) {
     if dst == src { return }
     emit_byte(ir_x86_rex(src, dst))
@@ -11836,52 +11856,42 @@ fn ir_emit_x86_insn(uint64 ii) {
     }
 
     if op == 90 {
-        // IR_ATOMIC_STORE: mov [ptr], val -- a release store.
+        // IR_ATOMIC_STORE: mov rcx, val; xchg [ptr], rcx -- sequentially
+        // consistent, and the value's own register is never touched (F1, #341).
         //
-        // THIS WAS `lock xchg [ptr], val` AND THAT WAS A MISCOMPILE, not merely
-        // a slow choice. xchg SWAPS: it writes val to memory and loads the OLD
-        // memory contents back into val's register. Nothing told the register
-        // allocator, so every use of the value after an atomic_store read
-        // whatever had been in memory beforehand. Reduced to nine lines:
+        // HISTORY, because both earlier lowerings were wrong in opposite ways.
+        // It was `lock xchg [ptr], val`, which SWAPS: it wrote val to memory and
+        // loaded the OLD memory word back into val's home register, and nothing
+        // told the register allocator. Reduced to nine lines:
         //
         //     store64(p + 24, 0)
         //     atomic_store(p + 24, s)
         //     head = s            // stored 0, not s
         //
-        // emitting `mov r12, rsi / lock xchg [rbx], r12 / mov rax, r12` with no
-        // reload. It reached ApexRift's crash record, where the header field
-        // written just after the atomic_store took the pre-swap value on every
-        // event -- so the ring could not survive the reboot it exists for,
-        // while every test that read it inside the writing boot stayed green.
+        // That reached ApexRift's crash record, where the header field written
+        // just after the atomic_store took the pre-swap value on every event --
+        // so the ring could not survive the reboot it exists for, while every
+        // test reading it inside the writing boot stayed green (row
+        // atomic_store_preserves_value_operand; MLRift's #102 is the same bug).
         //
-        // A PLAIN MOV IS THE CORRECT LOWERING, not a workaround for the bug.
-        // x86-TSO does not reorder stores with stores, so an aligned naturally
-        // sized mov already publishes every preceding store before this one --
-        // which is release semantics, and exactly what the arm64 backend has
-        // always emitted here (`stlr Xt, [Xn]`, ir_aarch64.kr). The two
-        // backends now mean the same thing. Callers wanting a full fence must
-        // ask for one; they cannot get it as a side effect of a store.
+        // 6fe15b4e then made it a plain `mov`, reasoning that TSO already makes
+        // a plain store a release store. True, and not what the language
+        // promises: LANGUAGE.md calls atomic_store sequentially consistent, and
+        // with atomic_load = mov + mfence AFTER the load, nothing ordered an
+        // atomic_store before a later atomic_load of another word. x86 lets
+        // that load pass the store in the store buffer -- the Dekker /
+        // store-buffering pattern -- measured as 250 of 250 both-zero rounds
+        // (row store_buffering_litmus atomic x86_64; #341).
         //
-        // Same ModRM layout as the xchg it replaces -- 87 /r and 89 /r encode
-        // reg and r/m identically -- so only the opcode byte and the dropped
-        // F0 differ.
+        // xchg with a memory operand is implicitly LOCKed (no F0 needed), a full
+        // barrier, so it fixes #341; doing it through rcx -- never a colour in
+        // any x86 file, and only read back as scratch -- keeps the value
+        // register intact, which is what the first lowering got wrong. arm64
+        // (STLR, then a later LDAR) was sequentially consistent all along.
         uint64 ptr_r = ir_resolve_src(s1_v, 0)
         uint64 val_r = ir_resolve_src(s2_v, 1)
-        // mov [ptr_r], val_r: REX.W 89 modrm
-        uint8 as_rex = 0x48
-        if val_r >= 8 { as_rex = as_rex | 4 }
-        if ptr_r >= 8 { as_rex = as_rex | 1 }
-        emit_byte(as_rex)
-        emit_byte(0x89)
-        uint8 as_modrm = ((val_r & 7) << 3) | (ptr_r & 7)
-        if (ptr_r & 7) == 4 {
-            emit_byte(as_modrm); emit_byte(0x24)
-        } else if (ptr_r & 7) == 5 {
-            uint8 asm5 = as_modrm | 0x40
-            emit_byte(asm5); emit_byte(0)
-        } else {
-            emit_byte(as_modrm)
-        }
+        ir_emit_mov_r64_r64(1, val_r)
+        ir_x86_memop(0, 0x87, 1, ptr_r)
         return
     }
 
@@ -11913,61 +11923,40 @@ fn ir_emit_x86_insn(uint64 ii) {
         return
     }
 
-    if op == 92 {
-        // IR_ATOMIC_ADD: lock xadd [ptr], val → old value in val_r
+    if op == 92 || op == 109 {
+        // IR_ATOMIC_ADD / IR_ATOMIC_SUB: mov rcx, val; [neg rcx]; lock xadd
+        // [ptr], rcx; the OLD value comes back in rcx.
+        //
+        // xadd WRITES its register operand (the old memory word lands there),
+        // so it must be a scratch, never val's home: `lock xadd [ptr], val_r`
+        // left every later use of the delta reading the old value (#101,
+        // `v = 6; old = atomic_add(p, v); v*100 + old` gave 4040, not 640).
+        // ptr is in its home or rax, val's copy in rcx: the two cannot collide.
         uint64 ptr_r = ir_resolve_src(s1_v, 0)
         uint64 val_r = ir_resolve_src(s2_v, 1)
-        // lock xadd [ptr_r], val_r: F0 REX.W 0F C1 modrm
-        emit_byte(0xF0)
-        uint8 aa_rex = 0x48
-        if val_r >= 8 { aa_rex = aa_rex | 4 }
-        if ptr_r >= 8 { aa_rex = aa_rex | 1 }
-        emit_byte(aa_rex)
-        emit_byte(0x0F); emit_byte(0xC1)
-        uint8 aa_modrm = ((val_r & 7) << 3) | (ptr_r & 7)
-        if (ptr_r & 7) == 4 {
-            emit_byte(aa_modrm); emit_byte(0x24)
-        } else if (ptr_r & 7) == 5 {
-            uint8 aam5 = aa_modrm | 0x40
-            emit_byte(aam5); emit_byte(0)
-        } else {
-            emit_byte(aa_modrm)
-        }
-        // After xadd, val_r contains old value; move to dest
-        if dst_r != 0xFFFFFFFF {
-            ir_emit_mov_r64_r64(dst_r, val_r)
-        } else {
-            ir_emit_mov_r64_r64(0, val_r)
-            ir_emit_store_spill(0, dest_v)
-        }
+        ir_emit_mov_r64_r64(1, val_r)
+        if op == 109 { emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD9) }   // neg rcx
+        ir_x86_memop(1, 0x0FC1, 1, ptr_r)                                     // lock xadd [ptr], rcx
+        if dst_r != 0xFFFFFFFF { ir_emit_mov_r64_r64(dst_r, 1) } else { ir_emit_store_spill(1, dest_v) }
         return
     }
 
     if op == 93 {
-        // IR_ATOMIC_CAS: lock cmpxchg [ptr], desired
-        // ptr = s1_v, expected = s2_v, desired = imm (vreg)
-        uint64 ptr_r = ir_resolve_src(s1_v, 0)
-        uint64 exp_r = ir_resolve_src(s2_v, 1)
+        // IR_ATOMIC_CAS: lock cmpxchg [ptr], desired; expected in rax.
+        // ptr = s1_v, expected = s2_v, desired = imm (vreg).
+        //
+        // THE OPERAND THAT MUST END IN RAX IS RESOLVED LAST, and each operand
+        // reloads into its own scratch: ptr -> rcx, desired -> rdx, expected ->
+        // rax. The old order reloaded a spilled POINTER into rax and then wrote
+        // the expected value over it, so cmpxchg ran on the expected value as
+        // an address (#351: a static's address hoisted out of a CAS loop by
+        // LICM, or plain register pressure -- also under --O0).
+        uint64 ptr_r = ir_resolve_src(s1_v, 1)
         uint64 des_r = ir_resolve_src(imm, 2)
-        // rax = expected (cmpxchg compares [ptr] with rax)
+        uint64 exp_r = ir_resolve_src(s2_v, 0)
         ir_emit_mov_r64_r64(0, exp_r)
-        // lock cmpxchg [ptr_r], des_r: F0 REX.W 0F B1 modrm
-        emit_byte(0xF0)
-        uint8 ac_rex = 0x48
-        if des_r >= 8 { ac_rex = ac_rex | 4 }
-        if ptr_r >= 8 { ac_rex = ac_rex | 1 }
-        emit_byte(ac_rex)
-        emit_byte(0x0F); emit_byte(0xB1)
-        uint8 ac_modrm = ((des_r & 7) << 3) | (ptr_r & 7)
-        if (ptr_r & 7) == 4 {
-            emit_byte(ac_modrm); emit_byte(0x24)
-        } else if (ptr_r & 7) == 5 {
-            uint8 acm5 = ac_modrm | 0x40
-            emit_byte(acm5); emit_byte(0)
-        } else {
-            emit_byte(ac_modrm)
-        }
-        // sete al; movzx eax, al → rax = 1 if swapped, 0 if not
+        ir_x86_memop(1, 0x0FB1, des_r, ptr_r)     // lock cmpxchg [ptr], des
+        // sete al; movzx eax, al -> rax = 1 if swapped, 0 if not
         emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0)
         emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
         if dst_r != 0xFFFFFFFF && dst_r != 0 {
@@ -12089,21 +12078,36 @@ fn ir_emit_x86_insn(uint64 ii) {
         return
     }
 
-    if op == 109 {
-        // IR_ATOMIC_SUB: negate val, then lock xadd [ptr], val → old value
-        uint64 ptr_r = ir_resolve_src(s1_v, 0)
-        uint64 val_r = ir_resolve_src(s2_v, 1)
-        // We need val in rcx, ptr in rdi, result in rax
-        // mov rcx, val_r
-        ir_emit_mov_r64_r64(1, val_r)
-        // neg rcx: 48 F7 D9
-        emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD9)
-        // mov rdi, ptr_r (to free up registers)
-        ir_emit_mov_r64_r64(7, ptr_r)
-        // lock xadd [rdi], rcx: F0 48 0F C1 0F
-        emit_byte(0xF0); emit_byte(0x48); emit_byte(0x0F); emit_byte(0xC1); emit_byte(0x0F)
-        // rcx now has old value; mov rax, rcx: 48 89 C8
-        emit_byte(0x48); emit_byte(0x89); emit_byte(0xC8)
+    if op >= 110 && op <= 112 {
+        // IR_ATOMIC_AND / OR / XOR: a cmpxchg loop using ONLY rax, rcx, rdx:
+        //       mov rax, [ptr]
+        //   1:  mov rdx, val          (val's home, or a reload from its slot)
+        //       OP  rdx, rax          (and 21 / or 09 / xor 31)
+        //       lock cmpxchg [ptr], rdx
+        //       jne 1b                (a failed cmpxchg left the current word in rax)
+        // rax = the OLD value.
+        //
+        // The old loop parked the pointer in rdi -- which is a colour of the
+        // @naked file (r10, r11, rsi, rdi, r8, r9), so a value living there was
+        // destroyed (F1 NEW-A, row naked_atomic_keeps_live_regs), and which is
+        // callee-saved on Win64 without being in this function's save mask.
+        // OP is commutative, so `rdx = val OP old` needs no fourth register even
+        // when ptr and val are both spilled: ptr reloads into rcx once, val
+        // into rdx on every trip.
+        uint64 ptr_r = ir_resolve_src(s1_v, 1)
+        ir_x86_memop(0, 0x8B, 0, ptr_r)            // mov rax, [ptr]
+        uint64 rmw_top = out_len
+        uint64 val_r = ir_resolve_src(s2_v, 2)
+        ir_emit_mov_r64_r64(2, val_r)
+        uint8 rmw_op = 0x21
+        if op == 111 { rmw_op = 0x09 }
+        if op == 112 { rmw_op = 0x31 }
+        emit_byte(0x48); emit_byte(rmw_op); emit_byte(0xC2)   // OP rdx, rax
+        ir_x86_memop(1, 0x0FB1, 2, ptr_r)          // lock cmpxchg [ptr], rdx
+        emit_byte(0x75)                            // jne 1b -- rel8 DERIVED from out_len
+        uint64 rmw_jd = rmw_top - out_len - 1
+        uint8 rmw_jb = rmw_jd & 0xFF
+        emit_byte(rmw_jb)
         if dst_r != 0xFFFFFFFF && dst_r != 0 {
             ir_emit_mov_r64_r64(dst_r, 0)
         }
@@ -12113,82 +12117,6 @@ fn ir_emit_x86_insn(uint64 ii) {
         return
     }
 
-    if op == 110 {
-        // IR_ATOMIC_AND: CAS loop — mov rax,[rdi]; mov rdx,rax; and rdx,rcx; lock cmpxchg [rdi],rdx; jne retry
-        uint64 ptr_r = ir_resolve_src(s1_v, 0)
-        uint64 val_r = ir_resolve_src(s2_v, 1)
-        // rcx = val, rdi = ptr
-        ir_emit_mov_r64_r64(1, val_r)
-        ir_emit_mov_r64_r64(7, ptr_r)
-        // retry: mov rax, [rdi]: 48 8B 07
-        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x07)
-        // mov rdx, rax: 48 89 C2
-        emit_byte(0x48); emit_byte(0x89); emit_byte(0xC2)
-        // and rdx, rcx: 48 21 CA
-        emit_byte(0x48); emit_byte(0x21); emit_byte(0xCA)
-        // lock cmpxchg [rdi], rdx: F0 48 0F B1 17
-        emit_byte(0xF0); emit_byte(0x48); emit_byte(0x0F); emit_byte(0xB1); emit_byte(0x17)
-        // jne retry (-16 = 0xF0): 75 F0
-        emit_byte(0x75); emit_byte(0xF0)
-        // rax = old value
-        if dst_r != 0xFFFFFFFF && dst_r != 0 {
-            ir_emit_mov_r64_r64(dst_r, 0)
-        }
-        if dst_r == 0xFFFFFFFF {
-            ir_emit_store_spill(0, dest_v)
-        }
-        return
-    }
-
-    if op == 111 {
-        // IR_ATOMIC_OR: CAS loop with OR
-        uint64 ptr_r = ir_resolve_src(s1_v, 0)
-        uint64 val_r = ir_resolve_src(s2_v, 1)
-        ir_emit_mov_r64_r64(1, val_r)
-        ir_emit_mov_r64_r64(7, ptr_r)
-        // retry: mov rax, [rdi]: 48 8B 07
-        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x07)
-        // mov rdx, rax: 48 89 C2
-        emit_byte(0x48); emit_byte(0x89); emit_byte(0xC2)
-        // or rdx, rcx: 48 09 CA
-        emit_byte(0x48); emit_byte(0x09); emit_byte(0xCA)
-        // lock cmpxchg [rdi], rdx: F0 48 0F B1 17
-        emit_byte(0xF0); emit_byte(0x48); emit_byte(0x0F); emit_byte(0xB1); emit_byte(0x17)
-        // jne retry (-16): 75 F0
-        emit_byte(0x75); emit_byte(0xF0)
-        if dst_r != 0xFFFFFFFF && dst_r != 0 {
-            ir_emit_mov_r64_r64(dst_r, 0)
-        }
-        if dst_r == 0xFFFFFFFF {
-            ir_emit_store_spill(0, dest_v)
-        }
-        return
-    }
-
-    if op == 112 {
-        // IR_ATOMIC_XOR: CAS loop with XOR
-        uint64 ptr_r = ir_resolve_src(s1_v, 0)
-        uint64 val_r = ir_resolve_src(s2_v, 1)
-        ir_emit_mov_r64_r64(1, val_r)
-        ir_emit_mov_r64_r64(7, ptr_r)
-        // retry: mov rax, [rdi]: 48 8B 07
-        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x07)
-        // mov rdx, rax: 48 89 C2
-        emit_byte(0x48); emit_byte(0x89); emit_byte(0xC2)
-        // xor rdx, rcx: 48 31 CA
-        emit_byte(0x48); emit_byte(0x31); emit_byte(0xCA)
-        // lock cmpxchg [rdi], rdx: F0 48 0F B1 17
-        emit_byte(0xF0); emit_byte(0x48); emit_byte(0x0F); emit_byte(0xB1); emit_byte(0x17)
-        // jne retry (-16): 75 F0
-        emit_byte(0x75); emit_byte(0xF0)
-        if dst_r != 0xFFFFFFFF && dst_r != 0 {
-            ir_emit_mov_r64_r64(dst_r, 0)
-        }
-        if dst_r == 0xFFFFFFFF {
-            ir_emit_store_spill(0, dest_v)
-        }
-        return
-    }
 
     if op == 113 {
         // IR_EXEC: execve on Linux/macOS, CreateProcessA+Wait+Exit on Windows

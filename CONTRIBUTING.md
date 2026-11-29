@@ -21,14 +21,16 @@ globally visible across files.
 ## The pre-PR check: `make check`
 
 Run **`make check`** before submitting anything. It is the CI check (the
-merge and release gate is `make gate`, below) and runs, aborting on the
-first failure:
+merge and release gate is `make gate`, below) and runs every step below,
+even after one has failed, then fails naming the steps that did (a red suite
+row no longer hides the later gates). A TERM, INT or HUP to `make check` stops
+the running step too:
 
 1. **Bootstrap fixed point** — `krc3 == krc4` byte-for-byte (the compiler
    compiles itself to a stable fixed point).
 2. **Test suite** — run it as `make test`, never as bare `bash
    tests/run_tests.sh` (which defaults `KRC` to `build/krc3` with no `--arch`
-   and reports mass failures on a healthy tree). 4989 tests on this tree.
+   and reports mass failures on a healthy tree). 5035 tests on this tree.
    Its scratch files live in one private directory under `KR_TEST_TMP`
    (else `TMPDIR`, else `/tmp`), which must be absolute, outside the
    checkout and exec-capable; the suite first checks the free space there
@@ -43,9 +45,11 @@ first failure:
    (IR/legacy × x86_64/arm64; arm64 natively on an arm64 host, else under
    `qemu-aarch64-static` or `qemu-aarch64`) and compare exit codes and
    stdout. Any divergence fails.
-4. **Self-host invariants** — the token/AST arena stays under 80% of the
-   524288-token cap, and the self-compile emits zero spurious
-   used-before-init warnings.
+4. **Self-host invariants** — `tests/helpers/cap_headroom.sh`: the
+   self-compile stays under 80% of the token and AST node caps
+   (`KRC_TOKEN_CAP`, `KRC_AST_NODE_CAP`) and under 95% of the caps of the
+   release compiler CI bootstraps from (`tests/helpers/token_caps.txt`);
+   and the self-compile emits zero spurious used-before-init warnings.
 5. **Differential fuzz** — a deterministic-seed run of `tests/fuzz/run.sh`
    plus replay of every recorded regression in `tests/fuzz/regressions/`.
 

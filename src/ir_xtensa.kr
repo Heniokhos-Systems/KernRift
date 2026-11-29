@@ -1241,8 +1241,10 @@ static uint64 xt_bss_hi_pool_off = 0
 // real_fn) is always false (length mismatch) while tok_text_eq(pcbase, pcbase)
 // is trivially true — every `call0 __xt_pcbase` resolves to THIS registration
 // and nothing else, and no real call ever mis-resolves to it. The token is
-// parked in the spare tail of the lexer's over-allocated token buffer (only
-// lexer_token_count() of its 524288 slots are used).
+// parked in the token buffer's spare slot: krc_token_buffer (main.kr) holds
+// KRC_TOKEN_CAP + 1 slots and the lexer stops at KRC_TOKEN_CAP, so index
+// lexer_token_count() is inside the buffer even when the source has exactly
+// KRC_TOKEN_CAP tokens (it used to be one slot past it then).
 fn xt_setup_pcbase_tok() {
     uint64 tidx = lexer_token_count()
     uint64 te = cg_tokens + tidx * 16
@@ -2383,7 +2385,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/11719, mirror of ir_riscv.kr:1794-1845): dest =
+    // Semantics (ir.kr:95/11739, mirror of ir_riscv.kr:1794-1845): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
     // the one emit site, ir.kr:2148). Assume-equal result preset AFTER the
@@ -2737,7 +2739,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_ASM_BLOCK (96): inline asm passthrough -----
-    // Mirror of ir_riscv.kr:2235 / ir_aarch64.kr:2744: walk the AsmBlock node's
+    // Mirror of ir_riscv.kr:2235 / ir_aarch64.kr:2759: walk the AsmBlock node's
     // string children (data1 = single-line `asm("...")` form; child list =
     // multi-line `asm { "..."; ... }` form) and hand each to asm_emit_xt. I/O
     // constraints are NOT handled here: their moves are the IR_ARG / IR_COPY
@@ -2876,7 +2878,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     }
 
     // 4a. Outgoing-argument overflow reserve — sized to THIS function.
-    //     Port of ir_aarch64.kr:3730-3793 (a64_ovf_slots). Scan the lowered +
+    //     Port of ir_aarch64.kr:3745-3808 (a64_ovf_slots). Scan the lowered +
     //     optimised IR for IR_ARG(51) whose imm selects the overflow path:
     //     imm < XT_NUM_ARG_REGS is a register arg (a2..a7) and imm >= 100 is a
     //     direct physical AR (ASM I/O constraints) — only 6..99 reaches the
@@ -2884,7 +2886,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     //     A function with no such arg (every leaf, and every caller passing
     //     <= 6 args) now reserves ZERO bytes instead of the historical 64.
     //
-    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3791: an IR_ASM_BLOCK body
+    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3806: an IR_ASM_BLOCK body
     //     is opaque to this scan and can store outgoing stack args itself, so
     //     an asm-containing function keeps at least the full historical 64-byte
     //     reserve. (aarch64 assigns its 128 flat; here it is a floor, so an asm
