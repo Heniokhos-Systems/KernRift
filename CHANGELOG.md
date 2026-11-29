@@ -296,6 +296,13 @@ Inline asm (#214, #215, #218, #219), the same policy:
 - **Windows arm64 `--legacy`: a by-value struct argument that overflows the argument registers is an error
   (#293, #295)** — in a `call_ptr` or a direct call; the outgoing argument area was sized for fewer stack
   arguments. Located at the call. Migration: pass a pointer, or fewer arguments before the struct.
+- **A static initialiser the compiler would drop or misread is an error (#383)**, located at the
+  token after `=`: an array or struct initialiser (`static u64[4] a = [1, 2]`, `= 5`; the static was
+  zero-filled), an integer literal into a float static (`static f64 x = 5` read back the integer's
+  bits as IEEE-754), a float literal into an integer static (`static u64 n = 7.0` stored the IEEE-754
+  bits), and any other non-constant form (`&name`, a `[..]`/`{..}` list on a scalar). One form that
+  worked is refused with them: `static f64 z = 0` (0's bits happen to be 0.0's). Migration: write
+  `0.0`; set arrays and structs at startup. Real array and struct initialisers are #383b.
 
 These are emergency correctness breakage under ABI_POLICY.md: an ignored or misread constraint
 register is a silent miscompile. No surveyed program used `clobbers()`, named the stack pointer

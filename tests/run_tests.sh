@@ -12996,8 +12996,11 @@ s1_init_leg struct_list 'static S1P s1p = [1, 2]' "$S1_MS"
 s1_init_leg struct_scalar 'static S1P s1p = 5' "$S1_MS"
 s1_init_leg address_of 'static uint64 s1p = &s1y' "$S1_MC"
 s1_init_leg int_to_float 'static f64 s1f = 5' "$S1_MI"
+# `0` too: it happened to work before 2.11.1 (0's bits are 0.0's), and is
+# refused now like every other integer literal -- write 0.0 (#383, S4-1).
+s1_init_leg int_zero_to_float 'static f64 s1z = 0' "$S1_MI"
 s1_init_leg float_to_int 'static uint64 s1x = 7.0' "$S1_MF"
-if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_init_refused_located: PASS (9 forms)"
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_init_refused_located: PASS (10 forms)"
 else FAIL=$((FAIL + 1)); echo "FAIL: static_init_refused_located ($S1_WHY)"; fi
 
 # 9. The forms that work keep working (guard): integer, character, negative,

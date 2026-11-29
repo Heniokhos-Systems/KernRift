@@ -968,13 +968,14 @@ fixup. Set those at startup.
 
 **Everything else is a compile error at the token after `=`**, never a silently
 dropped value (#383; before 2.11.1 each of these compiled and left the static
-0, or worse):
+0, or worse -- except `static f64 z = 0`, which happened to work, because 0's
+bits are 0.0's, and is refused now with the rest):
 
 | Initializer | Error |
 |---|---|
 | on a static array, `static u64[4] a = [1, 2, 3, 4]` (or `= 1`) | `static array initialisers are not implemented (the array would be silently zero-filled)` |
 | on a struct static, `static Point p = [1, 2]` (or `= 5`) | `struct static initialisers are not implemented (the struct would be silently zero-filled)` |
-| an integer into a float static, `static f64 x = 5` | `an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5` |
+| an integer into a float static, `static f64 x = 5`, including `0`: write `0.0` | `an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5` |
 | a float into an integer static, `static u64 n = 7.0` | `a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)` |
 | anything else: a `[..]` or `{..}` list on a scalar, `&name`, … | `a static initialiser must be an integer, character or float literal, or a constant expression of them` |
 
