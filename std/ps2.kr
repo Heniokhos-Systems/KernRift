@@ -55,10 +55,13 @@ const u64 PS2_KEY_PGDN  = 0x108
 static u8[256] ps2_map
 static u8[256] ps2_map_shift
 
+// Shift, Ctrl and Alt are tracked PER KEY, left and right, so letting go of one
+// while the other is held does not drop the modifier. ps2_shift_down and
+// ps2_ctrl_down are kept as the OR of their two keys, the values
+// ps2_shift_held and ps2_ctrl_held have always returned.
 static u64 ps2_shift_down = 0
-// Ctrl and Alt are tracked PER KEY, left and right, so letting go of one while
-// the other is held does not drop the modifier. ps2_ctrl_down is kept as the
-// OR of the two, the value ps2_ctrl_held has always returned.
+static u64 ps2_lshift_down = 0
+static u64 ps2_rshift_down = 0
 static u64 ps2_ctrl_down  = 0
 static u64 ps2_lctrl_down = 0
 static u64 ps2_rctrl_down = 0
@@ -252,6 +255,8 @@ fn ps2_init() {
     ps2_set(0x35, 47, 63)        // / ?
     ps2_set(0x01, 27, 27)        // escape
     ps2_shift_down = 0
+    ps2_lshift_down = 0
+    ps2_rshift_down = 0
     ps2_ctrl_down  = 0
     ps2_lctrl_down = 0
     ps2_rctrl_down = 0
@@ -321,10 +326,10 @@ fn ps2_feed(u64 sc) -> u64 {
         return ps2_extended_key(sc)
     }
 
-    if sc == PS2_SC_LSHIFT { ps2_shift_down = 1  return 0 }
-    if sc == PS2_SC_RSHIFT { ps2_shift_down = 1  return 0 }
-    if sc == 0xAA { ps2_shift_down = 0  return 0 }      // LSHIFT release
-    if sc == 0xB6 { ps2_shift_down = 0  return 0 }      // RSHIFT release
+    if sc == PS2_SC_LSHIFT { ps2_lshift_down = 1  ps2_shift_down = 1  return 0 }
+    if sc == PS2_SC_RSHIFT { ps2_rshift_down = 1  ps2_shift_down = 1  return 0 }
+    if sc == 0xAA { ps2_lshift_down = 0  ps2_shift_down = ps2_rshift_down  return 0 }   // LSHIFT release
+    if sc == 0xB6 { ps2_rshift_down = 0  ps2_shift_down = ps2_lshift_down  return 0 }   // RSHIFT release
     if sc == PS2_SC_CTRL { ps2_lctrl_down = 1  ps2_ctrl_down = 1  return 0 }
     if sc == 0x9D { ps2_lctrl_down = 0  ps2_ctrl_down = ps2_rctrl_down  return 0 }   // left CTRL release
     if sc == PS2_SC_ALT { ps2_lalt_down = 1  return 0 }

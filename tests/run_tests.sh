@@ -14941,6 +14941,31 @@ fn main() {
     exit(0)
 }' 0
 
+# Shift is tracked per key too: releasing one Shift while the other is held
+# keeps Shift (it dropped it -- exit 4 before the change).
+run_test "ps2_shift_left_and_right_overlap" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x2A), 0, 1)
+    chk(ps2_feed(0x36), 0, 2)
+    chk(ps2_feed(0xB6), 0, 3)
+    chk(ps2_shift_held(), 1, 4)
+    chk(ps2_feed(0x1E), 65, 5)
+    chk(ps2_feed(0xAA), 0, 6)
+    chk(ps2_shift_held(), 0, 7)
+    chk(ps2_feed(0x1E), 97, 8)
+    chk(ps2_feed(0x36), 0, 9)
+    chk(ps2_feed(0x2A), 0, 10)
+    chk(ps2_feed(0xAA), 0, 11)
+    chk(ps2_shift_held(), 1, 12)
+    chk(ps2_feed(0x02), 33, 13)
+    chk(ps2_feed(0xB6), 0, 14)
+    chk(ps2_shift_held(), 0, 15)
+    chk(ps2_feed(0x02), 49, 16)
+    exit(0)
+}' 0
+
 # --- std/x86.kr + std/cstr.kr: bare-metal support modules ---
 # Both must work under --target=none. cstr.kr exists because std/string.kr's
 # int_to_str/str_copy ALLOCATE their result, and alloc is refused on bare metal
@@ -15934,6 +15959,67 @@ else
     rm -f $SUITE_TMP/uprov_$$.img $SUITE_TMP/uprov_$$.log
 fi
 rm -f "$DIR/../uprov_tmp_$$.kr"
+
+# std/console.kr's console_readline leaves dst[n..cap) ZERO on return. Bytes
+# rubbed out with Backspace sat above n and survived -- a passphrase's tail in
+# a caller's buffer. Booted under qemu: the image stages PS/2 scancodes in the
+# keyboard ring itself (`secret`, six Backspaces, `x`, Enter; ps2_poll drains
+# an idle 8042 and pops them), runs console_readline over a 0xA5-filled
+# 64-byte buffer, and prints KRRL-WIPED-OK only if it returned 1, byte 0 is
+# `x` and bytes 1..63 are all 0. Before the change it printed KRRL-BAD 2 (the
+# `ecret` left behind; byte 1 was the NUL).
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../krrl_tmp_$$.kr" <<'KRRLEOF'
+import "std/console.kr"
+static u8[64] rl_buf
+fn kb(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn tap(u64 sc) { kb(sc)  kb(sc | 0x80) }
+fn main() -> uint64 {
+    console_init()
+    u64 i = 0
+    while i < 64 { store8(rl_buf + i, 0xA5)  i = i + 1 }
+    tap(0x1F)  tap(0x12)  tap(0x2E)  tap(0x13)  tap(0x12)  tap(0x14)
+    i = 0
+    while i < 6 { tap(0x0E)  i = i + 1 }
+    tap(0x2D)
+    tap(0x1C)
+    u64 n = console_readline(rl_buf, 64)
+    u64 bad = 0
+    if n != 1 { bad = 100 }
+    if load8(rl_buf) != 120 { bad = 101 }
+    i = 1
+    while i < 64 {
+        if bad == 0 { if load8(rl_buf + i) != 0 { bad = i } }
+        i = i + 1
+    }
+    if bad == 0 { println_str("KRRL-WIPED-OK") } else { print("KRRL-BAD ")  print(bad)  println_str("") }
+    return 0
+}
+KRRLEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row console_readline_wipes_the_rest "no qemu-system-x86_64"
+elif ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+            --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest (compile failed)"
+    $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+         --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img 2>&1 | grep error | head -3 | sed 's/^/    /'
+else
+    rm -f $SUITE_TMP/krrl_$$.log
+    timeout 15 qemu-system-x86_64 -kernel $SUITE_TMP/krrl_$$.img -m 256 \
+        -serial file:$SUITE_TMP/krrl_$$.log -display none -no-reboot >/dev/null 2>&1
+    krrl_log=$(tr -d '\r' < $SUITE_TMP/krrl_$$.log 2>/dev/null)
+    if printf '%s\n' "$krrl_log" | grep -qx 'KRRL-WIPED-OK'; then
+        PASS=$((PASS + 1)); echo "  console_readline_wipes_the_rest: PASS (erased bytes gone, dst[1..64) all 0)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest"
+        printf '    log: %s\n' "$(printf '%s' "$krrl_log" | tr '\n' '|' | head -c 200)"
+    fi
+    rm -f $SUITE_TMP/krrl_$$.img $SUITE_TMP/krrl_$$.log
+fi
+rm -f "$DIR/../krrl_tmp_$$.kr"
 
 # Importing std/serial.kr NEXT TO the provider must stay clean. It is not
 # obvious that it would: the program spells the import "std/serial.kr" and
