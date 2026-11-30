@@ -413,6 +413,48 @@ unsigned. The `signed_lt` / `signed_gt` / `signed_le` / `signed_ge`
 built-ins force a signed comparison regardless of operand types (useful
 on raw `u64` bit patterns).
 
+`/` and `%` follow the same rule: signed division and remainder (rounding
+toward zero) when either operand is signed, unsigned otherwise. A value is
+signed when its **declared** type is `int8`..`int64`, wherever it comes from:
+
+- a local, a parameter, a `static` read by name;
+- an element of a local or `static` array declared with a signed element type;
+- a struct field declared signed (of a local, a `static`, a struct array
+  element or a nested struct);
+- the result of a function, method or `extern fn` declared `-> int8`..`-> int64`;
+- a ternary or `match` value when **any** of its arms is signed;
+- the target of a compound assignment (`g >>= 4`, `a[i] /= 7` and `s.f %= 3`
+  read their target with its declared type).
+
+An `int8`, `int16` or `int32` field, array element or static is
+sign-extended when it is read, so `-100` stored in an `int8` reads back as
+`-100`. These stay unsigned: a `call_ptr(...)` result, the result of a
+function with no declared return type, and the raw-memory built-ins
+(`load8`..`load64`, the `vload` family and the atomics), which are unsigned
+by definition. Use `signed_lt` and friends, or a signed variable, to force
+signedness there. A newly signed operand makes the whole expression
+signed: with `static int64 g = -1000` and `uint64 n = 7`, `n < g` is a
+signed compare and is false.
+
+`>>` is **arithmetic iff its left operand is signed**. The value being
+shifted decides; the signedness of the count never matters, as in C, Rust
+and Go. So with `uint64 w = 0 - 16` and `int64 sh = 2`, `w >> sh` is a
+logical shift (`0x3FFFFFFFFFFFFFFC`), and with `int64 x = -16` and `uint64 c = 2`,
+`x >> c` is `-4`. `>>=` follows the same rule, and a shift's result has
+its left operand's type, so `(w >> sh) < 0` stays an unsigned compare.
+Before 2.11.1 a signed count also made the shift arithmetic. Where an
+unsigned value is shifted by a signed count, the compiler prints, at the
+operator:
+
+```
+p.kr:5:10: warning: '>>' shifts an unsigned value: the shift is logical even though the count is signed -- make the left operand signed if you meant an arithmetic shift
+```
+
+The warning is printed once per operator, also in a fat build. It can be
+missed but never added: where the compiler folds a shift of constants, no
+shift is generated and nothing is printed. It is a transition aid for 2.11.1
+and 2.12, and goes away after 2.12.
+
 ### Evaluation order
 
 **Evaluation is left to right, and in an assignment the destination

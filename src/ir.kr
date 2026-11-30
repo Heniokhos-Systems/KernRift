@@ -500,6 +500,31 @@ fn ir_vreg_signed_get(uint64 vreg) -> uint64 {
     return 0
 }
 
+// #399: a value read from memory with a declared signed kind (84..87: int8..
+// int64) is tagged signed, so `<`, `/`, `%` and `>>` pick the signed ops, and
+// a load narrower than the word becomes a SIGN-extending load: `v` must be the
+// dest of the IR_LOAD emitted last, whose width moves into imm with bit 8 set
+// (IR_LOAD_SX) -- movsx/movsxd on x86_64, ldrsb/ldrsh/ldrsw on arm64, lb/lh on
+// riscv32, l8ui+slli/srai and l16si on xtensa. No vreg is added, so nothing
+// else in the function moves. Any other kind is returned unchanged.
+static uint64 IR_LOAD_SX = 0x100
+fn ir_signed_load(uint64 v, uint64 tk, uint64 size) -> uint64 {
+    if tk < 84 || tk > 87 { return v }
+    uint64 word = 64
+    if target_arch != 0 && target_arch != 1 { word = 32 }
+    if size * 8 < word {
+        uint64 li = ir_insn_count - 1
+        if ir_insn_opcode(li) != 30 || ir_insn_dest(li) != v {
+            write(2, "internal error: ir_signed_load: not the last IR_LOAD\n", 53)
+            fatal_exit()
+        }
+        ir_insn_set_src2(li, 0)
+        ir_insn_set_imm(li, size | IR_LOAD_SX)
+    }
+    ir_vreg_signed_set(v, 1)
+    return v
+}
+
 // ---------------------------------------------------------------------------
 // Token finder: scan the token table for an identifier matching a literal name.
 // Returns token index or 0 if not found (0 is the first token, but function
@@ -1963,13 +1988,28 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 ir_emit(IR_STATIC_ADDR, addr_dest, 0, 0, st_off, ir_current_bb)
                 return addr_dest
             }
+            // #399: a signed static narrower than the word is read at its
+            // declared width with a sign-extending load (ir_signed_load);
+            // every other static keeps the whole-slot IR_STATIC_LOAD.
+            uint64 ssk = static_scalar_signed_kind(wt)
+            uint64 ssz = 8
+            if ssk != 0 { ssz = 1 << (ssk - 84) }
+            uint64 sword = 8
+            if target_arch != 0 && target_arch != 1 { sword = 4 }
             uint64 dest = ir_new_vreg()
-            ir_emit(IR_STATIC_LOAD, dest, 0, 0, st_off, ir_current_bb)
+            if ssk != 0 && ssz < sword {
+                uint64 sad = ir_new_vreg()
+                ir_emit(IR_STATIC_ADDR, sad, 0, 0, st_off, ir_current_bb)
+                ir_emit(IR_LOAD, dest, sad, 0, ssz, ir_current_bb)
+            } else {
+                ir_emit(IR_STATIC_LOAD, dest, 0, 0, st_off, ir_current_bb)
+            }
             // Propagate f64/f32 type-flow from the static's declared
             // type so downstream `+`, `*` etc. lower to IR_FADD/FMUL
             // rather than integer ops.
             uint64 sfk = ir_fkind_from_decl(static_fkind_of(wt))
             if sfk != 0 { ir_vreg_fkind_set(dest, sfk) }
+            dest = ir_signed_load(dest, ssk, ssz)
             return dest
         }
         // Unknown identifier — report error with source span + caret,
@@ -2057,7 +2097,10 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // Arithmetic vs logical right shift: signed → SAR (sign-extends),
             // unsigned → SHR (zero-fills). `int64 a = -8; a >> 1` should yield
             // -4, not 0x7FFFFFFFFFFFFFFC.
-            if bin_use_signed != 0 { ir_op = IR_SAR } else { ir_op = IR_SHR }
+            // #406: arithmetic iff the LEFT operand is signed; a signed count
+            // alone leaves it logical, and says so.
+            if bin_lhs_signed != 0 { ir_op = IR_SAR } else { ir_op = IR_SHR }
+            if bin_lhs_signed == 0 && bin_rhs_signed != 0 { shift_rule_warn(op_tok) }
         }
         // Strength reduction: UNSIGNED div/mod by a literal power of two
         // lowers to shr/and — hardware div is ~20-40 cycles vs 1 for a
@@ -2105,7 +2148,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // ADD/SUB/MUL produce identical bits in two's complement, so the
         // signed flag is just metadata — propagate it so subsequent
         // compares like `(x - 1) < 0` still pick SCMP.
-        if ir_vreg_signed_get(lhs) != 0 || ir_vreg_signed_get(rhs) != 0 {
+        // A shift's result is its LEFT operand's (#406), so `(w >> sh) < 0`
+        // stays unsigned.
+        if ir_vreg_signed_get(lhs) != 0 || (ir_vreg_signed_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR) {
             ir_vreg_signed_set(dest, 1)
         }
         return dest
@@ -3929,6 +3974,8 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)
         ir_current_bb = bb_else
         uint64 elsev = ir_lower_expr(else_idx)
+        // #399: signed iff ANY arm is (as MatchExpr below) -- the else arm too.
+        if ir_vreg_signed_get(elsev) != 0 { ir_vreg_signed_set(result, 1) }
         ir_emit(IR_COPY, result, elsev, 0, 0, ir_current_bb)
         ir_emit(IR_BR, 0, 0, 0, bb_merge, ir_current_bb)
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)
@@ -4071,7 +4118,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     ir_emit(IR_LOAD, dest, addr_v, fsz, 0, ir_current_bb)
                     if ftk == 96 { ir_vreg_fkind_set(dest, 1) }
                     if ftk == 95 { ir_vreg_fkind_set(dest, 2) }
-                    if ftk >= 84 && ftk <= 87 { ir_vreg_signed_set(dest, 1) }
+                    dest = ir_signed_load(dest, ftk, fsz)
                     ir_fa_struct_idx = 0xFFFFFFFF
                     return dest
                 }
@@ -4109,7 +4156,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     uint64 sftk_i = struct_field_type_kind_by_tok(sia, field_tok)
                     if sftk_i == 96 { ir_vreg_fkind_set(dest, 1) }
                     if sftk_i == 95 { ir_vreg_fkind_set(dest, 2) }
-                    if sftk_i >= 84 && sftk_i <= 87 { ir_vreg_signed_set(dest, 1) }
+                    dest = ir_signed_load(dest, sftk_i, fsz_i)
                     return dest
                 }
             }
@@ -4174,7 +4221,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // Set float kind if field is f64(96) or f32(95)
             if ftk == 96 { ir_vreg_fkind_set(dest, 1) }
             if ftk == 95 { ir_vreg_fkind_set(dest, 2) }
-            if ftk >= 84 && ftk <= 87 { ir_vreg_signed_set(dest, 1) }
+            dest = ir_signed_load(dest, ftk, fsz)
             ir_fa_struct_idx = 0xFFFFFFFF
             return dest
         }
@@ -4248,6 +4295,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // type so `arr[i] + x` lowers as float arithmetic.
         uint64 afk = ir_fkind_from_decl(static_fkind_of(warrt))
         if afk != 0 { ir_vreg_fkind_set(dest, afk) }
+        dest = ir_signed_load(dest, arr_elem_kind(warrt), elem_sz)   // #399
         return dest
     }
 
@@ -4536,7 +4584,7 @@ fn ir_lower_stmt(uint64 node) {
             // Register element size so array indexing can scale correctly
             arr_elem_register(name_tok, elem_size_v)
             arr_count_set_last(arr_size)
-            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node)))   // #305
+            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node))); arr_sign_set_last(vardecl_resolved_kind(node))   // #305, #399
             return
         }
         // Check for struct variable declaration
@@ -10503,7 +10551,31 @@ fn ir_emit_x86_insn(uint64 ii) {
         if imm == 0 && s2_v != 0 { imm = s2_v }
         uint64 dr = dst_r
         if dr == 0xFFFFFFFF { dr = 0 }
-        if imm == 8 {
+        if (imm & IR_LOAD_SX) != 0 {
+            // #399 IR_LOAD_SX: sign-extend to 64 bits -- movsx r64, byte/word
+            // [addr_reg] (REX.W 0F BE/BF modrm), movsxd r64, dword (REX.W 63).
+            uint64 sxw = imm & 0xFF
+            uint8 sx_rex = 0x48
+            if dr >= 8 { sx_rex = sx_rex | 4 }
+            if addr_reg >= 8 { sx_rex = sx_rex | 1 }
+            emit_byte(sx_rex)
+            if sxw == 1 { emit_byte(0x0F); emit_byte(0xBE) }
+            else if sxw == 2 { emit_byte(0x0F); emit_byte(0xBF) }
+            else { emit_byte(0x63) }
+            uint64 sx_modrm = ((dr & 7) << 3) | (addr_reg & 7)
+            if (addr_reg & 7) == 4 {
+                uint8 sxm = sx_modrm
+                emit_byte(sxm)
+                emit_byte(0x24)
+            } else if (addr_reg & 7) == 5 {
+                uint8 sxm = sx_modrm | 0x40
+                emit_byte(sxm)
+                emit_byte(0)
+            } else {
+                uint8 sxm = sx_modrm
+                emit_byte(sxm)
+            }
+        } else if imm == 8 {
             // mov r64, [addr_reg]: REX.W 8B modrm
             uint8 ld_rex = 0x48
             if dr >= 8 { ld_rex = ld_rex | 4 }
@@ -15049,7 +15121,7 @@ fn ir_opt_fuse_lea_mem() {
                 // legacy width-in-src2 lowering shape.
                 uint64 lw = ir_insn_imm(cur)
                 if lw == 0 && ir_insn_src2(cur) != 0 { lw = ir_insn_src2(cur) }
-                if lw != s { aborted = 1; break }
+                if (lw & 0xFF) != s { aborted = 1; break }   // #399: IR_LOAD_SX rides along
                 uint64 mp1 = ir_lea_mem_matched + n * 4
                 uint32 cur32a = cur
                 unsafe { *(mp1 as uint32) = cur32a }
@@ -15090,10 +15162,11 @@ fn ir_opt_fuse_lea_mem() {
             unsafe { *(mp3 as uint32) -> m32 }
             uint64 m = m32
             if ir_insn_opcode(m) == 30 {
+                uint64 m_sx = ir_insn_imm(m) & IR_LOAD_SX   // #399: keep IR_LOAD_SX
                 ir_insn_set_opcode(m, 147)     // IR_LOAD_BIS
                 ir_insn_set_src1(m, base)
                 ir_insn_set_src2(m, idx)
-                ir_insn_set_imm(m, s)          // width normalised into imm
+                ir_insn_set_imm(m, s | m_sx)   // width normalised into imm
             } else {
                 ir_insn_set_opcode(m, 148)     // IR_STORE_BIS
                 ir_insn_set_src1(m, base)

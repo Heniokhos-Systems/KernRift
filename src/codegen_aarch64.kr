@@ -171,6 +171,29 @@ fn emit_a64_ldrh(uint64 rt, uint64 rn, uint64 offset) {
     emit_a64(insn)
 }
 
+// #399: load a `sz`-byte value from [Xn] into Xt. `sgn` != 0 (a declared
+// int8..int32) sign-extends to 64 bits: LDRSB/LDRSH/LDRSW Xt (opc 10);
+// otherwise LDRB/LDRH/LDR Wt zero-extend as before. 8 bytes is LDR Xt.
+fn emit_a64_load_sized(uint64 sz, uint64 sgn, uint64 rt, uint64 rn) {
+    if sz == 1 {
+        if sgn != 0 { emit_a64(0x39800000 | (rn << 5) | rt) } else { emit_a64_ldrb(rt, rn, 0) }
+    } else if sz == 2 {
+        if sgn != 0 { emit_a64(0x79800000 | (rn << 5) | rt) } else { emit_a64_ldrh(rt, rn, 0) }
+    } else if sz == 4 {
+        if sgn != 0 { emit_a64(0xB9800000 | (rn << 5) | rt) } else { emit_a64_ldr32(rt, rn, 0) }
+    } else {
+        emit_a64_ldr(rt, rn, 0)
+    }
+}
+
+// #399: sign-extend x0 from its low `sz` bytes (a signed static read with an
+// 8-byte load): SXTB/SXTH/SXTW x0, w0 (SBFM x0, x0, #0, #7/#15/#31).
+fn emit_a64_sx_x0(uint64 sz) {
+    if sz == 1 { emit_a64(0x93401C00) }
+    if sz == 2 { emit_a64(0x93403C00) }
+    if sz == 4 { emit_a64(0x93407C00) }
+}
+
 // STRH Wt, [Xn, #imm12*2] (store halfword, unsigned offset)
 fn emit_a64_strh(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 2
@@ -1727,15 +1750,7 @@ fn gen_expr_a64_node(uint64 node) {
                     if foff_i != 0 {
                         emit_a64_add_imm(0, 0, foff_i)
                     }
-                    if fsz_i == 1 {
-                        emit_a64_ldrb(0, 0, 0)
-                    } else if fsz_i == 2 {
-                        emit_a64_ldrh(0, 0, 0)
-                    } else if fsz_i == 4 {
-                        emit_a64_ldr32(0, 0, 0)
-                    } else {
-                        emit_a64_ldr(0, 0, 0)
-                    }
+                    emit_a64_load_sized(fsz_i, kind_is_signed_int(struct_field_type_kind_by_tok(sia, field_tok)), 0, 0)   // #399: signed fields sign-extend
                     return
                 }
             }
@@ -1769,15 +1784,7 @@ fn gen_expr_a64_node(uint64 node) {
                         expr_is_float_a64 = 2
                         return
                     }
-                    if nfsz_a == 1 {
-                        emit_a64_ldrb(0, 0, 0)
-                    } else if nfsz_a == 2 {
-                        emit_a64_ldrh(0, 0, 0)
-                    } else if nfsz_a == 4 {
-                        emit_a64_ldr32(0, 0, 0)
-                    } else {
-                        emit_a64_ldr(0, 0, 0)
-                    }
+                    emit_a64_load_sized(nfsz_a, kind_is_signed_int(nftk_a), 0, 0)   // #399: signed fields sign-extend
                     return
                 }
             }
@@ -1859,15 +1866,7 @@ fn gen_expr_a64_node(uint64 node) {
                 expr_is_float_a64 = 2
                 return
             }
-            if fsz == 1 {
-                emit_a64_ldrb(0, 0, 0)
-            } else if fsz == 2 {
-                emit_a64_ldrh(0, 0, 0)
-            } else if fsz == 4 {
-                emit_a64_ldr32(0, 0, 0)
-            } else {
-                emit_a64_ldr(0, 0, 0)
-            }
+            emit_a64_load_sized(fsz, kind_is_signed_int(fftk_a), 0, 0)   // #399: signed fields sign-extend
             return
         }
         uint64 val = enum_lookup(obj_tok, field_tok)
@@ -1908,6 +1907,9 @@ fn gen_expr_a64_node(uint64 node) {
                     emit_a64_static_lea(soff)
                 } else {
                     emit_a64_static_load(soff)
+                    // #399: a signed static, read at its declared width.
+                    uint64 ssk_la = static_scalar_signed_kind(wait_tok)
+                    if ssk_la != 0 { emit_a64_sx_x0(1 << (ssk_la - 84)) }
                     // #302: an f32/f64 static's value is a float (in d0/s0); an
                     // f16 static stays a u64 bit pattern, like every f16 value
                     uint64 sfk_la = static_fkind_of(wait_tok)
@@ -2033,15 +2035,7 @@ fn gen_expr_a64_node(uint64 node) {
         if elem_sz_r == 4 { shift_r = 2 }
         if elem_sz_r == 8 { shift_r = 3 }
         emit_a64_add_lsl(0, 0, 10, shift_r)
-        if elem_sz_r == 1 {
-            emit_a64_ldrb(0, 0, 0)
-        } else if elem_sz_r == 2 {
-            emit_a64_ldrh(0, 0, 0)
-        } else if elem_sz_r == 4 {
-            emit_a64_ldr32(0, 0, 0)
-        } else {
-            emit_a64_ldr(0, 0, 0)
-        }
+        emit_a64_load_sized(elem_sz_r, arr_elem_kind(warrta), 0, 0)   // #399: signed elements sign-extend
         return
     }
 
@@ -2244,9 +2238,18 @@ fn gen_expr_a64_node(uint64 node) {
         else if op_kind == 25 || op_kind == 52 { emit_a64_eor(0, 0, 9) }
         else if op_kind == 43 || op_kind == 53 { emit_a64_lsl(0, 0, 9) }
         else if op_kind == 44 || op_kind == 54 {
-            // Signed operand → arithmetic shift right (asr); unsigned → lsr.
+            // Arithmetic shift right (asr) iff the LEFT operand is signed
+            // (#406: legacy_node_is_signed of a shift is its left operand's);
+            // lsr otherwise, with the >> warning for a signed count.
             if legacy_node_is_signed(node) != 0 { emit_a64_asr(0, 0, 9) }
-            else { emit_a64_lsr(0, 0, 9) }
+            else {
+                uint32 shr_r_a = ast_data2(node)
+                uint64 wshr_r_a = shr_r_a
+                uint32 shr_t_a = ast_data1(node)
+                uint64 wshr_t_a = shr_t_a
+                if legacy_node_is_signed(wshr_r_a) != 0 { shift_rule_warn(wshr_t_a) }
+                emit_a64_lsr(0, 0, 9)
+            }
         }
         return
     }
@@ -5677,7 +5680,7 @@ fn gen_stmt_a64(uint64 node) {
             if arem2 != 0 { var_frame_size = var_frame_size + 16 - arem2 }
             uint64 ptr_offset = var_declare(name_tok)
             arr_elem_register(name_tok, elem_size_v)
-            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node)))   // #305
+            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node))); arr_sign_set_last(vardecl_resolved_kind(node))   // #305, #399
             arr_count_set_last(arr_size)
             emit_a64_add_imm(0, 31, a64_var_base + arr_offset)
             emit_a64_store_x0(ptr_offset)

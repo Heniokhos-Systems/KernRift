@@ -1926,6 +1926,78 @@ fn var_type_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// The `>>` rule (#406, LANGUAGE.md §4): a shift is arithmetic iff its LEFT
+// operand is signed; the count's signedness never matters. Where that makes a
+// shift logical although its count is signed, every lowering (IR, both legacy
+// backends) warns at the operator -- once per operator token, so a fat build,
+// whose slices lower the same tokens again, prints each warning once.
+static uint64 shw_seen = 0
+static uint64 shw_n = 0
+static uint64 shw_cap = 0
+fn shift_rule_warn(uint64 op_tok) {
+    uint64 i = 0
+    while i < shw_n {
+        uint64 ep = shw_seen + i * 4
+        uint32 t = 0
+        unsafe { *(ep as uint32) -> t }
+        if t == op_tok { return }
+        i = i + 1
+    }
+    if shw_n == shw_cap {
+        uint64 ncap = shw_cap * 2
+        if ncap == 0 { ncap = 64 }
+        uint64 nb = cg_alloc_or_die(ncap * 4, "the >> warning seen-set")
+        uint64 j = 0
+        while j < shw_n {
+            uint64 sp = shw_seen + j * 4
+            uint64 dp = nb + j * 4
+            uint32 v = 0
+            unsafe { *(sp as uint32) -> v }
+            unsafe { *(dp as uint32) = v }
+            j = j + 1
+        }
+        shw_seen = nb
+        shw_cap = ncap
+    }
+    uint64 np = shw_seen + shw_n * 4
+    uint32 ot = op_tok
+    unsafe { *(np as uint32) = ot }
+    shw_n = shw_n + 1
+    report_warn_at(op_tok, "'>>' shifts an unsigned value: the shift is logical even though the count is signed -- make the left operand signed if you meant an arithmetic shift")
+}
+
+// 1 when the operator token of a BinOp is a shift (<< >> <<= >>=).
+fn op_tok_is_shift(uint64 op_tok) -> uint64 {
+    uint64 p = cg_tokens + op_tok * 16
+    uint32 k = 0
+    unsafe { *(p as uint32) -> k }
+    if k == 43 || k == 44 || k == 53 || k == 54 { return 1 }
+    return 0
+}
+
+// #399: the struct index a FieldAccess chain `a.b` (Ident base) evaluates to,
+// or 0xFFFFFFFF when it is not a nested struct field.
+fn legacy_fa_struct_idx(uint64 node) -> uint64 {
+    uint32 ch = ast_child(node)
+    uint64 wch = ch
+    if wch == 0 { return 0xFFFFFFFF }
+    uint32 ck = ast_kind(wch)
+    uint64 si = 0xFFFFFFFF
+    if ck == 32 {
+        uint32 bt = ast_data1(wch)
+        uint64 wbt = bt
+        si = struct_var_lookup(wbt)
+    } else if ck == 36 {
+        si = legacy_fa_struct_idx(wch)
+    }
+    if si == 0xFFFFFFFF { return 0xFFFFFFFF }
+    uint32 ft = ast_data2(node)
+    uint64 wft = ft
+    uint64 tk = struct_field_type_kind_by_tok(si, wft)
+    if tk >= 256 { return tk - 256 }
+    return 0xFFFFFFFF
+}
+
 // Walk an AST expression to decide whether it produces a signed-int value.
 // The legacy backend has no per-vreg metadata, so we re-derive signedness
 // from the source. Used to pick setl/setle/setg/setge over setb/setbe/seta/
@@ -1944,13 +2016,27 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
         if vt == 85 { return 1 }
         if vt == 86 { return 1 }
         if vt == 87 { return 1 }
+        // #399: a static scalar by its declared kind (a local shadows it).
+        if var_lookup(wntok) == 0xFFFFFFFF && static_scalar_signed_kind(wntok) != 0 { return 1 }
         return 0
     }
-    // BinOp: signed if either operand is.
+    // Index (37), #399: signed iff the array's declared element kind is.
+    if wnk == 37 {
+        uint32 ix_tok = ast_data1(ast_node)
+        uint64 wix = ix_tok
+        if struct_var_lookup(wix) != 0xFFFFFFFF { return 0 }
+        if arr_elem_kind(wix) != 0 { return 1 }
+        return 0
+    }
+    // BinOp: signed if either operand is -- except a shift, which is signed
+    // iff its LEFT operand is (the `>>` rule, #406).
     if wnk == 33 {
         uint32 lhs_n = ast_child(ast_node)
         uint64 wlhs_n = lhs_n
         if legacy_node_is_signed(wlhs_n) != 0 { return 1 }
+        uint32 bop_t = ast_data1(ast_node)
+        uint64 wbop_t = bop_t
+        if op_tok_is_shift(wbop_t) != 0 { return 0 }
         uint32 rhs_n = ast_data2(ast_node)
         uint64 wrhs_n = rhs_n
         if legacy_node_is_signed(wrhs_n) != 0 { return 1 }
@@ -1971,6 +2057,34 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
         uint32 ct = ast_data1(ast_node)
         uint64 wct = ct
         if tok_matches(wct, "f64_to_int", 10) != 0 { return 1 }
+        // #399: a function or method (`o.m()` is a Call named m, self
+        // first) declared to return int8..int64 -- the parser-filled table
+        // IR tags its call results from.
+        if fn_ret_signed_lookup(wct) != 0 { return 1 }
+        return 0
+    }
+    // TernaryOp (53) and MatchExpr (54), #399: signed iff ANY arm is.
+    if wnk == 53 {
+        uint32 tt = ast_data1(ast_node)
+        uint32 te = ast_data2(ast_node)
+        uint64 wtt = tt
+        uint64 wte = te
+        if legacy_node_is_signed(wtt) != 0 { return 1 }
+        return legacy_node_is_signed(wte)
+    }
+    if wnk == 54 {
+        uint32 ma = ast_data1(ast_node)
+        uint64 wma = ma
+        while wma != 0 {
+            uint32 mak = ast_kind(wma)
+            if mak == 20 {
+                uint32 mb = ast_data2(wma)
+                uint64 wmb = mb
+                if legacy_node_is_signed(wmb) != 0 { return 1 }
+            }
+            uint32 mn = ast_next(wma)
+            wma = mn
+        }
         return 0
     }
     // FieldAccess (36): signed iff the field's declared type is int8..int64.
@@ -1979,8 +2093,24 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
     if wnk == 36 {
         uint32 obj_node = ast_child(ast_node)
         uint64 wobj_node = obj_node
+        uint32 fa_fld = ast_data2(ast_node)
+        uint64 wfa_fld = fa_fld
         if wobj_node != 0 {
             uint32 obj_k = ast_kind(wobj_node)
+            // #399: `arr[i].f` (a struct array element) and `a.b.f` (a nested
+            // struct) by the field's declared kind, as the loads read them.
+            if obj_k == 37 {
+                uint32 sa_tok = ast_data1(wobj_node)
+                uint64 wsa = sa_tok
+                uint64 sai = struct_var_lookup(wsa)
+                if sai != 0xFFFFFFFF { return kind_is_signed_int(struct_field_type_kind_by_tok(sai, wfa_fld)) }
+                return 0
+            }
+            if obj_k == 36 {
+                uint64 nsi = legacy_fa_struct_idx(wobj_node)
+                if nsi != 0xFFFFFFFF { return kind_is_signed_int(struct_field_type_kind_by_tok(nsi, wfa_fld)) }
+                return 0
+            }
             if obj_k == 32 {
                 uint32 obj_tok = ast_data1(wobj_node)
                 uint64 wobj = obj_tok
@@ -3369,11 +3499,56 @@ fn arr_fkind_lookup(uint64 name_tok) -> uint64 {
             uint64 e12 = entry + 12
             uint32 fk = 0
             unsafe { *(e12 as uint32) -> fk }
-            uint64 wfk = fk
+            uint64 wfk = fk & 0xFF
             return wfk
         }
     }
     return static_fkind_of(name_tok)
+}
+
+// #399: the declared element kind of a signed-integer array (84..87 = int8..
+// int64, else 0) -- the array declared last records it in bits 8..15 of e12,
+// next to its float kind; `name_tok` is looked up as arr_fkind_lookup does
+// (local first, then a static array).
+fn arr_sign_set_last(uint64 tk) {
+    if arr_elem_count == 0 { return }
+    if tk < 84 || tk > 87 { return }
+    uint64 e12 = arr_elem_table + (arr_elem_count - 1) * 16 + 12
+    uint32 v = 0
+    unsafe { *(e12 as uint32) -> v }
+    uint64 wv0 = v
+    uint32 nv = wv0 | (tk << 8)
+    unsafe { *(e12 as uint32) = nv }
+}
+fn arr_elem_kind(uint64 name_tok) -> uint64 {
+    uint64 i = arr_elem_count
+    while i > 0 {
+        i = i - 1
+        uint64 entry = arr_elem_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint64 e12 = entry + 12
+            uint32 v = 0
+            unsafe { *(e12 as uint32) -> v }
+            uint64 wv = v
+            return (wv >> 8) & 0xFF
+        }
+    }
+    uint64 bytes = static_array_size_of(name_tok)
+    if bytes == 0 || bytes == 0xFFFFFFFF { return 0 }
+    uint64 k = static_kind_of(name_tok)
+    if k < 84 || k > 87 { return 0 }
+    return k
+}
+
+// #399: the declared kind of a signed-integer SCALAR static (84..87), else 0.
+fn static_scalar_signed_kind(uint64 name_tok) -> uint64 {
+    if static_array_size_of(name_tok) != 0 { return 0 }
+    uint64 k = static_kind_of(name_tok)
+    if k < 84 || k > 87 { return 0 }
+    return k
 }
 
 // Look up an array's element size. Checks local (per-function) array
@@ -3426,6 +3601,38 @@ fn arr_count_lookup(uint64 name_tok) -> uint64 {
     uint64 es = static_elem_size_of(name_tok)
     if es == 0 { return 0xFFFFFFFF }
     return bytes / es
+}
+
+// #399: load a `sz`-byte value from [rax] (modrm 0x00) or from a SIB address
+// (modrm 0x04, `sib` < 0x100) into rax. `sgn` != 0 (a declared int8..int32)
+// sign-extends: movsx rax, byte/word (48 0F BE/BF) and movsxd rax (48 63);
+// otherwise movzx/mov zero-extend as before. 8 bytes is always mov rax.
+fn emit_rax_load_sized(uint64 sz, uint64 sgn, uint64 modrm, uint64 sib) {
+    if sz == 1 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBE) } else { emit_byte(0x0F); emit_byte(0xB6) }
+    } else if sz == 2 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBF) } else { emit_byte(0x0F); emit_byte(0xB7) }
+    } else if sz == 4 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x63) } else { emit_byte(0x8B) }
+    } else {
+        emit_byte(0x48); emit_byte(0x8B)
+    }
+    emit_byte(modrm)
+    if sib < 0x100 { emit_byte(sib) }
+}
+
+// #399: sign-extend rax from its low `sz` bytes (a signed static read with an
+// 8-byte load): movsx rax, al / ax (48 0F BE/BF C0), movsxd rax, eax (48 63 C0).
+fn emit_sx_rax(uint64 sz) {
+    if sz == 1 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBE); emit_byte(0xC0) }
+    if sz == 2 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBF); emit_byte(0xC0) }
+    if sz == 4 { emit_byte(0x48); emit_byte(0x63); emit_byte(0xC0) }
+}
+
+// #399: 1 when a declared kind is a signed integer (84..87 = int8..int64).
+fn kind_is_signed_int(uint64 k) -> uint64 {
+    if k >= 84 && k <= 87 { return 1 }
+    return 0
 }
 
 // Emit: load static at data_offset into rax (RIP-relative, placeholder)
@@ -6783,19 +6990,9 @@ fn gen_expr_node(uint64 node) {
         if elem_sz == 2 { sib = 0x48 }
         if elem_sz == 4 { sib = 0x88 }
         if elem_sz == 8 { sib = 0xC8 }
-        if elem_sz == 1 {
-            // movzbl (%rax,%rcx,1), %eax
-            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x04); emit_byte(sib)
-        } else if elem_sz == 2 {
-            // movzwl (%rax,%rcx,2), %eax
-            emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x04); emit_byte(sib)
-        } else if elem_sz == 4 {
-            // movl (%rax,%rcx,4), %eax  (zero-extends to rax)
-            emit_byte(0x8B); emit_byte(0x04); emit_byte(sib)
-        } else {
-            // movq (%rax,%rcx,8), %rax
-            emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(sib)
-        }
+        // movzbl/movzwl/movl/movq (%rax,%rcx,N); a signed element (#399)
+        // sign-extends instead.
+        emit_rax_load_sized(elem_sz, arr_elem_kind(warrt), 0x04, sib)
         return
     }
 
@@ -6838,16 +7035,8 @@ fn gen_expr_node(uint64 node) {
                         emit_byte(0x48); emit_byte(0x05)
                         emit_u32_le(foff_i)
                     }
-                    // Load field value based on size
-                    if fsz_i == 1 {
-                        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-                    } else if fsz_i == 2 {
-                        emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)
-                    } else if fsz_i == 4 {
-                        emit_byte(0x8B); emit_byte(0x00)
-                    } else {
-                        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-                    }
+                    // Load field value based on size (#399: signed fields sign-extend)
+                    emit_rax_load_sized(fsz_i, kind_is_signed_int(struct_field_type_kind_by_tok(sia, field_tok)), 0x00, 0x100)
                     return
                 }
             }
@@ -6883,15 +7072,8 @@ fn gen_expr_node(uint64 node) {
                         expr_is_float = 2
                         return
                     }
-                    if nfsz == 1 {
-                        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-                    } else if nfsz == 2 {
-                        emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)   // movzx eax, word [rax] (H11)
-                    } else if nfsz == 4 {
-                        emit_byte(0x8B); emit_byte(0x00)
-                    } else {
-                        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-                    }
+                    // movzx eax, word [rax] for 2 bytes (H11); #399: signed fields sign-extend
+                    emit_rax_load_sized(nfsz, kind_is_signed_int(nftk), 0x00, 0x100)
                     return
                 }
             }
@@ -6982,16 +7164,9 @@ fn gen_expr_node(uint64 node) {
                 expr_is_float = 2
                 return
             }
-            // Load field value based on size
-            if fsz == 1 {
-                emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-            } else if fsz == 2 {
-                emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)   // movzx eax, word [rax] (H11)
-            } else if fsz == 4 {
-                emit_byte(0x8B); emit_byte(0x00)
-            } else {
-                emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-            }
+            // Load field value based on size: movzx eax, word [rax] for 2 bytes
+            // (H11); #399: signed fields sign-extend
+            emit_rax_load_sized(fsz, kind_is_signed_int(fftk), 0x00, 0x100)
             return
         }
         // Enum constant
@@ -7034,6 +7209,9 @@ fn gen_expr_node(uint64 node) {
                     emit_static_lea(soff)
                 } else {
                     emit_static_load(soff)
+                    // #399: a signed static, read at its declared width.
+                    uint64 ssk_l = static_scalar_signed_kind(wident_tok)
+                    if ssk_l != 0 { emit_sx_rax(1 << (ssk_l - 84)) }
                     // #302: an f32/f64 static's value is a float (in xmm0); an
                     // f16 static stays a u64 bit pattern, like every f16 value
                     uint64 sfk_l = static_fkind_of(wident_tok)
@@ -7544,11 +7722,14 @@ fn gen_expr_node(uint64 node) {
             emit_byte(0xE0)
         }
         else if op_kind == 44 || op_kind == 54 {
-            // >> >>= shift right: SAR (sign-extending) for signed inputs,
-            // SHR (zero-fill) otherwise. ModRM /7 = 0xF8, /5 = 0xE8.
+            // >> >>= shift right: SAR (sign-extending) iff the LEFT operand
+            // is signed (#406), SHR (zero-fill) otherwise. ModRM /7 = 0xF8,
+            // /5 = 0xE8.
+            uint64 shr_l_sgn = legacy_node_is_signed(wlhs)
+            if shr_l_sgn == 0 && legacy_node_is_signed(wrhs) != 0 { shift_rule_warn(wop) }
             emit_byte(0x48)
             emit_byte(0xD3)
-            if binop_is_signed != 0 { emit_byte(0xF8) } else { emit_byte(0xE8) }
+            if shr_l_sgn != 0 { emit_byte(0xF8) } else { emit_byte(0xE8) }
         }
         // Compound assignment ops (desugared by parser: x += y → x = x + y)
         else if op_kind == 45 {
@@ -14245,7 +14426,7 @@ fn gen_stmt(uint64 node) {
             // Record per-element size for correct index scaling later
             arr_elem_register(name_tok, elem_size_v)
             arr_count_set_last(arr_size)
-            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node)))   // #305
+            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node))); arr_sign_set_last(vardecl_resolved_kind(node))   // #305, #399
             // lea rax, [rsp + arr_offset]
             emit_byte(0x48)
             emit_byte(0x8D)
