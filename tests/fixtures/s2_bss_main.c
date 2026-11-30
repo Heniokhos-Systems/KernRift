@@ -5,11 +5,14 @@
      - the initialised ones read their value, then read back a new one (no value has a zero byte);
      - after every write, every static is read again (a reference that lands on another static's slot shows);
      - nz (64-bit) reads back with the bits of -0.0 before and after its writer;
+     - gd, the probe's last zero static, is never written and stays zero;
      - canary, this object's own zero-fill data, linked AFTER the KernRift object, stays zero: a write past the
-       KernRift zero section's end (a reference keeping its old, larger offset) lands in it.
-   Exit 0; a set bit names the failing check (1 zero before the first write, 2 initial values or the re-read
-   after every write, 4 zero statics written and read, 8 initialised ones, 16 sp, 32 nz, 64 canary; kept under 128,
-   which the row's status reader takes for a signal). The KernRift object must come first on the link line. */
+       KernRift zero section's end (a reference keeping its old, larger offset) lands in it. Its placement is
+       checked, not assumed: it must start within 64 bytes after gd's end, or the row fails.
+   Exit 0; a set bit names the failing check (1 a zero static not zero: before its first write, or gd after
+   every write; 2 initial values or the re-read after every write; 4 zero statics written and read; 8 initialised
+   ones; 16 sp; 32 nz; 64 the canary written, or not where it must be: within 64 bytes after gd's end. Kept under
+   128, which the row's status reader takes for a signal.) The KernRift object must come first on the link line. */
 #if defined(__riscv) && __riscv_xlen == 32
 typedef unsigned int W;
 #define IV 0x11223344u
@@ -28,6 +31,7 @@ int _fltused = 0;   /* the double from r_nz: MSVC-style objects reference it, an
 #endif
 extern W r_zs(void), r_za(void), r_iv(void), r_i2(void), r_i3(void), r_sp(void), r_spc(void);
 extern void w_zs(W), w_za(W), w_iv(W), w_i2(W), w_i3(W), w_sp(void);
+extern W r_gd(void), a_gd(void);   /* gd: the probe's last zero static, 16 words, never written */
 W s2_ext(W v) { return v; }   /* the object's extern: r_iv returns s2_ext(iv) */
 static volatile unsigned char canary[512];
 #if !(defined(__riscv) && __riscv_xlen == 32)
@@ -51,6 +55,11 @@ static int checks(void) {
     /* every static again, after all the writes */
     if (r_zs() != V(0x5A5B5C5D5E5F6061ull) || r_za() != V(0x7172737475767778ull) || r_iv() != V(0x8182838485868788ull)
         || r_i2() != V(0x9192939495969798ull) || r_i3() != V(0xA1A2A3A4A5A6A7A8ull) || r_spc() != 'b') bad |= 2;
+    if (r_gd() != 0) bad |= 1;   /* gd, never written, is still zero after every other write */
+    /* the canary's precondition: the linker put it right after the object's zero section (gd is its last
+       static), else a write past that section's end would land elsewhere and this check would prove nothing */
+    unsigned long long gend = (unsigned long long)a_gd() + 16 * sizeof(W), cstart = (unsigned long long)(__UINTPTR_TYPE__)canary;
+    if (cstart < gend || cstart - gend >= 64) bad |= 64;
     for (int i = 0; i < 512; i++) if (canary[i]) { bad |= 64; break; }
     return bad;
 }

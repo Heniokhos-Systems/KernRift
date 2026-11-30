@@ -13370,9 +13370,11 @@ s2_res obj_no_zero_static_byte_identical "$S2_WHY" "7 formats, pinned"
 # wine; Mach-O is linked only), and the linked file is smaller than the zero
 # array it holds (8192 words): the zero statics take no file bytes. Every
 # static is written by one KernRift function and read by another, the zero
-# ones are zero before their first write, and the C caller's own zero data
-# (linked after the KernRift object, which must come first) stays zero: a
-# reference that keeps an old, larger offset lands in it. A leg
+# ones are zero before their first write, gd (the last zero static, never
+# written) stays zero, and the C caller's own zero data (linked after the
+# KernRift object, which comes first) stays zero: a reference that keeps an
+# old, larger offset writes into it. Its placement is checked, not assumed:
+# it must start within 64 bytes after gd's end. A leg
 # whose tools are missing is named; under REQUIRE_FULL_RUN=1 it fails the row.
 TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_RAN=""; S2_SK=""

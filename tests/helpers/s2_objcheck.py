@@ -3,7 +3,8 @@
 from the file (#401).
 
 The probe object (tests/fixtures/s2_bssp.kr, s2_bssp32.kr) refers to each static from a writer w_<name> and a
-reader r_<name>: the zero statics zs, za (an array) and sp (also read by r_spc), the initialised iv, i2 and i3,
+reader r_<name>: the zero statics zs, za (an array), sp (also read by r_spc) and gd (16 words, read by r_gd and
+a_gd), the initialised iv, i2 and i3,
 and, except on riscv32, nz (f64 -0.0). Every static relocation inside a function's code is resolved to
 (section, offset) -- ELF: the section symbol + addend (x86_64 PC32: + 4); COFF: the section-start symbol + the
 addend held in the instruction (REL32 disp32; arm64 ADRP pages + 12A/12L low bits); Mach-O x86_64: the
@@ -18,7 +19,7 @@ that section); Mach-O arm64: the PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEN
   Mach-O every n_sect and non-external r_symbolnum is a real section ordinal; every external r_symbolnum is in
          range, and a BRANCH / BRANCH26 one names an undefined symbol (the extern); LC_DYSYMTAB's local/extdef/undef ranges cover the symbol table in that order; the segment's
          vmsize covers its sections and its filesize excludes zero-fill sections.
---expect=bss: every reference to zs, za and sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
+--expect=bss: every reference to zs, za, sp and gd must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
 IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), which must hold no file bytes, each
 at an offset where the whole static (one word; za: --za=N words, default 8192) fits in the section and overlaps
 no other; every reference to iv, i2, i3 and (64-bit objects) nz, an f64 -0.0 that is zero by value but not by
@@ -273,7 +274,8 @@ def main():
     zname = {z['name'] for z in zero}
     w = 4 if b[:5] == b'\x7fELF\x01' else 8
     # each static, the functions that refer to it (a writer and a reader at least), and its size
-    zeros = {'zs': (('r_zs', 'w_zs'), w), 'za': (('r_za', 'w_za'), ZA * w), 'sp': (('r_sp', 'w_sp', 'r_spc'), w)}
+    zeros = {'zs': (('r_zs', 'w_zs'), w), 'za': (('r_za', 'w_za'), ZA * w), 'sp': (('r_sp', 'w_sp', 'r_spc'), w),
+             'gd': (('r_gd', 'a_gd'), 16 * w)}
     iv = (('8877665544332211', '9887766554433221', '18f7e6d5c4b3a231') if w == 8 else ('44332211', '54433221', 'c4b3a231'))
     inits = {'iv': (('r_iv', 'w_iv'), iv[0]), 'i2': (('r_i2', 'w_i2'), iv[1]), 'i3': (('r_i3', 'w_i3'), iv[2])}
     if w == 8: inits['nz'] = (('r_nz', 'w_nz'), '0000000000000080')

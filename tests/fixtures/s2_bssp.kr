@@ -6,7 +6,8 @@
 // Every static has two code references in different functions: a writer w_<name> and a reader r_<name>
 // (iv's reader calls the extern s2_ext, the identity in the C caller, so the global symbol indexes that
 // .bss's symbol moves are exercised). tests/helpers/s2_objcheck.py reads where each reference lands;
-// tests/fixtures/s2_bss_main.c checks the values across writer and reader.
+// tests/fixtures/s2_bss_main.c checks the values across writer and reader. gd, the last zero static (16
+// words, more than the initialised part), is never written: r_gd ORs it, a_gd gives its address.
 extern fn s2_ext(uint64 v) -> uint64
 static uint64 iv = 0x1122334455667788
 static uint64 i2 = 0x2132435465768798
@@ -15,6 +16,7 @@ static f64 nz = -0.0
 static uint64 zs = 0
 static uint64[8192] za
 static uint64 sp = 0
+static uint64[16] gd
 @export
 fn r_zs() -> uint64 {
     return zs
@@ -74,4 +76,19 @@ fn r_nz() -> f64 {
 @export
 fn w_nz() {
     nz = nz * 1.0
+}
+@export
+fn r_gd() -> uint64 {
+    uint64 acc = 0
+    uint64 i = 0
+    while i < 16 {
+        acc = acc | gd[i]
+        i = i + 1
+    }
+    return acc
+}
+@export
+fn a_gd() -> uint64 {
+    uint64 p = gd
+    return p
 }
