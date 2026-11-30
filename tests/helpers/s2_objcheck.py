@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""s2_objcheck.py OBJ [--expect=bss] [--za=N] -- where a -c object's statics live, read straight from the file (#401).
+
+The probe object (the S2 rows' bssp.kr) has one exported function per static: r_zs (a zero scalar), r_za (a zero
+array), r_sp (a zero scalar assigned a string at run time) and r_iv (an initialised scalar whose bytes are
+0x1122334455667788, or 0x11223344 on riscv32). Every static relocation inside a function's code is resolved to
+(section, offset) -- ELF: the section symbol + addend (x86_64 PC32: + 4); COFF: the section-start symbol + the
+addend held in the instruction (REL32 disp32; arm64 ADRP pages + 12A/12L low bits); Mach-O x86_64: the
+non-external SIGNED relocation's section ordinal and the address encoded in the instruction; Mach-O arm64: the
+PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEND -- and the format's bookkeeping is checked:
+  ELF    sh_info = the index of the first non-LOCAL symbol and every symbol before it is LOCAL; every r_info symbol
+         index is in range; every symbol's st_shndx names a real section.
+  COFF   every symbol's SectionNumber is in range; each section-definition aux record's Length and
+         NumberOfRelocations match its section; an uninitialised section has PointerToRawData = 0.
+  Mach-O every n_sect and non-external r_symbolnum is a real section ordinal; every external r_symbolnum is in
+         range; LC_DYSYMTAB's local/extdef/undef ranges cover the symbol table in that order; the segment's
+         vmsize covers its sections and its filesize excludes zero-fill sections.
+--expect=bss: r_zs, r_za and r_sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
+IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), which must hold no file bytes, each
+at an offset where the whole static (one word; za: --za=N words, default 8192) fits in the section and overlaps
+no other; r_iv must refer to .data / __data at an offset holding its bytes.
+Without --expect it prints what it found. Exit 0 = every check passed."""
+ZA = 8192
+import struct, sys
+
+def u(fmt, b, o): return struct.unpack_from(fmt, b, o)
+
+class Obj:
+    def __init__(s):
+        s.sections = []     # dicts: name, kind (data|zero|text|other), size, filebytes, off
+        s.funcs = {}        # name -> (start, end) in .text
+        s.refs = []         # (site, section name, offset)
+        s.problems = []
+    def sec(s, name): return next((x for x in s.sections if x['name'] == name), None)
+
+def elf(b):
+    o = Obj(); cls = b[4]; is64 = cls == 2
+    e_machine = u('<H', b, 18)[0]
+    if is64: shoff = u('<Q', b, 40)[0]; shentsize, shnum, shstrndx = u('<HHH', b, 58)
+    else: shoff = u('<I', b, 32)[0]; shentsize, shnum, shstrndx = u('<HHH', b, 46)
+    S = []
+    for i in range(shnum):
+        p = shoff + i * shentsize
+        if is64: name, typ, flags, addr, off, size, link, info, al, ent = u('<IIQQQQIIQQ', b, p)
+        else: name, typ, flags, addr, off, size, link, info, al, ent = u('<IIIIIIIIII', b, p)
+        S.append(dict(name=name, type=typ, flags=flags, off=off, size=size, link=link, info=info, ent=ent))
+    so = S[shstrndx]['off']
+    for x in S:
+        x['name'] = b[so + x['name']:b.index(b'\0', so + x['name'])].decode()
+        kind = 'zero' if x['type'] == 8 else ('text' if x['flags'] & 4 else ('data' if x['flags'] & 1 and x['type'] == 1 else 'other'))
+        o.sections.append(dict(name=x['name'], kind=kind, size=x['size'], filebytes=0 if x['type'] == 8 else x['size'], off=x['off']))
+    st = next(x for x in S if x['type'] == 2); strs = S[st['link']]['off']
+    syms = []
+    esz = 24 if is64 else 16
+    for i in range(st['size'] // esz):
+        p = st['off'] + i * esz
+        if is64: nm, info, other, shndx, val, sz = u('<IBBHQQ', b, p)
+        else: nm, val, sz, info, other, shndx = u('<IIIBBH', b, p)
+        syms.append(dict(name=b[strs + nm:b.index(b'\0', strs + nm)].decode(), bind=info >> 4, type=info & 15, shndx=shndx, value=val))
+    first_global = next((i for i, x in enumerate(syms) if x['bind'] != 0), len(syms))
+    if st['info'] != first_global: o.problems.append('ELF .symtab sh_info %d, want %d (first non-LOCAL symbol)' % (st['info'], first_global))
+    if any(x['bind'] != 0 for x in syms[:st['info']]): o.problems.append('ELF a non-LOCAL symbol below sh_info')
+    if any(x['bind'] == 0 for x in syms[st['info']:]): o.problems.append('ELF a LOCAL symbol at or above sh_info')
+    for x in syms:
+        if x['shndx'] not in (0, 0xFFF1, 0xFFF2) and x['shndx'] >= len(S): o.problems.append('ELF symbol %s names section %d' % (x['name'], x['shndx']))
+    ti = next(i for i, x in enumerate(S) if x['name'] == '.text')
+    fs = sorted((x['value'], x['name']) for x in syms if x['type'] == 2 and x['shndx'] == ti)
+    for k, (v, nm) in enumerate(fs): o.funcs[nm] = (v, fs[k + 1][0] if k + 1 < len(fs) else S[ti]['size'])
+    for r in S:
+        if r['type'] not in (4, 9) or r['info'] != ti: continue
+        rel = r['type'] == 4; ent = (24 if is64 else 12) if rel else (16 if is64 else 8)
+        for i in range(r['size'] // ent):
+            p = r['off'] + i * ent
+            if is64: off, inf = u('<QQ', b, p); add = u('<q', b, p + 16)[0] if rel else 0; si, typ = inf >> 32, inf & 0xFFFFFFFF
+            else: off, inf = u('<II', b, p); add = u('<i', b, p + 8)[0] if rel else 0; si, typ = inf >> 8, inf & 0xFF
+            if si >= len(syms): o.problems.append('ELF r_info symbol index %d out of range' % si); continue
+            sym = syms[si]
+            if sym['type'] != 3: continue                        # only section-symbol (static) references
+            if S[sym['shndx']]['flags'] & 4: continue             # into .text: a string literal, not a static
+            if e_machine == 62 and typ == 2: tgt = sym['value'] + add + 4          # x86_64 PC32
+            elif e_machine == 183 and typ == 275: tgt = sym['value'] + add          # arm64 ADR_PREL_PG_HI21
+            elif e_machine == 243 and typ == 23: tgt = sym['value'] + add           # riscv PCREL_HI20
+            else: continue
+            o.refs.append((off, S[sym['shndx']]['name'], tgt))
+    return o
+
+def coff(b):
+    o = Obj(); mach, nsec, _, symptr, nsym = u('<HHIII', b, 0); opt = u('<H', b, 16)[0]
+    secs = []
+    for i in range(nsec):
+        p = 20 + opt + 40 * i
+        nm = b[p:p + 8].rstrip(b'\0').decode(); vs, va, rs, rp, rlp, lnp, nrel, nln, ch = u('<IIIIIIHHI', b, p + 8)
+        kind = 'zero' if ch & 0x80 else ('text' if ch & 0x20 else ('data' if ch & 0x40 else 'other'))
+        secs.append(dict(name=nm, size=rs, rp=rp, rlp=rlp, nrel=nrel, ch=ch))
+        o.sections.append(dict(name=nm, kind=kind, size=rs, filebytes=0 if (ch & 0x80) else rs, off=rp))
+        if ch & 0x80 and rp != 0: o.problems.append('COFF %s is uninitialised but has PointerToRawData %#x' % (nm, rp))
+    strtab = symptr + 18 * nsym
+    syms = []; i = 0
+    while i < nsym:
+        p = symptr + 18 * i
+        if u('<I', b, p)[0] == 0: nm = b[strtab + u('<I', b, p + 4)[0]:].split(b'\0')[0].decode()
+        else: nm = b[p:p + 8].rstrip(b'\0').decode()
+        val, secn, typ, sc, naux = u('<IhHBB', b, p + 8)
+        syms.append(dict(name=nm, value=val, sec=secn, type=typ, sc=sc))
+        if not (-2 <= secn <= nsec): o.problems.append('COFF symbol %s SectionNumber %d out of range' % (nm, secn))
+        if sc == 3 and naux == 1 and 1 <= secn <= nsec and val == 0:
+            ln, nr = u('<IH', b, p + 18)
+            s_ = secs[secn - 1]
+            if ln != s_['size']: o.problems.append('COFF %s aux Length %d, section size %d' % (s_['name'], ln, s_['size']))
+            if nr != s_['nrel']: o.problems.append('COFF %s aux NumberOfRelocations %d, section has %d' % (s_['name'], nr, s_['nrel']))
+        syms.extend([None] * naux)
+        i += 1 + naux
+    ti = next(k for k, x in enumerate(secs) if x['name'] == '.text') + 1
+    fs = sorted((x['value'], x['name']) for x in syms if x and x['sec'] == ti and x['sc'] == 2)
+    for k, (v, nm) in enumerate(fs): o.funcs[nm] = (v, fs[k + 1][0] if k + 1 < len(fs) else secs[ti - 1]['size'])
+    t = secs[ti - 1]; code = b[t['rp']:t['rp'] + t['size']]
+    pend = {}
+    for i in range(t['nrel']):
+        va, si, typ = u('<IIH', b, t['rlp'] + 10 * i)
+        sym = syms[si] if si < len(syms) else None
+        if sym is None: o.problems.append('COFF relocation symbol index %d is not a symbol' % si); continue
+        if not (1 <= sym['sec'] <= nsec) or secs[sym['sec'] - 1]['ch'] & 0x20: continue
+        tsec = secs[sym['sec'] - 1]['name']
+        if mach == 0x8664 and typ == 4:                                        # REL32: addend in the disp32
+            o.refs.append((va, tsec, sym['value'] + u('<i', code, va)[0]))
+        elif mach == 0xAA64 and typ == 4:                                      # PAGEBASE_REL21
+            w = u('<I', code, va)[0]; pages = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
+            pend[sym['sec']] = (va, pages << 12)
+        elif mach == 0xAA64 and typ in (6, 7):                                 # PAGEOFFSET_12A / 12L
+            w = u('<I', code, va)[0]; imm = (w >> 10) & 0xFFF
+            if typ == 7: imm <<= (w >> 30) & 3
+            page = pend.get(sym['sec'], (0, 0))[1]
+            o.refs.append((va, tsec, sym['value'] + page + imm))
+    return o
+
+def macho(b):
+    o = Obj(); cpu, _, ftype, ncmds = u('<IIII', b, 4); x86 = cpu == 0x01000007
+    p = 32; secs = []; symoff = nsyms = stroff = 0; dys = None
+    for _ in range(ncmds):
+        cmd, sz = u('<II', b, p)
+        if cmd == 0x19:
+            vmaddr, vmsize, fileoff, filesize = u('<QQQQ', b, p + 24); nsects = u('<I', b, p + 64)[0]
+            seg_secs = []
+            for k in range(nsects):
+                q = p + 72 + 80 * k
+                sn = b[q:q + 16].rstrip(b'\0').decode(); gn = b[q + 16:q + 32].rstrip(b'\0').decode()
+                addr, size = u('<QQ', b, q + 32); off, al, reloff, nreloc, flags = u('<IIIII', b, q + 48)
+                zf = (flags & 0xFF) == 1
+                d = dict(name=sn, seg=gn, addr=addr, size=size, off=off, reloff=reloff, nreloc=nreloc, zf=zf, flags=flags)
+                secs.append(d); seg_secs.append(d)
+                kind = 'zero' if zf else ('text' if flags & 0x80000000 else 'data')
+                o.sections.append(dict(name=sn, kind=kind, size=size, filebytes=0 if zf else size, off=off))
+                if zf and off != 0: o.problems.append('Mach-O %s is zero-fill but has file offset %#x' % (sn, off))
+            if seg_secs:
+                hi = max(x['addr'] + x['size'] for x in seg_secs)
+                if vmaddr + vmsize < hi: o.problems.append('Mach-O segment vmsize %#x does not cover its sections' % vmsize)
+                filed = [x for x in seg_secs if not x['zf']]
+                fhi = max((x['addr'] + x['size'] for x in filed), default=vmaddr) - vmaddr
+                if filesize < fhi: o.problems.append('Mach-O segment filesize %#x is short of its file-backed sections' % filesize)
+                if any(x['zf'] for x in seg_secs) and filesize >= hi - vmaddr and hi - vmaddr > fhi:
+                    o.problems.append('Mach-O segment filesize %#x counts its zero-fill section' % filesize)
+        elif cmd == 2: symoff, nsyms, stroff, _ = u('<IIII', b, p + 8)
+        elif cmd == 0xB: dys = u('<IIIIII', b, p + 8)
+        p += sz
+    syms = []
+    for i in range(nsyms):
+        q = symoff + 16 * i
+        strx, typ, sect, desc, val = u('<IBBHQ', b, q)
+        nm = b[stroff + strx:b.index(b'\0', stroff + strx)].decode()
+        syms.append(dict(name=nm, type=typ, sect=sect, value=val))
+        if sect and sect > len(secs): o.problems.append('Mach-O symbol %s n_sect %d out of range' % (nm, sect))
+    if dys:
+        il, nl, ie, ne, iu, nu = dys
+        if not (il == 0 and ie == il + nl and iu == ie + ne and iu + nu == nsyms):
+            o.problems.append('Mach-O LC_DYSYMTAB ranges %s do not tile %d symbols' % (dys, nsyms))
+        for i, x in enumerate(syms):
+            ext = x['type'] & 1
+            if i < il + nl and ext: o.problems.append('Mach-O external symbol %s in the local range' % x['name'])
+            if i >= ie and not ext: o.problems.append('Mach-O local symbol %s outside the local range' % x['name'])
+    ti = next(k for k, x in enumerate(secs) if x['name'] == '__text')
+    t = secs[ti]; code = b[t['off']:t['off'] + t['size']]
+    fs = sorted((x['value'] - t['addr'], x['name'].lstrip('_')) for x in syms if x['sect'] == ti + 1 and x['type'] & 1)
+    for k, (v, nm) in enumerate(fs): o.funcs[nm] = (v, fs[k + 1][0] if k + 1 < len(fs) else t['size'])
+    pending_add = {}
+    for i in range(t['nreloc']):
+        addr, w = u('<iI', b, t['reloff'] + 8 * i)
+        sym, pcrel, ln, ext, typ = w & 0xFFFFFF, (w >> 24) & 1, (w >> 25) & 3, (w >> 27) & 1, w >> 28
+        if not x86 and typ == 10:                                             # ARM64_RELOC_ADDEND: r_symbolnum IS the addend
+            pending_add[addr] = sym if sym < 0x800000 else sym - 0x1000000; continue
+        if ext and sym >= nsyms: o.problems.append('Mach-O external r_symbolnum %d out of range' % sym); continue
+        if not ext and not (1 <= sym <= len(secs)): o.problems.append('Mach-O section r_symbolnum %d out of range' % sym); continue
+        if x86:
+            if ext or typ not in (1, 5, 6, 7): continue                       # SIGNED (and SIGNED_1/2/4), section-relative
+            s_ = secs[sym - 1]
+            if s_['name'] == '__text': continue
+            extra = {1: 0, 5: 1, 6: 2, 7: 4}[typ]
+            target = t['addr'] + addr + 4 + extra + u('<i', code, addr)[0]
+            hit = [x for x in secs if x['addr'] <= target <= x['addr'] + x['size'] and not x['name'] == '__text']
+            o.refs.append((addr, hit[0]['name'] if hit else '?', target - (hit[0]['addr'] if hit else 0)))
+        else:
+            if typ != 3 or not ext: continue                                   # PAGE21 only (PAGEOFF12 has the same target)
+            sy = syms[sym]
+            if sy['sect'] == ti + 1: continue
+            target = sy['value'] + pending_add.pop(addr, 0)
+            hit = [x for x in secs if x['addr'] <= target <= x['addr'] + x['size'] and x['name'] != '__text']
+            o.refs.append((addr, hit[0]['name'] if hit else '?', target - (hit[0]['addr'] if hit else 0)))
+    return o
+
+def load(path):
+    b = open(path, 'rb').read()
+    if b[:4] == b'\x7fELF': return elf(b), b
+    if b[:4] == b'\xcf\xfa\xed\xfe': return macho(b), b
+    return coff(b), b
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    expect = 'bss' if '--expect=bss' in sys.argv else None
+    global ZA
+    ZA = next((int(a[5:]) for a in sys.argv[1:] if a.startswith('--za=')), 8192)
+    o, b = load(args[0])
+    probs = list(o.problems)
+    by = {}
+    for site, sec, off in o.refs:
+        fn = next((f for f, (s, e) in o.funcs.items() if s <= site < e), None)
+        by.setdefault(fn, set()).add((sec, off))
+    if not expect:
+        for f in sorted(by, key=str): print('%s -> %s' % (f, sorted(by[f])))
+        for s in o.sections: print('section %s kind %s size %d filebytes %d' % (s['name'], s['kind'], s['size'], s['filebytes']))
+        for p in probs: print('PROBLEM: ' + p)
+        sys.exit(1 if probs else 0)
+    zero = [s for s in o.sections if s['kind'] == 'zero']
+    if not zero: probs.append('no zero-fill section (.bss / __bss)')
+    for z in zero:
+        if z['filebytes']: probs.append('zero section %s holds %d file bytes' % (z['name'], z['filebytes']))
+    zname = {z['name'] for z in zero}
+    w = 4 if b[:5] == b'\x7fELF\x01' else 8
+    size = dict(r_zs=w, r_za=ZA * w, r_sp=w)
+    spans = []
+    for fn in ('r_zs', 'r_za', 'r_sp'):
+        if fn not in by: probs.append('%s: no static reference found' % fn); continue
+        for sec, off in by[fn]:
+            if sec not in zname: probs.append('%s refers to %s+%#x (a zero static; want the zero section)' % (fn, sec, off)); continue
+            if off + size[fn] > o.sec(sec)['size']:
+                probs.append('%s refers to %s+%#x, %d bytes, past the section\'s %d' % (fn, sec, off, size[fn], o.sec(sec)['size']))
+            spans.append((off, off + size[fn], fn))
+    spans.sort()
+    for (a0, a1, fa), (b0, b1, fb) in zip(spans, spans[1:]):
+        if fa != fb and b0 < a1: probs.append('%s (%#x..%#x) overlaps %s (%#x..%#x)' % (fa, a0, a1, fb, b0, b1))
+    if 'r_iv' not in by: probs.append('r_iv: no static reference found')
+    else:
+        for sec, off in by['r_iv']:
+            s = o.sec(sec)
+            want = bytes.fromhex('8877665544332211') if b'\x88\x77\x66\x55\x44\x33\x22\x11' in b else bytes.fromhex('44332211')
+            if s is None or s['kind'] != 'data': probs.append('r_iv refers to %s+%#x (an initialised static; want .data)' % (sec, off))
+            elif b[s['off'] + off:s['off'] + off + len(want)] != want: probs.append('r_iv refers to %s+%#x, which does not hold its value' % (sec, off))
+    for p in probs: print('PROBLEM: ' + p)
+    print('%s: %d static references, %d problems' % (args[0], len(o.refs), len(probs)))
+    sys.exit(1 if probs else 0)
+
+if __name__ == '__main__':
+    main()

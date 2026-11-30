@@ -1,0 +1,7 @@
+// S2 #399 sign_flow_obj_reproducer: the report's reproducer, called from tests/fixtures/s2_repro_main.c.
+fn s(i64 x) -> i64 { return 0 - x }
+@export
+fn f4b(i64 x) -> i64 { return (56 * s(x)) >> 8 }
+extern fn ext_neg(int64 x) -> int64
+@export
+fn g(int64 x) -> int64 { return ext_neg(x) >> 4 }

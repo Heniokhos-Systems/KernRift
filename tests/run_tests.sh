@@ -13231,6 +13231,244 @@ PY
 done
 rm -rf "$S1_D"
 # --- end S1 ---
+# --- S2: README's numbers (#403), host-arch make rules (#394), the
+# C-divergence warning and LANGUAGE.md §4's traps (#400), zero statics in the
+# object formats' .bss (#401), and signedness through every expression form
+# with the `>>` rule (#399). -----------------------------------------------
+S2_D=$(mktemp -d "$SUITE_TMP/krc_s2.XXXXXX")
+S2_ROOT="$DIR/.."
+S2_H="$DIR/helpers"
+S2_F="$DIR/fixtures"
+s2_res() {   # ROW WHY OKTEXT: PASS when WHY is empty
+    if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+s2_py() {   # ROW HELPER ARGS...: a helper whose last line is `ok ...` or `FAIL n problems`; FAIL lines kept
+    local row=$1 h=$2 out rc
+    shift 2
+    out=$(timeout -k 5 900 python3 -I "$S2_H/$h" "$@" 2>&1); rc=$?
+    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $row: PASS (${out##*$'\n'})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (rc $rc: $(printf '%s\n' "$out" | grep -v '^FAIL [0-9]* problems$' | head -3 | tr '\n' ' ' | cut -c1-600))"; fi
+}
+
+# 1. #403: README's line, module and size numbers, stated rounded (lines to
+# the nearest thousand, sizes to 0.1 MiB), measured from the tree: $(SRCS),
+# std/*.kr, and the compiler self-compiled for x86_64 and arm64.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row readme_numbers_match_tree "no python3"
+else
+    S2_O=$(timeout -k 5 900 python3 -I "$S2_H/s2_readme_numbers.py" "$S2_ROOT" "$KRC_RAW_CC" "$S2_D" 2>&1); S2_RC=$?
+    if [ $S2_RC = 0 ]; then PASS=$((PASS + 1)); echo "  readme_numbers_match_tree: PASS (${S2_O##*$'\n'})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: readme_numbers_match_tree ($(printf '%s\n' "$S2_O" | head -6 | tr '\n' ' '))"; fi
+fi
+
+# 2. #394: build/krc2, build-import, bootstrap and test (make -n) take the
+# host's architecture, so with HOST_UNAME_M=aarch64 every one prints
+# --arch=arm64 and no --arch=x86_64, and with x86_64 the reverse. check runs
+# $(MAKE), which -n would execute, so its recipe is read as text: no literal
+# arch, the host one present.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""
+for s2_m in aarch64:arm64:x86_64 x86_64:x86_64:arm64; do
+    IFS=: read -r s2_u s2_want s2_not <<EOF
+$s2_m
+EOF
+    for s2_t in build/krc2 build-import bootstrap test; do
+        env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL timeout 60 make -n -B --no-print-directory -C "$S2_ROOT" HOST_UNAME_M=$s2_u $s2_t > "$S2_D/mk.out" 2>&1
+        grep -q -- "--arch=$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has no --arch=$s2_want]"
+        grep -q -- "--arch=$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has --arch=$s2_not]"
+    done
+done
+awk '/^check:/{p=1; next} p && !/^\t/{exit} p' "$S2_ROOT/Makefile" > "$S2_D/check.rcp"
+grep -q -- '--arch=x86_64\|--arch=arm64' "$S2_D/check.rcp" && S2_WHY="$S2_WHY [check's recipe names a literal --arch]"
+grep -qF -- '--arch=$(KR_HOST_ARCH)' "$S2_D/check.rcp" || S2_WHY="$S2_WHY [check's recipe has no --arch=\$(KR_HOST_ARCH)]"
+s2_res make_rules_use_host_arch "$S2_WHY" "4 rules x 2 hosts, check's recipe"
+
+# 3-4. #400: the warning names the two operators and both groupings; §4 of
+# LANGUAGE.md works the C traps out with values, checked against this compiler
+# (x86_64 and arm64) and the host C compiler.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row c_divergence_warning_names_the_pair "no python3"
+else s2_py c_divergence_warning_names_the_pair s2_cdiv.py warn "$KRC_RAW_CC" "$S2_D/cdiv"; fi
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1 || ! command -v cc > /dev/null 2>&1; then skip_row lang_doc_precedence_examples "needs python3 and cc"
+elif ! arch_runner x86_64; then skip_row lang_doc_precedence_examples "$ARCH_NORUN"
+else
+    S2_RX="${ARCH_RUNNER:+$ARCH_RUNNER }{}"
+    if ! arch_runner arm64; then skip_row lang_doc_precedence_examples "$ARCH_NORUN"
+    else s2_py lang_doc_precedence_examples s2_cdiv.py doc "$S2_ROOT" "$KRC_RAW_CC" "$S2_D/doc" "$S2_RX" "${ARCH_RUNNER:+$ARCH_RUNNER }{}"; fi
+fi
+
+# 5-11. #401: in every -c object format, the zero statics (a scalar, an array,
+# and a scalar assigned a string at run time) live in the zero-fill section
+# and take no file bytes; the initialised one stays in .data with its value.
+# Read from the file by tests/helpers/s2_objcheck.py.
+for s2_s in "elf_x86_64:x86_64:-c" "elf_arm64:arm64:-c" "elf_riscv32:riscv32:-c" \
+            "coff_x86_64:x86_64:--target=windows -c" "coff_arm64:arm64:--target=windows -c" \
+            "macho_x86_64:x86_64:--target=macos -c" "macho_arm64:arm64:--target=macos -c"; do
+    IFS=: read -r s2_n s2_a s2_fl <<EOF
+$s2_s
+EOF
+    TOTAL=$((TOTAL + 1))
+    s2_k="$S2_F/s2_bssp.kr"; [ $s2_a = riscv32 ] && s2_k="$S2_F/s2_bssp32.kr"
+    if ! command -v python3 > /dev/null 2>&1; then skip_row obj_zero_statics_in_bss_$s2_n "no python3"; continue; fi
+    rm -f "$S2_D/b.o"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_fl "$s2_k" -o "$S2_D/b.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/b.o" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: obj_zero_statics_in_bss_$s2_n (krc: $(grep -m1 error "$S2_D/err" | cut -c1-140))"; continue
+    fi
+    s2_py obj_zero_statics_in_bss_$s2_n s2_objcheck.py "$S2_D/b.o" --expect=bss
+done
+
+# 12. Guard: an object with no zero static is byte-identical to the one
+# krc-base (804b275f) wrote, in every format.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""
+while read -r s2_a s2_fl s2_h; do
+    s2_k="$S2_F/s2_noz.kr"; [ $s2_a = riscv32 ] && s2_k="$S2_F/s2_noz32.kr"
+    rm -f "$S2_D/n.o"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a ${s2_fl//,/ } "$s2_k" -o "$S2_D/n.o" > /dev/null 2>&1
+    s2_g=$(sha256sum < "$S2_D/n.o" 2> /dev/null | cut -d' ' -f1)
+    [ "$s2_g" = "$s2_h" ] || S2_WHY="$S2_WHY [$s2_a $s2_fl: sha256 ${s2_g:-none}, want $s2_h]"
+done <<'EOF'
+x86_64 -c 8374ce4a7e02a7e993fdf2f3614907fc752e0070cef264bee71dec7ae1dd74c4
+arm64 -c 3943ca2dfd4de515764785dce8788b6583f0db6ea9f82f4f11e3cbb16f3d1164
+riscv32 -c 0b3491880755b0787f05a5060b98885f7e94f527785725417e14fc534bdf06b7
+x86_64 --target=windows,-c 8c910037949fb4067708790b061922eadbaca71ea7561a80739edc87a5a7b0e9
+arm64 --target=windows,-c b3eb81551cf31dc3bfdb951bf88d7f0806ca4acdabff6e6b26ace460c8e37984
+x86_64 --target=macos,-c 1d0bbaa24369dd15c729b247ed1ec09b80debfae9cc25978c196071eb4f753dc
+arm64 --target=macos,-c abd7039d0ba587bdb0fc35163081e307e7be85c521c5c5474578ea243d5fef29
+EOF
+s2_res obj_no_zero_static_byte_identical "$S2_WHY" "7 formats, pinned"
+
+# 13. #401: the bss objects link with each format's linker and run where the
+# box runs them (ELF x86_64 / arm64 / riscv32 freestanding, COFF x86_64 under
+# wine; Mach-O is linked only), and the linked file is smaller than the zero
+# array it holds (8192 words): the zero statics take no file bytes. A leg
+# whose tools are missing is named; under REQUIRE_FULL_RUN=1 it fails the row.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_RAN=""; S2_SK=""
+S2_FF="-O1 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -static"
+S2_WINE=$(wine_path)
+s2_have() { local t; for t in "$@"; do command -v $t > /dev/null 2>&1 || return 1; done; }
+s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per LEG; sets S2_WHY / S2_RAN / S2_SK
+    local leg=$1 a=$2 fl=$3 lim=$4 k="$S2_F/s2_bssp.kr" exe="$S2_D/bl_$1" run="" r
+    [ $a = riscv32 ] && k="$S2_F/s2_bssp32.kr"
+    case $leg in
+        elf_x86_64|elf_arm64)
+            if ! arch_runner $a; then S2_SK="$S2_SK $leg($ARCH_NORUN)"; return; fi
+            run=$ARCH_RUNNER
+            if [ "$RUN_ARCH" = $a ] && s2_have cc; then set -- cc $S2_FF
+            elif s2_have clang ld.lld; then set -- clang --target=${a/arm64/aarch64}-linux-gnu $S2_FF -fuse-ld=lld
+            else S2_SK="$S2_SK $leg(no cc / clang+ld.lld)"; return; fi ;;
+        elf_riscv32)
+            if [ -z "$QEMU_RV32" ]; then S2_SK="$S2_SK $leg(no qemu-riscv32)"; return; fi
+            if ! s2_have clang ld.lld; then S2_SK="$S2_SK $leg(no clang+ld.lld)"; return; fi
+            run="$QEMU_RV32 -R 0x20000000"
+            set -- clang --target=riscv32-linux-gnu -march=rv32imac $S2_FF -fuse-ld=lld ;;
+        coff_x86_64)
+            if [ -z "$S2_WINE" ]; then S2_SK="$S2_SK $leg(no wine)"; return; fi
+            if ! s2_have clang lld-link; then S2_SK="$S2_SK $leg(no clang+lld-link)"; return; fi ;;
+        macho_*)
+            if ! s2_have clang ld64.lld; then S2_SK="$S2_SK $leg(no clang+ld64.lld)"; return; fi ;;
+    esac
+    rm -f "$S2_D/bl.o" "$exe"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$a $fl "$k" -o "$S2_D/bl.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/bl.o" ]; then
+        S2_WHY="$S2_WHY [$leg: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; return
+    fi
+    case $leg in
+        elf_*) "$@" "$S2_F/s2_bss_main.c" "$S2_D/bl.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
+        coff_x86_64) clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.obj" > "$S2_D/err" 2>&1 \
+                     && lld-link /nodefaultlib /entry:start /subsystem:console "$S2_D/bc.obj" "$S2_D/bl.o" "/out:$exe.exe" > "$S2_D/err" 2>&1 && mv "$exe.exe" "$exe" ;;
+        macho_*) clang --target=$a-apple-macos11 -O1 -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.o" > "$S2_D/err" 2>&1 \
+                 && ld64.lld -arch $a -platform_version macos 11.0 11.0 -e _main "$S2_D/bc.o" "$S2_D/bl.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
+    esac
+    if [ $? != 0 ] || [ ! -f "$exe" ]; then S2_WHY="$S2_WHY [$leg: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; return; fi
+    case $leg in
+        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && l1_status $S2_WINE ./bl.exe ) ;;
+        macho_*) r=0 ;;
+        *) r=$(l1_status $run "$exe") ;;
+    esac
+    [ "$r" = 0 ] || S2_WHY="$S2_WHY [$leg: exit $r, want 0]"
+    r=$(wc -c < "$exe")
+    [ "$r" -lt "$lim" ] || S2_WHY="$S2_WHY [$leg: the linked file is $r bytes, not under the zero array's $lim]"
+    S2_RAN="$S2_RAN $leg"
+}
+s2_bss_leg elf_x86_64 x86_64 -c 65536
+s2_bss_leg elf_arm64 arm64 -c 65536
+s2_bss_leg elf_riscv32 riscv32 -c 32768
+s2_bss_leg coff_x86_64 x86_64 "--target=windows -c" 65536
+s2_bss_leg macho_x86_64 x86_64 "--target=macos -c" 65536
+s2_bss_leg macho_arm64 arm64 "--target=macos -c" 65536
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row obj_bss_links_and_runs "no leg could run:$S2_SK"
+else s2_res obj_bss_links_and_runs "$S2_WHY" "ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
+
+# 14-20, 22-27. #399 and the `>>` rule: tests/helpers/s2_signflow.py writes a
+# probe per suite and arch, computes every expected value itself, and runs
+# each leg the arch has (IR, --O0, --legacy; xtensa: freestanding, booted by
+# xt_boot). every_form: the design's §1.1 forms; narrow_loads: int8/16/32
+# fields and elements sign-extended; mixed: a signed static against an
+# unsigned constant; shift: `>>` arithmetic iff its left operand is signed,
+# with the warning exactly once at each unsigned-by-signed shift (x86_64 also
+# as a fat binary).
+s2_sf() {   # ROW SUITE ARCH [FAT]
+    local row=$1 suite=$2 a=$3 run
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "$row" "no python3"; return; fi
+    case $a in
+        x86_64|arm64) if ! arch_runner $a; then skip_row "$row" "$ARCH_NORUN"; return; fi
+                      run="${ARCH_RUNNER:+$ARCH_RUNNER }{}" ;;
+        riscv32) if [ -z "$QEMU_RV32" ]; then skip_row "$row" "no qemu-riscv32"; return; fi
+                 run="$QEMU_RV32 -R 0x20000000 {}" ;;
+        xtensa) if ! command -v qemu-system-xtensa > /dev/null 2>&1; then skip_row "$row" "no qemu-system-xtensa"; return; fi
+                run="bash -c '. $S2_H/xtensa_boot.sh; xt_boot 8 {}'" ;;
+    esac
+    s2_py "$row" s2_signflow.py $suite $a "$KRC_RAW_CC" "$S2_D/sf_${suite}_$a" "$run" $4
+}
+for s2_a in x86_64 arm64; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
+for s2_a in x86_64 arm64; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
+s2_sf sign_flow_mixed_compare mixed x86_64
+s2_sf "shift_rule_left_operand x86_64" shift x86_64 FAT
+s2_sf "shift_rule_left_operand arm64" shift arm64
+
+# 21. #399, the report's reproducer as a -c object called from C: f4b shifts
+# a signed call result, g an extern's signed result. Both run right, and the
+# object has the arithmetic shift (x86_64 sar, arm64 asr) and no logical one.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_SK=""; S2_RAN=""
+for s2_a in x86_64 arm64; do
+    if ! arch_runner $s2_a; then S2_SK="$S2_SK $s2_a($ARCH_NORUN)"; continue; fi
+    if [ "$RUN_ARCH" = $s2_a ] && command -v cc > /dev/null 2>&1; then s2_cc="cc $S2_FF"
+    elif command -v clang > /dev/null 2>&1 && command -v ld.lld > /dev/null 2>&1; then s2_cc="clang --target=${s2_a/arm64/aarch64}-linux-gnu $S2_FF -fuse-ld=lld"
+    else S2_SK="$S2_SK $s2_a(no cc / clang+ld.lld)"; continue; fi
+    s2_od=$(command -v llvm-objdump || command -v objdump)
+    [ $s2_a = arm64 ] && s2_od=$(command -v llvm-objdump)
+    if [ -z "$s2_od" ]; then S2_SK="$S2_SK $s2_a(no objdump)"; continue; fi
+    rm -f "$S2_D/rp.o" "$S2_D/rp"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a -c "$S2_F/s2_repro.kr" -o "$S2_D/rp.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rp.o" ]; then
+        S2_WHY="$S2_WHY [$s2_a: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+    fi
+    if ! $s2_cc "$S2_F/s2_repro_main.c" "$S2_D/rp.o" -o "$S2_D/rp" > "$S2_D/err" 2>&1; then
+        S2_WHY="$S2_WHY [$s2_a: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; continue
+    fi
+    s2_r=$(l1_status $ARCH_RUNNER "$S2_D/rp")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [$s2_a: exit $s2_r, want 0 (1: f4b(1000) != -219, 2: g(64) != -4)]"
+    "$s2_od" -d "$S2_D/rp.o" > "$S2_D/rp.dis" 2> /dev/null
+    case $s2_a in x86_64) s2_ar='sar'; s2_lo='shr' ;; arm64) s2_ar='asr'; s2_lo='lsr' ;; esac
+    s2_n=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_ar[a-z]*[[:space:]]" "$S2_D/rp.dis")
+    s2_l=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_lo[a-z]*[[:space:]]" "$S2_D/rp.dis")
+    [ "$s2_n" -ge 2 ] && [ "$s2_l" = 0 ] || S2_WHY="$S2_WHY [$s2_a: $s2_n $s2_ar and $s2_l $s2_lo in the object, want >= 2 and 0]"
+    S2_RAN="$S2_RAN $s2_a"
+done
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row sign_flow_obj_reproducer "no leg could run:$S2_SK"
+else s2_res sign_flow_obj_reproducer "$S2_WHY" "-c + C caller, ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
+
+for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
+for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
+for s2_a in riscv32 xtensa; do s2_sf "shift_rule_left_operand $s2_a" shift $s2_a; done
+rm -rf "$S2_D"
+# --- end S2 ---
 # --- TC: the token and AST caps (#338), located overflow, the xtensa slot
 # (NEW-X), the headroom gate with the v2.9.0 bootstrap pin, `make check`
 # running every step (#373), and the suite's nesting guard. --------------

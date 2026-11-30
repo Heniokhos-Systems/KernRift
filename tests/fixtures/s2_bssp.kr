@@ -1,0 +1,26 @@
+// S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object with zero statics (a scalar,
+// an 8192-word array, a scalar assigned a string at run time) and an initialised one; tests/helpers/s2_objcheck.py
+// reads where each lives, tests/fixtures/s2_bss_main.c calls the four functions.
+static uint64 zs = 0
+static uint64[8192] za
+static uint64 iv = 0x1122334455667788
+static uint64 sp = 0
+@export
+fn r_zs() -> uint64 {
+    zs = zs + 1
+    return zs
+}
+@export
+fn r_za() -> uint64 {
+    za[5] = za[5] + 2
+    return za[5]
+}
+@export
+fn r_iv() -> uint64 {
+    return iv
+}
+@export
+fn r_sp() -> uint64 {
+    sp = "bss-probe"
+    return load8(sp)
+}
