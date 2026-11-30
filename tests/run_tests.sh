@@ -13443,8 +13443,9 @@ else s2_res obj_bss_links_and_runs "$S2_WHY" "ran:$S2_RAN${S2_SK:+; not run:$S2_
 # probe per suite and arch, computes every expected value itself, and runs
 # each leg the arch has (IR, --O0, --legacy; xtensa: --freestanding only,
 # booted by xt_boot). every_form: the design's §1.1 forms; narrow_loads:
-# int8/16/32 fields and elements sign-extended, also at the misaligned offsets
-# of a packed struct (not on xtensa, where a misaligned 16-bit store hangs,
+# int8/16/32 fields (also nested, of struct array elements, at a packed
+# struct's misaligned offsets) and elements sign-extended (no misaligned ones
+# on xtensa, where a misaligned 16-bit store hangs,
 # #407, so its fields are ordered widest first). xtensa has no local-struct or
 # method forms: a local struct needs IR_ALLOC, which xtensa does not lower
 # (#408). mixed: a signed static against an

@@ -17,7 +17,9 @@ Forms (design §1.1): local, parameter, signed-returning call, method, ternary (
 static scalar, static array element, local array element, struct field (local and static struct; xtensa: static
 only, because local structs need IR_ALLOC, which xtensa does not lower, #408 -- methods are left out there for the
 same reason), compound assignment on a static and an array element, a static array element written through a
-narrow pointer, and (narrow_loads, all arches but xtensa) narrow fields at misaligned offsets of a packed struct;
+narrow pointer, fields reached through a nested struct and through static and local struct array elements
+(narrow_loads; no local struct array on xtensa), and (narrow_loads, all arches but xtensa) narrow fields at
+misaligned offsets of a packed struct;
 xtensa orders its fields widest first because a misaligned 16-bit store hangs there (#407). 64-bit arches use
 int64 plus int8/16/32 narrow forms; riscv32 and xtensa use int32 plus int8/16 (int64 does not exist there)."""
 import os, subprocess, sys, re, resource
@@ -80,6 +82,10 @@ def build_probe():
     MP = [('int8', 'a', -100), ('int32' if W64 else 'int16', 'b', -1000), ('int16', 'c', -1000), ('int8', 'd', -100)]
     if SUITE == 'narrow_loads' and not XT:
         head[-1] += '\nstruct MP {\n%s\n}' % '\n'.join('    %s %s' % (t, n) for t, n, _ in MP)   # before the statics
+    if SUITE == 'narrow_loads':
+        # fields reached through a nested struct and through struct array elements (S7 review): naturally aligned,
+        # so xtensa takes them too; xtensa has no local struct array (IR_ALLOC, #408)
+        head[-1] += '\nstruct NIN {\n    int16 h\n}\nstruct NOUT {\n    int32 a\n    NIN inn\n}\nstruct NSW {\n    int32 w\n}\nstruct NSH {\n    int16 h\n    int16 pad\n}'
     head.append('fn s(%s v) -> %s { return v }' % (T, T))
     if not XT: head.append('fn LS.get(LS self) -> %s { return self.f }' % T)
     statics.append('static %s g = 0' % T)
@@ -124,6 +130,15 @@ def build_probe():
                 for o in ('gm', 'lm'):
                     body.append('    pr(%s.%s)' % (o, n)); exp.append(str(v))
                     body.append('    pr(%s.%s >> 4)' % (o, n)); exp.append(str(v >> 4))
+        # a field of a nested struct of a static (go.inn.h, int16), of a static struct array element (ga[1].w,
+        # int32) and of a local struct array element (lsa[0].h, int16)
+        statics += ['static NOUT go', 'static NSW[2] ga']
+        nf = [('go.inn.h', -1000), ('ga[1].w', -1000)] + ([] if XT else [('lsa[0].h', -1000)])
+        if not XT: body.append('    NSH[2] lsa')
+        for e, v in nf: body.append('    %s = 0 - %d' % (e, -v))
+        for e, v in nf:
+            body.append('    pr(%s)' % e); exp.append(str(v))
+            body.append('    pr(%s >> 4)' % e); exp.append(str(v >> 4))
         # compound assignment on a static, an array element and a field
         body += ['    g = x', '    g >>= 4', '    pr(g)']; exp.append(str(-1000 >> 4))
         body += ['    la[1] = x', '    la[1] /= 7', '    pr(la[1])']; exp.append(str(tdiv(-1000, 7)))
