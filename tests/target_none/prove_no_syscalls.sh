@@ -336,6 +336,24 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   (TN_BASE=9371dbe6, G1_MOVED_WANT=those six): exactly those six move, exit
 #   statuses unchanged; F1's atomics lowering moves nothing here (no gate-1 input
 #   uses an atomic).
+# S1 #356: arm64 PE, arm64 Mach-O and Android (both arches), and those four fat
+#   slices, emit the static block once, in the writable region, instead of a
+#   second dead copy inside the code. Measured against main before S1
+#   (TN_BASE=4bf522ed, G1_MOVED_WANT=the 21 rows): exactly these 21 move, exit
+#   statuses unchanged -- debug_arm64_android debug_arm64_windows
+#   debug_x86_64_android fat_krc fat_probe krc_arm64_android_ir
+#   krc_arm64_android_legacy krc_arm64_macho krc_arm64_macos_ir
+#   krc_arm64_macos_legacy krc_arm64_pe krc_arm64_windows_ir krc_x86_64_android_ir
+#   krc_x86_64_android_legacy probe_arm64_android_ir probe_arm64_android_legacy
+#   probe_arm64_pe probe_arm64_windows_ir probe_arm64_windows_legacy
+#   probe_x86_64_android_ir probe_x86_64_android_legacy. Against TN_PIN 17 of them
+#   are already listed above; the four new ones are the last four lines of the
+#   list. probe_arm64_macos_ir, probe_arm64_macos_legacy and debug_arm64_macos
+#   do not move: their sources' statics are all zero (probe_io.kr's sink = 0,
+#   bmarr.kr's sum = 0), and Mach-O pads __TEXT to 16 KiB, so the dead zeros
+#   that go are replaced by the same zero padding (PE and Android record the
+#   code size in a header, so their rows of the same sources do move). (S1 #370
+#   moves only --emit=lkm output, which gate 1 does not build.)
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -423,7 +441,11 @@ suite_xtensa_freestanding_target_esp32_examples_esp32_hello_kr
 suite_xtensa_freestanding_target_esp32_examples_esp32_minimal_kr
 suite_xtensa_freestanding_target_esp32_examples_esp32_twai_loopback_kr
 xt_freestanding_arith
-xt_freestanding_bmarr"
+xt_freestanding_bmarr
+fat_probe
+probe_arm64_android_ir
+probe_arm64_pe
+probe_x86_64_android_ir"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 

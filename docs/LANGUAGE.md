@@ -310,6 +310,15 @@ u8       u16      u32      u64      uint8    uint16   uint32   uint64
 unsafe   volatile while
 ```
 
+A function also may not be named after a built-in -- one of the compiler's own
+intrinsics (`alloc`, `write`, `load64`, …; GRAMMAR.md "Reserved / built-in
+identifiers" lists them all, as `is_builtin` in `src/analysis.kr` defines them).
+That is an error at the definition, unless `@builtin_override` marks the
+shadowing as deliberate. A *variable* may use a built-in's name. Words that only
+mean something after `@` or inside `asm` -- `naked`, `section`, `packed`,
+`export`, `out`, `clobbers` and the like -- are not reserved at all: they work as
+variable and function names.
+
 Most of these look like keywords. A few do not, and they are the ones that
 cost time: **`at`** (used by `device` blocks), **`in`**, **`let`**, **`type`**,
 **`match`**, **`char`**, **`float`** and **`double`**. Naming a variable after
@@ -841,7 +850,9 @@ are supported and indexing is scaled automatically — `counters[5]` reads
 8 bytes from offset `5*8`. (In compilers older than 2.6.3, wider element
 types silently miscompiled; upgrade if you see garbage reads.)
 
-Static arrays are zero-initialized by the loader.
+Static arrays are zero-initialized by the loader. They have no initializer
+form: `static u64[4] a = [1, 2, 3, 4]` is a compile error (§10), so assign the
+elements in code.
 
 ### Struct arrays
 
@@ -954,6 +965,21 @@ call site:
 What an initializer still cannot be is a **function call** or a string literal —
 a call has no compile-time value, and a string initializer has its own separate
 fixup. Set those at startup.
+
+**Everything else is a compile error at the token after `=`**, never a silently
+dropped value (#383; before 2.11.1 each of these compiled and left the static
+0, or worse -- except `static f64 z = 0`, which happened to work, because 0's
+bits are 0.0's, and is refused now with the rest):
+
+| Initializer | Error |
+|---|---|
+| on a static array, `static u64[4] a = [1, 2, 3, 4]` (or `= 1`) | `static array initialisers are not implemented (the array would be silently zero-filled)` |
+| on a struct static, `static Point p = [1, 2]` (or `= 5`) | `struct static initialisers are not implemented (the struct would be silently zero-filled)` |
+| an integer into a float static, `static f64 x = 5`, including `0`: write `0.0` | `an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5` |
+| a float into an integer static, `static u64 n = 7.0` | `a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)` |
+| anything else: a `[..]` or `{..}` list on a scalar, `&name`, … | `a static initialiser must be an integer, character or float literal, or a constant expression of them` |
+
+Arrays and structs are zero-filled; assign their elements and fields in code.
 
 ### const
 
@@ -3694,7 +3720,7 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
-| Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only — see [LKM.md](LKM.md) |
+| Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
 | IR dump | `--emit=ir` | Text on **stdout**; no file is written |
 | Raw flat image | `--emit=image` | Bare metal, no container — needs `--target=none` |

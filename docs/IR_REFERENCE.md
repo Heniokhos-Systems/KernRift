@@ -126,8 +126,8 @@ nothing, i.e. that mode was already using the legacy backend.
 | **`--emit=obj` / `-c`** | **legacy** | byte-identical with and without `--legacy` (160 B both) |
 | **`--emit=lkm`** | **legacy** | byte-identical with and without `--legacy` |
 | `--emit=image`, `--emit=uefi` | **IR** | the gate excludes only modes 3 and 7; the usual "differs from `--legacy`" evidence is *unavailable* here — both require `--target=none`, and `--legacy` is refused under it (`t6_legacy_tnone_*`), so there is no legacy build to diff against |
-| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11410`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
-| `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10050`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
+| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11421`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
+| `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10061`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
 | `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these arches; `--legacy` is a silent no-op |
 | `--emit=ir` | neither — lowering only | the `if emit_mode == 6` block in `compile()`, `src/main.kr` — exits before codegen |
 
@@ -164,7 +164,7 @@ need legacy codegen for extern relocations"*.
 > `--emit=obj` unguarded by construction. This has caught the project twice:
 > the `--target=none` `time_ns` silent-constant-zero survived a whole audit
 > round for exactly this reason, and the fix was to move the refusal helper
-> out of `ir.kr` into `codegen.kr` (`src/codegen.kr:1011`–`1100`).
+> out of `ir.kr` into `codegen.kr` (`src/codegen.kr:1015`–`1104`).
 
 Also verified, and easy to assume wrongly: **`--target=` selects the ABI
 and, when no `--emit=` is given, the container** (C1, #233): `--arch=x86_64
@@ -214,8 +214,8 @@ $ krc --emit=ir prog.kr     # prog.kr does `println(some_f64)`
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (parsed at `src/main.kr:11008`, derived from `--emit` at
-`src/main.kr:11380`–`11382`, reset per slice by `compile_fat` at `src/main.kr:7609` and `src/main.kr:8437`):
+`target_os` values (parsed at `src/main.kr:11019`, derived from `--emit` at
+`src/main.kr:11391`–`11393`, reset per slice by `compile_fat` at `src/main.kr:7624` and `src/main.kr:8448`):
 
 <!-- The previous version of this line read "assigned in 9011-5258, defaults at
      3631/3859/4113/4361/4486/4618". The range ran backwards and every one of
@@ -260,7 +260,7 @@ grep -h "target_os == 0" src/ir.kr src/ir_aarch64.kr src/ir_riscv.kr \
 
 Four explicit Linux tests against 118 Windows tests is the whole story:
 Linux is not a case, it is the fall-through. The comment at
-`src/codegen.kr:782` makes the same point with the same counts (118 and 4,
+`src/codegen.kr:786` makes the same point with the same counts (118 and 4,
 by the command above).
 
 ### Consequences you must design around
@@ -276,7 +276,7 @@ by the command above).
   guard cannot see it, because no trap instruction is emitted. Three such
   sites shipped in this compiler; see §9.
 - **A new arch × OS pair is validated by an allow-list**, not a blacklist:
-  `arch_os_pair_supported()` (`src/main.kr:9084`) is per-row
+  `arch_os_pair_supported()` (`src/main.kr:9095`) is per-row
   `if os == n { return 1 }` with a `return 0` fall-through, checked on the
   resolved pair before every compile entry. Adding an arch without adding its
   row is a hard error at the first build. Before it existed,
@@ -684,14 +684,14 @@ See also the
 ### `IR_CALL` (50) carries a token index, resolved by text
 
 `imm` on an `IR_CALL` is the index of a token in the *source text*. At
-fixup time, `fn_lookup()` (`src/codegen.kr:3919`) walks the function table
-comparing with `tok_text_eq()` (`src/codegen.kr:1608`), which compares byte
+fixup time, `fn_lookup()` (`src/codegen.kr:3923`) walks the function table
+comparing with `tok_text_eq()` (`src/codegen.kr:1612`), which compares byte
 by byte through `cg_source`.
 
 **Consequence: a compiler-synthesised call to a name that has no token in the
 program's source is impossible.** There is no "make me a symbol" path. Any
 lowering that wants to call something must find a real token for it. This is
-why `builtin_override_tok_of()` (`src/codegen.kr:3997`) exists and returns
+why `builtin_override_tok_of()` (`src/codegen.kr:4001`) exists and returns
 the *definition's* token: the `--target=none` print rerouting needs a token
 to put in an `IR_CALL`, and the only one available is the one on the
 `@builtin_override fn write` declaration. Designs that assume otherwise have
@@ -881,15 +881,15 @@ DCE-able: it reads the image's own data by name and cannot fault.
   diagnostic that lands on line 6. Print the *whole* output before concluding
   the compiler did not diagnose something.)
 - **AST-level DCE seeds only `main` and `@export`** (`dce_scan`,
-  `src/codegen.kr:17612`). `_start` is not a seed, so freestanding riscv32 and
+  `src/codegen.kr:17617`). `_start` is not a seed, so freestanding riscv32 and
   xtensa (and `--emit=image`) entry points had to be added explicitly
-  (`src/main.kr:4789`–`4804`).
+  (`src/main.kr:4802`–`4817`).
 - **A provider reached only through override resolution gets pruned.** Under
   `--target=none`, `println` reroutes to the `@builtin_override fn write`
   provider, and an f-string's buffer reroutes to the `alloc` provider — but
   neither reroute is a `Call` node in the AST, so the provider is dead to
   `dce_scan` and is pruned. Both needed explicit seeds
-  (`src/codegen.kr:17442`–`17462`). The seeds are deliberately *narrow* —
+  (`src/codegen.kr:17447`–`17467`). The seeds are deliberately *narrow* —
   gated on `target_os == 4`, on the callee really being one of the four print
   builtins, and on that name not itself being overridden — so that the test
   proving the seed is load-bearing cannot pass vacuously.
@@ -903,7 +903,7 @@ The driver is `ir_optimize()` (`src/ir.kr:14712`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:13456`, written only at
-`src/main.kr:11183`) and each backend skips the whole call
+`src/main.kr:11194`) and each backend skips the whole call
 (`src/ir.kr:15631`, `src/ir_aarch64.kr:3698`, `src/ir_riscv.kr:2412`,
 `src/ir_xtensa.kr:2836`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
@@ -1399,8 +1399,8 @@ An asm statement lowers to an **asm window**: one `IR_ARG` (51) per `in()`
 with `imm` = register + 100 (`src1` the variable), the `IR_ASM_BLOCK` (96;
 `src1` = the AST node), and one `IR_COPY` (61) per `out()` with `src1` 0 and
 `imm` = register + 100 (`dest` the variable's new vreg). Every register in
-the window comes from `asm_reg_try` (`src/codegen.kr:4804`), after
-`asm_check_constraints` (`src/codegen.kr:4925`) has refused unknown names and
+the window comes from `asm_reg_try` (`src/codegen.kr:4808`), after
+`asm_check_constraints` (`src/codegen.kr:4929`) has refused unknown names and
 the stack pointer in all three lowerings.
 
 `ir_seed_asm_bans` (`src/ir.kr:7245`), the first thing `ir_graph_color` does
@@ -1528,7 +1528,7 @@ goes through exactly one emitter, and that emitter refuses.
 
 | Arch | Trap | Choke point | File:line |
 |---|---|---|---|
-| x86_64 | `SYSCALL` (`0F 05`) | `emit_x86_syscall_insn` | `src/codegen.kr:873` |
+| x86_64 | `SYSCALL` (`0F 05`) | `emit_x86_syscall_insn` | `src/codegen.kr:877` |
 | arm64 | `SVC` (`0xD4000001` / `0xD4001001`) | `emit_a64_svc_word` | `src/codegen_aarch64.kr:476` |
 | riscv32 | `ECALL` (`0x00000073`) | `rv_ecall` | `src/ir_riscv.kr:262` |
 | xtensa | `SIMCALL` | `xt_simcall` | `src/ir_xtensa.kr:286` |
@@ -1551,8 +1551,8 @@ Two deliberate carve-outs, both documented in source:
   `--target=none` is the flag most likely to mean real silicon.
 
 Builtin refusals live in `bare_metal_builtin_refused`
-(`src/codegen.kr:1031`), beside `bare_metal_trap_refused`
-(`src/codegen.kr:803`) — **in `codegen.kr`, not `ir.kr`**, precisely because
+(`src/codegen.kr:1035`), beside `bare_metal_trap_refused`
+(`src/codegen.kr:807`) — **in `codegen.kr`, not `ir.kr`**, precisely because
 `--legacy` / `--emit=obj` / `--emit=lkm` have their own builtin dispatch and
 never call `ir_lower_expr`. Refusals are placed *after*
 `builtin_override_lookup`, so `@builtin_override` still wins.
@@ -1855,7 +1855,7 @@ opcodes that were never emitted.
 | cmp-with-immediate fusion | arch 0 **and** 1 (`src/ir.kr:13731`, arm64 capped at imm12 4095) | arch 0 only (`ir.mlr:11590`) |
 | pow2 `MUL` → `SHL_IMM` | ungated, with a shamt guard for arch 2/3 | present, gated to arch 0/1 — *not* absent, contrary to an older project note |
 | `--emit=lkm` | yes; the IR gate is `emit_mode != 3 && emit_mode != 7` | no; the gate is `emit_mode != 3` alone |
-| `arch_os_pair_supported()` | yes (`src/main.kr:9084`) | **absent** — no arch × OS allow-list |
+| `arch_os_pair_supported()` | yes (`src/main.kr:9095`) | **absent** — no arch × OS allow-list |
 | `--target=amdgpu-native` | no | yes |
 | var map | FNV-1a open-addressed 4096-slot hash (`src/ir.kr:1014`) | linear scan (`ir.mlr:1013`) |
 | per-BB instruction lists for colouring | flat lists via `ir_build_bb_lists` (`src/ir.kr:14468`) | a 65536-entry walk stack |

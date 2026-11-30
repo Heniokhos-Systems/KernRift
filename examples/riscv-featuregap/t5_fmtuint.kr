@@ -40,7 +40,7 @@ fn putc(u8 c) {
     Uart.thr = c
 }
 
-static uint8[12] buf = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+static uint8[12] buf
 
 fn main() {
     uint32 len = fmt_uint(buf, 12345)

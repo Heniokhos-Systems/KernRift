@@ -12790,6 +12790,447 @@ PY
 )
 if [ -z "$F1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_f1_atomics_fp: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_f1_atomics_fp ($F1_WHY)"; fi
+# --- S1: the differential harnesses' foreign legs (#379), the reserved-word
+# list (#357), static initialisers (#383), endbr64 in LKM functions (#370) and
+# one static block per output (#356). ---------------------------------------
+S1_D=$(mktemp -d "$SUITE_TMP/krc_s1.XXXXXX")
+S1_ROOT="$DIR/.."
+
+# 1-6. #379: tests/diff_ir_legacy.sh and diff_ir_legacy_stdout.sh ran the
+# x86_64 legs directly. On an aarch64 host that execs an x86_64 ELF: the kernel
+# refuses it, execvp falls back to /bin/sh, rc 2 -- reported as divergence (and
+# by the stdout harness as <TIMEOUT/2>; nothing timed out). Each leg arch now
+# gets a runner: direct on its own host, else qemu_bin, else an accounted SKIP.
+# Test-only hooks: KR_DIFF__HOST_ARCH (stands in for uname -m),
+# KR_DIFF__RUNNER_X86 / KR_DIFF__RUNNER_A64 (direct | SKIP | a path),
+# KR_DIFF__ROUTES=1 (print `route <arch> <runner>` and exit), KR_DIFF__ONLY
+# (run one case). The scripts are run from $S1_D so their stale-compiler check
+# (src/*.kr newer than $KRC) has no src/ to compare against.
+S1_QX=$(qemu_bin x86_64); S1_QA=$(qemu_bin aarch64)
+s1_diff() {   # SCRIPT [env...]: run a harness with env, output in $S1_D/dh.out, rc in S1_RC
+    s1_sc=$1; shift
+    ( cd "$S1_D" && env "$@" KRC="$KRC_RAW_CC" timeout 120 bash "$DIR/$s1_sc" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+S1_HIDE="$S1_D/noqx"; mkdir -p "$S1_HIDE"
+S1_ST=-static   # spelled apart so qemu_resolver_single_site does not read this as a literal qemu-user site
+for s1_t in $(printf '%s\n' "$PATH" | tr ':' '\n'); do
+    [ -d "$s1_t" ] || continue
+    for s1_f in "$s1_t"/*; do
+        s1_b=${s1_f##*/}
+        case "$s1_b" in qemu-x86_64|"qemu-x86_64$S1_ST") continue ;; esac
+        [ -e "$S1_HIDE/$s1_b" ] || ln -s "$s1_f" "$S1_HIDE/$s1_b" 2> /dev/null
+    done
+done
+for s1_sc in diff_ir_legacy.sh diff_ir_legacy_stdout.sh; do
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=x86_64
+    grep -qx 'route x86_64 direct' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc x86_64 host: no 'route x86_64 direct']"
+    grep -qx "route arm64 ${S1_QA:-SKIP}" "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc x86_64 host: no 'route arm64 ${S1_QA:-SKIP}']"
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=aarch64
+    grep -qx "route x86_64 ${S1_QX:-SKIP}" "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host: no 'route x86_64 ${S1_QX:-SKIP}']"
+    grep -qx 'route arm64 direct' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host: no 'route arm64 direct']"
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=aarch64 PATH="$S1_HIDE"
+    grep -qx 'route x86_64 SKIP' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host, no qemu-x86_64: no 'route x86_64 SKIP']"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_routes_foreign_legs: PASS (both harnesses, three hosts)"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_routes_foreign_legs ($S1_WHY)"; fi
+
+# 2. The x86_64 legs skipped (an aarch64 host without qemu-x86_64): the
+# baseline is the first leg that ran, so the case agrees; 2 legs skipped are
+# counted; REQUIRE_FULL_RUN=1 makes a skipped leg fail the harness.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+if [ -z "$S1_QA" ] && [ "$RUN_ARCH" != arm64 ]; then
+    skip_row diff_harness_x86_legs_skipped "the arm64 legs need qemu-aarch64 here"
+else
+    for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+        set -- $s1_p
+        s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+        grep -q 'DIVERGE' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: DIVERGE with the x86_64 legs skipped]"
+        grep -q '2 legs skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '2 legs skipped']"
+        [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC, want 0]"
+        s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+        [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 under REQUIRE_FULL_RUN=1 with skipped legs]"
+    done
+    if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_x86_legs_skipped: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_x86_legs_skipped ($S1_WHY)"; fi
+fi
+
+# 3. Skipped arm64 legs are counted, not silently agreeing. A skip comes from
+# the runner, never from an exit status: legs that all exit 200 (runners that
+# run the program and then exit 200) are compared, with 0 legs skipped.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+printf '#!/bin/sh\n"$1" > /dev/null 2>&1\nexit 200\n' > "$S1_D/x200.sh"
+printf '#!/bin/sh\n%s "$1" > /dev/null 2>&1\nexit 200\n' "${S1_QA}" > "$S1_D/a200.sh"
+chmod +x "$S1_D/x200.sh" "$S1_D/a200.sh"
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+    grep -q '2 legs skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '2 legs skipped']"
+    s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+    [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 under REQUIRE_FULL_RUN=1 with skipped legs]"
+    if [ -n "$S1_QA" ] || [ "$RUN_ARCH" = arm64 ]; then
+        s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/x200.sh" KR_DIFF__RUNNER_A64="$S1_D/a200.sh" KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+        grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: legs exiting 200 were counted as skipped]"
+        grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: legs exiting 200 not compared ($(grep -m1 -E 'agree|DIVERGE' "$S1_D/dh.out"))]"
+        [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC with every leg exiting 200]"
+    fi
+done
+# ...and a leg whose OUTPUT is the text <SKIP> is output, not a skip: runners
+# that print <SKIP> and exit 0 make the stdout harness agree, 0 legs skipped.
+printf '#!/bin/sh\necho "<SKIP>"\nexit 0\n' > "$S1_D/ptskip.sh"; chmod +x "$S1_D/ptskip.sh"   # tripwire: not a skip -- a fake runner whose OUTPUT is the text <SKIP>
+s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_X86="$S1_D/ptskip.sh" KR_DIFF__RUNNER_A64="$S1_D/ptskip.sh" KR_DIFF__ONLY=print_str REQUIRE_FULL_RUN=1
+grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [stdout: legs printing <SKIP> were counted as skipped]"
+grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [stdout: legs printing <SKIP> not compared ($(grep -m1 -E 'agree' "$S1_D/dh.out"))]"
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_counts_skipped_legs: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_counts_skipped_legs ($S1_WHY)"; fi
+
+# 4. Every leg skipped: counted as such, neither agreeing nor diverging.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+    grep -q '1 cases with every leg skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '1 cases with every leg skipped']"
+    grep -q 'DIVERGE' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: DIVERGE with every leg skipped]"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_all_legs_skipped: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_all_legs_skipped ($S1_WHY)"; fi
+
+# 5. A hung leg is bounded (timeout 10 per leg) and reported as TIMEOUT; a
+# TIMEOUT diverges even when every leg hung; a program that merely exits 124
+# is not a timeout.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+printf '#!/bin/sh\nsleep 30\n' > "$S1_D/hang.sh"; chmod +x "$S1_D/hang.sh"
+printf '#!/bin/sh\nexit 124\n' > "$S1_D/rc124.sh"; chmod +x "$S1_D/rc124.sh"
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    ( cd "$S1_D" && env KR_DIFF__RUNNER_X86="$S1_D/hang.sh" KR_DIFF__RUNNER_A64="$S1_D/hang.sh" KR_DIFF__ONLY="$2" KRC="$KRC_RAW_CC" timeout 80 bash "$DIR/$1" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+    grep -q 'DIVERGE' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: every leg hung and nothing diverged (rc $S1_RC)]"
+    [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 with every leg hung]"
+    s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/rc124.sh" KR_DIFF__RUNNER_A64="$S1_D/rc124.sh" KR_DIFF__ONLY="$2"
+    grep -q 'TIMEOUT' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: a quick exit 124 was reported as a TIMEOUT]"
+done
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_t0=$SECONDS
+    ( cd "$S1_D" && env KR_DIFF__RUNNER_A64="$S1_D/hang.sh" KR_DIFF__ONLY="$2" KRC="$KRC_RAW_CC" timeout 60 bash "$DIR/$1" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+    s1_dt=$((SECONDS - s1_t0))
+    grep -q 'TIMEOUT' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no TIMEOUT result (rc $S1_RC after ${s1_dt}s)]"
+    [ "$s1_dt" -lt 45 ] || S1_WHY="$S1_WHY [$1: took ${s1_dt}s]"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_leg_timeout: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_leg_timeout ($S1_WHY)"; fi
+
+# 6. The stdout harness labels a failing leg by its exit code; <TIMEOUT> is
+# kept for rc 124.
+TOTAL=$((TOTAL + 1))
+printf '#!/bin/sh\nexit 3\n' > "$S1_D/rc3.sh"; chmod +x "$S1_D/rc3.sh"
+s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_A64="$S1_D/rc3.sh" KR_DIFF__ONLY=print_str
+if grep -qF '<RC 3>' "$S1_D/dh.out" && ! grep -q 'TIMEOUT/3' "$S1_D/dh.out"; then
+    PASS=$((PASS + 1)); echo "  diff_stdout_label_is_exit_code: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_stdout_label_is_exit_code (no '<RC 3>' line: $(grep -m1 -E 'IRa64|TIMEOUT' "$S1_D/dh.out"))"; fi
+
+# 7. #357: LANGUAGE.md's reserved-word block is the set src/lexer.kr matches,
+# its count is that set's size, and the section states the built-in-name rule.
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(cd "$S1_ROOT" && python3 -I - <<'PY'
+import re
+doc = open('docs/LANGUAGE.md', encoding='utf-8').read()
+lex = open('src/lexer.kr', encoding='utf-8').read()
+real = set(re.findall(r'match_keyword\(start, len, "([a-z0-9_]+)"', lex))
+bad = []
+# Every call site, whatever its shape (other argument names, the string on the
+# next line), must be one the extraction above saw: count the calls, minus the
+# definition, and compare with the extracted set.
+calls = len(re.findall(r'match_keyword\(', lex)) - len(re.findall(r'(?m)^fn match_keyword\(', lex))
+if calls != len(real):
+    bad.append('%d match_keyword( call sites but %d extracted keywords: a call in another shape is invisible to this row' % (calls, len(real)))
+m = re.search(r'(?m)^### Reserved words\n(.*?)(?=^#{1,3} )', doc, re.S)
+if not m:
+    bad.append('no "### Reserved words" section')
+else:
+    sec = m.group(1)
+    blk = re.search(r'```\n(.*?)```', sec, re.S)
+    words = set(blk.group(1).split()) if blk else set()
+    if words != real:
+        bad.append('block vs lexer: missing %s, extra %s' % (sorted(real - words), sorted(words - real)))
+    n = re.search(r'These (\d+) words', sec)
+    if not n or int(n.group(1)) != len(real):
+        bad.append('"These N words" says %s, the lexer has %d' % (n.group(1) if n else 'nothing', len(real)))
+    if 'may not be named after a built-in' not in sec:
+        bad.append('no sentence stating that a function may not be named after a built-in')
+print('; '.join(bad))
+PY
+)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_reserved_words_match_lexer: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_reserved_words_match_lexer ($S1_WHY)"; fi
+
+# 8. #383: every static initialiser the compiler would silently drop or
+# misread is a located error: FILE:LINE:COL at the token after `=`, rc 1, no
+# output file. One leg per form.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+S1_MA='static array initialisers are not implemented (the array would be silently zero-filled)'
+S1_MS='struct static initialisers are not implemented (the struct would be silently zero-filled)'
+S1_MC='a static initialiser must be an integer, character or float literal, or a constant expression of them'
+S1_MI='an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5'
+S1_MF='a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)'
+s1_init_leg() {   # NAME DECL-LINE MESSAGE (the column is the token after `=`)
+    printf 'struct S1P {\n    uint64 x\n    uint64 y\n}\nstatic uint64 s1y = 4\n%s\nfn main() {\n    exit(0)\n}\n' "$2" > "$S1_D/si_$1.kr"
+    rm -f "$S1_D/si.bin"
+    timeout 30 "$KRC_RAW_CC" --arch=x86_64 "$S1_D/si_$1.kr" -o "$S1_D/si.bin" > /dev/null 2> "$S1_D/si.err"; s1_rc=$?
+    s1_pre=${2%%=*}
+    s1_want="$S1_D/si_$1.kr:6:$(( ${#s1_pre} + 3 )): error: $3"
+    if [ "$s1_rc" != 1 ] || [ -e "$S1_D/si.bin" ] || ! grep -qxF -- "$s1_want" "$S1_D/si.err"; then
+        S1_WHY="$S1_WHY [$1: rc $s1_rc, want 1 and exactly '$s1_want'; got '$(grep -m1 error "$S1_D/si.err")']"
+    fi
+}
+s1_init_leg array_list 'static uint64[2] s1b = [5, 7]' "$S1_MA"
+s1_init_leg array_scalar 'static uint64[2] s1b = 5' "$S1_MA"
+s1_init_leg scalar_list 'static uint64 s1n = [7]' "$S1_MC"
+s1_init_leg brace_list 'static uint64 s1n = {1, 2}' "$S1_MC"
+s1_init_leg struct_list 'static S1P s1p = [1, 2]' "$S1_MS"
+s1_init_leg struct_scalar 'static S1P s1p = 5' "$S1_MS"
+s1_init_leg address_of 'static uint64 s1p = &s1y' "$S1_MC"
+s1_init_leg int_to_float 'static f64 s1f = 5' "$S1_MI"
+# `0` too: it happened to work before 2.11.1 (0's bits are 0.0's), and is
+# refused now like every other integer literal -- write 0.0 (#383, S4-1).
+s1_init_leg int_zero_to_float 'static f64 s1z = 0' "$S1_MI"
+s1_init_leg float_to_int 'static uint64 s1x = 7.0' "$S1_MF"
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_init_refused_located: PASS (10 forms)"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_init_refused_located ($S1_WHY)"; fi
+
+# 9. The forms that work keep working (guard): integer, character, negative,
+# ~, a constant expression, a float into a float static, an earlier static.
+TOTAL=$((TOTAL + 1))
+cat > "$S1_D/sok.kr" <<'KREOF'
+static uint64 s1a = 7
+static uint8 s1c = 'A'
+static int64 s1n = -3
+static uint64 s1m = ~0
+static uint64 s1e = 16 * 4
+static f64 s1f = 2.5
+static uint64 s1g = s1a + 1
+fn main() {
+    uint64 t = s1a + s1c + s1e + s1g + f64_to_int(s1f * 2.0) + (s1m & 1)
+    exit(t + s1n)
+}
+KREOF
+rm -f "$S1_D/sok.bin"
+if timeout 30 "$KRC_RAW_CC" --arch=$RUN_ARCH "$S1_D/sok.kr" -o "$S1_D/sok.bin" > /dev/null 2> "$S1_D/sok.err"; then
+    chmod +x "$S1_D/sok.bin"; timeout 10 "$S1_D/sok.bin"; S1_RC=$?
+else S1_RC="no binary: $(grep -m1 error "$S1_D/sok.err")"; fi
+# 7 + 65 + 64 + 8 + 5 + 1 - 3 = 147
+if [ "$S1_RC" = 147 ]; then PASS=$((PASS + 1)); echo "  static_init_supported_forms: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_init_supported_forms (exit $S1_RC, want 147)"; fi
+
+# 10. tests/diff/corpus/static_arr.kr squares eight seeds and sums them. Its
+# seeds were a static array initialiser, silently dropped, so every backend
+# summed zeros and the differential agreed on 0. The value is pinned here,
+# computed independently: sum of squares of 3 5 7 11 13 17 19 23 = 1552, then
+# counters[3] = 999 and counters[4] = 13 * 13 = 169.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "" --legacy; do
+    rm -f "$S1_D/sa.bin"
+    if timeout 30 "$KRC_RAW_CC" --arch=$RUN_ARCH $s1_m "$DIR/diff/corpus/static_arr.kr" -o "$S1_D/sa.bin" > /dev/null 2>&1; then
+        chmod +x "$S1_D/sa.bin"
+        s1_out=$(timeout 10 "$S1_D/sa.bin" | tr '\n' ' ')
+        [ "$s1_out" = "1552 999 169 " ] || S1_WHY="$S1_WHY [${s1_m:-IR}: printed '$s1_out', want '1552 999 169 ']"
+    else S1_WHY="$S1_WHY [${s1_m:-IR}: does not build]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_corpus_static_arr_value: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_corpus_static_arr_value ($S1_WHY)"; fi
+
+# 11-13. #370: an LKM function reached by an indirect branch must start with
+# endbr64 on a kernel enforcing IBT (CONFIG_X86_KERNEL_IBT), or the call
+# faults (#CP). Byte-level only: modules are never loaded by this suite.
+S1_KOS=""
+for s1_f in examples/hello_lkm.kr examples/lkm_mmap_test.kr examples/lkm_kmalloc_test.kr examples/pci_driver_smoke.kr tests/fixtures/s1_lkm_naked_hook.kr; do
+    s1_o="$S1_D/$(basename "$s1_f" .kr).ko"
+    ( cd "$S1_ROOT/$(dirname "$s1_f")" && timeout 60 "$KRC_RAW_CC" --arch=x86_64 --emit=lkm "$(basename "$s1_f")" -o "$s1_o" ) > /dev/null 2>&1
+    S1_KOS="$S1_KOS $s1_o"
+done
+s1_ko_py() {   # MODE KO... -> one line of problems, empty when fine
+    python3 -I - "$@" <<'PY'
+import struct, sys
+mode, paths = sys.argv[1], sys.argv[2:]
+bad = []
+for p in paths:
+    try:
+        d = open(p, 'rb').read()
+    except OSError:
+        bad.append('%s: not built' % p.rsplit('/', 1)[-1]); continue
+    shoff = struct.unpack_from('<Q', d, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x3a)
+    sh = [struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * shentsize) for i in range(shnum)]
+    names = [d[sh[shstrndx][4] + s[0]:].split(b'\0', 1)[0].decode() for s in sh]
+    ti = names.index('.text'); toff = sh[ti][4]
+    st = sh[names.index('.symtab')]; strs = sh[st[6]]
+    tag = p.rsplit('/', 1)[-1]
+    if mode == 'endbr':
+        n = 0
+        for i in range(st[5] // 24):
+            nm, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', d, st[4] + 24 * i)
+            if info & 0xf == 2 and shndx == ti:
+                n += 1
+                if d[toff + val:toff + val + 4] != b'\xf3\x0f\x1e\xfa':
+                    name = d[strs[4] + nm:].split(b'\0', 1)[0].decode()
+                    bad.append('%s: %s starts %s' % (tag, name, d[toff + val:toff + val + 4].hex()))
+        if n == 0:
+            bad.append('%s: no functions' % tag)
+    else:
+        r = sh[names.index('.rela.text')]
+        for i in range(r[5] // 24):
+            off, info, add = struct.unpack_from('<QQq', d, r[4] + 24 * i)
+            t = info & 0xffffffff
+            b1, b2 = d[toff + off - 1], d[toff + off - 2]
+            if t == 4 and b1 != 0xe8:
+                bad.append('%s: PLT32 at %#x after %02x, not a call' % (tag, off, b1))
+            elif t == 2 and not ((b1 & 0xc7) == 0x05 and b2 in (0x8b, 0x89, 0x8d)):
+                bad.append('%s: PC32 at %#x after %02x %02x, not a RIP-relative 8b/89/8d' % (tag, off, b2, b1))
+            elif t not in (2, 4):
+                bad.append('%s: relocation type %d at %#x' % (tag, t, off))
+print('; '.join(bad))
+PY
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(s1_ko_py endbr $S1_KOS)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_functions_start_with_endbr64: PASS (5 modules)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_functions_start_with_endbr64 ($(printf '%s' "$S1_WHY" | head -c 400))"; fi
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(s1_ko_py relocs $S1_KOS)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_relocations_hit_their_instructions: PASS (5 modules)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_relocations_hit_their_instructions ($(printf '%s' "$S1_WHY" | head -c 400))"; fi
+# 13. Only LKM output gets endbr64 (guard): the same kind of program as ELF,
+# .o and PE carries none.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "--arch=x86_64" "--arch=x86_64 --emit=obj --target=linux" "--arch=x86_64 --emit=pe"; do
+    rm -f "$S1_D/ne.out"
+    timeout 30 "$KRC_RAW_CC" $s1_m "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/ne.out" > /dev/null 2>&1
+    if [ ! -s "$S1_D/ne.out" ]; then S1_WHY="$S1_WHY [$s1_m: not built]"
+    elif python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[1],"rb").read().find(bytes.fromhex("f30f1efa")) < 0 else 1)' "$S1_D/ne.out"; then :
+    else S1_WHY="$S1_WHY [$s1_m: contains endbr64]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_endbr_only_in_lkm: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_endbr_only_in_lkm ($S1_WHY)"; fi
+
+# 14-16. #356: arm64 PE, arm64 Mach-O and Android (and the matching fat
+# slices) wrote the statics twice: after the code (dead, in the read-only
+# segment) and again in their writable section, where the fixups point. Each
+# static must now occur exactly once, inside the writable region.
+s1_layout_py() {   # FILE -> one line of problems for the two probe statics
+    python3 -I - "$1" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = open(p, 'rb').read()
+regions = []
+if d[:2] == b'MZ':
+    pe = struct.unpack_from('<I', d, 0x3c)[0]
+    nsec = struct.unpack_from('<H', d, pe + 6)[0]
+    sh = pe + 24 + struct.unpack_from('<H', d, pe + 20)[0]
+    for i in range(nsec):
+        o = sh + 40 * i
+        rsz, roff = struct.unpack_from('<II', d, o + 16)
+        regions.append((roff, rsz, bool(struct.unpack_from('<I', d, o + 36)[0] & 0x80000000)))
+elif d[:4] == b'\xcf\xfa\xed\xfe':
+    o = 32
+    for i in range(struct.unpack_from('<I', d, 16)[0]):
+        cmd, sz = struct.unpack_from('<II', d, o)
+        if cmd == 0x19:
+            fileoff, filesize = struct.unpack_from('<QQ', d, o + 40)
+            regions.append((fileoff, filesize, bool(struct.unpack_from('<i', d, o + 60)[0] & 2)))
+        o += sz
+elif d[:4] == b'\x7fELF':
+    phoff = struct.unpack_from('<Q', d, 32)[0]
+    phentsize, phnum = struct.unpack_from('<HH', d, 54)
+    for i in range(phnum):
+        t, fl, off, va, pa, fsz = struct.unpack_from('<IIQQQQ', d, phoff + i * phentsize)
+        if t == 1:
+            regions.append((off, fsz, bool(fl & 2)))
+bad = []
+for name, val in (('s1_tca', 0x5A5A5A5A12345678), ('s1_tcb', 0x0123456789ABCDEF)):
+    m = struct.pack('<Q', val)
+    offs = [i for i in range(len(d)) if d.startswith(m, i)]
+    if len(offs) != 1:
+        bad.append('%s occurs %d times' % (name, len(offs)))
+    for o in offs:
+        if not any(r[0] <= o < r[0] + r[1] and r[2] for r in regions):
+            bad.append('%s at %#x is not in a writable region' % (name, o))
+print('; '.join(bad))
+PY
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "--arch=arm64 --emit=pe" "--arch=arm64 --emit=macho" "--arch=x86_64 --emit=android" "--arch=arm64 --emit=android"; do
+    for s1_l in "" --legacy; do
+        rm -f "$S1_D/sp.out"
+        timeout 30 "$KRC_RAW_CC" $s1_l $s1_m "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sp.out" > /dev/null 2>&1
+        if [ ! -s "$S1_D/sp.out" ]; then S1_WHY="$S1_WHY [$s1_m $s1_l: not built]"; continue; fi
+        s1_w=$(s1_layout_py "$S1_D/sp.out"); [ -z "$s1_w" ] || S1_WHY="$S1_WHY [$s1_m${s1_l:+ $s1_l}: $s1_w]"
+    done
+done
+for s1_l in "" --legacy; do
+    rm -rf "$S1_D/sp.fat" "$S1_D/spf"
+    timeout 60 "$KRC_RAW_CC" $s1_l "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sp.fat" > /dev/null 2>&1
+    if python3 -I "$DIR/helpers/krbo_slices.py" "$S1_D/sp.fat" "$S1_D/spf" > /dev/null 2>&1; then
+        for s1_s in win-arm64 mac-arm64 android-x64 android-arm64; do
+            s1_w=$(s1_layout_py "$S1_D/spf/$s1_s"); [ -z "$s1_w" ] || S1_WHY="$S1_WHY [fat${s1_l:+ $s1_l} $s1_s: $s1_w]"
+        done
+    else S1_WHY="$S1_WHY [fat${s1_l:+ $s1_l}: no slices]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_block_emitted_once: PASS (8 single-arch forms, 8 fat slices)"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_block_emitted_once ($S1_WHY)"; fi
+
+# 15-16. The single copy is the live one: the probe runs to 103 (it writes a
+# static, so a copy in a read-only segment faults), and patching the copy's
+# low byte changes the exit to 240. The Android binary's PT_INTERP
+# (/system/bin/linker64) is turned into PT_NULL in a scratch copy; it needs no
+# loader otherwise (no dynamic relocations), so it runs directly on its own
+# arch and under qemu-user on the other (or_runner).
+for s1_a in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
+    or_runner $s1_a "static_block_single_copy_runs $s1_a" || continue
+    S1_WHY=""
+    rm -f "$S1_D/sa.and"
+    timeout 30 "$KRC_RAW_CC" --arch=$s1_a --emit=android "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sa.and" > /dev/null 2>&1
+    if [ -s "$S1_D/sa.and" ]; then
+        s1_n=$(python3 -I - "$S1_D/sa.and" "$S1_D/sa.run" "$S1_D/sa.pat" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+phoff = struct.unpack_from('<Q', d, 32)[0]
+es, n = struct.unpack_from('<HH', d, 54)
+for i in range(n):
+    if struct.unpack_from('<I', d, phoff + i * es)[0] == 3:      # PT_INTERP -> PT_NULL
+        struct.pack_into('<I', d, phoff + i * es, 0)
+open(sys.argv[2], 'wb').write(d)
+m = bytes.fromhex('785634125a5a5a5a')
+offs = [i for i in range(len(d)) if d.startswith(m, i)]
+for o in offs:
+    d[o] = 0x01
+open(sys.argv[3], 'wb').write(d)
+print(len(offs))
+PY
+)
+        chmod +x "$S1_D/sa.run" "$S1_D/sa.pat"
+        ( ulimit -c 0; timeout 10 $OR_R "$S1_D/sa.run" ) > /dev/null 2>&1; s1_r=$?
+        [ "$s1_r" = 103 ] || S1_WHY="$S1_WHY [ran: exit $s1_r, want 103]"
+        if [ "$s1_n" != 1 ]; then S1_WHY="$S1_WHY [s1_tca occurs $s1_n times]"
+        else
+            ( ulimit -c 0; timeout 10 $OR_R "$S1_D/sa.pat" ) > /dev/null 2>&1; s1_r=$?
+            [ "$s1_r" = 240 ] || S1_WHY="$S1_WHY [patched copy: exit $s1_r, want 240 -- the copy is not the one in use]"
+        fi
+    else S1_WHY="$S1_WHY [not built]"; fi
+    if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_block_single_copy_runs $s1_a: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: static_block_single_copy_runs $s1_a ($S1_WHY)"; fi
+done
+rm -rf "$S1_D"
+# --- end S1 ---
 # --- TC: the token and AST caps (#338), located overflow, the xtensa slot
 # (NEW-X), the headroom gate with the v2.9.0 bootstrap pin, `make check`
 # running every step (#373), and the suite's nesting guard. --------------

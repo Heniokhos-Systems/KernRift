@@ -6,13 +6,14 @@ Run with `python3 -I`. The source goes to stdout; nothing is written to disk.
 
 Modes
   static T [--locate K]
-      `static uint32[n] tcs = [1, 1, ...]` plus a `main` that reads tcs[0].
-      Exactly T tokens (T even, T >= 24): the lexer's count is 2n + 22,
-      including its end-of-file token, and the AST stays at 6 nodes for any n.
-      This is how a row reaches an exact token count, or crosses the token cap
-      without the node cap. --locate K prints `LINE:COL` of the K-th token
-      (0-based) to stderr instead of nothing: with K = the cap, that is where
-      the lexer runs out of room.
+      `static uint32 tcs = 1 + 1 + ... + 1` (n terms, a constant expression the
+      compiler folds) plus a `main` that reads tcs. Exactly T tokens (T even,
+      T >= 16): the lexer's count is 2n + 14, including its end-of-file token,
+      and the AST stays at 5 nodes for any n. This is how a row reaches an exact
+      token count, or crosses the token cap without the node cap. (It used a
+      static ARRAY initialiser until #383 made those a compile error.)
+      --locate K prints `LINE:COL` of the K-th token (0-based) to stderr: with
+      K = the cap, that is where the lexer runs out of room.
   funcs F K
       F functions `tcf_<i>`, each `uint64 x = 0`, then K x `x = x + 1`, then
       `return x`; `main` adds every function's result and exits with
@@ -31,9 +32,9 @@ import sys
 
 
 def static_source(total, locate):
-    if total < 24 or total % 2:
-        sys.exit("gen_token_cap: static T needs an even T >= 24")
-    n = (total - 22) // 2
+    if total < 16 or total % 2:
+        sys.exit("gen_token_cap: static T needs an even T >= 16")
+    n = (total - 14) // 2
     # Build line 1 token by token so --locate can report positions.
     toks = []  # (line, col) of each token, 1-based
     line1 = []
@@ -49,22 +50,16 @@ def static_source(total, locate):
             col += len(sep)
 
     put("static", " ")
-    put("uint32")
-    put("[")
-    put(str(n))
-    put("]", " ")
+    put("uint32", " ")
     put("tcs", " ")
     put("=", " ")
-    put("[")
     for i in range(n):
-        put("1")
-        if i != n - 1:
-            put(",", " ")
-    put("]")
+        if i:
+            put("+", " ")
+        put("1", " " if i != n - 1 else "")
     rest = [
         ("fn main() {", [(2, 1), (2, 4), (2, 8), (2, 9), (2, 11)]),
-        ("    uint32 z = tcs[0]",
-         [(3, 5), (3, 12), (3, 14), (3, 16), (3, 19), (3, 20), (3, 21)]),
+        ("    uint32 z = tcs", [(3, 5), (3, 12), (3, 14), (3, 16)]),
         ("}", [(4, 1)]),
     ]
     out = ["".join(line1)]

@@ -11,33 +11,56 @@ KRC="${KRC:-./build/krc3}"
 KRT_R=$(kr_test_root "$(dirname "$0")/..") || exit 2
 # ...and every plain mktemp (no template) of this script lands there too.
 export TMPDIR="$KRT_R"
-# arm64 natively on an aarch64 host ("env" is a no-op prefix), else qemu (#227).
-if [ "$(uname -m)" = aarch64 ]; then QEMU=env; else QEMU="$(qemu_bin aarch64)"; fi
+# Leg runners, skips, the per-leg timeout and the test hooks (#379).
+. "$(dirname "$0")/helpers/diff_runner.sh"
 TMP=$KRT_R/diffo_$$
 DIV=0; TOTAL=0
+# One leg's stdout, or a marker: <CERR> (does not build), <SKIP> (no runner
+# for its arch here), <TIMEOUT> (rc 124), <RC n> (ran and exited n != 0,
+# after whatever it printed). Before #379 every nonzero exit read
+# <TIMEOUT/n>, which is how an x86_64 binary refused by an aarch64 kernel
+# (rc 2) came to look like a timeout.
 out_one() {
     local arch="$1"; local flags="$2"; local o="$TMP.$3"
+    if diff_skips "$arch"; then echo "<SKIP>"; return; fi
     if $KRC --arch="$arch" $flags "$TMP.kr" -o "$o" >/dev/null 2>&1; then
-        if [ "$arch" = "arm64" ]; then
-            [ -n "$QEMU" ] || { echo "<SKIP>"; return; }
-            chmod +x "$o"; timeout 10 $QEMU "$o" 2>/dev/null || echo "<TIMEOUT/$?>"
-        else chmod +x "$o"; timeout 10 "$o" 2>/dev/null || echo "<TIMEOUT/$?>"; fi
+        chmod +x "$o"
+        diff_exec "$arch" "$o" 2>/dev/null
+        case $DIFF_RC in 0) ;; TIMEOUT) echo "<TIMEOUT>" ;; *) echo "<RC $DIFF_RC>" ;; esac
     else echo "<CERR>"; fi
 }
 dc() {
     local name="$1"; local src="$2"
+    [ -z "$DIFF_ONLY" ] || [ "$name" = "$DIFF_ONLY" ] || return 0
     TOTAL=$((TOTAL+1))
     printf '%s\n' "$src" > "$TMP.kr"
     local a=$(out_one x86_64 "" irx)
     local b=$(out_one x86_64 "--legacy" lgx)
     local c=$(out_one arm64 "" ira)
     local d=$(out_one arm64 "--legacy" lga)
-    local bad=0
-    [ "$a" = "<CERR>" ] && bad=1
-    for v in "$b" "$c" "$d"; do
-        [ "$v" = "<SKIP>" ] && continue
-        [ "$v" != "$a" ] && bad=1
+    # The baseline is the first leg that ran (IR-x86, legacy-x86, IR-a64,
+    # legacy-a64); a case whose every leg skipped neither agrees nor diverges.
+    # Which legs skipped is the runner's decision (diff_skips), the same one
+    # out_one made -- never the leg's output text, which a program can print.
+    local sx=0 sa=0
+    diff_skips x86_64 && sx=1
+    diff_skips arm64 && sa=1
+    local base="" have=0 bad=0 i=0
+    for v in "$a" "$b" "$c" "$d"; do
+        i=$((i+1))
+        if { [ $i -le 2 ] && [ $sx = 1 ]; } || { [ $i -ge 3 ] && [ $sa = 1 ]; }; then
+            DIFF_SKIPPED=$((DIFF_SKIPPED+1)); continue
+        fi
+        if [ "$have" = 0 ]; then base=$v; have=1
+        elif [ "$v" != "$base" ]; then bad=1; fi
+        # A hung leg is a divergence even when every leg hung alike.
+        case "$v" in *"<TIMEOUT>") bad=1 ;; esac
     done
+    if [ "$have" = 0 ]; then
+        DIFF_ALLSKIP=$((DIFF_ALLSKIP+1))
+    else
+        [ "$base" = "<CERR>" ] && bad=1
+    fi
     if [ "$bad" = "1" ]; then
         DIV=$((DIV+1))
         echo "DIVERGE  $name"
@@ -121,5 +144,8 @@ dc "fstring_brace_doubling" 'fn main(){ u64 n=7; print_str(f"L{{{n}}}R\n"); exit
 dc "fstring_embedded_nul" 'fn main(){ u64 n=5; u64 p=f"a\0b{n}c"; u64 i=0; while i<5 { u64 q=p+i; u64 b=0; unsafe { *(q as uint8) -> b } print(b); print_str(",") ; i=i+1 } print_str("\n"); exit(0) }'
 
 echo "----"
-echo "Stdout differential: $((TOTAL-DIV))/$TOTAL agree, $DIV diverged."
-if [ "$DIV" = "0" ]; then echo "PARITY OK"; else echo "PARITY GAPS FOUND"; exit 1; fi
+echo "Stdout differential: $((TOTAL-DIV-DIFF_ALLSKIP))/$TOTAL agree, $DIV diverged."
+diff_summary_skips
+if [ "$DIV" != "0" ]; then echo "PARITY GAPS FOUND"; exit 1; fi
+if diff_skip_fails; then echo "PARITY INCOMPLETE: REQUIRE_FULL_RUN=1 and $DIFF_SKIPPED legs skipped"; exit 1; fi
+echo "PARITY OK"

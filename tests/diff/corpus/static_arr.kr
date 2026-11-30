@@ -1,9 +1,21 @@
 // Static array reads + writes + inline iteration. Exercises the
 // static-data fixup pass (ADRP / RIP-relative) on both backends.
-static uint64[16] counters = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-static uint64[8] seeds = [3, 5, 7, 11, 13, 17, 19, 23]
+// The seeds used to be a static array initialiser, which the compiler
+// silently dropped (#383): every backend summed zeros and agreed on 0. A static
+// array has no initialiser form, so they are assigned here. Expected output:
+// 1552, 999, 169 (pinned by the suite's diff_corpus_static_arr_value).
+static uint64[16] counters
+static uint64[8] seeds
 
 fn main() {
+    seeds[0] = 3
+    seeds[1] = 5
+    seeds[2] = 7
+    seeds[3] = 11
+    seeds[4] = 13
+    seeds[5] = 17
+    seeds[6] = 19
+    seeds[7] = 23
     uint64 i = 0
     while i < 8 {
         counters[i] = seeds[i] * seeds[i]
