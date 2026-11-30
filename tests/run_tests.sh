@@ -11161,8 +11161,10 @@ l1_cobj obj_static_extern_mix_arm64 arm64 83 "$L1_OR/ext.kr" "$L1_OR/c_linux_arm
 # 88. Red: 0 and SIGILL.
 l1_cobj obj_string_arm64 arm64 87 "$L1_OR/strl.kr" "$L1_OR/c_linux_arm64.c"
 l1_cobj obj_fn_addr_arm64 arm64 88 "$L1_OR/fa.kr" "$L1_OR/c_linux_arm64.c"
-# l1_elf_check OBJ: "<.data size> <.data flags> <relocations against .data or
-# local labels, by type> symtab-info-ok|symtab-info-bad" of an ELF object.
+# l1_elf_check OBJ: "<.data size> <.data flags> [.bss <size> <flags>]
+# <relocations against .data, .bss or local labels, by type>
+# symtab-info-ok|symtab-info-bad" of an ELF object (.bss only when it has one:
+# the zero statics' section since #401).
 l1_elf_check() {
     python3 -B - "$1" <<'L1PY'
 import struct, sys
@@ -11186,6 +11188,8 @@ for s in S: s['n'] = nm(s)
 data = [s for s in S if s['n'] == '.data']
 dsz = data[0]['size'] if data else -1
 dfl = ('W' if data and data[0]['flags'] & 1 else '') + ('A' if data and data[0]['flags'] & 2 else '')
+bss = [s for s in S if s['n'] == '.bss']
+bpart = (' .bss %d %s' % (bss[0]['size'], ('W' if bss[0]['flags'] & 1 else '') + ('A' if bss[0]['flags'] & 2 else ''))) if bss else ''
 symtab = [s for s in S if s['type'] == 2][0]
 syms = []
 for i in range(symtab['size'] // symtab['entsize']):
@@ -11206,17 +11210,18 @@ for s in S:
         info = struct.unpack_from('<Q', b, o + 8)[0] if c64 else struct.unpack_from('<I', b, o + 4)[0]
         sym, t = (info >> 32, info & 0xffffffff) if c64 else (info >> 8, info & 0xff)
         bind, typ, shndx = syms[sym]
-        if bind == 0 and shndx < len(S) and S[shndx]['n'] in ('.data', '.text'):
+        if bind == 0 and shndx < len(S) and S[shndx]['n'] in ('.data', '.bss', '.text'):
             types[t] = types.get(t, 0) + 1
-print(dsz, dfl or '-', ' '.join('%d:%d' % kv for kv in sorted(types.items())) or 'none', 'symtab-info-ok' if ok else 'symtab-info-bad')
+print(str(dsz) + ' ' + (dfl or '-') + bpart, ' '.join('%d:%d' % kv for kv in sorted(types.items())) or 'none', 'symtab-info-ok' if ok else 'symtab-info-bad')
 L1PY
 }
 # obj_static_relocs_<arch>: multi.kr (multir.kr on riscv32): .data is WA and
-# holds the 160 (144) static bytes; one R_X86_64_PC32 (2) per static site; on
+# holds the 16 bytes of s and ro, .bss (WA) the 144 (128) of the zero statics
+# (#401); one R_X86_64_PC32 (2) per static site; on
 # arm64 one ADR_PREL_PG_HI21 (275) per site + 4 ADD_ABS_LO12_NC (277) + 7
 # LDST64_ABS_LO12_NC (286); on riscv32 one PCREL_HI20 (23) + PCREL_LO12_I (24)
 # per site; .symtab's sh_info = the first GLOBAL. Red: .data size 0, none.
-for L1_S in x86_64:multi:"160 WA 2:11 symtab-info-ok" arm64:multi:"160 WA 275:11 277:4 286:7 symtab-info-ok" riscv32:multir:"144 WA 23:11 24:11 symtab-info-ok"; do
+for L1_S in x86_64:multi:"16 WA .bss 144 WA 2:11 symtab-info-ok" arm64:multi:"16 WA .bss 144 WA 275:11 277:4 286:7 symtab-info-ok" riscv32:multir:"16 WA .bss 128 WA 23:11 24:11 symtab-info-ok"; do
     L1_A=${L1_S%%:*}; L1_F=${L1_S#*:}; L1_W=${L1_F#*:}; L1_F=${L1_F%%:*}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/r.o
@@ -11301,14 +11306,15 @@ else
     if [ -z "$L1_W" ]; then l1_ok obj_no_static_identical_coff "x86_64 and arm64: .text, no .data"; else l1_bad obj_no_static_identical_coff "$L1_W"; fi
 fi
 
-# #301 / #296 (Mach-O, --target=macos -c): statics in __DATA,__data;
+# #301 / #296 (Mach-O, --target=macos -c): statics in __DATA,__data (16 bytes)
+# and, since #401, the zero ones in __DATA,__bss (144);
 # X86_64_RELOC_SIGNED (section-relative) per site on x86_64, ARM64_RELOC_ADDEND
 # + PAGE21 / PAGEOFF12 against the local ltmp0 / ltmp1 on arm64 (strings and
 # fn_addr too); @export functions are external. Nothing on this host runs
 # Mach-O: these rows are build-side, and the runtime is deferred to CI
 # (test-macos / test-macos-x64, the macho_obj_* rows). Red: one __text
 # section, no relocations, _f undefined.
-for L1_S in x86_64:"2 X86_64_RELOC_SIGNED:11" arm64:"2 ARM64_RELOC_PAGE21:11 ARM64_RELOC_PAGEOFF12:11 ARM64_RELOC_ADDEND:22"; do
+for L1_S in x86_64:"3 X86_64_RELOC_SIGNED:11" arm64:"3 ARM64_RELOC_PAGE21:11 ARM64_RELOC_PAGEOFF12:11 ARM64_RELOC_ADDEND:22"; do
     L1_A=${L1_S%%:*}; L1_W=${L1_S#*:}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/m.o
@@ -11317,12 +11323,13 @@ for L1_S in x86_64:"2 X86_64_RELOC_SIGNED:11" arm64:"2 ARM64_RELOC_PAGE21:11 ARM
         l1_bad obj_macho_relocs_$L1_A "krc failed: $(grep -m1 error $L1_D/err | cut -c1-140)"; continue
     fi
     llvm-objdump -h -r --syms $L1_D/m.o > $L1_D/m.txt 2>&1
-    L1_G="$(grep -cE '^ +[0-9]+ __(text|data) ' $L1_D/m.txt)"
+    L1_G="$(grep -cE '^ +[0-9]+ __(text|data|bss) ' $L1_D/m.txt)"
     for L1_T in $(echo "$L1_W" | tr ' ' '\n' | grep : | cut -d: -f1); do
         L1_G="$L1_G $L1_T:$(grep -c " $L1_T " $L1_D/m.txt)"
     done
     L1_X=""
-    grep -qE '^ +1 __data +000000a0 ' $L1_D/m.txt || L1_X="$L1_X __data is not the 160 static bytes;"
+    grep -qE '^ +1 __data +00000010 ' $L1_D/m.txt || L1_X="$L1_X __data is not the 16 bytes of s and ro;"
+    grep -qE '^ +2 __bss +00000090 ' $L1_D/m.txt || L1_X="$L1_X __bss is not the 144 zero-static bytes;"
     grep -qE ' g +F __TEXT,__text _f$' $L1_D/m.txt || L1_X="$L1_X _f is not external;"
     if [ $L1_A = arm64 ]; then
         grep -qE ' l +F __TEXT,__text ltmp0$' $L1_D/m.txt && grep -qE ' l +O __DATA,__data ltmp1$' $L1_D/m.txt || L1_X="$L1_X no local ltmp0/ltmp1;"
@@ -13243,6 +13250,12 @@ s2_res() {   # ROW WHY OKTEXT: PASS when WHY is empty
     if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
 }
+s2_end() {   # ROW OKTEXT, for a multi-leg row (S2_WHY / S2_SK / S2_RAN): FAIL on any problem; else a leg
+             # that could not run makes it a counted SKIP, as in const_fold_agrees_with_runtime; else PASS
+    if [ -n "$S2_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($S2_WHY)"
+    elif [ -n "$S2_SK" ]; then skip_row "$1" "a leg could not run:$S2_SK${S2_RAN:+ (ran:$S2_RAN)}"
+    else PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; fi
+}
 s2_py() {   # ROW HELPER ARGS...: a helper whose last line is `ok ...` or `FAIL n problems`; FAIL lines kept
     local row=$1 h=$2 out rc
     shift 2
@@ -13375,7 +13388,8 @@ s2_res obj_no_zero_static_byte_identical "$S2_WHY" "7 formats, pinned"
 # KernRift object, which comes first) stays zero: a reference that keeps an
 # old, larger offset writes into it. Its placement is checked, not assumed:
 # it must start within 64 bytes after gd's end. A leg
-# whose tools are missing is named; under REQUIRE_FULL_RUN=1 it fails the row.
+# whose tools are missing is named and makes the row a counted SKIP; under
+# REQUIRE_FULL_RUN=1 it fails the row.
 TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_RAN=""; S2_SK=""
 S2_FF="-O1 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -static"
@@ -13388,7 +13402,8 @@ s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per L
         elf_x86_64|elf_arm64)
             if ! arch_runner $a; then S2_SK="$S2_SK $leg($ARCH_NORUN)"; return; fi
             run=$ARCH_RUNNER
-            if [ "$RUN_ARCH" = $a ] && s2_have cc; then set -- cc $S2_FF
+            # the native cc pins 4 KiB pages: GNU ld's aarch64 default (64 KiB) pads the file past the size check
+            if [ "$RUN_ARCH" = $a ] && s2_have cc; then set -- cc $S2_FF -Wl,-z,max-page-size=4096
             elif s2_have clang ld.lld; then set -- clang --target=${a/arm64/aarch64}-linux-gnu $S2_FF -fuse-ld=lld
             else S2_SK="$S2_SK $leg(no cc / clang+ld.lld)"; return; fi ;;
         elf_riscv32)
@@ -13436,8 +13451,7 @@ s2_bss_leg coff_x86_64 x86_64 "--target=windows -c" 65536
 s2_bss_leg macho_x86_64 x86_64 "--target=macos -c" 65536
 s2_bss_leg macho_arm64 arm64 "--target=macos -c" 65536
 [ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
-if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row obj_bss_links_and_runs "no leg could run:$S2_SK"
-else s2_res obj_bss_links_and_runs "$S2_WHY" "ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
+s2_end obj_bss_links_and_runs "ran:$S2_RAN"
 
 # 14-20, 22-27. #399 and the `>>` rule: tests/helpers/s2_signflow.py writes a
 # probe per suite and arch, computes every expected value itself, and runs
@@ -13502,8 +13516,7 @@ for s2_a in x86_64 arm64; do
     S2_RAN="$S2_RAN $s2_a"
 done
 [ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
-if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row sign_flow_obj_reproducer "no leg could run:$S2_SK"
-else s2_res sign_flow_obj_reproducer "$S2_WHY" "-c + C caller, ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
+s2_end sign_flow_obj_reproducer "-c + C caller, ran:$S2_RAN"
 
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
@@ -13530,8 +13543,7 @@ for s2_a in x86_64 arm64; do
     done
 done
 [ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
-if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row static_neg_zero_keeps_sign "no leg could run:$S2_SK"
-else s2_res static_neg_zero_keeps_sign "$S2_WHY" "f64 and f32, 5 spellings, ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
+s2_end static_neg_zero_keeps_sign "f64 and f32, 5 spellings, ran:$S2_RAN"
 rm -rf "$S2_D"
 # --- end S2 ---
 # --- TC: the token and AST caps (#338), located overflow, the xtensa slot
