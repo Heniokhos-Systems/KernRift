@@ -13285,10 +13285,16 @@ EOF
     grep -q -- "krc-linux-$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from no dist/krc-linux-$s2_want]"
     grep -q -- "krc-linux-$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from dist/krc-linux-$s2_not]"
 done
+# dist names every target itself, so its file set does not depend on the
+# host: on an aarch64 host the x86_64 Linux compiler is still built from
+# source with --arch=x86_64, never a copy of build/krc2 (the host's compiler).
+env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL timeout 60 make -n -B --no-print-directory -C "$S2_ROOT" HOST_UNAME_M=aarch64 dist > "$S2_D/mk.out" 2>&1
+grep -qF -- '--arch=x86_64 build/krc.kr -o dist/krc-linux-x86_64' "$S2_D/mk.out" || S2_WHY="$S2_WHY [aarch64: make -n dist does not build dist/krc-linux-x86_64 with --arch=x86_64 from build/krc.kr]"
+grep -qE -- 'cp build/krc2 [^ ]*krc-linux-x86_64' "$S2_D/mk.out" && S2_WHY="$S2_WHY [aarch64: make -n dist copies build/krc2 to krc-linux-x86_64]"
 awk '/^check:/{p=1; next} p && !/^\t/{exit} p' "$S2_ROOT/Makefile" > "$S2_D/check.rcp"
 grep -q -- '--arch=x86_64\|--arch=arm64' "$S2_D/check.rcp" && S2_WHY="$S2_WHY [check's recipe names a literal --arch]"
 grep -qF -- '--arch=$(KR_HOST_ARCH)' "$S2_D/check.rcp" || S2_WHY="$S2_WHY [check's recipe has no --arch=\$(KR_HOST_ARCH)]"
-s2_res make_rules_use_host_arch "$S2_WHY" "4 rules x 2 hosts, check's recipe"
+s2_res make_rules_use_host_arch "$S2_WHY" "4 rules x 2 hosts, the seed, dist on aarch64, check's recipe"
 
 # 3-4. #400: the warning names the two operators and both groupings (every
 # operand written a / b / c), also for a pair inside a parenthesised node

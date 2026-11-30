@@ -279,8 +279,11 @@ endef
 dist: build/krc2
 	@mkdir -p $(DIST_DIR)
 	@echo "=== Building distribution ==="
-	@# x86_64 Linux ELF
-	$(call dist_build,cp build/krc2 $(DIST_DIR)/krc-linux-x86_64 && chmod +x $(DIST_DIR)/krc-linux-x86_64,$(DIST_DIR)/krc-linux-x86_64)
+	@# x86_64 Linux ELF, built from source like every other line: build/krc2
+	@# is the HOST's compiler (#394), so copying it would ship an arm64
+	@# compiler under this name on an ARM64 host. On x86_64 the two are
+	@# byte-identical (build/krc2 is the fixed point).
+	$(call dist_build,./build/krc2 --arch=x86_64 build/krc.kr -o $(DIST_DIR)/krc-linux-x86_64 && chmod +x $(DIST_DIR)/krc-linux-x86_64,$(DIST_DIR)/krc-linux-x86_64)
 	@# ARM64 Linux ELF (cross-compiled). R1 fix landed — IR ARM64 now
 	@# handles 9+ arg calls correctly so the previous --legacy override
 	@# is no longer needed. Validated natively on Redmi Note 8 Pro.
