@@ -22072,6 +22072,11 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     out_len = 0
 
+    // #401: split the static block into .data (initialised) and .bss (zero).
+    obj_static_partition(blob + text_len, data_len)
+    uint64 has_bss = 0
+    if data_len > 0 && obp_on != 0 { has_bss = 1 }
+
     // #149: statics go in their own writable .data section (data_len > 0),
     // reached through relocations against one STATIC symbol per reference
     // (value = the target's offset in its section, so every addend is 0:
@@ -22132,6 +22137,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 nsect = 1
     if uw_tabs != 0 { nsect = 3 }
     uint64 data_secno = nsect + 1          // appended last: .pdata/.xdata keep their numbers
+    uint64 bss_secno = data_secno + 1      // #401: .bss after .data, so no number moves
     uint64 sym_text = total_syms             // section symbols follow every existing one
     uint64 sym_xdata = total_syms + 4
 
@@ -22268,10 +22274,10 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Layout
     uint64 hdr_size = 20
     uint64 sec_hdr_size = 40
-    uint64 text_off = hdr_size + sec_hdr_size * (nsect + has_data)  // 60, or 140 with .pdata/.xdata (+40 with .data)
+    uint64 text_off = hdr_size + sec_hdr_size * (nsect + has_data + has_bss)  // 60, or 140 with .pdata/.xdata (+40 with .data, +40 with .bss)
     uint64 nreloc = extern_call_count + (n_sfix + n_pc) * rel_per
     uint64 data_raw_off = text_off + section_size
-    uint64 reloc_off = data_raw_off + data_len
+    uint64 reloc_off = data_raw_off + obp_data_size
     uint64 reloc_size = nreloc * 10
     uint64 symtab_off = reloc_off + reloc_size
     uint64 stroff = symtab_off + sym_size  // string table comes right after
@@ -22282,12 +22288,12 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     } else {
         emit_u16_le(0xAA64)          // IMAGE_FILE_MACHINE_ARM64
     }
-    emit_u16_le(nsect + has_data)    // NumberOfSections
+    emit_u16_le(nsect + has_data + has_bss)    // NumberOfSections
     emit_u32_le(0)                   // TimeDateStamp
     emit_u32_le(symtab_off)          // PointerToSymbolTable (patched below with tables)
     uint64 extra_base = total_syms
     if uw_tabs != 0 { extra_base = total_syms + 6 }
-    emit_u32_le(extra_base + n_sfix + n_pc)   // NumberOfSymbols (+ one per relocated reference)
+    emit_u32_le(extra_base + n_sfix + n_pc + 2 * has_bss)   // NumberOfSymbols (+ one per relocated reference, + .bss and its aux, #401)
     emit_u16_le(0)                   // SizeOfOptionalHeader
     emit_u16_le(0)                   // Characteristics
 
@@ -22314,17 +22320,30 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(97); emit_byte(0); emit_byte(0); emit_byte(0)
         emit_u32_le(0)                   // VirtualSize
         emit_u32_le(0)                   // VirtualAddress
-        emit_u32_le(data_len)            // SizeOfRawData
+        emit_u32_le(obp_data_size)       // SizeOfRawData (the initialised statics, #401)
         emit_u32_le(data_raw_off)        // PointerToRawData
         emit_u32_le(0)                   // PointerToRelocations
         emit_u32_le(0)                   // PointerToLineNumbers
         emit_u32_le(0)                   // NumberOfRelocations, NumberOfLineNumbers
         emit_u32_le(0xC0400040)          // INITIALIZED_DATA | ALIGN_8BYTES | READ | WRITE
     }
+    if has_bss != 0 {
+        // #401: ".bss\0\0\0\0", the zero statics, no raw data.
+        emit_byte(46); emit_byte(98); emit_byte(115); emit_byte(115)
+        emit_byte(0); emit_byte(0); emit_byte(0); emit_byte(0)
+        emit_u32_le(0)                   // VirtualSize
+        emit_u32_le(0)                   // VirtualAddress
+        emit_u32_le(obp_zero_size)       // SizeOfRawData (the size, for an uninitialised section)
+        emit_u32_le(0)                   // PointerToRawData = 0: no file bytes
+        emit_u32_le(0)                   // PointerToRelocations
+        emit_u32_le(0)                   // PointerToLineNumbers
+        emit_u32_le(0)                   // NumberOfRelocations, NumberOfLineNumbers
+        emit_u32_le(0xC0400080)          // UNINITIALIZED_DATA | ALIGN_8BYTES | READ | WRITE
+    }
 
-    // --- Section raw data ---
+    // --- Section raw data: .text, then .data's initialised statics (#401) ---
     ci = 0
-    while ci < section_size + data_len {
+    while ci < section_size {
         uint64 p = blob + ci
         uint64 bv = 0
         unsafe { *(p as uint8) -> bv }
@@ -22332,6 +22351,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(bb)
         ci = ci + 1
     }
+    obj_emit_data_part(blob + text_len, data_len)
 
     // --- Relocations ---
     uint64 undef_base = fn_count
@@ -22479,8 +22499,9 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint64 xfe2 = static_fixups + xs * 8 + 4
             uint32 xd = 0
             unsafe { *(xfe2 as uint32) -> xd }
-            xval = xd
+            xval = obj_static_map(xd)            // #401: offset inside its part
             xsec = data_secno
+            if obp_map_part != 0 { xsec = bss_secno }
             emit_u32_le(0x73726B24)          // "$krs"
         } else {
             xval = a64_pc_target(xs - n_sfix)
@@ -22493,6 +22514,11 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(3)                         // STATIC
         emit_byte(0)
         xs = xs + 1
+    }
+    // #401: the .bss section-definition symbol and its aux record, appended
+    // last, so no existing symbol index moves (the string table moves by 36).
+    if has_bss != 0 {
+        coff_section_symbol(0x7373622E, 0, bss_secno, obp_zero_size, 0)     // ".bss"
     }
 
     // --- String table ---
