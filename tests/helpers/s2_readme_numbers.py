@@ -11,8 +11,8 @@ README.md states, rounded so ordinary commits do not move them:
 Measured here: F and N from $(SRCS) in the Makefile (wc -l of those files), M and L from std/*.kr; the rest from
 KRC self-compiling the concatenated source (build/krc.kr's recipe: $(SRCS) minus column-0 import lines) for
 x86_64 and arm64, IR and --legacy, and as the default fat binary (T and A are the counts KRC prints, B the
-concatenated source's size). N, L, T and A must equal the measurement rounded to the nearest thousand; sizes in
-MiB rounded to one decimal; P = round(100 * (IR - legacy) / legacy); F and M exactly. The timings are
+concatenated source's size). N and L must equal the measurement rounded to the nearest thousand, T and A to the
+nearest ten thousand (they move with every compiler change); sizes in MiB rounded to one decimal; P = round(100 * (IR - legacy) / legacy); F and M exactly. The timings are
 host-dependent and not checked."""
 import os, re, subprocess, sys, glob, resource
 ROOT, KRC, SCR = sys.argv[1:4]
@@ -45,7 +45,8 @@ for key, flags in (('x86_64', ['--arch=x86_64']), ('arm64', ['--arch=arm64']), (
         else: probs.append('the x86_64 self-compile printed no "N tokens, M nodes" line')
 os.remove(cat)
 num = lambda s: int(s.replace(' ', '').replace(' ', '').replace(' ', '').replace(',', ''))
-k = lambda n: round(n / 1000) * 1000
+k = lambda n: round(n / 1000) * 1000          # lines
+k10 = lambda n: round(n / 10000) * 10000      # tokens and AST nodes: they move with every compiler change
 mib = lambda b: '%.1f' % (b / 1048576)
 def need(pat, what):
     mm = re.search(pat, readme, re.S)
@@ -66,7 +67,7 @@ hh = need(r'### Self-compilation \(about ([\d   ,]+) tokens, ([\d   ,]+) A
           '"### Self-compilation (about T tokens, A AST nodes, B MiB of source)"')
 if hh and counts:
     for said, got, what in ((num(hh.group(1)), counts[0], 'tokens'), (num(hh.group(2)), counts[1], 'AST nodes')):
-        if said != k(got): probs.append('README says about %d %s; the self-compile has %d (rounds to %d)' % (said, what, got, k(got)))
+        if said != k10(got): probs.append('README says about %d %s; the self-compile has %d (rounds to %d)' % (said, what, got, k10(got)))
     if hh.group(3) != mib(src_bytes): probs.append('README says %s MiB of source; it is %d bytes (rounds to %s)' % (hh.group(3), src_bytes, mib(src_bytes)))
 for a, label in (('x86_64', r'linux\s+x86_64 ELF'), ('arm64', r'linux\s+arm64\s+ELF')):
     t = re.search(r'^\|\s*' + label + r'\s*\|[^|/]*/\s*([\d.]+) MiB\s*\|[^|/]*/\s*([\d.]+) MiB\s*\|\s*\*\*\u2212(\d+) %\*\* size\s*\|',

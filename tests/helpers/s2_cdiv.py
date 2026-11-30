@@ -3,8 +3,9 @@
 
 warn: every divergent operator-pair class gives its exact warning -- the two operators in textual order and both
       groupings, every operand written a / b / c -- at the operator the expression's KernRift reading is rooted
-      at, once, including a pair inside a parenthesised node; the explicitly parenthesised, compound-assignment
-      and non-divergent forms stay silent. The probe's operands are not named a, b or c, so quoting the real
+      at, once, including a pair inside a parenthesised node, and for every divergent class pair in both
+      textual orders (the matrix below); the explicitly parenthesised, compound-assignment and non-divergent
+      forms (`p & q | s`, `p & q ^ s`, `p ^ q | s`) stay silent. The probe's operands are not named a, b or c, so quoting the real
       operands fails. The expected texts are written out below by hand, not derived from either precedence
       table.
 doc:  LANGUAGE.md section 4 has the KernRift-vs-C trap table
@@ -46,12 +47,39 @@ def warn(KRC, WD):
         ('xv & yv | zv', None, None),
         ('xv * yv + zv', None, None),
     ]
+    # The pair matrix (S4 review): every divergent class pair in both textual orders, written `p X q Y s`, with
+    # KernRift's reading stated by hand -- 'L' = `(a X b) Y c`, 'R' = `a X (b Y c)` -- and C's the other one.
+    # The location is the operator KernRift's reading is rooted at: Y for 'L', X for 'R'.
+    matrix = [
+        # shift vs * / %
+        ('*', '>>', 'R'), ('>>', '*', 'L'), ('/', '<<', 'R'), ('<<', '/', 'L'), ('%', '>>', 'R'), ('>>', '%', 'L'),
+        # & | ^ vs + - *
+        ('+', '&', 'R'), ('&', '+', 'L'), ('-', '&', 'R'), ('&', '-', 'L'), ('*', '&', 'R'), ('&', '*', 'L'),
+        ('+', '|', 'R'), ('|', '+', 'L'), ('-', '|', 'R'), ('|', '-', 'L'), ('*', '|', 'R'), ('|', '*', 'L'),
+        ('+', '^', 'R'), ('^', '+', 'L'), ('-', '^', 'R'), ('^', '-', 'L'), ('*', '^', 'R'), ('^', '*', 'L'),
+        # the bit operators among themselves: one level, left to right, where C has & > ^ > |
+        ('|', '&', 'L'), ('^', '&', 'L'), ('|', '^', 'L'),
+        # << vs & and +
+        ('<<', '&', 'R'), ('&', '<<', 'L'), ('<<', '+', 'L'), ('+', '<<', 'R'),
+        # & vs == and <
+        ('&', '==', 'L'), ('==', '&', 'R'), ('&', '<', 'L'), ('<', '&', 'R'),
+    ]
+    for x, y, g in matrix:
+        kr, c = ('a %s (b %s c)' % (x, y), '(a %s b) %s c' % (x, y)) if g == 'R' else ('(a %s b) %s c' % (x, y), 'a %s (b %s c)' % (x, y))
+        cases.append(('p %s q %s s' % (x, y), text(x, y, kr, c), (x, y, g)))
+    # silent: C groups these left to right as KernRift does
+    cases += [('p & q | s', None, None), ('p & q ^ s', None, None), ('p ^ q | s', None, None)]
     src = ['fn main() {', '    uint64 xv = 3', '    uint64 yv = 1000', '    uint64 zv = 2', '    uint64 wv = 7',
-           '    uint64 r = 0']
+           '    uint64 p = 6', '    uint64 q = 5', '    uint64 s = 3', '    uint64 r = 0']
     want = []
     for i, (e, w, root) in enumerate(cases):
         line = '    uint64 v%d = %s' % (i, e)
-        if w:
+        if w and isinstance(root, tuple):
+            x, y, g = root
+            px = line.index(' %s ' % x, line.index('=') + 1)
+            py = line.index(' %s ' % y, px + len(x) + 1)
+            want.append('s2_cdiv.kr:%d:%d: %s' % (len(src) + 1, (px if g == 'R' else py) + 2, w))
+        elif w:
             col = line.index(' %s ' % root, line.index('=') + 1) + 2
             want.append('s2_cdiv.kr:%d:%d: %s' % (len(src) + 1, col, w))
         src.append(line)

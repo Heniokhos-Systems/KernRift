@@ -13253,8 +13253,9 @@ s2_py() {   # ROW HELPER ARGS...: a helper whose last line is `ok ...` or `FAIL 
 
 # 1. #403: README's line, module, token/node and size numbers -- the
 # Architecture paragraph, the Self-compilation heading and its size table --
-# stated rounded (counts to the nearest thousand, sizes to 0.1 MiB, the
-# IR-vs-legacy change to a whole percent), measured from the tree: $(SRCS),
+# stated rounded (lines to the nearest thousand, tokens and AST nodes to the
+# nearest ten thousand, sizes to 0.1 MiB, the IR-vs-legacy change to a whole
+# percent), measured from the tree: $(SRCS),
 # std/*.kr, and the compiler self-compiled for x86_64 and arm64 (IR and
 # --legacy) and as the fat binary. Timings are host-dependent and not checked.
 TOTAL=$((TOTAL + 1))
