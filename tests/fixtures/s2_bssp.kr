@@ -1,7 +1,9 @@
 // S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object with zero statics (a scalar,
 // an 8192-word array, a scalar assigned a string at run time), an initialised one, and nz = -0.0, which is zero
 // by value but not by bytes (0x8000000000000000) and so stays in .data; tests/helpers/s2_objcheck.py reads where
-// each lives, tests/fixtures/s2_bss_main.c calls the five functions.
+// each lives, tests/fixtures/s2_bss_main.c calls the five functions. r_iv goes through the extern s2_ext (an
+// identity in the C caller), so every global symbol index moved by .bss's symbol is exercised (mutants B4/B7).
+extern fn s2_ext(uint64 v) -> uint64
 static uint64 zs = 0
 static uint64[8192] za
 static uint64 iv = 0x1122334455667788
@@ -19,7 +21,7 @@ fn r_za() -> uint64 {
 }
 @export
 fn r_iv() -> uint64 {
-    return iv
+    return s2_ext(iv)
 }
 @export
 fn r_sp() -> uint64 {

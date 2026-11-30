@@ -11,6 +11,7 @@ typedef unsigned long long W;
 #define IV_LOW 0x88
 #endif
 extern W r_zs(void), r_za(void), r_iv(void), r_sp(void);
+W s2_ext(W v) { return v; }   /* the object's extern: r_iv returns s2_ext(iv) */
 extern double r_nz(void);
 static int checks(void) {
     int bad = 0;

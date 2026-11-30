@@ -11,11 +11,12 @@ non-external SIGNED relocation's section ordinal and the address encoded in the 
 that section); Mach-O arm64: the PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEND, in the symbol's own section
 -- and the format's bookkeeping is checked:
   ELF    sh_info = the index of the first non-LOCAL symbol and every symbol before it is LOCAL; every r_info symbol
-         index is in range; every symbol's st_shndx names a real section.
+         index is in range; every symbol's st_shndx names a real section; a call relocation (PLT32 / CALL26 /
+         CALL_PLT) names an undefined global (the extern), not a defined or local symbol.
   COFF   every symbol's SectionNumber is in range; each section-definition aux record's Length and
          NumberOfRelocations match its section; an uninitialised section has PointerToRawData = 0.
   Mach-O every n_sect and non-external r_symbolnum is a real section ordinal; every external r_symbolnum is in
-         range; LC_DYSYMTAB's local/extdef/undef ranges cover the symbol table in that order; the segment's
+         range, and a BRANCH / BRANCH26 one names an undefined symbol (the extern); LC_DYSYMTAB's local/extdef/undef ranges cover the symbol table in that order; the segment's
          vmsize covers its sections and its filesize excludes zero-fill sections.
 --expect=bss: r_zs, r_za and r_sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
 IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), which must hold no file bytes, each
@@ -79,6 +80,8 @@ def elf(b):
             else: off, inf = u('<II', b, p); add = u('<i', b, p + 8)[0] if rel else 0; si, typ = inf >> 8, inf & 0xFF
             if si >= len(syms): o.problems.append('ELF r_info symbol index %d out of range' % si); continue
             sym = syms[si]
+            if (e_machine, typ) in ((62, 4), (183, 283), (243, 19)) and (sym['shndx'] != 0 or sym['bind'] == 0):
+                o.problems.append('ELF call relocation at %#x names %s, a %s symbol, not an undefined extern' % (off, sym['name'] or '(section)', 'defined' if sym['shndx'] else 'local'))
             if sym['type'] != 3: continue                        # only section-symbol (static) references
             if S[sym['shndx']]['flags'] & 4: continue             # into .text: a string literal, not a static
             if e_machine == 62 and typ == 2: tgt = sym['value'] + add + 4          # x86_64 PC32
@@ -195,6 +198,8 @@ def macho(b):
         if not x86 and typ == 10:                                             # ARM64_RELOC_ADDEND: r_symbolnum IS the addend
             pending_add[addr] = sym if sym < 0x800000 else sym - 0x1000000; continue
         if ext and sym >= nsyms: o.problems.append('Mach-O external r_symbolnum %d out of range' % sym); continue
+        if ext and typ == 2 and (syms[sym]['type'] & 0x0E) != 0:       # BRANCH / BRANCH26 to an extern: N_UNDF
+            o.problems.append('Mach-O call relocation at %#x names %s, a defined symbol, not an undefined extern' % (addr, syms[sym]['name']))
         if not ext and not (1 <= sym <= len(secs)): o.problems.append('Mach-O section r_symbolnum %d out of range' % sym); continue
         if x86:
             if ext or typ not in (1, 5, 6, 7): continue                       # SIGNED (and SIGNED_1/2/4), section-relative

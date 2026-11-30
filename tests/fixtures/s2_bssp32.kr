@@ -1,7 +1,9 @@
 // S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object with zero statics (a scalar,
 // an 8192-word array, a scalar assigned a string at run time) and an initialised one; tests/helpers/s2_objcheck.py
-// reads where each lives, tests/fixtures/s2_bss_main.c calls the four functions. No -0.0 leg: riscv32 has no
-// floating-point types.
+// reads where each lives, tests/fixtures/s2_bss_main.c calls the four functions. r_iv goes through the extern
+// s2_ext (an identity in the C caller), so every global symbol index moved by .bss's symbol is exercised. No
+// -0.0 leg: riscv32 has no floating-point types.
+extern fn s2_ext(uint32 v) -> uint32
 static uint32 zs = 0
 static uint32[8192] za
 static uint32 iv = 0x11223344
@@ -18,7 +20,7 @@ fn r_za() -> uint32 {
 }
 @export
 fn r_iv() -> uint32 {
-    return iv
+    return s2_ext(iv)
 }
 @export
 fn r_sp() -> uint32 {
