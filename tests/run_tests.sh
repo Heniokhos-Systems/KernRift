@@ -18462,21 +18462,21 @@ sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DI
 cat >> "$PIS_SRC" <<'KREOF'
 fn main() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 28 { exit(2) }
-    if pe_import_slot("recv", 4) != 29 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 47 { exit(4) }
+    if pe_import_slot("send", 4) != 30 { exit(2) }
+    if pe_import_slot("recv", 4) != 31 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 49 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 28 { exit(6) }
+    if pe_import_slot("sendto", 4) != 30 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 37 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 40 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 28 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 47 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 39 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 42 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 30 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 49 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -18487,16 +18487,20 @@ fn main() {
     if pe_import_slot("_kr_w32Xsend", 12) != 0xFFFFFFFF { exit(24) }
     if pe_import_slot("GetCPInfo", 9) != 21 { exit(25) }
     if pe_import_slot("GetLastError", 12) != 22 { exit(26) }
-    if pe_import_slot("sendto", 6) != 41 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 42 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 43 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 44 { exit(30) }
+    if pe_import_slot("LoadLibraryA", 12) != 23 { exit(38) }
+    if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
+    if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
+    if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
+    if pe_import_slot("sendto", 6) != 43 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 44 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 45 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 46 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 45 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 45 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 47 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 47 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
     exit(0)
 }
