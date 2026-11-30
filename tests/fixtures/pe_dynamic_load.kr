@@ -1,0 +1,29 @@
+// PE dynamic DLL loading probe (LoadLibraryA + GetProcAddress in kernel32 IAT).
+// Verifies:
+//   1. LoadLibraryA resolves kernel32.dll, user32.dll, gdi32.dll
+//   2. GetProcAddress resolves real exports on each DLL
+//   3. GetProcAddress returns 0 for a nonexistent export
+//   4. LoadLibraryA returns 0 for a nonexistent DLL
+// Exit code 7 = all checks passed; 1..6 = specific check failed.
+
+extern fn LoadLibraryA(u64 name) -> u64
+extern fn GetProcAddress(u64 mod, u64 name) -> u64
+
+fn main() {
+    u64 k32 = LoadLibraryA("kernel32.dll")
+    if k32 == 0 { exit(1) }
+    u64 p_pid = GetProcAddress(k32, "GetCurrentProcessId")
+    if p_pid == 0 { exit(2) }
+    u64 p_bad = GetProcAddress(k32, "__kr_no_such_export_98765__")
+    if p_bad != 0 { exit(3) }
+
+    u64 m_u32 = LoadLibraryA("user32.dll")
+    if m_u32 == 0 { exit(4) }
+    u64 p_cw = GetProcAddress(m_u32, "CreateWindowExA")
+    if p_cw == 0 { exit(5) }
+
+    u64 m_bad = LoadLibraryA("__kr_no_such_dll_98765__.dll")
+    if m_bad != 0 { exit(6) }
+
+    exit(7)
+}

@@ -481,3 +481,7 @@ legacy_scalar_param_method_windows_x86_64_wine
 # T1 (#229): host-side rows over synthetic inputs (no Wine); build-side, they run on the Linux host
 wine_unwind_chain_formats
 wine_fault_text_not_native_accepted
+
+# pe-dynamic-load: LoadLibraryA + GetProcAddress in kernel32 IAT
+pe_dynamic_load_x86_64_ir_wine
+pe_dynamic_load_x86_64_legacy_wine

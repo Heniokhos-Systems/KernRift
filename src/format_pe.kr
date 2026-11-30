@@ -57,40 +57,43 @@ static uint64 IAT_GetCPInfo = 21
 // file_open/CreateFileA returns INVALID_HANDLE_VALUE for EVERY failure; only
 // GetLastError() says whether the file was missing, held, or denied.
 static uint64 IAT_GetLastError = 22
-// slot 23: null qword -- kernel32's thunk terminator. Never a call target.
-// --- ws2_32.dll: FirstThunk = IAT region + 192 (slot 24) ---
-static uint64 IAT_WSAStartup = 24
-static uint64 IAT_WSAGetLastError = 25
-static uint64 IAT_socket = 26
-static uint64 IAT_connect = 27
-static uint64 IAT_send = 28
-static uint64 IAT_recv = 29
-static uint64 IAT_closesocket = 30
-static uint64 IAT_setsockopt = 31
-static uint64 IAT_shutdown = 32
-static uint64 IAT_bind = 33
-static uint64 IAT_listen = 34
-static uint64 IAT_accept = 35
-static uint64 IAT_select = 36
+// Appended for dynamic Win32 DLL loading (GUI/audio/compute without growing the fixed IAT per DLL).
+static uint64 IAT_LoadLibraryA = 23
+static uint64 IAT_GetProcAddress = 24
+// slot 25: null qword -- kernel32's thunk terminator. Never a call target.
+// --- ws2_32.dll: FirstThunk = IAT region + 208 (slot 26) ---
+static uint64 IAT_WSAStartup = 26
+static uint64 IAT_WSAGetLastError = 27
+static uint64 IAT_socket = 28
+static uint64 IAT_connect = 29
+static uint64 IAT_send = 30
+static uint64 IAT_recv = 31
+static uint64 IAT_closesocket = 32
+static uint64 IAT_setsockopt = 33
+static uint64 IAT_shutdown = 34
+static uint64 IAT_bind = 35
+static uint64 IAT_listen = 36
+static uint64 IAT_accept = 37
+static uint64 IAT_select = 38
 // Appended for the Windows loopback tests (a listener learns its port).
-static uint64 IAT_getsockname = 37
+static uint64 IAT_getsockname = 39
 // Reserved now (Stage 2 console/socket multiplex).
-static uint64 IAT_WSAEventSelect = 38
-static uint64 IAT_WSAEnumNetworkEvents = 39
-static uint64 IAT_WSACreateEvent = 40
+static uint64 IAT_WSAEventSelect = 40
+static uint64 IAT_WSAEnumNetworkEvents = 41
+static uint64 IAT_WSACreateEvent = 42
 // Appended for arsh discovery (spec S3/S4): datagrams with an address, and the
 // timed connect (non-blocking mode, then the connect's own result).
-static uint64 IAT_sendto = 41
-static uint64 IAT_recvfrom = 42
-static uint64 IAT_ioctlsocket = 43
-static uint64 IAT_getsockopt = 44
+static uint64 IAT_sendto = 43
+static uint64 IAT_recvfrom = 44
+static uint64 IAT_ioctlsocket = 45
+static uint64 IAT_getsockopt = 46
 // Appended for arsh's per-interface discovery: sys_net_ifaces' Windows arm
 // (WSAIoctl SIO_GET_INTERFACE_LIST, nine arguments).
-static uint64 IAT_WSAIoctl = 45
-// slot 46: null qword -- ws2_32's thunk terminator. Never a call target.
-// --- bcrypt.dll: FirstThunk = IAT region + 376 (slot 47) ---
-static uint64 IAT_BCryptGenRandom = 47
-// slot 48: null qword -- bcrypt's thunk terminator. Never a call target.
+static uint64 IAT_WSAIoctl = 47
+// slot 48: null qword -- ws2_32's thunk terminator. Never a call target.
+// --- bcrypt.dll: FirstThunk = IAT region + 392 (slot 49) ---
+static uint64 IAT_BCryptGenRandom = 49
+// slot 50: null qword -- bcrypt's thunk terminator. Never a call target.
 // SLOT NUMBERS ARE INTERNAL TO EACH BINARY: nothing outside the image depends
 // on them, so the table may grow again (an append shifts every later slot).
 // Tests key routed calls on the import NAME read back from the image, never on
@@ -105,10 +108,10 @@ static uint64 IAT_BCryptGenRandom = 47
 // (IAT_SLOT_COUNT, PE_IMPORT_NO_SLOT) is declared inside it.
 // @@pe-known-imports-begin
 // Qwords in the ILT region, and again in the IAT region, nulls included.
-static uint64 IAT_SLOT_COUNT = 49
+static uint64 IAT_SLOT_COUNT = 51
 
 // Known-import table: IAT slot -> function name (C string), or 0 for one of the
-// three null terminator slots (23, 46, 48) and for anything past the table.
+// three null terminator slots (25, 48, 50) and for anything past the table.
 // The ONE place the names live: emit_pe_idata writes the hint/name entries and
 // the ILT/IAT thunks by walking this, so a name and its slot cannot disagree.
 // Every name must fit a 32-byte hint/name slot: 2 (hint) + len + 1 (NUL) <= 32,
@@ -137,29 +140,31 @@ fn pe_import_name_at_slot(uint64 slot) -> uint64 {
     if slot == 20 { return "Sleep" }
     if slot == 21 { return "GetCPInfo" }
     if slot == 22 { return "GetLastError" }
-    if slot == 24 { return "WSAStartup" }
-    if slot == 25 { return "WSAGetLastError" }
-    if slot == 26 { return "socket" }
-    if slot == 27 { return "connect" }
-    if slot == 28 { return "send" }
-    if slot == 29 { return "recv" }
-    if slot == 30 { return "closesocket" }
-    if slot == 31 { return "setsockopt" }
-    if slot == 32 { return "shutdown" }
-    if slot == 33 { return "bind" }
-    if slot == 34 { return "listen" }
-    if slot == 35 { return "accept" }
-    if slot == 36 { return "select" }
-    if slot == 37 { return "getsockname" }
-    if slot == 38 { return "WSAEventSelect" }
-    if slot == 39 { return "WSAEnumNetworkEvents" }
-    if slot == 40 { return "WSACreateEvent" }
-    if slot == 41 { return "sendto" }
-    if slot == 42 { return "recvfrom" }
-    if slot == 43 { return "ioctlsocket" }
-    if slot == 44 { return "getsockopt" }
-    if slot == 45 { return "WSAIoctl" }
-    if slot == 47 { return "BCryptGenRandom" }
+    if slot == 23 { return "LoadLibraryA" }
+    if slot == 24 { return "GetProcAddress" }
+    if slot == 26 { return "WSAStartup" }
+    if slot == 27 { return "WSAGetLastError" }
+    if slot == 28 { return "socket" }
+    if slot == 29 { return "connect" }
+    if slot == 30 { return "send" }
+    if slot == 31 { return "recv" }
+    if slot == 32 { return "closesocket" }
+    if slot == 33 { return "setsockopt" }
+    if slot == 34 { return "shutdown" }
+    if slot == 35 { return "bind" }
+    if slot == 36 { return "listen" }
+    if slot == 37 { return "accept" }
+    if slot == 38 { return "select" }
+    if slot == 39 { return "getsockname" }
+    if slot == 40 { return "WSAEventSelect" }
+    if slot == 41 { return "WSAEnumNetworkEvents" }
+    if slot == 42 { return "WSACreateEvent" }
+    if slot == 43 { return "sendto" }
+    if slot == 44 { return "recvfrom" }
+    if slot == 45 { return "ioctlsocket" }
+    if slot == 46 { return "getsockopt" }
+    if slot == 47 { return "WSAIoctl" }
+    if slot == 49 { return "BCryptGenRandom" }
     return 0
 }
 
@@ -309,17 +314,17 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     // Layout offsets within .idata (see pe_idata_size for the arithmetic):
     uint64 idt_off = 0
     uint64 ilt_off = 80                  // idt_off + 4 * 20
-    uint64 iat_off = 472                 // ilt_off + 49 * 8
-    uint64 hints_off = 864               // iat_off + 49 * 8
-    uint64 dllname_off = 2336            // hints_off + 46 * 32
+    uint64 iat_off = 488                 // ilt_off + 51 * 8
+    uint64 hints_off = 896               // iat_off + 51 * 8
+    uint64 dllname_off = 2432            // hints_off + 48 * 32
     // DLL name strings, back to back from dllname_off:
     uint64 kernel32_name = dllname_off        // "kernel32.dll\0" (13)
     uint64 ws2_32_name = dllname_off + 13     // "ws2_32.dll\0"   (11)
     uint64 bcrypt_name = dllname_off + 24     // "bcrypt.dll\0"   (11)
     // Each DLL's first slot, as a byte offset into the ILT/IAT regions:
     uint64 kernel32_thunk = 0                 // slot 0
-    uint64 ws2_32_thunk = 192                 // slot 24 * 8
-    uint64 bcrypt_thunk = 376                 // slot 47 * 8
+    uint64 ws2_32_thunk = 208                 // slot 26 * 8
+    uint64 bcrypt_thunk = 392                 // slot 49 * 8
 
     // IDT entry: kernel32.dll (20 bytes)
     emit_u32_le(idata_rva + ilt_off + kernel32_thunk)  // OriginalFirstThunk

@@ -18725,23 +18725,23 @@ pei_check() {
     fi
     rm -f "$PEI_OUT"
 }
-#                                                  .idata  SizeOf  FirstThunks (IAT region +472, then +0/+192/+376)
+#                                                  .idata  SizeOf  FirstThunks (IAT region +488, then +0/+208/+392)
 # x86_64 SizeOfImage includes the .pdata and .xdata pages after .idata (#143:
 # the x86_64 backends write unwind tables, split per the phase-2 review's M1);
 # .idata itself is unchanged.
 pei_check pe_imports_three_dlls x86_64 "$DIR/golden/pe_imports_x86_64.idata.hex" \
-    8192  20480  8664  8856  9040     # 0x2000 0x5000  0x21D8 0x2298 0x2350
+    8192  20480  8680  8888  9072     # 0x2000 0x5000  0x21E8 0x22B8 0x2370
 # arm64 SizeOfImage likewise includes the .pdata and .xdata pages (#143 A9b);
 # .idata is unchanged (the 0x400 arm64 headers move file offsets only).
 pei_check pe_imports_three_dlls_arm64 arm64 "$DIR/golden/pe_imports_arm64.idata.hex" \
-    12288 24576  12760 12952 13136    # 0x3000 0x6000  0x31D8 0x3298 0x3350
+    12288 24576  12776 12984 13168    # 0x3000 0x6000  0x31E8 0x32B8 0x3370
 # The RVA-free tail (hint/name table + DLL names) must match across the two
 # goldens, so regenerating one cannot quietly leave the other describing a
 # different table. Counted: it is the cross-arch half of the pin.
 TOTAL=$((TOTAL + 1))
 if [ -s "$DIR/golden/pe_imports_x86_64.idata.hex" ] && [ -s "$DIR/golden/pe_imports_arm64.idata.hex" ] \
-   && [ "$(sed -n '55,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "202" ] \
-   && sed -n '55,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '55,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
+   && [ "$(sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "200" ] \
+   && sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '57,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
     PASS=$((PASS + 1))
     echo "  pe_imports_goldens_agree: PASS"
 else
@@ -18777,21 +18777,21 @@ sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DI
 cat >> "$PIS_SRC" <<'KREOF'
 fn main() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 28 { exit(2) }
-    if pe_import_slot("recv", 4) != 29 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 47 { exit(4) }
+    if pe_import_slot("send", 4) != 30 { exit(2) }
+    if pe_import_slot("recv", 4) != 31 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 49 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 28 { exit(6) }
+    if pe_import_slot("sendto", 4) != 30 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 37 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 40 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 28 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 47 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 39 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 42 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 30 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 49 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -18802,16 +18802,20 @@ fn main() {
     if pe_import_slot("_kr_w32Xsend", 12) != 0xFFFFFFFF { exit(24) }
     if pe_import_slot("GetCPInfo", 9) != 21 { exit(25) }
     if pe_import_slot("GetLastError", 12) != 22 { exit(26) }
-    if pe_import_slot("sendto", 6) != 41 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 42 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 43 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 44 { exit(30) }
+    if pe_import_slot("LoadLibraryA", 12) != 23 { exit(38) }
+    if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
+    if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
+    if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
+    if pe_import_slot("sendto", 6) != 43 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 44 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 45 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 46 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 45 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 45 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 47 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 47 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
     exit(0)
 }
@@ -18834,6 +18838,44 @@ else
     fi
 fi
 rm -f "$PIS_SRC" "$PIS_BIN"
+
+# End-to-end PE dynamic DLL loading (LoadLibraryA + GetProcAddress):
+# builds both x86_64 (IR + --legacy) and arm64 PE images; runs x86_64 legs under
+# $KR_WINE / wine (exit 7 = all checks passed). Native Windows x86_64 and ARM64
+# execution is pinned in .github/workflows/ci.yml.
+PDL_WINE=$(wine_path)
+PDL_EXE=$SUITE_TMP/krc_pe_dynload_$$.exe
+for pdl_mode in "ir:" "legacy:--legacy"; do
+    pdl_tag="${pdl_mode%%:*}"
+    pdl_flg="${pdl_mode#*:}"
+    TOTAL=$((TOTAL + 1))
+    rm -f "$PDL_EXE"
+    if [ -z "$PDL_WINE" ]; then
+        wine_na "pe_dynamic_load_x86_64_${pdl_tag}_wine"
+    elif ! $KRC $pdl_flg --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1))
+        echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (compile failed)"
+    else
+        WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
+        if [ "$PDL_RC" = "7" ]; then
+            PASS=$((PASS + 1))
+            echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: PASS"
+        else
+            FAIL=$((FAIL + 1))
+            echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (exit $PDL_RC, want 7)"
+        fi
+    fi
+done
+TOTAL=$((TOTAL + 1))
+rm -f "$PDL_EXE"
+if $KRC --arch=arm64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1 && [ -s "$PDL_EXE" ]; then
+    PASS=$((PASS + 1))
+    echo "  pe_dynamic_load_arm64_compile: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "  pe_dynamic_load_arm64_compile: FAIL"
+fi
+rm -f "$PDL_EXE"
 
 # const_os_cond: an `if get_target_os() == <lit>` / `get_arch_id() ==/!= <lit>`
 # branch is decided at compile time, and its not-taken arm is pruned from BOTH

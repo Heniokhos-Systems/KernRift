@@ -296,6 +296,13 @@ jobs:
           file /tmp/winret-arm.exe | grep -q "PE32+"
           echo "Windows write()-return probes: OK"
 
+          # LoadLibraryA + GetProcAddress dynamic DLL loading probes (x86_64 + ARM64)
+          ./build/krc2 --arch=x86_64 --target=windows --emit=pe tests/fixtures/pe_dynamic_load.kr -o /tmp/windynload-x64.exe
+          ./build/krc2 --arch=arm64  --target=windows --emit=pe tests/fixtures/pe_dynamic_load.kr -o /tmp/windynload-arm.exe
+          file /tmp/windynload-x64.exe | grep -q "PE32+"
+          file /tmp/windynload-arm.exe | grep -q "PE32+"
+          echo "Windows dynamic-load probes: OK"
+
           ./build/krc2 --emit=android /tmp/cross.kr -o /tmp/cross-android-arm
           file /tmp/cross-android-arm | grep -q "ARM aarch64"
           echo "Android ARM64 PIE: OK"
@@ -519,6 +526,8 @@ jobs:
             /tmp/cross-win-arm.exe
             /tmp/winret-x64.exe
             /tmp/winret-arm.exe
+            /tmp/windynload-x64.exe
+            /tmp/windynload-arm.exe
             /tmp/peu-arm64/
             /tmp/obj-rows/
 
@@ -1041,6 +1050,18 @@ jobs:
           Write-Host "PASS: Windows x86_64 write() returns 3 and 0, not 1"
           exit 0
 
+      - name: Windows x86_64 LoadLibraryA + GetProcAddress dynamic load
+        shell: pwsh
+        run: |
+          & C:\tmp\bins\windynload-x64.exe
+          $code = $LASTEXITCODE
+          if ($code -ne 7) {
+            Write-Host "FAIL: pe_dynamic_load failed on Windows x86_64 (exit $code, want 7)"
+            exit 1
+          }
+          Write-Host "PASS: Windows x86_64 LoadLibraryA + GetProcAddress"
+          exit 0
+
       - name: Fat-binary krc via kr runner (Windows x86_64)
         shell: pwsh
         continue-on-error: true
@@ -1145,6 +1166,18 @@ jobs:
             exit 1
           }
           Write-Host "PASS: Windows ARM64 write() returns 3 and 0, not 1"
+          exit 0
+
+      - name: Windows ARM64 LoadLibraryA + GetProcAddress dynamic load
+        shell: pwsh
+        run: |
+          & C:\tmp\bins\windynload-arm.exe
+          $code = $LASTEXITCODE
+          if ($code -ne 7) {
+            Write-Host "FAIL: pe_dynamic_load failed on Windows ARM64 (exit $code, want 7)"
+            exit 1
+          }
+          Write-Host "PASS: Windows ARM64 LoadLibraryA + GetProcAddress"
           exit 0
 
       # #143 A18: the arm64 dynamic proof (see "Build pe-unwind arm64 Windows
