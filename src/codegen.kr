@@ -21472,9 +21472,42 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     if has_data != 0 { n_sfix = static_fixup_count }
     uint64 n_pc = 0
     if arch == 1 { n_pc = a64_pc_count() }
+    // #401: split the static block into __data (initialised) and __bss (zero).
+    // __bss follows __data in the segment, at __data's end (both parts are
+    // multiples of 8, so that is 8-aligned): a zero static at new offset o
+    // lives at section_size + data_size + o.
+    obj_static_partition(blob + text_len, data_len)
+    uint64 has_bss = 0
+    if has_data != 0 && obp_on != 0 { has_bss = 1 }
+    uint64 data_size = data_len
+    if has_bss != 0 { data_size = obp_data_size }
+    uint64 bss_addr = section_size + data_size
     uint64 n_ltmp = 0
     if arch == 1 && n_pc > 0 { n_ltmp = 1 }
     if arch == 1 && n_sfix > 0 { n_ltmp = 2 }
+    if arch == 1 && n_sfix > 0 && has_bss != 0 { n_ltmp = 3 }   // ltmp2 = __bss start (#401)
+    if arch == 0 && has_bss != 0 {
+        // x86_64 keeps non-external X86_64_RELOC_SIGNED with the target
+        // address in the instruction: re-bake every static displacement
+        // against the new layout (resolve_static_fixups baked the old one).
+        uint64 rbi = 0
+        while rbi < n_sfix {
+            uint64 rbe = static_fixups + rbi * 8
+            uint32 rbc = 0
+            unsafe { *(rbe as uint32) -> rbc }
+            uint64 rbe4 = rbe + 4
+            uint32 rbd = 0
+            unsafe { *(rbe4 as uint32) -> rbd }
+            uint64 rbn = obj_static_map(rbd)
+            uint64 rbt = section_size + rbn
+            if obp_map_part != 0 { rbt = bss_addr + rbn }
+            uint64 wrbc = rbc
+            uint64 rbp = blob + wrbc
+            uint32 rbdisp = rbt - (wrbc + 4)
+            unsafe { *(rbp as uint32) = rbdisp }
+            rbi = rbi + 1
+        }
+    }
     if arch == 1 {
         uint64 zi = 0
         while zi < n_sfix + n_pc {
@@ -21515,9 +21548,10 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
                 uint64 mxe = static_fixups + mxi * 8 + 4
                 uint32 mxd = 0
                 unsafe { *(mxe as uint32) -> mxd }
-                uint64 wmxd = mxd
+                uint64 wmxd = obj_static_map(mxd)         // #401: offset inside its part
+                uint64 mxsect = 2 + obp_map_part          // section ordinal: 2 __data, 3 __bss
                 uint64 mxchunk = wmxd / 0x400000
-                if mxchunk != 0 { mo_extra_add(2, mxchunk * 0x400000) }
+                if mxchunk != 0 { mo_extra_add(mxsect, mxchunk * 0x400000) }
             } else {
                 uint64 mxt = a64_pc_target(mxi - n_sfix)
                 uint64 mxs = macho_a64_text_ref_sym(mxt, 0, 0xFFFFFFFF)
@@ -21611,8 +21645,10 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     uint64 ltmp0_str = strtab_len
     if n_ltmp > 0 {
+        uint64 n_ltstr = 2
+        if n_ltmp > 2 { n_ltstr = n_ltmp }        // #401: ltmp2 for __bss
         uint64 lt = 0
-        while lt < 2 {
+        while lt < n_ltstr {
             uint64 lp0 = strtab_buf + strtab_len
             uint8 c_l = 108
             unsafe { *(lp0 as uint8) = c_l }
@@ -21658,6 +21694,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint64 mxp3 = mxp + 3
         uint8 mc_s = 116
         if mxns == 2 { mc_s = 100 }
+        if mxns == 3 { mc_s = 98 }      // _krb<offset>: a __bss label (#401)
         unsafe { *(mxp3 as uint8) = mc_s }
         uint64 mxh = 0
         while mxh < 8 {
@@ -21677,8 +21714,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Layout offsets
     uint64 hdr_size = 288  // mach_header + LC_SEGMENT_64 + LC_SYMTAB + LC_DYSYMTAB
     if has_data != 0 { hdr_size = 288 + 80 }
+    hdr_size = hdr_size + 80 * has_bss      // #401: the __bss section header
     uint64 text_off = hdr_size
-    uint64 text_end = text_off + section_size + data_len
+    uint64 text_end = text_off + section_size + data_size
     // Align to 8
     uint64 pad_text = (8 - (text_end & 7)) & 7
     uint64 reloc_off = text_end + pad_text
@@ -21722,23 +21760,23 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     emit_u32_le(1)                   // MH_OBJECT
     emit_u32_le(3)                   // ncmds
-    emit_u32_le(152 + 80 * has_data + 24 + 80)   // sizeofcmds
+    emit_u32_le(152 + 80 * has_data + 80 * has_bss + 24 + 80)   // sizeofcmds
     emit_u32_le(0x2000)              // MH_SUBSECTIONS_VIA_SYMBOLS
     emit_u32_le(0)                   // reserved
 
     // --- LC_SEGMENT_64 (72 header + 80 section = 152) ---
     emit_u32_le(0x19)                // LC_SEGMENT_64
-    emit_u32_le(152 + 80 * has_data) // cmdsize
+    emit_u32_le(152 + 80 * has_data + 80 * has_bss) // cmdsize
     // segname: empty (16 bytes of zero)
     uint64 pi = 0
     while pi < 16 { emit_byte(0); pi = pi + 1 }
     emit_u64_le(0)                   // vmaddr
-    emit_u64_le(section_size + data_len)  // vmsize
+    emit_u64_le(section_size + data_size + obp_zero_size * has_bss)  // vmsize (covers __bss, #401)
     emit_u64_le(text_off)            // fileoff
-    emit_u64_le(section_size + data_len)  // filesize
+    emit_u64_le(section_size + data_size)  // filesize (excludes __bss)
     emit_u32_le(7)                   // maxprot
     emit_u32_le(7)                   // initprot
-    emit_u32_le(1 + has_data)        // nsects
+    emit_u32_le(1 + has_data + has_bss)        // nsects
     emit_u32_le(0)                   // flags
 
     // Section: __text,__TEXT
@@ -21769,12 +21807,30 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(84); emit_byte(65); emit_byte(0); emit_byte(0)
         emit_u64_le(0)
         emit_u64_le(section_size)        // addr = data_start
-        emit_u64_le(data_len)            // size
+        emit_u64_le(data_size)           // size (the initialised statics, #401)
         emit_u32_le(text_off + section_size)  // offset
         emit_u32_le(3)                   // align = 2^3
         emit_u32_le(0)                   // reloff
         emit_u32_le(0)                   // nreloc
         emit_u32_le(0)                   // S_REGULAR
+        emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+    }
+    if has_bss != 0 {
+        // #401: Section __bss,__DATA, S_ZEROFILL, last (ld64 wants zerofill
+        // sections last), at __data's end, no file bytes.
+        emit_byte(95); emit_byte(95); emit_byte(98); emit_byte(115)
+        emit_byte(115); emit_byte(0); emit_byte(0); emit_byte(0)
+        emit_u64_le(0)
+        emit_byte(95); emit_byte(95); emit_byte(68); emit_byte(65)
+        emit_byte(84); emit_byte(65); emit_byte(0); emit_byte(0)
+        emit_u64_le(0)
+        emit_u64_le(bss_addr)            // addr
+        emit_u64_le(obp_zero_size)       // size
+        emit_u32_le(0)                   // offset: no file bytes
+        emit_u32_le(3)                   // align = 2^3
+        emit_u32_le(0)                   // reloff
+        emit_u32_le(0)                   // nreloc
+        emit_u32_le(1)                   // S_ZEROFILL
         emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
     }
 
@@ -21802,9 +21858,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     emit_u32_le(0); emit_u32_le(0)   // extreloff, nextrel
     emit_u32_le(0); emit_u32_le(0)   // locreloff, nlocrel
 
-    // --- Section content ---
+    // --- Section content: __text, then __data's initialised statics (#401) ---
     mi = 0
-    while mi < section_size + data_len {
+    while mi < section_size {
         uint64 p = blob + mi
         uint64 bv = 0
         unsafe { *(p as uint8) -> bv }
@@ -21812,6 +21868,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(bb)
         mi = mi + 1
     }
+    obj_emit_data_part(blob + text_len, data_len)
     // Align to 8 before relocations
     pi = 0
     while pi < pad_text { emit_byte(0); pi = pi + 1 }
@@ -21856,7 +21913,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint32 rd = 0
             unsafe { *(rfe4 as uint32) -> rd }
             rsite = rc
-            rtarget = rd
+            rtarget = obj_static_map(rd)         // #401: offset inside its part
+            rsec = 1 + obp_map_part              // ltmp1 __data, ltmp2 __bss
         } else {
             rsite = a64_pc_site(sr - n_sfix)
             rtarget = a64_pc_target(sr - n_sfix)
@@ -21864,8 +21922,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         if arch == 0 {
             emit_u32_le(rsite)
-            // symbolnum = section ordinal 2, pcrel, length 2, extern 0, X86_64_RELOC_SIGNED (1)
-            emit_u32_le(2 | (1 << 24) | (2 << 25) | (1 << 28))
+            // symbolnum = section ordinal (2 __data, 3 __bss #401), pcrel, length 2, extern 0, X86_64_RELOC_SIGNED (1)
+            emit_u32_le((rsec + 1) | (1 << 24) | (2 << 25) | (1 << 28))
         } else {
             uint64 lsym = ltmp_base + rsec
             if rsec == 0 {
@@ -21881,8 +21939,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             } else {
                 uint64 rchunk = rtarget / 0x400000
                 if rchunk != 0 {
-                    // #345: a static 4 MiB or more into __data: the label at its 4 MiB boundary
-                    lsym = ltmp_base + n_ltmp + mo_extra_find(2, rchunk * 0x400000)
+                    // #345: a static 4 MiB or more into __data / __bss: the label at its 4 MiB boundary
+                    lsym = ltmp_base + n_ltmp + mo_extra_find(rsec + 1, rchunk * 0x400000)
                     rtarget = rtarget - rchunk * 0x400000
                 }
             }
@@ -21930,7 +21988,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(0x0E)
         emit_byte(1 + ltn)
         emit_u16_le(0)
-        if ltn == 0 { emit_u64_le(0) } else { emit_u64_le(section_size) }
+        if ltn == 0 { emit_u64_le(0) } else if ltn == 1 { emit_u64_le(section_size) } else { emit_u64_le(bss_addr) }
         ltn = ltn + 1
     }
     // #345: the far-reference labels, right after the ltmp symbols
@@ -21946,7 +22004,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(0x0E)
         emit_byte(mxsect)
         emit_u16_le(0)
-        if mxsect == 2 { emit_u64_le(section_size + mxoff) } else { emit_u64_le(mxoff) }
+        if mxsect == 2 { emit_u64_le(section_size + mxoff) } else if mxsect == 3 { emit_u64_le(bss_addr + mxoff) } else { emit_u64_le(mxoff) }
         mxs2 = mxs2 + 1
     }
     // 2) Extdef: every @export function, then main
