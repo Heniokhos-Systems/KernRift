@@ -6150,7 +6150,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     //     for bare metal too -- a freestanding .o is an ELF relocatable and
     //     a64_compute_va's Linux fall-through hands out the same 0x400000
     //     base the freestanding ELF emitter uses.
-    if emit_mode == 3 {
+    if emit_mode == 3 { obj_set_output_path(output_path)   // #401: the object the partition's internal error names
         uint64 total_code = codegen_output_len()
         if arch == 2 {
             // riscv is Linux-ELF only — bypass the target_os Mach-O/COFF split.

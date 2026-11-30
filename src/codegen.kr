@@ -20496,6 +20496,196 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// #401: zero-initialised statics go to the object's zero-fill section.
+//
+// The three object writers (ELF incl. rv32, COFF, Mach-O) used to emit the
+// whole static block as one .data. At object-write time only (executables,
+// .ko and every other output are unchanged) obj_static_partition() splits it
+// into the INITIALISED statics (.data / __data) and the ZERO ones (.bss /
+// __bss), each part packed in declaration order. A static is zero when every
+// byte of its initial value is zero -- judged on the bytes, never the value,
+// so `static f64 z = -0.0` (0x8000000000000000) stays in .data. No static
+// initialiser carries a relocation (a string or `&f` initialiser is refused
+// since #383, and the object writers have no data-relocation table): a change
+// that allows one must classify it here, because its placeholder bytes are
+// zero. obj_static_map() then maps every old block offset to (part, offset).
+//
+// When nothing is zero the partition is OFF: one .data at the old offsets,
+// byte-identical to before. A block that is not exactly the static table (a
+// layout this does not recognise) is an internal error when it holds a zero
+// static -- silently leaving it in .data would hide the bug -- and is written
+// unsplit otherwise.
+static uint64 obp_on = 0
+static uint64 obp_object_path = 0   // the object being written, for that error
+fn obj_set_output_path(uint64 p) { obp_object_path = p }
+static uint64 obp_data_size = 0
+static uint64 obp_zero_size = 0
+static uint64 obp_new = 0      // per static: new offset inside its part (u64)
+static uint64 obp_part = 0     // per static: 0 = initialised, 1 = zero (u64)
+static uint64 obp_map_part = 0 // obj_static_map's second result
+
+fn obp_static_size(uint64 si) -> uint64 {
+    uint64 asp = static_array_sizes + si * 4
+    uint32 asz = 0
+    unsafe { *(asp as uint32) -> asz }
+    if asz == 0 { return 8 }
+    uint64 w = asz
+    uint64 rem = w & 7
+    if rem != 0 { w = w + 8 - rem }
+    return w
+}
+
+fn obp_static_off(uint64 si) -> uint64 {
+    uint64 e4 = static_table + si * 8 + 4
+    uint32 off = 0
+    unsafe { *(e4 as uint32) -> off }
+    return off
+}
+
+fn obj_static_partition(uint64 data, uint64 data_len) {
+    obp_on = 0
+    obp_data_size = data_len
+    obp_zero_size = 0
+    if static_count == 0 { return }
+    obp_new = cg_alloc(static_count * 8)
+    obp_part = cg_alloc(static_count * 8)
+    // Recognise the layout: the statics tile [0, data_len) in order.
+    uint64 run = 0
+    uint64 tiled = 1
+    uint64 si = 0
+    while si < static_count {
+        if obp_static_off(si) != run { tiled = 0 }
+        run = run + obp_static_size(si)
+        si = si + 1
+    }
+    if run != data_len { tiled = 0 }
+    if tiled == 0 {
+        if obp_any_zero(data, data_len) != 0 {
+            write(2, "internal error: ", 16)
+            if obp_object_path != 0 { write(2, obp_object_path, str_len(obp_object_path)) }
+            write(2, ": the static block is not laid out as the static table, so its zero statics cannot be moved to .bss (#401)\n", 107)
+            fatal_exit()
+        }
+        return
+    }
+    uint64 dsz = 0
+    uint64 zsz = 0
+    si = 0
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        uint64 zero = 1
+        uint64 bi = 0
+        while bi < sz && zero != 0 {
+            uint64 bp = data + off + bi
+            uint8 bv = 0
+            unsafe { *(bp as uint8) -> bv }
+            if bv != 0 { zero = 0 }
+            bi = bi + 1
+        }
+        uint64 np = obp_new + si * 8
+        uint64 pp = obp_part + si * 8
+        if zero != 0 {
+            unsafe { *(np as uint64) = zsz }
+            unsafe { *(pp as uint64) = 1 }
+            zsz = zsz + sz
+        } else {
+            unsafe { *(np as uint64) = dsz }
+            unsafe { *(pp as uint64) = 0 }
+            dsz = dsz + sz
+        }
+        si = si + 1
+    }
+    if zsz == 0 { return }
+    obp_on = 1
+    obp_data_size = dsz
+    obp_zero_size = zsz
+}
+
+// 1 if some static that lies inside the block has all-zero bytes.
+fn obp_any_zero(uint64 data, uint64 data_len) -> uint64 {
+    uint64 si = 0
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        if off + sz <= data_len {
+            uint64 zero = 1
+            uint64 bi = 0
+            while bi < sz && zero != 0 {
+                uint64 bp = data + off + bi
+                uint8 bv = 0
+                unsafe { *(bp as uint8) -> bv }
+                if bv != 0 { zero = 0 }
+                bi = bi + 1
+            }
+            if zero != 0 { return 1 }
+        }
+        si = si + 1
+    }
+    return 0
+}
+
+// Old block offset -> offset inside its part; the part is left in
+// obp_map_part. An offset one past a static's end (an address formed past an
+// array) belongs to that static.
+fn obj_static_map(uint64 x) -> uint64 {
+    obp_map_part = 0
+    if obp_on == 0 { return x }
+    uint64 si = 0
+    uint64 hit = 0xFFFFFFFF
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        if x >= off && x < off + sz { hit = si }
+        if hit == 0xFFFFFFFF && x == off + sz { hit = si }
+        si = si + 1
+    }
+    if hit == 0xFFFFFFFF { return x }
+    uint64 np = obp_new + hit * 8
+    uint64 pp = obp_part + hit * 8
+    uint64 nv = 0
+    uint64 pv = 0
+    unsafe { *(np as uint64) -> nv }
+    unsafe { *(pp as uint64) -> pv }
+    obp_map_part = pv
+    return nv + (x - obp_static_off(hit))
+}
+
+// Emit the initialised part (all data_len bytes when the partition is off).
+fn obj_emit_data_part(uint64 data, uint64 data_len) {
+    if obp_on == 0 {
+        uint64 ci = 0
+        while ci < data_len {
+            uint64 p = data + ci
+            uint8 bv = 0
+            unsafe { *(p as uint8) -> bv }
+            emit_byte(bv)
+            ci = ci + 1
+        }
+        return
+    }
+    uint64 si = 0
+    while si < static_count {
+        uint64 pp = obp_part + si * 8
+        uint64 pv = 0
+        unsafe { *(pp as uint64) -> pv }
+        if pv == 0 {
+            uint64 off = obp_static_off(si)
+            uint64 sz = obp_static_size(si)
+            uint64 bi = 0
+            while bi < sz {
+                uint64 p = data + off + bi
+                uint8 bv = 0
+                unsafe { *(p as uint8) -> bv }
+                emit_byte(bv)
+                bi = bi + 1
+            }
+        }
+        si = si + 1
+    }
+}
+
 // Emit an ELF relocatable object file (.o) wrapping the code already in out_buf.
 // text_len = size of executable code (from offset 0)
 // data_len = size of static data (immediately after code)
