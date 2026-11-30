@@ -361,6 +361,11 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   statics `= 0`, probe_io.kr its `sink = 0`; krc_*_windows_obj is refused on
 #   both sides). Measured against main before S2 (TN_BASE=804b275f,
 #   G1_MOVED_WANT=those 14): exactly those 14 move, exit statuses unchanged.
+# 4e31bfe5 (main): the kernel32 IAT gained LoadLibraryA and GetProcAddress, so
+#   every PE output changes; against this pin the only row that was not already
+#   listed is probe_x86_64_pe (measured with main f1b71711's own compiler: it,
+#   and nothing else, differed unlisted -- the other PE / windows rows were
+#   listed by earlier changes).
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -452,7 +457,8 @@ xt_freestanding_bmarr
 fat_probe
 probe_arm64_android_ir
 probe_arm64_pe
-probe_x86_64_android_ir"
+probe_x86_64_android_ir
+probe_x86_64_pe"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 
