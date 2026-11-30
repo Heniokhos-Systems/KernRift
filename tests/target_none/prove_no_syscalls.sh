@@ -109,7 +109,7 @@ KRC="${KRC:-$REPO/build/krc2}"
 # divergence:
 #
 #   gate 1 applies $KRC to the AFTER build but invokes $TMP/krc_before
-#   DIRECTLY. `make test`'s wrapper is `exec ./build/krc2 --arch=x86_64 "$@"`
+#   DIRECTLY. `make test`'s wrapper is `exec ./build/krc2 --arch=<host> "$@"`
 #   (Makefile), so BEFORE builds a fat KRBOFAT container and AFTER builds one
 #   native ELF slice. cmp differs at BYTE 1 -- 13300 B vs 4016 B for
 #   fat_probe. It is not a field, it is a different container, so the run

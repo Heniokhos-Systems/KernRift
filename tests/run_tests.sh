@@ -13281,6 +13281,9 @@ EOF
         grep -q -- "--arch=$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has no --arch=$s2_want]"
         grep -q -- "--arch=$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has --arch=$s2_not]"
     done
+    # build/krc2's seed when there is none yet: the dist/ compiler for this host
+    grep -q -- "krc-linux-$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from no dist/krc-linux-$s2_want]"
+    grep -q -- "krc-linux-$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from dist/krc-linux-$s2_not]"
 done
 awk '/^check:/{p=1; next} p && !/^\t/{exit} p' "$S2_ROOT/Makefile" > "$S2_D/check.rcp"
 grep -q -- '--arch=x86_64\|--arch=arm64' "$S2_D/check.rcp" && S2_WHY="$S2_WHY [check's recipe names a literal --arch]"
@@ -15588,7 +15591,7 @@ rm -rf "$lcx_dir"
 # without this the default first experience is a file that does not run with
 # nothing saying what does.
 #
-# MUST use build/krc2 bare: `make test` sets KRC='./build/krc2 --arch=x86_64',
+# MUST use build/krc2 bare: `make test` sets KRC='./build/krc2 --arch=<host arch>',
 # which emits a single ELF and no fat line at all, so $KRC could never pass.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ exit(0) }\n' > "$DIR/../a1_tmp_$$.kr"
@@ -19644,7 +19647,7 @@ for wsr in "win_syscall_raw_fat_win_x64_refused --targets=win-x64 win-x64 ir" \
            "win_syscall_raw_fat_default_refused - win-x64 ir"; do
     set -- $wsr
     # None of these fat rows can go through $KRC: `make test`'s $KRC is a
-    # wrapper that always injects --arch=x86_64, which no later flag can take
+    # wrapper that always injects the host's --arch, which no later flag can take
     # back. The default case needs NO --arch and NO --targets (that absence is
     # the default-fat entrance), and since C1 (#234) the --targets= cases
     # cannot carry an --arch= either -- it used to be silently dropped next to
@@ -22345,7 +22348,7 @@ fi
 # qemu/objdump are dev-only toolchain: SKIP cleanly when absent so their
 # absence can never fail the suite (mirrors the asm_hex x86-only skips).
 # Note: a later --arch= flag overrides an earlier one, so this works
-# through the `make test` wrapper that bakes in --arch=x86_64.
+# through the `make test` wrapper that bakes in the host's --arch.
 echo ""
 echo "--- riscv32 freestanding boot test ---"
 if command -v qemu-system-riscv32 >/dev/null 2>&1 \
@@ -25348,7 +25351,7 @@ done
 #    a KRBOFAT header is not.
 TN_FAT_MAGIC="4b52424f46415400"
 # 5a. No --arch at all: the default-fat-binary path. $KRC under `make test`
-#     is a wrapper that unconditionally injects --arch=x86_64 ahead of every
+#     is a wrapper that unconditionally injects the host's --arch ahead of every
 #     test's own args (see the Makefile's test recipe), which would mask exactly the
 #     "arch_set == 0" entrance this case exists to catch. Use the raw
 #     compiler binary instead, same fallback `build/krc2` then `build/krc3`
@@ -25448,7 +25451,7 @@ rm -f "$TN_SRC" $SUITE_TMP/krc_tnone_bin_$$
 echo ""
 echo "--- --debug / --legacy / emit modes / arch x OS pairs ---"
 # Raw compiler binary: under `make test` $KRC is a wrapper (the Makefile's test recipe) that
-# injects --arch=x86_64 ahead of every test's own arguments, which would mask
+# injects the host's --arch ahead of every test's own arguments, which would mask
 # every --arch case in this block. Same build/krc2 then build/krc3 fallback
 # the blocks below use.
 if [ -f "$DIR/../build/krc2" ]; then
@@ -26089,7 +26092,7 @@ img_refuses image_targets_with_none "cannot build a fat binary" --arch=x86_64 --
 # 16. NO --arch AT ALL: must refuse. V11: with emit_set=1 the fat-guard
 #     "pass --arch" refusal never fires and arch silently defaults to
 #     x86_64 -- which would skip the arm64 alignment validation entirely.
-#     Uses the RAW build/krc2: the make-test wrapper injects --arch=x86_64,
+#     Uses the RAW build/krc2: the make-test wrapper injects the host's --arch,
 #     which is the exact condition under test.
 TOTAL=$((TOTAL + 1))
 if [ -f "$DIR/../build/krc2" ]; then IMG_RAW_KRC=$(cd "$DIR/../build" && pwd)/krc2; else IMG_RAW_KRC=""; fi
@@ -27173,7 +27176,7 @@ uefi_refuses uefi_refuses_xtensa "no PE Machine value for xtensa" --arch=xtensa 
 #    emit mode -- --emit= sets emit_set, which skips the fat path AND its
 #    "pass --arch" refusal, so the arch would silently default to x86_64 and
 #    the PE Machine field would name a CPU nobody asked for. Uses the RAW
-#    build/krc2 because the make-test wrapper injects --arch=x86_64, which is
+#    build/krc2 because the make-test wrapper injects the host's --arch, which is
 #    the exact condition under test.
 TOTAL=$((TOTAL + 1))
 if [ -f "$DIR/../build/krc2" ]; then UEFI_RAW_KRC=$(cd "$DIR/../build" && pwd)/krc2; else UEFI_RAW_KRC=""; fi
@@ -29489,7 +29492,7 @@ echo "--- syscall choke points under --target=none ---"
 CP_SRC="$SUITE_TMP/krc_choke_$$.kr"
 printf 'fn main() { exit(0) }\n' > "$CP_SRC"
 # Use the RAW compiler binary, not $KRC: under `make test` $KRC is a wrapper
-# (the Makefile's test recipe) that unconditionally injects --arch=x86_64 ahead of every
+# (the Makefile's test recipe) that unconditionally injects the host's --arch ahead of every
 # test's own arguments. --arch is last-wins today so the wrapper does not
 # actually mask these cases, but relying on that is exactly the accident
 # Task 1 hit; the raw binary keeps the invocation honest. Same build/krc2
@@ -29934,7 +29937,7 @@ echo "--- --target=none @builtin_override providers ---"
 # tree under test.
 PV_D=$(mktemp -d "$DIR/../krc_pv_XXXXXX")
 # Raw compiler binary, not $KRC: under `make test` $KRC is a wrapper that
-# injects --arch=x86_64 ahead of every argument (Makefile), and the --arch and
+# injects the host's --arch ahead of every argument (Makefile), and the --arch and
 # --target combinations below have to be exactly what is written here.
 if [ -f "$DIR/../build/krc2" ]; then
     PV_KRC=$(cd "$DIR/../build" && pwd)/krc2
@@ -30781,7 +30784,7 @@ rm -rf "$TN_D"
 #   Run the script with no arguments to get both.
 #
 # The script is invoked WITHOUT KRC set, so it uses build/krc2 directly rather
-# than $KRC, which under `make test` is a wrapper that injects --arch=x86_64
+# than $KRC, which under `make test` is a wrapper that injects the host's --arch
 # ahead of every argument -- and the arch is the variable under test here.
 #
 # READ THE SCRIPT'S HEADER BEFORE CITING A GREEN RUN. Nothing in this
