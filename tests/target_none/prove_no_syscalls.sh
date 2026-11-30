@@ -354,6 +354,13 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   that go are replaced by the same zero padding (PE and Android record the
 #   code size in a header, so their rows of the same sources do move). (S1 #370
 #   moves only --emit=lkm output, which gate 1 does not build.)
+# S2 #401: -c objects put their zero statics in .bss / __bss, so the 14 *_obj
+#   rows whose source has a zero static and that build move again (all already
+#   listed above, from L1): krc_{x86_64,arm64}_{linux,macos,android}_obj and
+#   probe_{x86_64,arm64}_{linux,macos,windows,android}_obj (krc.kr has 554
+#   statics `= 0`, probe_io.kr its `sink = 0`; krc_*_windows_obj is refused on
+#   both sides). Measured against main before S2 (TN_BASE=804b275f,
+#   G1_MOVED_WANT=those 14): exactly those 14 move, exit statuses unchanged.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
