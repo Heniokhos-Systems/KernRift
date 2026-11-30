@@ -151,6 +151,10 @@ fn console_getc() -> u64 {
 //
 // Caller-owned buffer and an explicit cap, like std/cstr.kr -- there is no
 // heap to grow into.
+//
+// ON RETURN dst[n..cap) IS ZERO, not just dst[n]. Bytes rubbed out with
+// Backspace sit above n and are still what was typed -- a passphrase's tail,
+// say -- so the whole rest of the buffer is cleared, not left to the caller.
 fn console_readline(u64 dst, u64 cap) -> u64 {
     if cap == 0 { return 0 }
     u64 n = 0
@@ -177,6 +181,7 @@ fn console_readline(u64 dst, u64 cap) -> u64 {
             }
         }
     }
-    store8(dst + n, 0)
+    u64 z = n
+    while z < cap { store8(dst + z, 0)  z = z + 1 }
     return n
 }

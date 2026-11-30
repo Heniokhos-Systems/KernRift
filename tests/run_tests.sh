@@ -15793,6 +15793,189 @@ else
 fi
 rm -f "$DIR/../mou_tmp_$$.kr" $SUITE_TMP/mou_$$.img
 
+# std/ps2.kr: a popped keyboard-ring slot is ZEROED. The ring holds typed input
+# as make/break codes -- a one-to-one encoding of a passphrase -- and a pop that
+# only moved the tail left every byte in RAM until ~128 later keystrokes
+# overwrote it (ApexRift D1 Task 1 review I-1). Hosted: only the ring and its
+# pop are exercised, never the port. The ring is pre-filled with 0xA5, ten
+# codes are queued across the wrap (250..3), and each pop must return its code
+# and leave its slot 0; a slot outside the popped range keeps its 0xA5.
+run_test "ps2_kbd_pop_zeroes_the_popped_slot" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    u64 i = 0
+    while i < 256 { store8(ps2_kbd_ring + i, 0xA5)  i = i + 1 }
+    ps2_kbd_tail = 250
+    ps2_kbd_head = 250
+    u64 k = 0
+    while k < 10 {
+        store8(ps2_kbd_ring + ps2_kbd_head, 0x10 + k)
+        ps2_kbd_head = (ps2_kbd_head + 1) % 256
+        k = k + 1
+    }
+    k = 0
+    while k < 10 {
+        chk(ps2_kbd_pop(), 0x10 + k, 1)
+        chk(load8(ps2_kbd_ring + (250 + k) % 256), 0, 2)
+        k = k + 1
+    }
+    chk(ps2_kbd_pop(), PS2_EMPTY, 3)
+    chk(load8(ps2_kbd_ring + 4), 0xA5, 4)
+    exit(0)
+}' 0
+
+# std/ps2.kr's TRANSLATOR, through ps2_feed (ps2_poll is drain + pop + ps2_feed;
+# ps2_feed is the half a host can run). Right Ctrl (E0 1D / E0 9D) counts as
+# Ctrl, and Alt is tracked -- left 0x38/0xB8 and right E0 38/E0 B8 -- and read
+# with ps2_alt_held(); each modifier per key, so releasing one side while the
+# other is held keeps it. Alt never changes the returned code. Every row below
+# was red before that change (ps2_alt_held stubbed to 0: exits 2, 3, 7, 5).
+# Left and right Alt make/break, overlapping, and Alt+q is still `q`.
+run_test "ps2_alt_left_and_right_make_break" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x38), 0, 1)
+    chk(ps2_alt_held(), 1, 2)
+    chk(ps2_feed(0x10), 113, 3)
+    chk(ps2_feed(0xB8), 0, 4)
+    chk(ps2_alt_held(), 0, 5)
+    chk(ps2_feed(0xE0), 0, 6)
+    chk(ps2_feed(0x38), 0, 7)
+    chk(ps2_alt_held(), 1, 8)
+    chk(ps2_feed(0xE0), 0, 9)
+    chk(ps2_feed(0xB8), 0, 10)
+    chk(ps2_alt_held(), 0, 11)
+    chk(ps2_feed(0x38), 0, 12)
+    chk(ps2_feed(0xE0), 0, 13)
+    chk(ps2_feed(0x38), 0, 14)
+    chk(ps2_feed(0xE0), 0, 15)
+    chk(ps2_feed(0xB8), 0, 16)
+    chk(ps2_alt_held(), 1, 17)
+    chk(ps2_feed(0xB8), 0, 18)
+    chk(ps2_alt_held(), 0, 19)
+    chk(ps2_ctrl_held(), 0, 20)
+    chk(ps2_feed(0x10), 113, 21)
+    exit(0)
+}' 0
+
+# E0 1D is Ctrl (Ctrl+c = 3), E0 9D releases it, and left/right overlap.
+run_test "ps2_right_ctrl_counts_as_ctrl" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0xE0), 0, 1)
+    chk(ps2_feed(0x1D), 0, 2)
+    chk(ps2_ctrl_held(), 1, 3)
+    chk(ps2_feed(0x2E), 3, 4)
+    chk(ps2_feed(0xE0), 0, 5)
+    chk(ps2_feed(0x9D), 0, 6)
+    chk(ps2_ctrl_held(), 0, 7)
+    chk(ps2_feed(0x2E), 99, 8)
+    chk(ps2_feed(0x1D), 0, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x1D), 0, 11)
+    chk(ps2_feed(0xE0), 0, 12)
+    chk(ps2_feed(0x9D), 0, 13)
+    chk(ps2_ctrl_held(), 1, 14)
+    chk(ps2_feed(0x2E), 3, 15)
+    chk(ps2_feed(0x9D), 0, 16)
+    chk(ps2_ctrl_held(), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Typematic repeat: a held key repeats its make code with no break; a held
+# right Ctrl or left Alt repeats its make code too and stays held.
+run_test "ps2_typematic_repeat" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x1E), 97, 1)
+    chk(ps2_feed(0x1E), 97, 2)
+    chk(ps2_feed(0x1E), 97, 3)
+    chk(ps2_feed(0x9E), 0, 4)
+    u64 i = 0
+    while i < 3 { chk(ps2_feed(0xE0), 0, 5)  chk(ps2_feed(0x1D), 0, 6)  i = i + 1 }
+    chk(ps2_ctrl_held(), 1, 7)
+    chk(ps2_feed(0x2E), 3, 8)
+    chk(ps2_feed(0x2E), 3, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x9D), 0, 11)
+    chk(ps2_ctrl_held(), 0, 12)
+    chk(ps2_feed(0x2E), 99, 13)
+    i = 0
+    while i < 3 { chk(ps2_feed(0x38), 0, 14)  i = i + 1 }
+    chk(ps2_alt_held(), 1, 15)
+    chk(ps2_feed(0x10), 113, 16)
+    chk(ps2_feed(0xB8), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Through the ring across its wrap (253..5), with an E0 prefix and its code on
+# either side of the boundary.
+run_test "ps2_ring_wrap_with_prefix_split" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn put(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn main() {
+    ps2_init()
+    ps2_kbd_tail = 253
+    ps2_kbd_head = 253
+    put(0x10)
+    put(0xE0)
+    put(0x38)
+    put(0x10)
+    put(0xE0)
+    put(0xB8)
+    put(0xE0)
+    put(0x1D)
+    put(0x2E)
+    chk(ps2_kbd_head, 6, 1)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 2)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 3)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 4)
+    chk(ps2_alt_held(), 1, 5)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 6)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 7)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 8)
+    chk(ps2_alt_held(), 0, 9)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 10)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 11)
+    chk(ps2_feed(ps2_kbd_pop()), 3, 12)
+    chk(ps2_kbd_pop(), PS2_EMPTY, 13)
+    chk(ps2_kbd_tail, 6, 14)
+    exit(0)
+}' 0
+
+# Shift is tracked per key too: releasing one Shift while the other is held
+# keeps Shift (it dropped it -- exit 4 before the change).
+run_test "ps2_shift_left_and_right_overlap" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x2A), 0, 1)
+    chk(ps2_feed(0x36), 0, 2)
+    chk(ps2_feed(0xB6), 0, 3)
+    chk(ps2_shift_held(), 1, 4)
+    chk(ps2_feed(0x1E), 65, 5)
+    chk(ps2_feed(0xAA), 0, 6)
+    chk(ps2_shift_held(), 0, 7)
+    chk(ps2_feed(0x1E), 97, 8)
+    chk(ps2_feed(0x36), 0, 9)
+    chk(ps2_feed(0x2A), 0, 10)
+    chk(ps2_feed(0xAA), 0, 11)
+    chk(ps2_shift_held(), 1, 12)
+    chk(ps2_feed(0x02), 33, 13)
+    chk(ps2_feed(0xB6), 0, 14)
+    chk(ps2_shift_held(), 0, 15)
+    chk(ps2_feed(0x02), 49, 16)
+    exit(0)
+}' 0
+
 # --- std/x86.kr + std/cstr.kr: bare-metal support modules ---
 # Both must work under --target=none. cstr.kr exists because std/string.kr's
 # int_to_str/str_copy ALLOCATE their result, and alloc is refused on bare metal
@@ -16476,6 +16659,7 @@ fn main() -> uint32 {
     if serial_has_data(COM1) != 0 { u64 _g = serial_getc() }
     if ps2_shift_held() != 0 { }
     if ps2_ctrl_held() != 0 { }
+    if ps2_alt_held() != 0 { }
     if ps2_caps_lock() != 0 { }
     u64 _k = ps2_poll()
     if _k == PS2_KEY_UP { ps2_reboot() }
@@ -16785,6 +16969,67 @@ else
     rm -f $SUITE_TMP/uprov_$$.img $SUITE_TMP/uprov_$$.log
 fi
 rm -f "$DIR/../uprov_tmp_$$.kr"
+
+# std/console.kr's console_readline leaves dst[n..cap) ZERO on return. Bytes
+# rubbed out with Backspace sat above n and survived -- a passphrase's tail in
+# a caller's buffer. Booted under qemu: the image stages PS/2 scancodes in the
+# keyboard ring itself (`secret`, six Backspaces, `x`, Enter; ps2_poll drains
+# an idle 8042 and pops them), runs console_readline over a 0xA5-filled
+# 64-byte buffer, and prints KRRL-WIPED-OK only if it returned 1, byte 0 is
+# `x` and bytes 1..63 are all 0. Before the change it printed KRRL-BAD 2 (the
+# `ecret` left behind; byte 1 was the NUL).
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../krrl_tmp_$$.kr" <<'KRRLEOF'
+import "std/console.kr"
+static u8[64] rl_buf
+fn kb(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn tap(u64 sc) { kb(sc)  kb(sc | 0x80) }
+fn main() -> uint64 {
+    console_init()
+    u64 i = 0
+    while i < 64 { store8(rl_buf + i, 0xA5)  i = i + 1 }
+    tap(0x1F)  tap(0x12)  tap(0x2E)  tap(0x13)  tap(0x12)  tap(0x14)
+    i = 0
+    while i < 6 { tap(0x0E)  i = i + 1 }
+    tap(0x2D)
+    tap(0x1C)
+    u64 n = console_readline(rl_buf, 64)
+    u64 bad = 0
+    if n != 1 { bad = 100 }
+    if load8(rl_buf) != 120 { bad = 101 }
+    i = 1
+    while i < 64 {
+        if bad == 0 { if load8(rl_buf + i) != 0 { bad = i } }
+        i = i + 1
+    }
+    if bad == 0 { println_str("KRRL-WIPED-OK") } else { print("KRRL-BAD ")  print(bad)  println_str("") }
+    return 0
+}
+KRRLEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row console_readline_wipes_the_rest "no qemu-system-x86_64"
+elif ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+            --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest (compile failed)"
+    $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+         --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img 2>&1 | grep error | head -3 | sed 's/^/    /'
+else
+    rm -f $SUITE_TMP/krrl_$$.log
+    timeout 15 qemu-system-x86_64 -kernel $SUITE_TMP/krrl_$$.img -m 256 \
+        -serial file:$SUITE_TMP/krrl_$$.log -display none -no-reboot >/dev/null 2>&1
+    krrl_log=$(tr -d '\r' < $SUITE_TMP/krrl_$$.log 2>/dev/null)
+    if printf '%s\n' "$krrl_log" | grep -qx 'KRRL-WIPED-OK'; then
+        PASS=$((PASS + 1)); echo "  console_readline_wipes_the_rest: PASS (erased bytes gone, dst[1..64) all 0)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest"
+        printf '    log: %s\n' "$(printf '%s' "$krrl_log" | tr '\n' '|' | head -c 200)"
+    fi
+    rm -f $SUITE_TMP/krrl_$$.img $SUITE_TMP/krrl_$$.log
+fi
+rm -f "$DIR/../krrl_tmp_$$.kr"
 
 # Importing std/serial.kr NEXT TO the provider must stay clean. It is not
 # obvious that it would: the program spells the import "std/serial.kr" and
