@@ -1,5 +1,5 @@
 // S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object whose initialised
-// statics (iv, i2, i3: distinct values with no zero bytes) are declared BEFORE the zero ones (zs, the
+// statics (iv, i2, i3, i4: distinct values with no zero bytes) are declared BEFORE the zero ones (zs, the
 // 8192-word array za, and sp, assigned a string at run time), so each zero static's offset in the zero
 // section differs from its offset in the old one-block layout.
 // riscv32 has no floating-point types, so no -0.0 static here.
@@ -12,6 +12,7 @@ extern fn s2_ext(uint32 v) -> uint32
 static uint32 iv = 0x11223344
 static uint32 i2 = 0x21324354
 static uint32 i3 = 0x31A2B3C4
+static uint32 i4 = 0x41526374
 static uint32 zs = 0
 static uint32[8192] za
 static uint32 sp = 0
@@ -55,6 +56,14 @@ fn r_i3() -> uint32 {
 @export
 fn w_i3(uint32 v) {
     i3 = v
+}
+@export
+fn r_i4() -> uint32 {
+    return i4
+}
+@export
+fn w_i4(uint32 v) {
+    i4 = v
 }
 @export
 fn r_sp() -> uint32 {

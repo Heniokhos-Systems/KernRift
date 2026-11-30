@@ -13414,6 +13414,11 @@ s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per L
                  && ld64.lld -arch $a -platform_version macos 11.0 11.0 -e _main "$S2_D/bl.o" "$S2_D/bc.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
     esac
     if [ $? != 0 ] || [ ! -f "$exe" ]; then S2_WHY="$S2_WHY [$leg: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; return; fi
+    # the probe's initialised part is D bytes, at least the C caller's canary alignment (32; the caller asserts
+    # D >= it at compile time): pin D, and the zero part, in the object the leg linked
+    local D=40 Z=65680; [ $a = riscv32 ] && { D=32; Z=32848; }
+    if ! s2_have python3; then S2_SK="$S2_SK $leg(no python3 for the size pin)"; return; fi
+    if ! r=$(python3 -I "$S2_H/s2_objcheck.py" "$S2_D/bl.o" --sizes=$D,$Z 2>&1); then S2_WHY="$S2_WHY [$leg: ${r##*$'\n'}]"; return; fi
     case $leg in
         coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && l1_status $S2_WINE ./bl.exe ) ;;
         macho_*) r=0 ;;
