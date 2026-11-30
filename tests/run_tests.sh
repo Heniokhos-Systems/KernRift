@@ -13474,6 +13474,30 @@ else s2_res sign_flow_obj_reproducer "$S2_WHY" "-c + C caller, ran:$S2_RAN${S2_S
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "shift_rule_left_operand $s2_a" shift $s2_a; done
+
+# 28. #409: a negated float zero in a static initialiser keeps its sign bit,
+# in every spelling (-0.0, -0.0e0, -0.0f, -0e0, -0.00; `-0.` is refused) and
+# for f64 and f32, on x86_64 and arm64, IR and --legacy. The initialiser was
+# negated as 0.0 - v, which is +0.0 for v = 0. -1.5 and 0.0 are the controls.
+# riscv32 has no floating-point types.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_SK=""; S2_RAN=""
+S2_NZ="9223372036854775808 9223372036854775808 9223372036854775808 9223372036854775808 9223372036854775808 13832806255468478464 0 2147483648 2147483648 2147483648 2147483648 2147483648 3217031168 0"
+for s2_a in x86_64 arm64; do
+    if ! arch_runner $s2_a; then S2_SK="$S2_SK $s2_a($ARCH_NORUN)"; continue; fi
+    for s2_m in "" --legacy; do
+        rm -f "$S2_D/nz"
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_m "$S2_F/s2_negzero.kr" -o "$S2_D/nz" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/nz" ]; then
+            S2_WHY="$S2_WHY [$s2_a ${s2_m:-IR}: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+        fi
+        s2_g=$( ( ulimit -c 0; timeout -k 5 "$RUN_TEST_TIMEOUT" $ARCH_RUNNER "$S2_D/nz" < /dev/null 2> /dev/null ) | tr '\n' ' ')
+        [ "${s2_g% }" = "$S2_NZ" ] || S2_WHY="$S2_WHY [$s2_a ${s2_m:-IR}: bits '${s2_g% }', want '$S2_NZ']"
+        S2_RAN="$S2_RAN $s2_a${s2_m:+/$s2_m}"
+    done
+done
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+if [ -z "$S2_RAN" ] && [ -z "$S2_WHY" ]; then skip_row static_neg_zero_keeps_sign "no leg could run:$S2_SK"
+else s2_res static_neg_zero_keeps_sign "$S2_WHY" "f64 and f32, 5 spellings, ran:$S2_RAN${S2_SK:+; not run:$S2_SK}"; fi
 rm -rf "$S2_D"
 # --- end S2 ---
 # --- TC: the token and AST caps (#338), located overflow, the xtensa slot
