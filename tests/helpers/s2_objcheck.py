@@ -2,9 +2,9 @@
 """s2_objcheck.py OBJ [--expect=bss] [--za=N] [--sizes=D,Z] -- where a -c object's statics live, read straight
 from the file (#401).
 
-The probe object (tests/fixtures/s2_bssp.kr, s2_bssp32.kr) has one exported function per static: r_zs (a zero
-scalar), r_za (a zero array), r_sp (a zero scalar assigned a string at run time), r_iv (an initialised scalar whose
-bytes are 0x1122334455667788, or 0x11223344 on riscv32) and, except on riscv32, r_nz (f64 -0.0). Every static relocation inside a function's code is resolved to
+The probe object (tests/fixtures/s2_bssp.kr, s2_bssp32.kr) refers to each static from a writer w_<name> and a
+reader r_<name>: the zero statics zs, za (an array) and sp (also read by r_spc), the initialised iv, i2 and i3,
+and, except on riscv32, nz (f64 -0.0). Every static relocation inside a function's code is resolved to
 (section, offset) -- ELF: the section symbol + addend (x86_64 PC32: + 4); COFF: the section-start symbol + the
 addend held in the instruction (REL32 disp32; arm64 ADRP pages + 12A/12L low bits); Mach-O x86_64: the
 non-external SIGNED relocation's section ordinal and the address encoded in the instruction (which must lie in
@@ -18,11 +18,11 @@ that section); Mach-O arm64: the PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEN
   Mach-O every n_sect and non-external r_symbolnum is a real section ordinal; every external r_symbolnum is in
          range, and a BRANCH / BRANCH26 one names an undefined symbol (the extern); LC_DYSYMTAB's local/extdef/undef ranges cover the symbol table in that order; the segment's
          vmsize covers its sections and its filesize excludes zero-fill sections.
---expect=bss: r_zs, r_za and r_sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
+--expect=bss: every reference to zs, za and sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
 IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), which must hold no file bytes, each
 at an offset where the whole static (one word; za: --za=N words, default 8192) fits in the section and overlaps
-no other; r_iv and (64-bit objects) r_nz, an f64 -0.0 that is zero by value but not by bytes, must refer to .data / __data
-at an offset holding their bytes.
+no other; every reference to iv, i2, i3 and (64-bit objects) nz, an f64 -0.0 that is zero by value but not by
+bytes, must refer to .data / __data at an offset holding its bytes; all references to one static agree.
 --sizes=D,Z: the data section holds D bytes and the zero-fill section Z (the odd-size leg, s2_bssodd.kr).
 Without --expect or --sizes it prints what it found. Exit 0 = every check passed."""
 ZA = 8192
@@ -272,28 +272,36 @@ def main():
         if z['filebytes']: probs.append('zero section %s holds %d file bytes' % (z['name'], z['filebytes']))
     zname = {z['name'] for z in zero}
     w = 4 if b[:5] == b'\x7fELF\x01' else 8
-    size = dict(r_zs=w, r_za=ZA * w, r_sp=w)
+    # each static, the functions that refer to it (a writer and a reader at least), and its size
+    zeros = {'zs': (('r_zs', 'w_zs'), w), 'za': (('r_za', 'w_za'), ZA * w), 'sp': (('r_sp', 'w_sp', 'r_spc'), w)}
+    iv = (('8877665544332211', '9887766554433221', '18f7e6d5c4b3a231') if w == 8 else ('44332211', '54433221', 'c4b3a231'))
+    inits = {'iv': (('r_iv', 'w_iv'), iv[0]), 'i2': (('r_i2', 'w_i2'), iv[1]), 'i3': (('r_i3', 'w_i3'), iv[2])}
+    if w == 8: inits['nz'] = (('r_nz', 'w_nz'), '0000000000000080')
     spans = []
-    for fn in ('r_zs', 'r_za', 'r_sp'):
-        if fn not in by: probs.append('%s: no static reference found' % fn); continue
-        for sec, off in by[fn]:
-            if sec not in zname: probs.append('%s refers to %s+%#x (a zero static; want the zero section)' % (fn, sec, off)); continue
-            if off + size[fn] > o.sec(sec)['size']:
-                probs.append('%s refers to %s+%#x, %d bytes, past the section\'s %d' % (fn, sec, off, size[fn], o.sec(sec)['size']))
-            spans.append((off, off + size[fn], fn))
+    for st, (fns, sz) in zeros.items():
+        offs = set()
+        for fn in fns:
+            if fn not in by: probs.append('%s: no static reference found (%s)' % (fn, st)); continue
+            for sec, off in by[fn]:
+                if sec not in zname: probs.append('%s refers to %s+%#x (%s is a zero static; want the zero section)' % (fn, sec, off, st)); continue
+                if off + sz > o.sec(sec)['size']:
+                    probs.append('%s refers to %s+%#x, %d bytes, past the section\'s %d' % (fn, sec, off, sz, o.sec(sec)['size']))
+                offs.add(off)
+        if len(offs) > 1: probs.append('%s: its references disagree: %s' % (st, sorted(offs)))
+        for off in offs: spans.append((off, off + sz, st))
     spans.sort()
     for (a0, a1, fa), (b0, b1, fb) in zip(spans, spans[1:]):
         if fa != fb and b0 < a1: probs.append('%s (%#x..%#x) overlaps %s (%#x..%#x)' % (fa, a0, a1, fb, b0, b1))
-    # r_iv: an initialised scalar; r_nz (64-bit objects only, riscv32 has no floats): f64 -0.0, zero by value but
-    # not by bytes, so it is initialised data too
-    inits = [('r_iv', bytes.fromhex('8877665544332211') if w == 8 else bytes.fromhex('44332211'))]
-    if w == 8: inits.append(('r_nz', bytes.fromhex('0000000000000080')))
-    for fn, want in inits:
-        if fn not in by: probs.append('%s: no static reference found' % fn); continue
-        for sec, off in by[fn]:
-            s = o.sec(sec)
-            if s is None or s['kind'] != 'data': probs.append('%s refers to %s+%#x (an initialised static; want .data)' % (fn, sec, off))
-            elif b[s['off'] + off:s['off'] + off + len(want)] != want: probs.append('%s refers to %s+%#x, which does not hold its bytes %s' % (fn, sec, off, want.hex()))
+    # the initialised statics, and (64-bit) nz = f64 -0.0, zero by value but not by bytes: in .data, holding their bytes
+    for st, (fns, hexv) in inits.items():
+        want = bytes.fromhex(hexv); offs = set()
+        for fn in fns:
+            if fn not in by: probs.append('%s: no static reference found (%s)' % (fn, st)); continue
+            for sec, off in by[fn]:
+                s_ = o.sec(sec); offs.add(off)
+                if s_ is None or s_['kind'] != 'data': probs.append('%s refers to %s+%#x (%s is initialised; want .data)' % (fn, sec, off, st))
+                elif b[s_['off'] + off:s_['off'] + off + len(want)] != want: probs.append('%s refers to %s+%#x, which does not hold %s\'s bytes %s' % (fn, sec, off, st, want.hex()))
+        if len(offs) > 1: probs.append('%s: its references disagree: %s' % (st, sorted(offs)))
     for p in probs: print('PROBLEM: ' + p)
     print('%s: %d static references, %d problems' % (args[0], len(o.refs), len(probs)))
     sys.exit(1 if probs else 0)

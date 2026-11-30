@@ -1,29 +1,68 @@
-// S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object with zero statics (a scalar,
-// an 8192-word array, a scalar assigned a string at run time) and an initialised one; tests/helpers/s2_objcheck.py
-// reads where each lives, tests/fixtures/s2_bss_main.c calls the four functions. r_iv goes through the extern
-// s2_ext (an identity in the C caller), so every global symbol index moved by .bss's symbol is exercised. No
-// -0.0 leg: riscv32 has no floating-point types.
+// S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object whose initialised
+// statics (iv, i2, i3: distinct values with no zero bytes) are declared BEFORE the zero ones (zs, the
+// 8192-word array za, and sp, assigned a string at run time), so each zero static's offset in the zero
+// section differs from its offset in the old one-block layout.
+// riscv32 has no floating-point types, so no -0.0 static here.
+// Every static has two code references in different functions: a writer w_<name> and a reader r_<name>
+// (iv's reader calls the extern s2_ext, the identity in the C caller, so the global symbol indexes that
+// .bss's symbol moves are exercised). tests/helpers/s2_objcheck.py reads where each reference lands;
+// tests/fixtures/s2_bss_main.c checks the values across writer and reader.
 extern fn s2_ext(uint32 v) -> uint32
+static uint32 iv = 0x11223344
+static uint32 i2 = 0x21324354
+static uint32 i3 = 0x31A2B3C4
 static uint32 zs = 0
 static uint32[8192] za
-static uint32 iv = 0x11223344
 static uint32 sp = 0
 @export
 fn r_zs() -> uint32 {
-    zs = zs + 1
     return zs
 }
 @export
+fn w_zs(uint32 v) {
+    zs = v
+}
+@export
 fn r_za() -> uint32 {
-    za[5] = za[5] + 2
     return za[5]
+}
+@export
+fn w_za(uint32 v) {
+    za[5] = v
 }
 @export
 fn r_iv() -> uint32 {
     return s2_ext(iv)
 }
 @export
+fn w_iv(uint32 v) {
+    iv = v
+}
+@export
+fn r_i2() -> uint32 {
+    return i2
+}
+@export
+fn w_i2(uint32 v) {
+    i2 = v
+}
+@export
+fn r_i3() -> uint32 {
+    return i3
+}
+@export
+fn w_i3(uint32 v) {
+    i3 = v
+}
+@export
 fn r_sp() -> uint32 {
+    return sp
+}
+@export
+fn w_sp() {
     sp = "bss-probe"
+}
+@export
+fn r_spc() -> uint32 {
     return load8(sp)
 }

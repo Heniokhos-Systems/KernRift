@@ -1,35 +1,60 @@
 /* S2 #401 obj_bss_links_and_runs: the C caller of s2_bssp.kr / s2_bssp32.kr's -c object, one file for every
    format the row links (freestanding Linux x86_64 / arm64 / riscv32, Windows with entry `start` and no CRT,
-   hosted macOS). The zero statics start at zero and keep their state across calls; the initialised one holds
-   its value; the one assigned a string at run time reads it back; on 64-bit targets nz reads back as -0.0
-   (bits 0x8000000000000000: zero by value, not by bytes). Exit 0; a set bit names the failing check. */
+   hosted macOS). Every static is written by one KernRift function and read by another:
+     - the zero statics read 0 before their first write, then read back what their writer stored;
+     - the initialised ones read their value, then read back a new one (no value has a zero byte);
+     - after every write, every static is read again (a reference that lands on another static's slot shows);
+     - nz (64-bit) reads back with the bits of -0.0 before and after its writer;
+     - canary, this object's own zero-fill data, linked AFTER the KernRift object, stays zero: a write past the
+       KernRift zero section's end (a reference keeping its old, larger offset) lands in it.
+   Exit 0; a set bit names the failing check (1 zero before the first write, 2 initial values or the re-read
+   after every write, 4 zero statics written and read, 8 initialised ones, 16 sp, 32 nz, 64 canary; kept under 128,
+   which the row's status reader takes for a signal). The KernRift object must come first on the link line. */
 #if defined(__riscv) && __riscv_xlen == 32
 typedef unsigned int W;
-#define IV_LOW 0x44
+#define IV 0x11223344u
+#define I2 0x21324354u
+#define I3 0x31A2B3C4u
+#define V(x) ((W)(x))
 #else
 typedef unsigned long long W;
-#define IV_LOW 0x88
+#define IV 0x1122334455667788ull
+#define I2 0x2132435465768798ull
+#define I3 0x31A2B3C4D5E6F718ull
+#define V(x) ((W)(x))
 #endif
-extern W r_zs(void), r_za(void), r_iv(void), r_sp(void);
+#if defined(_WIN32)
+int _fltused = 0;   /* the double from r_nz: MSVC-style objects reference it, and there is no CRT */
+#endif
+extern W r_zs(void), r_za(void), r_iv(void), r_i2(void), r_i3(void), r_sp(void), r_spc(void);
+extern void w_zs(W), w_za(W), w_iv(W), w_i2(W), w_i3(W), w_sp(void);
 W s2_ext(W v) { return v; }   /* the object's extern: r_iv returns s2_ext(iv) */
+static volatile unsigned char canary[512];
+#if !(defined(__riscv) && __riscv_xlen == 32)
 extern double r_nz(void);
+extern void w_nz(void);
+static int nz_ok(void) { union { double d; unsigned long long u; } x; x.d = r_nz(); return x.u == 0x8000000000000000ull; }
+#endif
 static int checks(void) {
     int bad = 0;
-    if (r_zs() != 1) bad |= 1;
-    if (r_zs() != 2) bad |= 2;
-    if (r_za() != 2) bad |= 4;
-    if (r_za() != 4) bad |= 8;
-    if ((r_iv() & 0xFF) != IV_LOW) bad |= 16;
-    if (r_sp() != 'b') bad |= 32;
+    if (r_zs() != 0 || r_za() != 0 || r_sp() != 0) bad |= 1;
+    if (r_iv() != IV || r_i2() != I2 || r_i3() != I3) bad |= 2;
+    w_zs(V(0x5A5B5C5D5E5F6061ull)); if (r_zs() != V(0x5A5B5C5D5E5F6061ull)) bad |= 4;
+    w_za(V(0x7172737475767778ull)); if (r_za() != V(0x7172737475767778ull)) bad |= 4;
+    w_iv(V(0x8182838485868788ull)); w_i2(V(0x9192939495969798ull)); w_i3(V(0xA1A2A3A4A5A6A7A8ull));
+    if (r_iv() != V(0x8182838485868788ull) || r_i2() != V(0x9192939495969798ull) || r_i3() != V(0xA1A2A3A4A5A6A7A8ull)) bad |= 8;
+    w_sp(); if (r_sp() == 0 || r_spc() != 'b') bad |= 16;
 #if !(defined(__riscv) && __riscv_xlen == 32)
-    union { double d; unsigned long long u; } nz;
-    nz.d = r_nz();
-    if (nz.u != 0x8000000000000000ULL) bad |= 64;
+    if (!nz_ok()) bad |= 32;
+    w_nz(); if (!nz_ok()) bad |= 32;
 #endif
+    /* every static again, after all the writes */
+    if (r_zs() != V(0x5A5B5C5D5E5F6061ull) || r_za() != V(0x7172737475767778ull) || r_iv() != V(0x8182838485868788ull)
+        || r_i2() != V(0x9192939495969798ull) || r_i3() != V(0xA1A2A3A4A5A6A7A8ull) || r_spc() != 'b') bad |= 2;
+    for (int i = 0; i < 512; i++) if (canary[i]) { bad |= 64; break; }
     return bad;
 }
 #if defined(_WIN32)
-int _fltused = 0;   /* the double from r_nz: MSVC-style objects reference it, and there is no CRT */
 int start(void) { return checks(); }
 #elif defined(__APPLE__)
 int main(void) { return checks(); }

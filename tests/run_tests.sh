@@ -13368,7 +13368,11 @@ s2_res obj_no_zero_static_byte_identical "$S2_WHY" "7 formats, pinned"
 # 13. #401: the bss objects link with each format's linker and run where the
 # box runs them (ELF x86_64 / arm64 / riscv32 freestanding, COFF x86_64 under
 # wine; Mach-O is linked only), and the linked file is smaller than the zero
-# array it holds (8192 words): the zero statics take no file bytes. A leg
+# array it holds (8192 words): the zero statics take no file bytes. Every
+# static is written by one KernRift function and read by another, the zero
+# ones are zero before their first write, and the C caller's own zero data
+# (linked after the KernRift object, which must come first) stays zero: a
+# reference that keeps an old, larger offset lands in it. A leg
 # whose tools are missing is named; under REQUIRE_FULL_RUN=1 it fails the row.
 TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_RAN=""; S2_SK=""
@@ -13401,11 +13405,11 @@ s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per L
         S2_WHY="$S2_WHY [$leg: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; return
     fi
     case $leg in
-        elf_*) "$@" "$S2_F/s2_bss_main.c" "$S2_D/bl.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
+        elf_*) "$@" "$S2_D/bl.o" "$S2_F/s2_bss_main.c" -o "$exe" > "$S2_D/err" 2>&1 ;;
         coff_x86_64) clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.obj" > "$S2_D/err" 2>&1 \
-                     && lld-link /nodefaultlib /entry:start /subsystem:console "$S2_D/bc.obj" "$S2_D/bl.o" "/out:$exe.exe" > "$S2_D/err" 2>&1 && mv "$exe.exe" "$exe" ;;
+                     && lld-link /nodefaultlib /entry:start /subsystem:console "$S2_D/bl.o" "$S2_D/bc.obj" "/out:$exe.exe" > "$S2_D/err" 2>&1 && mv "$exe.exe" "$exe" ;;
         macho_*) clang --target=$a-apple-macos11 -O1 -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.o" > "$S2_D/err" 2>&1 \
-                 && ld64.lld -arch $a -platform_version macos 11.0 11.0 -e _main "$S2_D/bc.o" "$S2_D/bl.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
+                 && ld64.lld -arch $a -platform_version macos 11.0 11.0 -e _main "$S2_D/bl.o" "$S2_D/bc.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
     esac
     if [ $? != 0 ] || [ ! -f "$exe" ]; then S2_WHY="$S2_WHY [$leg: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; return; fi
     case $leg in
