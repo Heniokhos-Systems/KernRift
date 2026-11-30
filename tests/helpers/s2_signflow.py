@@ -9,15 +9,17 @@ FAT    for SUITE shift on x86_64: also compile the probe as a fat binary and req
 
 It writes the probe for SUITE and ARCH into WORKDIR, computes the expected output here (Python, from the
 language rules -- never from either backend), builds it in every leg the arch has (x86_64/arm64: IR, --O0,
---legacy; riscv32: IR, --O0, --legacy; xtensa: IR, freestanding), runs each leg and compares line by line.
+--legacy; riscv32: IR, --O0, --legacy; xtensa: --freestanding only), runs each leg and compares line by line.
 SUITE shift also requires the '>>' warning, with its exact text, exactly once at each warned operator and nowhere
 else. Prints one FAIL line per problem, then `ok <summary>` or `FAIL <n> problems`; exit 0 only when clean.
 
 Forms (design §1.1): local, parameter, signed-returning call, method, ternary (then- and else-arm signed), match,
 static scalar, static array element, local array element, struct field (local and static struct; xtensa: static
-only, local structs are not lowered there), compound assignment on a static and an array element, and a static
-array element written through a narrow pointer. 64-bit arches use int64 plus int8/16/32 narrow forms; riscv32
-and xtensa use int32 plus int8/16 (int64 does not exist there)."""
+only, because local structs need IR_ALLOC, which xtensa does not lower, #408 -- methods are left out there for the
+same reason), compound assignment on a static and an array element, a static array element written through a
+narrow pointer, and (narrow_loads, all arches but xtensa) narrow fields at misaligned offsets of a packed struct;
+xtensa orders its fields widest first because a misaligned 16-bit store hangs there (#407). 64-bit arches use
+int64 plus int8/16/32 narrow forms; riscv32 and xtensa use int32 plus int8/16 (int64 does not exist there)."""
 import os, subprocess, sys, re, resource
 
 SUITE, ARCH, KRC, WD, RUNNER = sys.argv[1:6]
@@ -70,9 +72,14 @@ def build_probe():
                 n = int(op.split()[1])
                 exp.append(str({'>>': val >> n, '/': tdiv(val, n), '%': tmod(val, n)}[op.split()[0]]))
     # widest first: KernRift packs struct fields without alignment, and a misaligned 16-bit store traps on xtensa
-    # (measured: int32 f, int8 f_int8, int16 f_int16 puts f_int16 at offset 5 and the image hangs)
+    # (measured: int32 f, int8 f_int8, int16 f_int16 puts f_int16 at offset 5 and the image hangs; #407). The
+    # misaligned forms are covered separately, below, by struct MP on every arch but xtensa.
     struct_fields = ['    %s f' % T] + ['    %s f_%s' % (t, t) for t in reversed(NARROW)]
     head.append('struct LS {\n%s\n}' % '\n'.join(struct_fields))
+    # MP: packed, so every field after the first sits at an odd offset (b at 1, c at 5, d at 7 on 64-bit arches)
+    MP = [('int8', 'a', -100), ('int32' if W64 else 'int16', 'b', -1000), ('int16', 'c', -1000), ('int8', 'd', -100)]
+    if SUITE == 'narrow_loads' and not XT:
+        head[-1] += '\nstruct MP {\n%s\n}' % '\n'.join('    %s %s' % (t, n) for t, n, _ in MP)   # before the statics
     head.append('fn s(%s v) -> %s { return v }' % (T, T))
     if not XT: head.append('fn LS.get(LS self) -> %s { return self.f }' % T)
     statics.append('static %s g = 0' % T)
@@ -107,6 +114,16 @@ def build_probe():
             v = VAL[t]
             for e in ('sg_%s' % t, 'sa_%s[1]' % t, 'la_%s[1]' % t, 'gs.f_%s' % t) + (() if XT else ('ls.f_%s' % t,)):
                 body.append('    pr(%s)' % e); exp.append(str(v))
+        # narrow fields at misaligned offsets (struct MP), in a static and a local struct
+        if not XT:
+            statics.append('static MP gm')
+            body.append('    MP lm')
+            for t, n, v in MP:
+                body += ['    gm.%s = 0 - %d' % (n, -v), '    lm.%s = 0 - %d' % (n, -v)]
+            for t, n, v in MP:
+                for o in ('gm', 'lm'):
+                    body.append('    pr(%s.%s)' % (o, n)); exp.append(str(v))
+                    body.append('    pr(%s.%s >> 4)' % (o, n)); exp.append(str(v >> 4))
         # compound assignment on a static, an array element and a field
         body += ['    g = x', '    g >>= 4', '    pr(g)']; exp.append(str(-1000 >> 4))
         body += ['    la[1] = x', '    la[1] /= 7', '    pr(la[1])']; exp.append(str(tdiv(-1000, 7)))

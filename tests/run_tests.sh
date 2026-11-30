@@ -13284,9 +13284,11 @@ grep -q -- '--arch=x86_64\|--arch=arm64' "$S2_D/check.rcp" && S2_WHY="$S2_WHY [c
 grep -qF -- '--arch=$(KR_HOST_ARCH)' "$S2_D/check.rcp" || S2_WHY="$S2_WHY [check's recipe has no --arch=\$(KR_HOST_ARCH)]"
 s2_res make_rules_use_host_arch "$S2_WHY" "4 rules x 2 hosts, check's recipe"
 
-# 3-4. #400: the warning names the two operators and both groupings; §4 of
-# LANGUAGE.md works the C traps out with values, checked against this compiler
-# (x86_64 and arm64) and the host C compiler.
+# 3-4. #400: the warning names the two operators and both groupings (every
+# operand written a / b / c), also for a pair inside a parenthesised node
+# (`r + (x | y & z)`); explicit parentheses keep it silent. §4 of LANGUAGE.md
+# works the C traps out with values, checked against this compiler (x86_64 and
+# arm64) and the host C compiler.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row c_divergence_warning_names_the_pair "no python3"
 else s2_py c_divergence_warning_names_the_pair s2_cdiv.py warn "$KRC_RAW_CC" "$S2_D/cdiv"; fi
@@ -13301,7 +13303,8 @@ fi
 
 # 5-11. #401: in every -c object format, the zero statics (a scalar, an array,
 # and a scalar assigned a string at run time) live in the zero-fill section
-# and take no file bytes; the initialised one stays in .data with its value.
+# and take no file bytes; the initialised one stays in .data with its value,
+# and so does an f64 -0.0 (zero by value, not by bytes; no floats on riscv32).
 # Read from the file by tests/helpers/s2_objcheck.py.
 for s2_s in "elf_x86_64:x86_64:-c" "elf_arm64:arm64:-c" "elf_riscv32:riscv32:-c" \
             "coff_x86_64:x86_64:--target=windows -c" "coff_arm64:arm64:--target=windows -c" \
@@ -13405,9 +13408,13 @@ else s2_res obj_bss_links_and_runs "$S2_WHY" "ran:$S2_RAN${S2_SK:+; not run:$S2_
 
 # 14-20, 22-27. #399 and the `>>` rule: tests/helpers/s2_signflow.py writes a
 # probe per suite and arch, computes every expected value itself, and runs
-# each leg the arch has (IR, --O0, --legacy; xtensa: freestanding, booted by
-# xt_boot). every_form: the design's §1.1 forms; narrow_loads: int8/16/32
-# fields and elements sign-extended; mixed: a signed static against an
+# each leg the arch has (IR, --O0, --legacy; xtensa: --freestanding only,
+# booted by xt_boot). every_form: the design's §1.1 forms; narrow_loads:
+# int8/16/32 fields and elements sign-extended, also at the misaligned offsets
+# of a packed struct (not on xtensa, where a misaligned 16-bit store hangs,
+# #407, so its fields are ordered widest first). xtensa has no local-struct or
+# method forms: a local struct needs IR_ALLOC, which xtensa does not lower
+# (#408). mixed: a signed static against an
 # unsigned constant; shift: `>>` arithmetic iff its left operand is signed,
 # with the warning exactly once at each unsigned-by-signed shift (x86_64 also
 # as a fat binary).

@@ -2,10 +2,11 @@
 """s2_cdiv.py warn KRC WORKDIR | doc ROOT KRC WORKDIR X86RUNNER A64RUNNER -- the C-divergence rows (#400).
 
 warn: every divergent operator-pair class gives its exact warning -- the two operators in textual order and both
-      groupings -- at the operator the expression's KernRift reading is rooted at, once; the parenthesised,
-      compound-assignment and non-divergent forms stay silent. The probe's operands are named a, b and c, so the
-      text is the same whether the compiler quotes the operands or writes them as a/b/c. The expected texts are
-      written out below by hand, not derived from either precedence table.
+      groupings, every operand written a / b / c -- at the operator the expression's KernRift reading is rooted
+      at, once, including a pair inside a parenthesised node; the explicitly parenthesised, compound-assignment
+      and non-divergent forms stay silent. The probe's operands are not named a, b or c, so quoting the real
+      operands fails. The expected texts are written out below by hand, not derived from either precedence
+      table.
 doc:  LANGUAGE.md section 4 has the KernRift-vs-C trap table
           | C trap | values | KernRift reads | KernRift | C reads | C |
       (a '|' inside a cell written '\\|', as GitHub tables need) with at least the four traps of the design;
@@ -24,20 +25,29 @@ def text(x, y, kr, c):
 probs = []
 
 def warn(KRC, WD):
-    # (expression, expected warning or None, KernRift root operator)
+    # (expression, expected warning or None, KernRift root operator). The operands are NOT a, b and c: the
+    # warning writes every operand as a / b / c (the pinned behaviour), so a compiler that quoted the real
+    # operands (xv, yv, 8, ...) fails here.
     cases = [
-        ('a * b >> c', text('*', '>>', 'a * (b >> c)', '(a * b) >> c'), '*'),
-        ('a | b & c', text('|', '&', '(a | b) & c', 'a | (b & c)'), '&'),
-        ('a - b & c', text('-', '&', 'a - (b & c)', '(a - b) & c'), '-'),
-        ('a & b == c', text('&', '==', '(a & b) == c', 'a & (b == c)'), '=='),
-        ('a << b + c', text('<<', '+', '(a << b) + c', 'a << (b + c)'), '+'),
-        ('a + b & c', text('+', '&', 'a + (b & c)', '(a + b) & c'), '+'),
-        ('(a * b) >> c', None, None),
-        ('a * (b >> c)', None, None),
-        ('a & b | c', None, None),
-        ('a * b + c', None, None),
+        ('xv * yv >> 8', text('*', '>>', 'a * (b >> c)', '(a * b) >> c'), '*'),
+        ('xv | yv & zv', text('|', '&', '(a | b) & c', 'a | (b & c)'), '&'),
+        ('xv - 1 & zv', text('-', '&', 'a - (b & c)', '(a - b) & c'), '-'),
+        ('xv & 1 == zv', text('&', '==', '(a & b) == c', 'a & (b == c)'), '=='),
+        ('xv << yv + zv', text('<<', '+', '(a << b) + c', 'a << (b + c)'), '+'),
+        ('xv + yv & zv', text('+', '&', 'a + (b & c)', '(a + b) & c'), '+'),
+        # a divergent pair inside a parenthesised node still diverges: the parentheses group the whole, not
+        # the pair (#400, missed by the S2 base)
+        ('r + (xv | yv & zv)', text('|', '&', '(a | b) & c', 'a | (b & c)'), '&'),
+        ('r + (xv * ((yv - zv & wv)))', text('-', '&', 'a - (b & c)', '(a - b) & c'), '-'),
+        ('(xv * yv) >> 8', None, None),
+        ('xv * (yv >> 8)', None, None),
+        ('(xv | yv) & zv', None, None),
+        ('r + ((xv | yv) & zv)', None, None),
+        ('xv & yv | zv', None, None),
+        ('xv * yv + zv', None, None),
     ]
-    src = ['fn main() {', '    uint64 a = 3', '    uint64 b = 1000', '    uint64 c = 2', '    uint64 r = 0']
+    src = ['fn main() {', '    uint64 xv = 3', '    uint64 yv = 1000', '    uint64 zv = 2', '    uint64 wv = 7',
+           '    uint64 r = 0']
     want = []
     for i, (e, w, root) in enumerate(cases):
         line = '    uint64 v%d = %s' % (i, e)
@@ -46,7 +56,8 @@ def warn(KRC, WD):
             want.append('s2_cdiv.kr:%d:%d: %s' % (len(src) + 1, col, w))
         src.append(line)
         src.append('    r = r + v%d' % i)
-    src += ['    r += b & c', '    r &= a + b', '    exit(r)', '}']
+    src += ['    r += yv & zv', '    r &= xv + yv', '    r <<= xv + 0', '    exit(r)', '}']
+    silent = sum(1 for c in cases if c[1] is None) + 3
     p = os.path.join(WD, 's2_cdiv.kr')
     open(p, 'w').write('\n'.join(src) + '\n')
     r = subprocess.run([KRC, '--arch=x86_64', 's2_cdiv.kr', '-o', 's2_cdiv'], cwd=WD, capture_output=True,
@@ -58,7 +69,7 @@ def warn(KRC, WD):
         if n != 1: probs.append('want once, got %d times: %s' % (n, w))
     for g in got:
         if g not in want: probs.append('unexpected: ' + g)
-    if not probs: print('ok warn: %d divergent pairs named, 6 silent forms' % len(want))
+    if not probs: print('ok warn: %d divergent pairs named, %d silent forms' % (len(want), silent))
 
 def run_kr(KRC, arch, runner, WD, name, decls, expr):
     src = 'fn main() {\n%s    uint64 r = %s\n    println(r)\n}\n' % (''.join('    uint64 %s = %s\n' % d for d in decls), expr)

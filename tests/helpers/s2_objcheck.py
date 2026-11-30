@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """s2_objcheck.py OBJ [--expect=bss] [--za=N] -- where a -c object's statics live, read straight from the file (#401).
 
-The probe object (the S2 rows' bssp.kr) has one exported function per static: r_zs (a zero scalar), r_za (a zero
-array), r_sp (a zero scalar assigned a string at run time) and r_iv (an initialised scalar whose bytes are
-0x1122334455667788, or 0x11223344 on riscv32). Every static relocation inside a function's code is resolved to
+The probe object (tests/fixtures/s2_bssp.kr, s2_bssp32.kr) has one exported function per static: r_zs (a zero
+scalar), r_za (a zero array), r_sp (a zero scalar assigned a string at run time), r_iv (an initialised scalar whose
+bytes are 0x1122334455667788, or 0x11223344 on riscv32) and, except on riscv32, r_nz (f64 -0.0). Every static relocation inside a function's code is resolved to
 (section, offset) -- ELF: the section symbol + addend (x86_64 PC32: + 4); COFF: the section-start symbol + the
 addend held in the instruction (REL32 disp32; arm64 ADRP pages + 12A/12L low bits); Mach-O x86_64: the
 non-external SIGNED relocation's section ordinal and the address encoded in the instruction; Mach-O arm64: the
@@ -18,7 +18,8 @@ PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEND -- and the format's bookkeeping
 --expect=bss: r_zs, r_za and r_sp must refer to the zero section (ELF SHT_NOBITS .bss, COFF .bss with
 IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), which must hold no file bytes, each
 at an offset where the whole static (one word; za: --za=N words, default 8192) fits in the section and overlaps
-no other; r_iv must refer to .data / __data at an offset holding its bytes.
+no other; r_iv and (64-bit objects) r_nz, an f64 -0.0 that is zero by value but not by bytes, must refer to .data / __data
+at an offset holding their bytes.
 Without --expect it prints what it found. Exit 0 = every check passed."""
 ZA = 8192
 import struct, sys
@@ -246,13 +247,16 @@ def main():
     spans.sort()
     for (a0, a1, fa), (b0, b1, fb) in zip(spans, spans[1:]):
         if fa != fb and b0 < a1: probs.append('%s (%#x..%#x) overlaps %s (%#x..%#x)' % (fa, a0, a1, fb, b0, b1))
-    if 'r_iv' not in by: probs.append('r_iv: no static reference found')
-    else:
-        for sec, off in by['r_iv']:
+    # r_iv: an initialised scalar; r_nz (64-bit objects only, riscv32 has no floats): f64 -0.0, zero by value but
+    # not by bytes, so it is initialised data too
+    inits = [('r_iv', bytes.fromhex('8877665544332211') if w == 8 else bytes.fromhex('44332211'))]
+    if w == 8: inits.append(('r_nz', bytes.fromhex('0000000000000080')))
+    for fn, want in inits:
+        if fn not in by: probs.append('%s: no static reference found' % fn); continue
+        for sec, off in by[fn]:
             s = o.sec(sec)
-            want = bytes.fromhex('8877665544332211') if b'\x88\x77\x66\x55\x44\x33\x22\x11' in b else bytes.fromhex('44332211')
-            if s is None or s['kind'] != 'data': probs.append('r_iv refers to %s+%#x (an initialised static; want .data)' % (sec, off))
-            elif b[s['off'] + off:s['off'] + off + len(want)] != want: probs.append('r_iv refers to %s+%#x, which does not hold its value' % (sec, off))
+            if s is None or s['kind'] != 'data': probs.append('%s refers to %s+%#x (an initialised static; want .data)' % (fn, sec, off))
+            elif b[s['off'] + off:s['off'] + off + len(want)] != want: probs.append('%s refers to %s+%#x, which does not hold its bytes %s' % (fn, sec, off, want.hex()))
     for p in probs: print('PROBLEM: ' + p)
     print('%s: %d static references, %d problems' % (args[0], len(o.refs), len(probs)))
     sys.exit(1 if probs else 0)
