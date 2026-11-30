@@ -15715,13 +15715,13 @@ rm -f "$DIR/../a2r_tmp_$$.kr"
 # (rows 8-10), which exist solely because KernRift collapses & ^ | to one level.
 a3_fire() {
     printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 d=3 u64 r = %s  exit(r) }\n' "$2" > "$DIR/../a3_tmp_$$.kr"
-    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
     if [ "$a3_n" -ge 1 ]; then a3_pass=$((a3_pass + 1)); else
         a3_bad="$a3_bad $1"; fi
 }
 a3_silent() {
     printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 d=3 u64 r = %s  exit(r) }\n' "$2" > "$DIR/../a3_tmp_$$.kr"
-    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
     if [ "$a3_n" = "0" ]; then a3_pass=$((a3_pass + 1)); else
         a3_bad="$a3_bad $1"; fi
 }
@@ -15763,10 +15763,10 @@ a3_silent minus_plus      'a - b + c'
 a3_silent shift_shift     'a >> b >> c'
 a3_n=0
 printf 'fn main(){ u64 x=7 u64 a=1 u64 b=2\n x &= a + b\n exit(x) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 [ "$a3_n" = "0" ] && a3_pass=$((a3_pass + 1)) || a3_bad="$a3_bad compound_assign"
 printf 'fn main(){ u64 s=0\n for i in 0..4 { s = s + i }\n exit(s) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 [ "$a3_n" = "0" ] && a3_pass=$((a3_pass + 1)) || a3_bad="$a3_bad for_increment"
 if [ "$a3_pass" = "12" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_silent_on_correct_code: PASS (12 shapes incl. desugared)"
@@ -15779,9 +15779,9 @@ fi
 # what catches that, and this makes the pairing explicit rather than implied.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + b & c  exit(r) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_ctl=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_ctl=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + (b & c)  exit(r) }\n' > "$DIR/../a3_tmp2_$$.kr"
-a3_ctl2=$($KRC "$DIR/../a3_tmp2_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_ctl2=$($KRC "$DIR/../a3_tmp2_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 if [ "$a3_ctl" -ge 1 ] && [ "$a3_ctl2" = "0" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_paren_is_the_difference: PASS (same expression, parens flip it)"
 else
@@ -15794,10 +15794,10 @@ rm -f "$DIR/../a3_tmp_$$.kr" "$DIR/../a3_tmp2_$$.kr"
 # self-build plus every std module and example -- this bar was originally set
 # when the tree was much smaller, and it still holds.
 TOTAL=$((TOTAL + 1))
-a3_scale=$($KRC "$DIR/../build/krc.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_scale=$($KRC "$DIR/../build/krc.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 a3_std=0
 for a3_f in "$DIR"/../std/*.kr; do
-    a3_std=$((a3_std + $($KRC "$a3_f" -o /dev/null 2>&1 | grep -c 'groups differently')))
+    a3_std=$((a3_std + $($KRC "$a3_f" -o /dev/null 2>&1 | grep -c 'group differently in C')))
 done
 if [ "$a3_scale" = "0" ] && [ "$a3_std" = "0" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_tree_stays_clean: PASS (self-build 0, std/ 0)"
@@ -15813,8 +15813,8 @@ fi
 # broken build.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + b & c  exit(r) }\n' > "$DIR/../w_tmp_$$.kr"
-w_off=$($KRC "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
-w_on=$($KRC -w "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+w_off=$($KRC "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
+w_on=$($KRC -w "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 # The error probe MUST travel the path -w intercepts. Two earlier probes did
 # not, and both passed while -w wrongly suppressed diag_emit ENTIRELY: an
 # undefined call and a duplicate FUNCTION both go through report_error_at.
@@ -15851,7 +15851,7 @@ TOTAL=$((TOTAL + 1))
   echo '}'
 } > "$DIR/../cap_tmp_$$.kr"
 cap_out=$($KRC "$DIR/../cap_tmp_$$.kr" -o /dev/null 2>&1)
-cap_shown=$(printf '%s' "$cap_out" | grep -c 'groups differently')
+cap_shown=$(printf '%s' "$cap_out" | grep -c 'group differently in C')
 cap_drop=$(printf '%s' "$cap_out" | sed -n 's/.*\.\.\. \([0-9]*\) further diagnostic.*/\1/p')
 cap_ok=1
 cap_why=""
@@ -15869,7 +15869,7 @@ fi
 TOTAL=$((TOTAL + 1))
 capw_out=$($KRC -w "$DIR/../cap_tmp_$$.kr" -o /dev/null 2>&1)
 if [ "$(printf '%s' "$capw_out" | grep -c 'further diagnostic')" = "0" ] \
-   && [ "$(printf '%s' "$capw_out" | grep -c 'groups differently')" = "0" ]; then
+   && [ "$(printf '%s' "$capw_out" | grep -c 'group differently in C')" = "0" ]; then
     PASS=$((PASS + 1)); echo "  minus_w_consumes_no_diag_cap: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: minus_w_consumes_no_diag_cap (suppressed warnings still filled the table)"

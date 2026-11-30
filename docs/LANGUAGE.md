@@ -356,6 +356,57 @@ loosest (matching `binop_precedence` in `src/parser.kr` and the table in
 > `6 & 1 == 0` is `(6 & 1) == 0` (true), and `2 + 3 & 4` is `2 + (3 & 4)`
 > = 2. Parenthesize when porting C code.
 
+### KernRift and C group differently
+
+The same text can mean something else in C. Side by side, tightest first:
+
+| KernRift                           | C                         |
+|------------------------------------|---------------------------|
+| `&`, `\|`, `^` (one level, left to right) | `*`, `/`, `%`     |
+| `<<`, `>>`                         | `+`, `-`                  |
+| `*`, `/`, `%`                      | `<<`, `>>`                |
+| `+`, `-`                           | `<`, `<=`, `>`, `>=`      |
+| `<`, `<=`, `>`, `>=`               | `==`, `!=`                |
+| `==`, `!=`                         | `&`                       |
+| `&&`                               | `^`                       |
+| `\|\|`                             | `\|`                      |
+|                                    | `&&`, then `\|\|`          |
+
+The traps, worked out with values (each one compiles as written in both
+languages and gives these results):
+
+| C trap | values | KernRift reads | KernRift | C reads | C |
+|---|---|---|---|---|---|
+| `a * b >> 8` | a = 3, b = 1000 | `a * (b >> 8)` | 9 | `(a * b) >> 8` | 11 |
+| `a \| b & c` | a = 4, b = 2, c = 3 | `(a \| b) & c` | 2 | `a \| (b & c)` | 6 |
+| `x + n - 1 & mask` | x = 13, n = 8, mask = 7 | `x + n - (1 & mask)` | 20 | `(x + n - 1) & mask` | 4 |
+| `x & 1 == 0` | x = 4 | `(x & 1) == 0` | 1 | `x & (1 == 0)` | 0 |
+
+- `a * b >> 8` is the fixed-point multiply: in KernRift it shifts `b` first,
+  so write `(a * b) >> 8`.
+- `a | b & c`: `&`, `|` and `^` share one level here and group left to right,
+  so the `|` happens first; C does the `&` first.
+- `x + n - 1 & mask` (rounding up to a power of two): KernRift masks only the
+  `1`; write `(x + n - 1) & mask`.
+- `x & 1 == 0`: KernRift reads it as you meant, `(x & 1) == 0`; C does not,
+  it reads `x & (1 == 0)`. The warning still fires, because the same text
+  means something else in C.
+
+**Porting rule:** parenthesise every mix of a bit operator or a shift with
+arithmetic, with a comparison, or with another bit operator.
+
+The compiler warns wherever a pair of operators would group differently in
+C, naming the two operators and both groupings, with the operands written
+`a`, `b` and `c` (the caret points at the expression):
+
+```
+p.kr:3:18: warning: '*' and '>>' group differently in C: KernRift reads 'a * b >> c' as 'a * (b >> c)', C as '(a * b) >> c' -- add parentheses to say which you mean
+```
+
+It also warns inside parentheses that group a whole expression
+(`r + (a | b & c)`), and stays silent once the pair itself is parenthesised
+(`(a | b) & c`) and on compound assignments (`x &= a + b`).
+
 `<`, `<=`, `>`, `>=` are **type-directed**: when either operand has a
 signed type (`i8`..`i64`) the comparison is signed; otherwise it is
 unsigned. The `signed_lt` / `signed_gt` / `signed_le` / `signed_ge`
