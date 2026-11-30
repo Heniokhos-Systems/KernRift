@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""s2_objcheck.py OBJ [--expect=bss] [--za=N] -- where a -c object's statics live, read straight from the file (#401).
+"""s2_objcheck.py OBJ [--expect=bss] [--za=N] [--sizes=D,Z] -- where a -c object's statics live, read straight
+from the file (#401).
 
 The probe object (tests/fixtures/s2_bssp.kr, s2_bssp32.kr) has one exported function per static: r_zs (a zero
 scalar), r_za (a zero array), r_sp (a zero scalar assigned a string at run time), r_iv (an initialised scalar whose
 bytes are 0x1122334455667788, or 0x11223344 on riscv32) and, except on riscv32, r_nz (f64 -0.0). Every static relocation inside a function's code is resolved to
 (section, offset) -- ELF: the section symbol + addend (x86_64 PC32: + 4); COFF: the section-start symbol + the
 addend held in the instruction (REL32 disp32; arm64 ADRP pages + 12A/12L low bits); Mach-O x86_64: the
-non-external SIGNED relocation's section ordinal and the address encoded in the instruction; Mach-O arm64: the
-PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEND -- and the format's bookkeeping is checked:
+non-external SIGNED relocation's section ordinal and the address encoded in the instruction (which must lie in
+that section); Mach-O arm64: the PAGE21/PAGEOFF12 symbol + its ARM64_RELOC_ADDEND, in the symbol's own section
+-- and the format's bookkeeping is checked:
   ELF    sh_info = the index of the first non-LOCAL symbol and every symbol before it is LOCAL; every r_info symbol
          index is in range; every symbol's st_shndx names a real section.
   COFF   every symbol's SectionNumber is in range; each section-definition aux record's Length and
@@ -20,7 +22,8 @@ IMAGE_SCN_CNT_UNINITIALIZED_DATA and no raw data, Mach-O S_ZEROFILL __bss), whic
 at an offset where the whole static (one word; za: --za=N words, default 8192) fits in the section and overlaps
 no other; r_iv and (64-bit objects) r_nz, an f64 -0.0 that is zero by value but not by bytes, must refer to .data / __data
 at an offset holding their bytes.
-Without --expect it prints what it found. Exit 0 = every check passed."""
+--sizes=D,Z: the data section holds D bytes and the zero-fill section Z (the odd-size leg, s2_bssodd.kr).
+Without --expect or --sizes it prints what it found. Exit 0 = every check passed."""
 ZA = 8192
 import struct, sys
 
@@ -120,6 +123,9 @@ def coff(b):
         va, si, typ = u('<IIH', b, t['rlp'] + 10 * i)
         sym = syms[si] if si < len(syms) else None
         if sym is None: o.problems.append('COFF relocation symbol index %d is not a symbol' % si); continue
+        if sym['name'] == '$krs' and 1 <= sym['sec'] <= nsec and secs[sym['sec'] - 1]['ch'] & 0x20:
+            o.problems.append('COFF static reference at %#x (in %s): its $krs symbol names %s, a code section' % (va, fn_at(o, va), secs[sym['sec'] - 1]['name']))
+            continue
         if not (1 <= sym['sec'] <= nsec) or secs[sym['sec'] - 1]['ch'] & 0x20: continue
         tsec = secs[sym['sec'] - 1]['name']
         if mach == 0x8664 and typ == 4:                                        # REL32: addend in the disp32
@@ -196,26 +202,42 @@ def macho(b):
             if s_['name'] == '__text': continue
             extra = {1: 0, 5: 1, 6: 2, 7: 4}[typ]
             target = t['addr'] + addr + 4 + extra + u('<i', code, addr)[0]
-            hit = [x for x in secs if x['addr'] <= target <= x['addr'] + x['size'] and not x['name'] == '__text']
-            o.refs.append((addr, hit[0]['name'] if hit else '?', target - (hit[0]['addr'] if hit else 0)))
+            # the section is the relocation's ordinal (the linker's view), not a search by address: __bss starts
+            # where __data ends, so an address at that boundary belongs to whichever section the ordinal names
+            if not s_['addr'] <= target <= s_['addr'] + s_['size']:
+                o.problems.append('Mach-O SIGNED at %#x: address %#x is outside its section %s (ordinal %d)' % (addr, target, s_['name'], sym))
+            o.refs.append((addr, s_['name'], target - s_['addr']))
         else:
             if typ != 3 or not ext: continue                                   # PAGE21 only (PAGEOFF12 has the same target)
             sy = syms[sym]
             if sy['sect'] == ti + 1: continue
             target = sy['value'] + pending_add.pop(addr, 0)
-            hit = [x for x in secs if x['addr'] <= target <= x['addr'] + x['size'] and x['name'] != '__text']
-            o.refs.append((addr, hit[0]['name'] if hit else '?', target - (hit[0]['addr'] if hit else 0)))
+            s_ = secs[sy['sect'] - 1] if 1 <= sy['sect'] <= len(secs) else None   # the symbol's own section
+            if s_ is None or not s_['addr'] <= target <= s_['addr'] + s_['size']:
+                o.problems.append('Mach-O PAGE21 at %#x: %s + addend = %#x is outside its symbol\'s section' % (addr, sy['name'], target))
+                continue
+            o.refs.append((addr, s_['name'], target - s_['addr']))
     return o
+
+def fn_at(o, site):
+    return next((f for f, (s, e) in o.funcs.items() if s <= site < e), '?')
 
 def load(path):
     b = open(path, 'rb').read()
-    if b[:4] == b'\x7fELF': return elf(b), b
-    if b[:4] == b'\xcf\xfa\xed\xfe': return macho(b), b
-    return coff(b), b
+    if b[:4] == b'\x7fELF': o = elf(b)
+    elif b[:4] == b'\xcf\xfa\xed\xfe': o = macho(b)
+    else: o = coff(b)
+    # every static reference must land inside the section its relocation names (one past its end allowed)
+    for site, sec, off in o.refs:
+        s_ = o.sec(sec)
+        if s_ is not None and not 0 <= off <= s_['size']:
+            o.problems.append('static reference at %#x (in %s) lands at %s+%#x, outside its relocation\'s section %s (%#x bytes)' % (site, fn_at(o, site), sec, off, sec, s_['size']))
+    return o, b
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     expect = 'bss' if '--expect=bss' in sys.argv else None
+    sizes = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sizes=')), None)
     global ZA
     ZA = next((int(a[5:]) for a in sys.argv[1:] if a.startswith('--za=')), 8192)
     o, b = load(args[0])
@@ -224,6 +246,16 @@ def main():
     for site, sec, off in o.refs:
         fn = next((f for f, (s, e) in o.funcs.items() if s <= site < e), None)
         by.setdefault(fn, set()).add((sec, off))
+    if sizes:
+        # --sizes=D,Z: the data section (.data / __data) holds D bytes and the zero-fill section Z, nothing else
+        D, Z = (int(x, 0) for x in sizes.split(','))
+        dsec = [x for x in o.sections if x['name'] in ('.data', '__data')]
+        zsec = [x for x in o.sections if x['kind'] == 'zero']
+        if [x['size'] for x in dsec] != [D]: probs.append('data section sizes %s, want [%#x]' % ([hex(x['size']) for x in dsec], D))
+        if [x['size'] for x in zsec] != [Z]: probs.append('zero-fill section sizes %s, want [%#x]' % ([hex(x['size']) for x in zsec], Z))
+        for p in probs: print('PROBLEM: ' + p)
+        print('%s: data %s, zero-fill %s, %d problems' % (args[0], [hex(x['size']) for x in dsec], [hex(x['size']) for x in zsec], len(probs)))
+        sys.exit(1 if probs else 0)
     if not expect:
         for f in sorted(by, key=str): print('%s -> %s' % (f, sorted(by[f])))
         for s in o.sections: print('section %s kind %s size %d filebytes %d' % (s['name'], s['kind'], s['size'], s['filebytes']))

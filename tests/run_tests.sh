@@ -13326,13 +13326,22 @@ for s2_s in "elf_x86_64:x86_64:-c" "elf_arm64:arm64:-c" "elf_riscv32:riscv32:-c"
 $s2_s
 EOF
     TOTAL=$((TOTAL + 1))
-    s2_k="$S2_F/s2_bssp.kr"; [ $s2_a = riscv32 ] && s2_k="$S2_F/s2_bssp32.kr"
+    s2_k="$S2_F/s2_bssp.kr"; s2_ko="$S2_F/s2_bssodd.kr"
+    [ $s2_a = riscv32 ] && { s2_k="$S2_F/s2_bssp32.kr"; s2_ko="$S2_F/s2_bssodd32.kr"; }
     if ! command -v python3 > /dev/null 2>&1; then skip_row obj_zero_statics_in_bss_$s2_n "no python3"; continue; fi
-    rm -f "$S2_D/b.o"
-    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_fl "$s2_k" -o "$S2_D/b.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/b.o" ]; then
-        FAIL=$((FAIL + 1)); echo "FAIL: obj_zero_statics_in_bss_$s2_n (krc: $(grep -m1 error "$S2_D/err" | cut -c1-140))"; continue
-    fi
-    s2_py obj_zero_statics_in_bss_$s2_n s2_objcheck.py "$S2_D/b.o" --expect=bss
+    S2_WHY=""; S2_OKT=""
+    # leg 1: the mixed probe; leg 2: odd-size statics, padded to 8-byte slots (.data 0x10, zero-fill 0x18)
+    for s2_leg in "$s2_k|--expect=bss" "$s2_ko|--sizes=0x10,0x18"; do
+        s2_src=${s2_leg%%|*}; s2_opt=${s2_leg#*|}
+        rm -f "$S2_D/b.o"
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_fl "$s2_src" -o "$S2_D/b.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/b.o" ]; then
+            S2_WHY="$S2_WHY [${s2_src##*/}: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+        fi
+        s2_o=$(timeout -k 5 300 python3 -I "$S2_H/s2_objcheck.py" "$S2_D/b.o" $s2_opt 2>&1); s2_rc=$?
+        if [ $s2_rc = 0 ]; then S2_OKT="$S2_OKT ${s2_src##*/}: ${s2_o##*$'\n'};"
+        else S2_WHY="$S2_WHY [${s2_src##*/}: $(printf '%s\n' "$s2_o" | head -3 | tr '\n' ' ' | cut -c1-300)]"; fi
+    done
+    s2_res obj_zero_statics_in_bss_$s2_n "$S2_WHY" "${S2_OKT% ;}"
 done
 
 # 12. Guard: an object with no zero static is byte-identical to the one
