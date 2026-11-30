@@ -1369,10 +1369,10 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // field loads reuse the src2 slot the same way the x86/arm64 backends
     // read it — ir_aarch64.kr:1698, ir.kr:10551); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
-    // reason. IR has no signed-load marking anywhere in ir.kr — x86 uses
-    // movzx and arm64 uses ldrb/ldrh (never a sign-extending load) for
-    // every narrow load in the tree, so lbu/lhu/lw (zero-extending) cover
-    // every width; there is no lb/lh case to reach.
+    // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
+    // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
+    // takes lb/lh; a 4-byte load is the word (lw) either way, so it is
+    // never marked here.
     if op == 30 {
         uint64 width = imm
         if width == 0 && s2_v != 0 { width = s2_v }

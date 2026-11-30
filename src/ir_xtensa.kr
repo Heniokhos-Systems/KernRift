@@ -2039,14 +2039,14 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // are folded into a prior ADD by the IR lowering, so the address is
     // entirely in src1. Width can arrive in imm OR src2 (struct field
     // loads reuse the src2 slot — ir.kr:4118/4154/4220 — the same as the
-    // riscv/arm64 backends read it). IR has no signed-load marking
-    // anywhere in ir.kr (riscv's comment at the same site: x86 uses movzx,
-    // arm64 ldrb/ldrh, never a sign-extending load, for every narrow load
-    // in the tree) — l8ui/l16ui/l32i (zero-extending, matching riscv's
-    // lbu/lhu/lw) cover every width. l16si is defined and golden-diff
-    // verified (Task 2) but has no IR_LOAD caller to reach it — kept for a
-    // future signed-load IR shape, unused here exactly as riscv's `lh`
-    // would be.
+    // riscv/arm64 backends read it). l8ui/l16ui/l32i zero-extend (as riscv's
+    // lbu/lhu/lw) unless ir.kr marks the load IR_LOAD_SX (width | 0x100,
+    // #399: a declared int8/int16 value): a 2-byte one takes l16si
+    // (golden-diff verified at Task 2); a 1-byte one has no l8si on this
+    // core, so it is l8ui and then slli/srai by 24 on the same register.
+    // A 4-byte load is the word (l32i) either way, so it is never marked.
+    // Neither form adds a vreg: the extension is part of the load's own
+    // lowering.
     if op == 30 {
         uint64 width = imm
         if width == 0 && s2_v != 0 { width = s2_v }
