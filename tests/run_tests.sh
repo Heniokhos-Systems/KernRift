@@ -11261,7 +11261,8 @@ l1_coff obj_export_coff_x86_64_wine 11 "$L1_OR/exp.kr" "$L1_OR/c_win.c"
 # multi, ext, strl, fa and exp, each linked by lld-link /machine:arm64 with
 # c_win.c (exp has no ADRP: it must link, #296); every decoded ADRP pair of
 # the image must land in .data or .text (tests/helpers/a64_adrp_targets.py),
-# and multi's 11 static references in .data. Red:
+# and multi's 11 static references in .data (the image's: lld-link merges
+# the object's .bss, where #401 puts multi's zero statics, into it). Red:
 # undefined symbol f (#296); renamed, the targets fall outside every section.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1 || ! l1_win_tools; then
@@ -11339,7 +11340,8 @@ for L1_S in x86_64:"3 X86_64_RELOC_SIGNED:11" arm64:"3 ARM64_RELOC_PAGE21:11 ARM
 done
 # obj_macho_link_<arch>: multi, strl, fa and exp linked by ld64.lld with the
 # hosted C caller (built for <arch>-apple-macos11): every reference f makes
-# must resolve into __data (multi's statics) or __text (strl's string, fa's g):
+# must resolve into __data or __bss (multi's statics: s and ro in __data, the
+# zero ones in __bss since #401, both present) or __text (strl's string, fa's g):
 # arm64 decoded by tests/helpers/a64_adrp_targets.py --list, x86_64 from
 # llvm-objdump's `##` targets; on arm64 no relocation may name ltmp0 (CI
 # found Apple's ld refusing it). Runtime: CI test-macos / test-macos-x64.
@@ -11351,7 +11353,7 @@ for L1_A in x86_64 arm64; do
     L1_W=""
     rm -f $L1_D/cm.o
     clang --target=$L1_A-apple-macos11 -O1 -c "$L1_OR/c_macos.c" -o $L1_D/cm.o > /dev/null 2>&1 || L1_W="the C caller does not build;"
-    for L1_S in multi:__data strl:__text fa:__text exp:-; do
+    for L1_S in multi:__data,__bss strl:__text fa:__text exp:-; do
         L1_F=${L1_S%%:*}; L1_E=${L1_S#*:}
         rm -f $L1_D/m.o $L1_D/mm
         if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$L1_A --target=macos -c "$L1_OR/$L1_F.kr" -o $L1_D/m.o > $L1_D/err 2>&1; then
@@ -11368,19 +11370,22 @@ for L1_A in x86_64 arm64; do
             L1_W="$L1_W $L1_F: a relocation names ltmp0 (Apple ld: invalid r_symbolnum);"
         fi
         python3 -B "$DIR/helpers/a64_adrp_targets.py" --list $L1_D/mm _f > $L1_D/t 2>&1
-        if [ ! -s $L1_D/t ] || grep -qv " in $L1_E\$" $L1_D/t; then
-            L1_W="$L1_W $L1_F: $(grep -v " in $L1_E\$" $L1_D/t | head -1) (want every reference in $L1_E);"
+        L1_RE=" in (${L1_E//,/|})\$"
+        if [ ! -s $L1_D/t ] || grep -qvE "$L1_RE" $L1_D/t; then
+            L1_W="$L1_W $L1_F: $(grep -vE "$L1_RE" $L1_D/t | head -1) (want every reference in $L1_E);"
         fi
+        for L1_C in ${L1_E//,/ }; do grep -q " in $L1_C\$" $L1_D/t || L1_W="$L1_W $L1_F: no reference into $L1_C;"; done
     done
-    if [ -z "$L1_W" ]; then l1_ok obj_macho_link_$L1_A "statics resolve into __data, the string and fn_addr into __text, _f links (runtime: CI)"
+    if [ -z "$L1_W" ]; then l1_ok obj_macho_link_$L1_A "statics resolve into __data and __bss, the string and fn_addr into __text, _f links (runtime: CI)"
     else l1_bad obj_macho_link_$L1_A "$L1_W"; fi
 done
 # obj_macho_far_refs_arm64 (#345): ARM64_RELOC_ADDEND holds a signed 24-bit
 # addend, so a reference 8 MiB or more past its symbol resolved elsewhere. Two
 # objects linked by ld64.lld with the hosted C caller: far.kr's static 9000000
-# bytes into __data, and a "hello" placed after a 9000000-byte string literal
-# (more than 8 MiB past f's start). Every reference f makes must resolve: the
-# static to __data + 9000000, the string to the bytes `hello`. Red (main@A1
+# bytes into its section (__bss since #401: far.kr's statics are all zero),
+# and a "hello" placed after a 9000000-byte string literal (more than 8 MiB
+# past f's start). Every reference f makes must resolve: the static to __bss +
+# 9000000, the string to the bytes `hello`. Red (main@A1
 # and L1 before #345): targets outside every section.
 TOTAL=$((TOTAL + 1))
 if ! command -v ld64.lld > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1 || ! command -v llvm-objcopy > /dev/null 2>&1 \
@@ -11411,9 +11416,9 @@ for l in subprocess.run(['llvm-objdump', '-h', img], capture_output=True, text=T
 tg = [(int(m.group(1), 16), m.group(2)) for m in re.finditer(r'-> 0x([0-9a-f]+) in (\S+)', open(lst).read())]
 if not tg: print('no references decoded'); sys.exit()
 if kind == 'data':
-    bad = [hex(t) for t, s in tg if s != '__data']
-    if bad: print('outside __data: ' + ' '.join(bad)); sys.exit()
-    if secs['__data'] + 9000000 not in [t for t, s in tg]: print('no reference to __data + 9000000'); sys.exit()
+    bad = [hex(t) for t, s in tg if s != '__bss']
+    if bad: print('outside __bss: ' + ' '.join(bad)); sys.exit()
+    if secs['__bss'] + 9000000 not in [t for t, s in tg]: print('no reference to __bss + 9000000'); sys.exit()
 else:
     subprocess.run(['llvm-objcopy', '--dump-section', '__TEXT,__text=' + img + '.text', img], capture_output=True)
     b = open(img + '.text', 'rb').read()
@@ -11426,7 +11431,7 @@ L1PY
 )
         [ "$L1_O" = ok ] || L1_W="$L1_W $L1_N: $L1_O;"
     done
-    if [ -z "$L1_W" ]; then l1_ok obj_macho_far_refs_arm64 "a static 9000000 bytes into __data and a string 9 MB past f resolve exactly (runtime: CI macho_obj_far_static_arm64)"
+    if [ -z "$L1_W" ]; then l1_ok obj_macho_far_refs_arm64 "a static 9000000 bytes into __bss and a string 9 MB past f resolve exactly (runtime: CI macho_obj_far_static_arm64)"
     else l1_bad obj_macho_far_refs_arm64 "$L1_W"; fi
 fi
 # Control (green at base): a Mach-O object without statics, arm64 references
