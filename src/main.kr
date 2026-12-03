@@ -11091,6 +11091,8 @@ fn main() {
                 apk_set_key_path(arg + 10)
             } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
                 apk_set_icon_path(arg + 11)
+            } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
+                apk_add_asset(arg + 12)
             } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
                 apk_add_permission(arg + 11)
             } else if str_eq_full(arg, "--apk-fat") != 0 {

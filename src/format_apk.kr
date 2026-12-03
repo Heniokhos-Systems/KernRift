@@ -20,6 +20,9 @@ static uint64 apk_cfg_v1       = 0
 static uint64 apk_cfg_min_sdk  = 24
 static uint64 apk_cfg_perms    = 0
 static uint64 apk_cfg_perm_cnt = 0
+static uint64 apk_cfg_asset_src = 0
+static uint64 apk_cfg_asset_dst = 0
+static uint64 apk_cfg_asset_cnt = 0
 
 @export
 fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
@@ -50,6 +53,32 @@ fn apk_set_min_sdk(uint64 v) { apk_cfg_min_sdk = v }
 
 @export
 fn apk_is_fat() -> uint64 { return apk_cfg_fat }
+
+@export
+fn apk_add_asset(uint64 spec) {
+    if apk_cfg_asset_src == 0 {
+        apk_cfg_asset_src = cg_alloc_or_die(16 * 8, "apk asset src")
+        apk_cfg_asset_dst = cg_alloc_or_die(16 * 8, "apk asset dst")
+    }
+    if apk_cfg_asset_cnt >= 16 { return }
+    uint64 colon = 0
+    uint64 found = 0
+    while load8(spec + colon) != 0 {
+        if load8(spec + colon) == 58 { found = 1; break }
+        colon = colon + 1
+    }
+    if found == 0 || colon == 0 || load8(spec + colon + 1) == 0 {
+        write(2, "error: --apk-asset requires <host_path>:<apk_path>\n", 51)
+        fatal_exit()
+    }
+    uint64 src = cg_alloc_or_die(colon + 1, "apk asset src str")
+    uint64 i = 0
+    while i < colon { store8(src + i, load8(spec + i)); i = i + 1 }
+    store8(src + colon, 0)
+    store64(apk_cfg_asset_src + apk_cfg_asset_cnt * 8, src)
+    store64(apk_cfg_asset_dst + apk_cfg_asset_cnt * 8, spec + colon + 1)
+    apk_cfg_asset_cnt = apk_cfg_asset_cnt + 1
+}
 
 @export
 fn apk_add_permission(uint64 s) {
@@ -393,15 +422,16 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
                                           apk_cfg_perms, apk_cfg_perm_cnt, has_icon)
     uint64 axml_len = axml_get_len()
 
-    // Collect up to 8 ZIP entries (up to 5 payload + 3 META-INF v1 entries)
-    u64[10] e_name
-    u64[10] e_nlen
-    u64[10] e_data
-    u64[10] e_dlen
-    u64[10] e_crc
-    u64[10] e_align
-    u64[10] e_lfh
+    // Collect up to 32 ZIP entries (up to 5 base + 16 assets + 3 META-INF v1 entries)
+    u64[32] e_name
+    u64[32] e_nlen
+    u64[32] e_data
+    u64[32] e_dlen
+    u64[32] e_crc
+    u64[32] e_align
+    u64[32] e_lfh
     uint64 n_ent = 0
+    uint64 extra_asset_bytes = 0
 
     // Entry: AndroidManifest.xml
     store64(e_name  + n_ent * 8, "AndroidManifest.xml")
@@ -450,17 +480,36 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         n_ent = n_ent + 1
     }
 
+    // Optional --apk-asset=<host_path>:<apk_path> entries
+    uint64 ai = 0
+    while ai < apk_cfg_asset_cnt {
+        uint64 asrc = load64(apk_cfg_asset_src + ai * 8)
+        uint64 adst = load64(apk_cfg_asset_dst + ai * 8)
+        u64[1] alen_box
+        uint64 abuf = apk_read_file_all(asrc, alen_box)
+        uint64 alen = load64(alen_box)
+        store64(e_name  + n_ent * 8, adst)
+        store64(e_nlen  + n_ent * 8, str_len(adst))
+        store64(e_data  + n_ent * 8, abuf)
+        store64(e_dlen  + n_ent * 8, alen)
+        store64(e_crc   + n_ent * 8, apk_crc32(abuf, alen))
+        store64(e_align + n_ent * 8, 4)
+        extra_asset_bytes = extra_asset_bytes + alen + 512
+        n_ent = n_ent + 1
+        ai = ai + 1
+    }
+
     // Optional APK Signature Scheme v1 (JAR signing: META-INF/MANIFEST.MF, CERT.SF, CERT.EC)
     if do_v1 != 0 {
         uint64 n_payload = n_ent
-        uint64 mf_buf = cg_alloc_or_die(4096, "apk MANIFEST.MF")
-        uint64 sf_buf = cg_alloc_or_die(4096, "apk CERT.SF")
+        uint64 mf_buf = cg_alloc_or_die(8192, "apk MANIFEST.MF")
+        uint64 sf_buf = cg_alloc_or_die(8192, "apk CERT.SF")
         uint64 mp = 0
         mp = apk_buf_bytes(mf_buf, mp, "Manifest-Version: 1.0\r\nCreated-By: KernRift\r\n\r\n", 47)
 
         // Track each MANIFEST.MF section [start, len] for CERT.SF
-        u64[8] sec_start
-        u64[8] sec_len
+        u64[28] sec_start
+        u64[28] sec_len
         u8[32] fh
         u8[44] fb64
         uint64 fi = 0
@@ -537,7 +586,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
 
     // Build Section 1 (LFH + data)
-    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + 65536
+    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + extra_asset_bytes + 65536
     uint64 sec1 = cg_alloc_or_die(sec1_cap, "apk zip sec1")
     uint64 pos = 0
     uint64 ei = 0
@@ -552,7 +601,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 sec1_len = pos
 
     // Build Section 3 (Central Directory)
-    uint64 sec3 = cg_alloc_or_die(2048, "apk zip cd")
+    uint64 sec3 = cg_alloc_or_die(8192, "apk zip cd")
     uint64 cd_pos = 0
     ei = 0
     while ei < n_ent {
