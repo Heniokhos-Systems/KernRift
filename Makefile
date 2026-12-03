@@ -18,7 +18,7 @@ SRCS = src/lexer.kr src/ast.kr src/parser.kr src/codegen.kr \
        std/sha256.kr src/format_espimage.kr \
        src/runtime.kr src/formatter.kr src/x86_len_tables.kr src/main.kr
 
-.PHONY: all build kr-runner test gate install dist clean bootstrap check check-test-fake-red check-test-fake-sleep pe-gate
+.PHONY: all build kr-runner test gate install dist clean bootstrap check check-test-fake-red check-test-fake-sleep pe-gate apk-gate
 
 all: build kr-runner
 
@@ -161,6 +161,9 @@ pe-gate: build/krc2 build/kr-bin
 	@echo "=== #143 gate: test suite -> $(PE_GATE_LOG), then require_rows ==="
 	@REQUIRE_FULL_RUN=1 $(MAKE) --no-print-directory test > $(PE_GATE_LOG) 2>&1; tail -1 $(PE_GATE_LOG)
 	@bash tests/helpers/require_rows.sh $(PE_GATE_LOG) tests/pe_unwind_rows.lst tests/pe_unwind_known_reds.lst
+
+apk-gate: build/krc2
+	@bash tests/test_so_apk.sh ./build/krc2
 
 # Merge and release gate: the suite with REQUIRE_FULL_RUN=1, so a row that
 # could not run (no wine, no qemu, ...) is a FAIL naming what is missing,

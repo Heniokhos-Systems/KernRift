@@ -932,3 +932,137 @@ fn apk_p256_ecdsa_sign(uint64 priv32, uint64 hash32, uint64 der_out) -> uint64 {
     }
     return pos + 2
 }
+
+// Compute uncompressed P-256 public key Q = priv32 * G (writes 32B Qx and 32B Qy).
+@export
+fn apk_p256_pubkey_from_priv(uint64 priv32, uint64 qx_out, uint64 qy_out) -> uint64 {
+    if p256_ctx_init() == 0 { return 0 }
+    u64[8] d
+    if bn_from_bytes(d, 8, priv32, 32) == 0 { return 0 }
+    if bn_cmp(d, p256_n_l, 8) != 2 { bn_sub(d, p256_n_l, 8) }
+    if bn_is_zero(d, 8) == 1 { return 0 }
+
+    u64[8] gx
+    u64[8] gy
+    if bn_from_bytes(gx, 8, p256_gx_bytes(), 32) == 0 { return 0 }
+    if bn_from_bytes(gy, 8, p256_gy_bytes(), 32) == 0 { return 0 }
+    fe_enter(gx, gx)
+    fe_enter(gy, gy)
+    u64[8] zero_u2
+    bn_zero(zero_u2, 8)
+    u8[192] qpt
+    p256_shamir(qpt, d, zero_u2, gx, gy)
+    return pt_to_affine(qx_out, qy_out, qpt)
+}
+
+// Write DER tag + definite length (supports len < 65536), returns new offset.
+fn apk_der_tl(uint64 buf, uint64 off, uint64 tag, uint64 len) -> uint64 {
+    store8(buf + off, tag & 0xFF)
+    off = off + 1
+    if len < 128 {
+        store8(buf + off, len)
+        return off + 1
+    } else if len < 256 {
+        store8(buf + off, 0x81)
+        store8(buf + off + 1, len)
+        return off + 2
+    } else {
+        store8(buf + off, 0x82)
+        store8(buf + off + 1, (len >> 8) & 0xFF)
+        store8(buf + off + 2, len & 0xFF)
+        return off + 3
+    }
+}
+
+fn apk_der_copy(uint64 dst, uint64 off, uint64 src, uint64 len) -> uint64 {
+    uint64 i = 0
+    while i < len {
+        store8(dst + off + i, load8(src + i))
+        i = i + 1
+    }
+    return off + len
+}
+
+// Build 91-byte DER SubjectPublicKeyInfo + self-signed DER X.509v3 certificate
+// for any 32-byte NIST P-256 private key `priv32` and Common Name `cn_str`.
+// Writes 91 bytes to `spki_out` and returns exact byte length of DER cert written to `cert_out` (>= 512 bytes).
+@export
+fn apk_build_x509_cert(uint64 priv32, uint64 cn_str, uint64 spki_out, uint64 cert_out) -> uint64 {
+    u8[32] qx
+    u8[32] qy
+    if apk_p256_pubkey_from_priv(priv32, qx, qy) == 0 { return 0 }
+
+    // 1. Build 91-byte SubjectPublicKeyInfo DER
+    uint64 spki_hdr = "\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04"
+    uint64 so = apk_der_copy(spki_out, 0, spki_hdr, 27)
+    so = apk_der_copy(spki_out, so, qx, 32)
+    so = apk_der_copy(spki_out, so, qy, 32)
+
+    // 2. Build X.501 Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String(cn_str) } } }
+    uint64 cn_len = str_len(cn_str)
+    if cn_len > 64 { cn_len = 64 }
+    u8[96] name_der
+    uint64 attr_val_len = 2 + cn_len
+    uint64 atv_body_len = 5 + attr_val_len
+    uint64 atv_len      = 2 + atv_body_len
+    uint64 rdn_len      = 2 + atv_len
+    uint64 np = 0
+    np = apk_der_tl(name_der, np, 0x30, rdn_len)
+    np = apk_der_tl(name_der, np, 0x31, atv_len)
+    np = apk_der_tl(name_der, np, 0x30, atv_body_len)
+    np = apk_der_copy(name_der, np, "\x06\x03\x55\x04\x03", 5)
+    np = apk_der_tl(name_der, np, 0x0C, cn_len)
+    np = apk_der_copy(name_der, np, cn_str, cn_len)
+    uint64 name_len = np
+
+    // 3. Deterministic 16-byte positive serial number = SHA-256(SPKI)[0..16] with MSB 0x01..0x7F
+    u8[32] shash
+    sha256_hash(spki_out, 91, shash)
+    store8(shash, (load8(shash) & 0x7F) | 0x01)
+
+    // 4. Build TBSCertificate body
+    u8[512] tbs_body
+    uint64 tp = 0
+    // [0] EXPLICIT INTEGER 2 (X.509 v3)
+    tp = apk_der_copy(tbs_body, tp, "\xa0\x03\x02\x01\x02", 5)
+    // serialNumber: INTEGER (16 bytes, positive)
+    tp = apk_der_tl(tbs_body, tp, 0x02, 16)
+    tp = apk_der_copy(tbs_body, tp, shash, 16)
+    // signature: AlgorithmIdentifier (ecdsa-with-SHA256)
+    uint64 alg_der = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+    tp = apk_der_copy(tbs_body, tp, alg_der, 12)
+    // issuer
+    tp = apk_der_copy(tbs_body, tp, name_der, name_len)
+    // validity: 2025-01-01 .. 2055-01-01
+    uint64 val_der = "\x30\x20\x17\x0d\x32\x35\x30\x31\x30\x31\x30\x30\x30\x30\x30\x30\x5a\x18\x0f\x32\x30\x35\x35\x30\x31\x30\x31\x30\x30\x30\x30\x30\x30\x5a"
+    tp = apk_der_copy(tbs_body, tp, val_der, 34)
+    // subject (self-signed = same as issuer)
+    tp = apk_der_copy(tbs_body, tp, name_der, name_len)
+    // subjectPublicKeyInfo (91 bytes)
+    tp = apk_der_copy(tbs_body, tp, spki_out, 91)
+
+    // Wrap TBSCertificate in SEQUENCE
+    u8[528] tbs_der
+    uint64 tbs_len = apk_der_tl(tbs_der, 0, 0x30, tp)
+    tbs_len = apk_der_copy(tbs_der, tbs_len, tbs_body, tp)
+
+    // 5. Sign SHA-256(tbs_der) with priv32
+    u8[32] tbs_hash
+    sha256_hash(tbs_der, tbs_len, tbs_hash)
+    u8[80] sig_der
+    uint64 sig_len = apk_p256_ecdsa_sign(priv32, tbs_hash, sig_der)
+    if sig_len == 0 { return 0 }
+
+    // 6. Wrap final Certificate: SEQUENCE { tbs_der, alg_der, BIT STRING(0x00 || sig_der) }
+    uint64 bitstr_hdr_len = 2
+    if sig_len + 1 >= 128 { bitstr_hdr_len = 3 }
+    uint64 cert_body_len = tbs_len + 12 + bitstr_hdr_len + 1 + sig_len
+    uint64 cp = apk_der_tl(cert_out, 0, 0x30, cert_body_len)
+    cp = apk_der_copy(cert_out, cp, tbs_der, tbs_len)
+    cp = apk_der_copy(cert_out, cp, alg_der, 12)
+    cp = apk_der_tl(cert_out, cp, 0x03, sig_len + 1)
+    store8(cert_out + cp, 0x00)
+    cp = cp + 1
+    cp = apk_der_copy(cert_out, cp, sig_der, sig_len)
+    return cp
+}
