@@ -3836,6 +3836,10 @@ fn parse_module() -> uint64 {
                 uint64 ret_tok = advance_tok()
                 uint32 rt = ret_tok
                 ast_set_data2(ext_fn_node, rt)
+                uint64 ext_rk = tok_kind_at(ret_tok)
+                if ext_rk == 91 || ext_rk == 92 || ext_rk == 93 || ext_rk == 94 { fn_ret_signed_register(ext_name_tok) }
+                if ext_rk == 96 { fn_ret_float_register(ext_name_tok, 1) }
+                if ext_rk == 95 { fn_ret_float_register(ext_name_tok, 2) }
             }
 
             // data3 = body (0 for extern). data4 bit 3 = extern flag.
