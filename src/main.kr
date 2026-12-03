@@ -15,6 +15,7 @@ import "format_pe.kr"
 import "format_arx.kr"
 import "format_archive.kr"
 import "format_android.kr"
+import "format_elf_so.kr"
 import "bcj.kr"
 import "analysis.kr"
 import "type_check.kr"
@@ -4642,7 +4643,7 @@ fn krc_arena_free(uint64 p, uint64 len) {
 // compile() and the matching fat slices skip it. Everything else uses the
 // generic block (or, for .o/LKM, a separate section) as before.
 fn static_data_separate(uint64 emit_mode, uint64 arch) -> uint64 {
-    if emit_mode == 4 { return 1 }                  // Android, x86_64 and arm64
+    if emit_mode == 4 || emit_mode == 12 { return 1 }  // Android PIE & ELF .so, x86_64 and arm64
     if arch == 1 && (emit_mode == 1 || emit_mode == 2) { return 1 }   // Mach-O / PE arm64
     return 0
 }
@@ -4929,6 +4930,18 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // code goes at offset 0. LKM gets additional sections wrapped
         // after the .text + .data blob (.modinfo, struct module, etc).
         header_size = 0
+    } else if emit_mode == 12 {
+        // ELF64 shared library (.so, ET_DYN) for Linux or Android (x86_64 or arm64)
+        set_a64_zero_base(1)
+        if arch == 0 {
+            emit_elf_so_header(0x3E)
+        } else if arch == 1 {
+            emit_elf_so_header(0xB7)
+        } else {
+            write(2, "error: --emit=so supports x86_64 and arm64 only\n", 48)
+            fatal_exit()
+        }
+        header_size = 1024
     } else if emit_mode == 4 {
         // Android PIE ELF (ARM64 or x86_64)
         if arch == 0 {
@@ -5381,19 +5394,29 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen (skip for --emit=obj and --emit=lkm; both
                     // need legacy codegen for extern relocations)
-                    fn_register(fn_name, out_len)
-                    // Record a DWARF line-table entry at the function's
-                    // entry address so GDB can correlate `break <name>`
-                    // with the first source line.
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_x86_function(wchild)
+                    if emit_mode == 12 && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(0, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        // Record a DWARF line-table entry at the function's
+                        // entry address so GDB can correlate `break <name>`
+                        // with the first source line.
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_x86_function(wchild)
+                    }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    fn_register(fn_name, out_len)
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_arm64_function(wchild)
+                    if emit_mode == 12 && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(1, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_arm64_function(wchild)
+                    }
                 } else if arch == 2 {
                     // RISC-V RV32IMC — IR-only backend, no legacy codegen
                     // path exists, so this branch is unconditional on
@@ -6333,7 +6356,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if img_stub_set != 0 {
             entry_off = img_stub_off
         }
-    } else if rv_raw == 0 {
+    } else if rv_raw == 0 && emit_mode != 12 {
         entry_off = find_main_offset()
         if entry_off == 0xFFFFFFFF {
             write(2, "error: no 'main' function found\n", 32)
@@ -7017,6 +7040,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // arch==2 unreachable (PE header site already refused).
             riscv32_nyi("PE image emission")
         }
+    } else if emit_mode == 12 {
+        // ELF64 shared library (.so, ET_DYN) finalize
+        finalize_elf_so(arch, target_os, output_path)
+        set_a64_zero_base(0)
     } else if emit_mode == 4 {
         // Android PIE ELF: separate RX code + RW data segments
         uint64 android_entry = entry_off
@@ -10775,6 +10802,8 @@ fn main() {
                     // refused outside --emit=image with a message that says
                     // hosted containers manage the stack through their loader.
                     emit_mode = 10
+                } else if str_eq_full(emit_str, "so") != 0 {
+                    emit_mode = 12
                 } else if str_eq_full(emit_str, "arxmod") != 0 {
                     // ARX MODULE: the same container as `arx`, plus header flag
                     // bit 2 and a MODINFO table. NOT a separate emit_mode --
@@ -10805,7 +10834,7 @@ fn main() {
                     // must appear here and every name here must be an arm --
                     // because this is exactly the enumeration a new emit mode
                     // falsifies, and --emit=uefi did falsify it.
-                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod\n"
+                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod, so\n"
                     write(2, evl, str_len(evl))
                     fatal_exit()
                 }

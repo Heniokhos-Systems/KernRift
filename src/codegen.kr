@@ -17714,6 +17714,8 @@ fn refuse_unresolved_externs(uint64 check) {
     // A compile_fat slice that --targets did not select is generated and
     // discarded; its externs resolve nothing that ships (main.kr).
     if fat_slice_ships() == 0 { return }
+    // Shared library (.so) and APK emit modes resolve extern fn via .got + .rela.dyn (GLOB_DAT)
+    if cg_emit_mode == 12 || cg_emit_mode == 13 { return }
     uint64 i = 0
     while i < extern_fn_count {
         uint64 entry = extern_fn_table + i * 8
