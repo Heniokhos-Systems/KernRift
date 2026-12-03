@@ -10843,7 +10843,7 @@ fn main() {
                     // must appear here and every name here must be an arm --
                     // because this is exactly the enumeration a new emit mode
                     // falsifies, and --emit=uefi did falsify it.
-                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod, so\n"
+                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod, so, apk\n"
                     write(2, evl, str_len(evl))
                     fatal_exit()
                 }

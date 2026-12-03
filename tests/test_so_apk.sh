@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${1:-$ROOT/krc}"
-TMP="$(mktemp -d /tmp/kr_apk_gate.XXXXXX)"
+TMP="$(mktemp -d -t kr_apk_gate.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "[1/4] Testing --emit=so (x86_64 live ctypes + extern GLOB_DAT + RW statics)..."

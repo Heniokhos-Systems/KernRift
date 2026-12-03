@@ -3520,12 +3520,12 @@ for _std in "$DIR"/../std/*.kr; do
     fi
 done
 # Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 55 since sys.kr, win32.kr and args.kr joined (52 before; the GPU bring-up
-# modules joined std/ at f54921f..5f1cb95); every one
+# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
+# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
 # is still rejected at its first u64.
-if [ "$RV_SEEN" != "55" ]; then
+if [ "$RV_SEEN" != "56" ]; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 55 -- the glob found the wrong set"
+    echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
@@ -25639,6 +25639,8 @@ t6_builds "t6_emit_arx_tnone" -- --emit=arx --arch=x86_64 --target=none "$T6_D/p
 #    is the only mode whose --arch= is a LIST, so a row here also pins that the
 #    list form survives the whole flag surface and not just its own parser.
 t6_builds "t6_emit_fatimage_tnone" -- --emit=fatimage --arch=x86_64,arm64 --target=none "$T6_D/plain.kr"
+t6_builds "t6_emit_so_tnone" -- --emit=so --arch=x86_64 --target=none "$T6_D/plain.kr"
+t6_builds "t6_emit_apk_tnone" -- --emit=apk --arch=arm64 --target=none "$T6_D/plain.kr"
 
 # 3b. COMPLETENESS, DERIVED RATHER THAN ASSERTED.
 #     The comment on block 3 says the emit-mode table is complete in one place.
@@ -25650,7 +25652,7 @@ t6_builds "t6_emit_fatimage_tnone" -- --emit=fatimage --arch=x86_64,arm64 --targ
 #     this reds; that is the whole point, and it is why the check is on the
 #     MODE NUMBERS and not on the spellings (16 of the 29 spellings are
 #     aliases for a mode some other spelling already covers).
-T6_MODE_ROWS="0:t6_emit_elfexe_tnone 1:t6_emit_macho_tnone 2:t6_emit_pe_tnone 3:t6_emit_obj_tnone_x86_64 4:t6_emit_android_tnone 5:t6_emit_asm_tnone 6:t6_emit_ir_tnone 7:t6_emit_lkm_tnone 8:t6_emit_image_tnone 9:t6_emit_uefi_tnone 10:t6_emit_arx_tnone 11:t6_emit_fatimage_tnone"
+T6_MODE_ROWS="0:t6_emit_elfexe_tnone 1:t6_emit_macho_tnone 2:t6_emit_pe_tnone 3:t6_emit_obj_tnone_x86_64 4:t6_emit_android_tnone 5:t6_emit_asm_tnone 6:t6_emit_ir_tnone 7:t6_emit_lkm_tnone 8:t6_emit_image_tnone 9:t6_emit_uefi_tnone 10:t6_emit_arx_tnone 11:t6_emit_fatimage_tnone 12:t6_emit_so_tnone 13:t6_emit_apk_tnone"
 TOTAL=$((TOTAL + 1))
 T6_MODES_SRC=$(grep -oE 'emit_mode = [0-9]+' "$DIR/../src/main.kr" | grep -oE '[0-9]+$' | sort -un | tr '\n' ' ')
 T6_MODES_TBL=$(for p in $T6_MODE_ROWS; do echo "${p%%:*}"; done | sort -un | tr '\n' ' ')
@@ -33987,8 +33989,10 @@ emit_recipe() {
             echo "7f454c46|--arch=arm64|$EV_SRC|arm64" ;;
         elf-x86_64|linux-x86_64|linux-x86-64)
             echo "7f454c46|--arch=x86_64|$EV_SRC|x86_64" ;;
-        elf|elfexe|linux|obj|android)
+        elf|elfexe|linux|obj|android|so)
             echo "7f454c46||$EV_SRC" ;;
+        apk)
+            echo "504b0304||$EV_SRC" ;;
         mac-x64)
             echo "cffaedfe|--arch=x86_64|$EV_SRC|x86_64" ;;
         mac-arm64)
