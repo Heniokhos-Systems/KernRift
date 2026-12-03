@@ -11095,6 +11095,16 @@ fn main() {
                 apk_add_permission(arg + 11)
             } else if str_eq_full(arg, "--apk-fat") != 0 {
                 apk_set_fat(1)
+            } else if str_eq_full(arg, "--apk-v1") != 0 {
+                apk_set_v1(1)
+            } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
+                uint64 ms = 0
+                uint64 msi = 14
+                while load8(arg + msi) >= 48 && load8(arg + msi) <= 57 {
+                    ms = ms * 10 + (load8(arg + msi) - 48)
+                    msi = msi + 1
+                }
+                if ms > 0 { apk_set_min_sdk(ms) }
             } else if str_starts_with(arg, "-h=", 3) != 0 {
                 // -h is matched with str_eq_full below (bare spelling
                 // only), so without this arm `-h=1` fell through to the

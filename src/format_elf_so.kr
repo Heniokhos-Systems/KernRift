@@ -331,6 +331,28 @@ fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
     }
     uint64 gnuhash_sz = codegen_output_len() - gnuhash_off
 
+    // ---- 3b. SysV .hash (DT_HASH=4; required by Android 5.0-5.1 Bionic linker64) ----
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 sysvhash_off = codegen_output_len()
+    uint64 total_syms = 1 + so_imp_count + n_exp
+    emit_u32_le(1)          // nbucket = 1
+    emit_u32_le(total_syms) // nchain = total_syms
+    if total_syms > 1 {
+        emit_u32_le(1)      // bucket[0] -> sym 1
+    } else {
+        emit_u32_le(0)
+    }
+    emit_u32_le(0)          // chain[0] = STN_UNDEF
+    k = 1
+    while k < total_syms {
+        if k + 1 < total_syms {
+            emit_u32_le(k + 1)
+        } else {
+            emit_u32_le(0)
+        }
+        k = k + 1
+    }
+
     // ---- 4. .rela.dyn (R_X86_64_GLOB_DAT=6 / R_AARCH64_GLOB_DAT=1025, r_offset patched after got_va) ----
     uint64 rela_off = 0
     uint64 rela_sz  = 0
@@ -367,6 +389,7 @@ fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
     emit_u64_le(10);         emit_u64_le(dynstr_sz)    // DT_STRSZ
     emit_u64_le(6);          emit_u64_le(dynsym_off)   // DT_SYMTAB
     emit_u64_le(11);         emit_u64_le(24)           // DT_SYMENT
+    emit_u64_le(4);          emit_u64_le(sysvhash_off) // DT_HASH (Android 5.x Bionic compat)
     emit_u64_le(0x6FFFFEF5); emit_u64_le(gnuhash_off)  // DT_GNU_HASH
     if so_imp_count > 0 {
         emit_u64_le(7);  emit_u64_le(rela_off)  // DT_RELA

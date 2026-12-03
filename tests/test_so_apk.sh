@@ -88,9 +88,32 @@ PY
     --apk-key="$TMP/key.hex" \
     "$ROOT/examples/android_hello_apk.kr" -o "$TMP/fat.apk"
 
-echo "[4/4] Running 4-way oracle (ZIP CRC + 16KiB align + AXML/ARSC + v2 Merkle + OpenSSL ECDSA/X.509)..."
+"$KRC" --emit=apk --apk-fat --apk-min-sdk=21 \
+    --apk-pkg=org.heniokhos.v1gate \
+    --apk-label=V1GateApp \
+    "$ROOT/examples/android_hello_apk.kr" -o "$TMP/v1v2.apk"
+
+echo "[4/4] Running 4-way oracle (ZIP CRC + 16KiB align + AXML/ARSC + v1 PKCS#7 + v2 Merkle + OpenSSL ECDSA/X.509)..."
 unzip -tq "$TMP/single.apk"
 unzip -tq "$TMP/fat.apk"
+unzip -tq "$TMP/v1v2.apk"
+
+python3 - "$TMP/v1v2.apk" << 'PY'
+import zipfile, subprocess, tempfile, sys
+zf = zipfile.ZipFile(sys.argv[1])
+for req in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF", "META-INF/CERT.EC"):
+    assert req in zf.namelist(), f"Missing {req}"
+with tempfile.TemporaryDirectory() as td:
+    open(f"{td}/CERT.SF", "wb").write(zf.read("META-INF/CERT.SF"))
+    open(f"{td}/CERT.EC", "wb").write(zf.read("META-INF/CERT.EC"))
+    out = subprocess.check_output([
+        "openssl", "cms", "-verify", "-inform", "DER",
+        "-in", f"{td}/CERT.EC", "-content", f"{td}/CERT.SF",
+        "-noverify", "-out", "/dev/null"
+    ], stderr=subprocess.STDOUT).decode().strip()
+    assert "CMS Verification successful" in out, out
+print("  PASS: Android 5.x v1 PKCS#7 CMS ECDSA verification passed!")
+PY
 
 python3 - "$TMP/single.apk" "$TMP/fat.apk" << 'PY'
 import struct, hashlib, subprocess, tempfile, zipfile, sys

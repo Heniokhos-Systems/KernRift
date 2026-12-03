@@ -117,7 +117,7 @@ fn axml_get_len() -> uint64 {
 // has_icon: non-zero adds android:icon="@0x7f010000" to <application>.
 @export
 fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
-                       uint64 ver_code, uint64 ver_name,
+                       uint64 ver_code, uint64 ver_name, uint64 min_sdk,
                        uint64 perm_arr, uint64 perm_count, uint64 has_icon) -> uint64 {
     axml_len = 0
 
@@ -264,7 +264,7 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
 
     // ---- 6. <uses-sdk> ----
     axml_start_elem(3, 18, 2)
-    axml_attr(NS, 7,  NONE, 0x10, 24)
+    axml_attr(NS, 7,  NONE, 0x10, min_sdk)
     axml_attr(NS, 10, NONE, 0x10, 34)
     axml_end_elem(3, 18)
 
@@ -287,7 +287,9 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
         axml_attr(NS, 1, NONE, 0x01, 0x7f010000) // android:icon = @drawable/icon (TYPE_REFERENCE)
     }
     axml_attr(NS, 3,  NONE, 0x12, 0)           // android:hasCode = false
-    axml_attr(NS, 11, NONE, 0x12, 0)           // android:extractNativeLibs = false
+    uint64 extract_libs = 0
+    if min_sdk < 23 { extract_libs = 0xFFFFFFFF } // Android 5.x requires extracting .so
+    axml_attr(NS, 11, NONE, 0x12, extract_libs)   // android:extractNativeLibs
 
     // ---- 8. <activity android:name="android.app.NativeActivity"> ----
     axml_start_elem(21, 22, 4)

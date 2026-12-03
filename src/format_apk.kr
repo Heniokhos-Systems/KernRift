@@ -16,6 +16,8 @@ static uint64 apk_cfg_ver_name = 0
 static uint64 apk_cfg_key_path = 0
 static uint64 apk_cfg_icon_path = 0
 static uint64 apk_cfg_fat      = 0
+static uint64 apk_cfg_v1       = 0
+static uint64 apk_cfg_min_sdk  = 24
 static uint64 apk_cfg_perms    = 0
 static uint64 apk_cfg_perm_cnt = 0
 
@@ -39,6 +41,12 @@ fn apk_set_icon_path(uint64 s) { apk_cfg_icon_path = s }
 
 @export
 fn apk_set_fat(uint64 v) { apk_cfg_fat = v }
+
+@export
+fn apk_set_v1(uint64 v) { apk_cfg_v1 = v }
+
+@export
+fn apk_set_min_sdk(uint64 v) { apk_cfg_min_sdk = v }
 
 @export
 fn apk_is_fat() -> uint64 { return apk_cfg_fat }
@@ -303,10 +311,35 @@ fn apk_emit_cdfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
     return off
 }
 
-// Core APK packer & v2 signer.
-// Packs AndroidManifest.xml, optional resources.arsc + icon, and 1 or 2 native .so slices
-// (arm64-v8a and/or x86_64, each 16 KiB-aligned STORE), signs with APK Signature Scheme v2,
-// and writes the final signed APK into codegen's `out_buf`/`out_len`.
+// ---- Base64 encoder for 32-byte SHA-256 digests (always 44 ASCII chars) ----
+
+fn apk_b64_32(uint64 in32, uint64 out44) {
+    uint64 tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    uint64 i = 0
+    uint64 o = 0
+    while i < 30 {
+        uint64 b0 = load8(in32 + i)
+        uint64 b1 = load8(in32 + i + 1)
+        uint64 b2 = load8(in32 + i + 2)
+        store8(out44 + o,     load8(tbl + (b0 >> 2)))
+        store8(out44 + o + 1, load8(tbl + (((b0 & 3) << 4) | (b1 >> 4))))
+        store8(out44 + o + 2, load8(tbl + (((b1 & 15) << 2) | (b2 >> 6))))
+        store8(out44 + o + 3, load8(tbl + (b2 & 63)))
+        i = i + 3
+        o = o + 4
+    }
+    // Final 2 bytes (30, 31) -> 3 chars + '='
+    uint64 l0 = load8(in32 + 30)
+    uint64 l1 = load8(in32 + 31)
+    store8(out44 + 40, load8(tbl + (l0 >> 2)))
+    store8(out44 + 41, load8(tbl + (((l0 & 3) << 4) | (l1 >> 4))))
+    store8(out44 + 42, load8(tbl + ((l1 & 15) << 2)))
+    store8(out44 + 43, 61) // '='
+}
+
+// Core APK packer & v2 (plus optional v1 JAR) signer.
+// Packs AndroidManifest.xml, optional resources.arsc + icon, 1 or 2 native .so slices,
+// and (when --apk-v1 or --apk-min-sdk < 24) META-INF/{MANIFEST.MF,CERT.SF,CERT.EC}.
 @export
 fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 len_x64) {
     uint64 pkg = apk_cfg_pkg
@@ -317,6 +350,28 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     if vname == 0 { vname = "1.0" }
     uint64 vcode = apk_cfg_ver_code
     if vcode == 0 { vcode = 1 }
+    uint64 min_sdk = apk_cfg_min_sdk
+    if min_sdk == 0 { min_sdk = 24 }
+    uint64 do_v1 = apk_cfg_v1
+    if min_sdk < 24 { do_v1 = 1 }
+
+    // Load private key & synthesize self-signed DER X.509v3 certificate + SPKI up front
+    u8[32] priv32
+    if apk_cfg_key_path != 0 {
+        apk_load_priv_key(apk_cfg_key_path, priv32)
+    } else {
+        uint64 dk = apk_debug_priv32()
+        uint64 ki = 0
+        while ki < 32 { store8(priv32 + ki, load8(dk + ki)); ki = ki + 1 }
+    }
+    u8[91] spki_der
+    u8[640] cert_der
+    uint64 cert_len = apk_build_x509_cert(priv32, label, spki_der, cert_der)
+    if cert_len == 0 {
+        write(2, "error: apk x509 cert generation failed\n", 39)
+        fatal_exit()
+    }
+    uint64 spki_len = 91
 
     // Optional icon + resources.arsc
     uint64 has_icon = 0
@@ -334,18 +389,18 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
 
     // Build binary AndroidManifest.xml
-    uint64 axml_buf = axml_build_manifest(pkg, label, "main", vcode, vname,
+    uint64 axml_buf = axml_build_manifest(pkg, label, "main", vcode, vname, min_sdk,
                                           apk_cfg_perms, apk_cfg_perm_cnt, has_icon)
     uint64 axml_len = axml_get_len()
 
-    // Collect up to 5 ZIP entries
-    u64[8] e_name
-    u64[8] e_nlen
-    u64[8] e_data
-    u64[8] e_dlen
-    u64[8] e_crc
-    u64[8] e_align
-    u64[8] e_lfh
+    // Collect up to 8 ZIP entries (up to 5 payload + 3 META-INF v1 entries)
+    u64[10] e_name
+    u64[10] e_nlen
+    u64[10] e_data
+    u64[10] e_dlen
+    u64[10] e_crc
+    u64[10] e_align
+    u64[10] e_lfh
     uint64 n_ent = 0
 
     // Entry: AndroidManifest.xml
@@ -392,6 +447,92 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_dlen  + n_ent * 8, len_x64)
         store64(e_crc   + n_ent * 8, apk_crc32(so_x64, len_x64))
         store64(e_align + n_ent * 8, 16384)
+        n_ent = n_ent + 1
+    }
+
+    // Optional APK Signature Scheme v1 (JAR signing: META-INF/MANIFEST.MF, CERT.SF, CERT.EC)
+    if do_v1 != 0 {
+        uint64 n_payload = n_ent
+        uint64 mf_buf = cg_alloc_or_die(4096, "apk MANIFEST.MF")
+        uint64 sf_buf = cg_alloc_or_die(4096, "apk CERT.SF")
+        uint64 mp = 0
+        mp = apk_buf_bytes(mf_buf, mp, "Manifest-Version: 1.0\r\nCreated-By: KernRift\r\n\r\n", 47)
+
+        // Track each MANIFEST.MF section [start, len] for CERT.SF
+        u64[8] sec_start
+        u64[8] sec_len
+        u8[32] fh
+        u8[44] fb64
+        uint64 fi = 0
+        while fi < n_payload {
+            uint64 s0 = mp
+            uint64 nm = load64(e_name + fi * 8)
+            uint64 nl = load64(e_nlen + fi * 8)
+            sha256_hash(load64(e_data + fi * 8), load64(e_dlen + fi * 8), fh)
+            apk_b64_32(fh, fb64)
+            mp = apk_buf_bytes(mf_buf, mp, "Name: ", 6)
+            mp = apk_buf_bytes(mf_buf, mp, nm, nl)
+            mp = apk_buf_bytes(mf_buf, mp, "\r\nSHA-256-Digest: ", 18)
+            mp = apk_buf_bytes(mf_buf, mp, fb64, 44)
+            mp = apk_buf_bytes(mf_buf, mp, "\r\n\r\n", 4)
+            store64(sec_start + fi * 8, s0)
+            store64(sec_len   + fi * 8, mp - s0)
+            fi = fi + 1
+        }
+        uint64 mf_len = mp
+
+        // Build CERT.SF
+        sha256_hash(mf_buf, mf_len, fh)
+        apk_b64_32(fh, fb64)
+        uint64 sfp = 0
+        sfp = apk_buf_bytes(sf_buf, sfp, "Signature-Version: 1.0\r\nCreated-By: KernRift\r\nSHA-256-Digest-Manifest: ", 71)
+        sfp = apk_buf_bytes(sf_buf, sfp, fb64, 44)
+        sfp = apk_buf_bytes(sf_buf, sfp, "\r\nX-Android-APK-Signed: 2\r\n\r\n", 29)
+        fi = 0
+        while fi < n_payload {
+            uint64 nm = load64(e_name + fi * 8)
+            uint64 nl = load64(e_nlen + fi * 8)
+            sha256_hash(mf_buf + load64(sec_start + fi * 8), load64(sec_len + fi * 8), fh)
+            apk_b64_32(fh, fb64)
+            sfp = apk_buf_bytes(sf_buf, sfp, "Name: ", 6)
+            sfp = apk_buf_bytes(sf_buf, sfp, nm, nl)
+            sfp = apk_buf_bytes(sf_buf, sfp, "\r\nSHA-256-Digest: ", 18)
+            sfp = apk_buf_bytes(sf_buf, sfp, fb64, 44)
+            sfp = apk_buf_bytes(sf_buf, sfp, "\r\n\r\n", 4)
+            fi = fi + 1
+        }
+        uint64 sf_len = sfp
+
+        // Build META-INF/CERT.EC (PKCS#7 CMS SignedData)
+        uint64 p7_buf = cg_alloc_or_die(2048, "apk CERT.EC")
+        uint64 p7_len = apk_build_pkcs7_ec(priv32, label, spki_der, cert_der, cert_len, sf_buf, sf_len, p7_buf)
+        if p7_len == 0 {
+            write(2, "error: apk v1 PKCS#7 signing failed\n", 36)
+            fatal_exit()
+        }
+
+        store64(e_name  + n_ent * 8, "META-INF/MANIFEST.MF")
+        store64(e_nlen  + n_ent * 8, 20)
+        store64(e_data  + n_ent * 8, mf_buf)
+        store64(e_dlen  + n_ent * 8, mf_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(mf_buf, mf_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+
+        store64(e_name  + n_ent * 8, "META-INF/CERT.SF")
+        store64(e_nlen  + n_ent * 8, 16)
+        store64(e_data  + n_ent * 8, sf_buf)
+        store64(e_dlen  + n_ent * 8, sf_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(sf_buf, sf_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+
+        store64(e_name  + n_ent * 8, "META-INF/CERT.EC")
+        store64(e_nlen  + n_ent * 8, 16)
+        store64(e_data  + n_ent * 8, p7_buf)
+        store64(e_dlen  + n_ent * 8, p7_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(p7_buf, p7_len))
+        store64(e_align + n_ent * 8, 4)
         n_ent = n_ent + 1
     }
 
@@ -456,25 +597,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     sha256_update(top_ctx, chunk_digests, total_chunks * 32)
     sha256_final(top_ctx, top_digest)
 
-    // Load private key & synthesize self-signed DER X.509v3 certificate + SPKI
-    u8[32] priv32
-    if apk_cfg_key_path != 0 {
-        apk_load_priv_key(apk_cfg_key_path, priv32)
-    } else {
-        uint64 dk = apk_debug_priv32()
-        uint64 ki = 0
-        while ki < 32 { store8(priv32 + ki, load8(dk + ki)); ki = ki + 1 }
-    }
-    u8[91] spki_der
-    u8[640] cert_der
-    uint64 cert_len = apk_build_x509_cert(priv32, label, spki_der, cert_der)
-    if cert_len == 0 {
-        write(2, "error: apk x509 cert generation failed\n", 39)
-        fatal_exit()
-    }
-    uint64 spki_len = 91
-
-    // Build signed_data
+    // Build signed_data (uses priv32, spki_der, cert_der built above)
     uint64 sd_buf = cg_alloc_or_die(2048, "apk v2 signed_data")
     uint64 sp = 0
     sp = apk_buf_u32(sd_buf, sp, 44)

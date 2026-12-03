@@ -1066,3 +1066,96 @@ fn apk_build_x509_cert(uint64 priv32, uint64 cn_str, uint64 spki_out, uint64 cer
     cp = apk_der_copy(cert_out, cp, sig_der, sig_len)
     return cp
 }
+
+// Build DER-encoded PKCS#7 / CMS SignedData (META-INF/CERT.EC) for APK Signature Scheme v1
+// (Android 5.x/6.x compatibility when --apk-v1 or --apk-min-sdk < 24).
+// Uses the exact same P-256 key, SHA-256 digest, and RFC 5280 cert from apk_build_x509_cert.
+@export
+fn apk_build_pkcs7_ec(uint64 priv32, uint64 cn_str, uint64 spki_der,
+                      uint64 cert_der, uint64 cert_len,
+                      uint64 sf_data, uint64 sf_len, uint64 out_p7) -> uint64 {
+    // 1. Rebuild identical Issuer Name DER & 16-byte serial number as apk_build_x509_cert
+    uint64 cn_len = str_len(cn_str)
+    if cn_len > 64 { cn_len = 64 }
+    u8[96] name_der
+    uint64 attr_val_len = 2 + cn_len
+    uint64 atv_body_len = 5 + attr_val_len
+    uint64 atv_len      = 2 + atv_body_len
+    uint64 rdn_len      = 2 + atv_len
+    uint64 np = 0
+    np = apk_der_tl(name_der, np, 0x30, rdn_len)
+    np = apk_der_tl(name_der, np, 0x31, atv_len)
+    np = apk_der_tl(name_der, np, 0x30, atv_body_len)
+    np = apk_der_copy(name_der, np, "\x06\x03\x55\x04\x03", 5)
+    np = apk_der_tl(name_der, np, 0x0C, cn_len)
+    np = apk_der_copy(name_der, np, cn_str, cn_len)
+    uint64 name_len = np
+
+    u8[32] shash
+    sha256_hash(spki_der, 91, shash)
+    store8(shash, (load8(shash) & 0x7F) | 0x01)
+
+    // 2. Sign SHA-256(CERT.SF)
+    u8[32] sf_hash
+    sha256_hash(sf_data, sf_len, sf_hash)
+    u8[80] sig_der
+    uint64 sig_len = apk_p256_ecdsa_sign(priv32, sf_hash, sig_der)
+    if sig_len == 0 { return 0 }
+
+    // 3. Build IssuerAndSerialNumber: SEQUENCE { name_der, INTEGER(16B shash) }
+    u8[144] ias_der
+    uint64 ip = apk_der_tl(ias_der, 0, 0x30, name_len + 18)
+    ip = apk_der_copy(ias_der, ip, name_der, name_len)
+    ip = apk_der_tl(ias_der, ip, 0x02, 16)
+    ip = apk_der_copy(ias_der, ip, shash, 16)
+    uint64 ias_len = ip
+
+    // 4. Build SignerInfo body
+    uint64 sha256_alg = "\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00"
+    uint64 ecdsa_alg  = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+    u8[320] si_body
+    uint64 sp = 0
+    sp = apk_der_copy(si_body, sp, "\x02\x01\x01", 3)   // version = 1
+    sp = apk_der_copy(si_body, sp, ias_der, ias_len)     // sid = IssuerAndSerialNumber
+    sp = apk_der_copy(si_body, sp, sha256_alg, 15)       // digestAlgorithm = SHA-256
+    sp = apk_der_copy(si_body, sp, ecdsa_alg, 12)        // signatureAlgorithm = ecdsa-with-SHA256
+    sp = apk_der_tl(si_body, sp, 0x04, sig_len)          // signature = OCTET STRING
+    sp = apk_der_copy(si_body, sp, sig_der, sig_len)
+
+    u8[340] si_seq
+    uint64 sis_len = apk_der_tl(si_seq, 0, 0x30, sp)
+    sis_len = apk_der_copy(si_seq, sis_len, si_body, sp)
+
+    // 5. Build SignedData body
+    u8[1280] sd_body
+    uint64 dp = 0
+    dp = apk_der_copy(sd_body, dp, "\x02\x01\x01", 3)   // version = 1
+    // digestAlgorithms = SET { AlgId(SHA-256) }
+    dp = apk_der_tl(sd_body, dp, 0x31, 15)
+    dp = apk_der_copy(sd_body, dp, sha256_alg, 15)
+    // encapContentInfo = SEQUENCE { OID(1.2.840.113549.1.7.1 data) }
+    dp = apk_der_copy(sd_body, dp, "\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01", 13)
+    // [0] IMPLICIT certificates
+    dp = apk_der_tl(sd_body, dp, 0xA0, cert_len)
+    dp = apk_der_copy(sd_body, dp, cert_der, cert_len)
+    // signerInfos = SET { SignerInfo }
+    dp = apk_der_tl(sd_body, dp, 0x31, sis_len)
+    dp = apk_der_copy(sd_body, dp, si_seq, sis_len)
+
+    // Wrap SignedData in SEQUENCE
+    u8[1300] sd_seq
+    uint64 sds_len = apk_der_tl(sd_seq, 0, 0x30, dp)
+    sds_len = apk_der_copy(sd_seq, sds_len, sd_body, dp)
+
+    // Wrap in [0] EXPLICIT
+    u8[1320] exp0
+    uint64 e0_len = apk_der_tl(exp0, 0, 0xA0, sds_len)
+    e0_len = apk_der_copy(exp0, e0_len, sd_seq, sds_len)
+
+    // 6. Final ContentInfo: SEQUENCE { OID(signedData), [0] EXPLICIT SignedData }
+    uint64 oid_sd = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+    uint64 p7 = apk_der_tl(out_p7, 0, 0x30, 11 + e0_len)
+    p7 = apk_der_copy(out_p7, p7, oid_sd, 11)
+    p7 = apk_der_copy(out_p7, p7, exp0, e0_len)
+    return p7
+}
