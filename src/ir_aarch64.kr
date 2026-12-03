@@ -2039,6 +2039,12 @@ fn ir_emit_arm64_insn(uint64 ii) {
             fixup_count = fixup_count + 1
         }
         ir_overflow_arg_count = 0
+        // C ABI extern fn returning f32/f64 returns in s0/d0; KernRift IR carries floats in x0.
+        if extern_fn_lookup(imm) != 0xFFFFFFFF {
+            uint64 ext_fk = ir_vreg_fkind_get(dest_v)
+            if ext_fk == 2 { emit_a64(0x1E260000) } // fmov w0, s0
+            if ext_fk == 1 { emit_a64(0x9E660000) } // fmov x0, d0
+        }
         // Result in x0. A statement-level call still gets a dest vreg from
         // the lowering; capturing x0 into it wrote a register nobody reads.
         // See ir.kr's IR_CALL for the full note — in a @naked body this was
