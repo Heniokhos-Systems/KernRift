@@ -16,6 +16,9 @@ import "format_arx.kr"
 import "format_archive.kr"
 import "format_android.kr"
 import "format_elf_so.kr"
+import "format_axml.kr"
+import "apk_p256.kr"
+import "format_apk.kr"
 import "bcj.kr"
 import "analysis.kr"
 import "type_check.kr"
@@ -4643,7 +4646,7 @@ fn krc_arena_free(uint64 p, uint64 len) {
 // compile() and the matching fat slices skip it. Everything else uses the
 // generic block (or, for .o/LKM, a separate section) as before.
 fn static_data_separate(uint64 emit_mode, uint64 arch) -> uint64 {
-    if emit_mode == 4 || emit_mode == 12 { return 1 }  // Android PIE & ELF .so, x86_64 and arm64
+    if emit_mode == 4 || emit_mode == 12 || emit_mode == 13 { return 1 }  // Android PIE, ELF .so & APK
     if arch == 1 && (emit_mode == 1 || emit_mode == 2) { return 1 }   // Mach-O / PE arm64
     return 0
 }
@@ -4930,8 +4933,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // code goes at offset 0. LKM gets additional sections wrapped
         // after the .text + .data blob (.modinfo, struct module, etc).
         header_size = 0
-    } else if emit_mode == 12 {
-        // ELF64 shared library (.so, ET_DYN) for Linux or Android (x86_64 or arm64)
+    } else if emit_mode == 12 || emit_mode == 13 {
+        // ELF64 shared library (.so, ET_DYN) or Android APK (wraps libmain.so)
         set_a64_zero_base(1)
         if arch == 0 {
             emit_elf_so_header(0x3E)
@@ -5394,7 +5397,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen (skip for --emit=obj and --emit=lkm; both
                     // need legacy codegen for extern relocations)
-                    if emit_mode == 12 && (ast_data4(wchild) & 8) != 0 {
+                    if (emit_mode == 12 || emit_mode == 13) && (ast_data4(wchild) & 8) != 0 {
                         so_emit_extern_stub(0, fn_name)
                     } else {
                         fn_register(fn_name, out_len)
@@ -5408,7 +5411,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    if emit_mode == 12 && (ast_data4(wchild) & 8) != 0 {
+                    if (emit_mode == 12 || emit_mode == 13) && (ast_data4(wchild) & 8) != 0 {
                         so_emit_extern_stub(1, fn_name)
                     } else {
                         fn_register(fn_name, out_len)
@@ -6356,7 +6359,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if img_stub_set != 0 {
             entry_off = img_stub_off
         }
-    } else if rv_raw == 0 && emit_mode != 12 {
+    } else if rv_raw == 0 && emit_mode != 12 && emit_mode != 13 {
         entry_off = find_main_offset()
         if entry_off == 0xFFFFFFFF {
             write(2, "error: no 'main' function found\n", 32)
@@ -7043,6 +7046,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     } else if emit_mode == 12 {
         // ELF64 shared library (.so, ET_DYN) finalize
         finalize_elf_so(arch, target_os, output_path)
+        set_a64_zero_base(0)
+    } else if emit_mode == 13 {
+        // Android APK (.apk) finalize: libmain.so + binary AXML + zipalign + v2 sign
+        finalize_apk(arch, target_os, output_path)
         set_a64_zero_base(0)
     } else if emit_mode == 4 {
         // Android PIE ELF: separate RX code + RW data segments
@@ -10804,6 +10811,8 @@ fn main() {
                     emit_mode = 10
                 } else if str_eq_full(emit_str, "so") != 0 {
                     emit_mode = 12
+                } else if str_eq_full(emit_str, "apk") != 0 {
+                    emit_mode = 13
                 } else if str_eq_full(emit_str, "arxmod") != 0 {
                     // ARX MODULE: the same container as `arx`, plus header flag
                     // bit 2 and a MODINFO table. NOT a separate emit_mode --

@@ -1,0 +1,310 @@
+// KernRift self-hosted compiler — Android Binary XML (AXML / ResXMLTree) encoder
+//
+// Builds a valid binary AndroidManifest.xml for a pure-native NativeActivity APK:
+//   - android:hasCode="false" (zero DEX / zero Java)
+//   - android:extractNativeLibs="false" (direct mmap of 16 KiB-aligned lib/arm64-v8a/libmain.so)
+//   - android:exported="true" (required for Android 12+ / API 31+ launcher activities)
+//   - <meta-data android:name="android.app.lib_name" android:value="main" />
+//
+// Wire format matches AOSP frameworks/base/libs/androidfw/include/androidfw/ResourceTypes.h.
+
+static uint64 axml_buf = 0
+static uint64 axml_len = 0
+static uint64 axml_cap = 0
+
+fn axml_reserve(uint64 need) {
+    if axml_len + need <= axml_cap { return }
+    uint64 new_cap = axml_cap * 2
+    if new_cap < 16384 { new_cap = 16384 }
+    while new_cap < axml_len + need { new_cap = new_cap * 2 }
+    uint64 nb = cg_alloc_or_die(new_cap, "axml buffer")
+    if axml_len > 0 {
+        uint64 i = 0
+        while i < axml_len {
+            store8(nb + i, load8(axml_buf + i))
+            i = i + 1
+        }
+    }
+    axml_buf = nb
+    axml_cap = new_cap
+}
+
+fn axml_u8(uint64 v) {
+    axml_reserve(1)
+    uint64 p = axml_buf + axml_len
+    uint8 b = v & 0xFF
+    unsafe { *(p as uint8) = b }
+    axml_len = axml_len + 1
+}
+
+fn axml_u16(uint64 v) {
+    axml_u8(v & 0xFF)
+    axml_u8((v >> 8) & 0xFF)
+}
+
+fn axml_u32(uint64 v) {
+    axml_u8(v & 0xFF)
+    axml_u8((v >> 8) & 0xFF)
+    axml_u8((v >> 16) & 0xFF)
+    axml_u8((v >> 24) & 0xFF)
+}
+
+fn axml_patch_u32(uint64 off, uint64 v) {
+    store8(axml_buf + off,     v & 0xFF)
+    store8(axml_buf + off + 1, (v >> 8) & 0xFF)
+    store8(axml_buf + off + 2, (v >> 16) & 0xFF)
+    store8(axml_buf + off + 3, (v >> 24) & 0xFF)
+}
+
+fn axml_emit_utf16_str(uint64 s) {
+    uint64 slen = str_len(s)
+    axml_u16(slen)
+    uint64 i = 0
+    while i < slen {
+        uint64 p = s + i
+        uint8 ch = 0
+        unsafe { *(p as uint8) -> ch }
+        uint64 w = ch
+        axml_u16(w)
+        i = i + 1
+    }
+    axml_u16(0)
+}
+
+// Emit ResXMLTree_attribute (20 bytes)
+fn axml_attr(uint64 ns_idx, uint64 name_idx, uint64 raw_idx, uint64 val_type, uint64 val_data) {
+    axml_u32(ns_idx)
+    axml_u32(name_idx)
+    axml_u32(raw_idx)
+    axml_u16(8)         // Res_value.size
+    axml_u8(0)          // Res_value.res0
+    axml_u8(val_type)   // Res_value.dataType
+    axml_u32(val_data)  // Res_value.data
+}
+
+fn axml_start_elem(uint64 line_no, uint64 name_idx, uint64 attr_count) {
+    uint64 chunk_sz = 36 + attr_count * 20
+    axml_u16(0x0102)       // RES_XML_START_ELEMENT_TYPE
+    axml_u16(16)           // headerSize
+    axml_u32(chunk_sz)     // size
+    axml_u32(line_no)      // lineNumber
+    axml_u32(0xFFFFFFFF)   // comment
+    axml_u32(0xFFFFFFFF)   // ns (none)
+    axml_u32(name_idx)     // name
+    axml_u16(20)           // attributeStart
+    axml_u16(20)           // attributeSize
+    axml_u16(attr_count)   // attributeCount
+    axml_u16(0)            // idIndex
+    axml_u16(0)            // classIndex
+    axml_u16(0)            // styleIndex
+}
+
+fn axml_end_elem(uint64 line_no, uint64 name_idx) {
+    axml_u16(0x0103)       // RES_XML_END_ELEMENT_TYPE
+    axml_u16(16)           // headerSize
+    axml_u32(24)           // size
+    axml_u32(line_no)      // lineNumber
+    axml_u32(0xFFFFFFFF)   // comment
+    axml_u32(0xFFFFFFFF)   // ns
+    axml_u32(name_idx)     // name
+}
+
+// Return byte length of most recently built AXML manifest.
+@export
+fn axml_get_len() -> uint64 {
+    return axml_len
+}
+
+// Build binary AndroidManifest.xml into an allocated buffer and return pointer.
+@export
+fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name) -> uint64 {
+    axml_len = 0
+
+    // String pool table (30 strings):
+    // Indices 0..10 correspond 1:1 with ResXMLTree_resourceMap (ascending android.R.attr IDs):
+    //   0:  "label"             -> 0x01010001
+    //   1:  "name"              -> 0x01010003
+    //   2:  "hasCode"           -> 0x0101000c
+    //   3:  "exported"          -> 0x01010010
+    //   4:  "configChanges"     -> 0x0101001f
+    //   5:  "value"             -> 0x01010024
+    //   6:  "minSdkVersion"     -> 0x0101020c
+    //   7:  "versionCode"       -> 0x0101021b
+    //   8:  "versionName"       -> 0x0101021c
+    //   9:  "targetSdkVersion"  -> 0x01010270
+    //   10: "extractNativeLibs" -> 0x010104ea
+    // Non-resource strings (11..29):
+    //   11: "android"
+    //   12: "http://schemas.android.com/apk/res/android"
+    //   13: "manifest"
+    //   14: "package"
+    //   15: pkg_name
+    //   16: "1.0"
+    //   17: "uses-sdk"
+    //   18: "application"
+    //   19: app_label
+    //   20: "activity"
+    //   21: "android.app.NativeActivity"
+    //   22: "meta-data"
+    //   23: "android.app.lib_name"
+    //   24: lib_name
+    //   25: "intent-filter"
+    //   26: "action"
+    //   27: "android.intent.action.MAIN"
+    //   28: "category"
+    //   29: "android.intent.category.LAUNCHER"
+    uint64 n_strs = 30
+    uint64 strs = cg_alloc_or_die(n_strs * 8, "axml string table")
+    store64(strs +  0 * 8, "label")
+    store64(strs +  1 * 8, "name")
+    store64(strs +  2 * 8, "hasCode")
+    store64(strs +  3 * 8, "exported")
+    store64(strs +  4 * 8, "configChanges")
+    store64(strs +  5 * 8, "value")
+    store64(strs +  6 * 8, "minSdkVersion")
+    store64(strs +  7 * 8, "versionCode")
+    store64(strs +  8 * 8, "versionName")
+    store64(strs +  9 * 8, "targetSdkVersion")
+    store64(strs + 10 * 8, "extractNativeLibs")
+    store64(strs + 11 * 8, "android")
+    store64(strs + 12 * 8, "http://schemas.android.com/apk/res/android")
+    store64(strs + 13 * 8, "manifest")
+    store64(strs + 14 * 8, "package")
+    store64(strs + 15 * 8, pkg_name)
+    store64(strs + 16 * 8, "1.0")
+    store64(strs + 17 * 8, "uses-sdk")
+    store64(strs + 18 * 8, "application")
+    store64(strs + 19 * 8, app_label)
+    store64(strs + 20 * 8, "activity")
+    store64(strs + 21 * 8, "android.app.NativeActivity")
+    store64(strs + 22 * 8, "meta-data")
+    store64(strs + 23 * 8, "android.app.lib_name")
+    store64(strs + 24 * 8, lib_name)
+    store64(strs + 25 * 8, "intent-filter")
+    store64(strs + 26 * 8, "action")
+    store64(strs + 27 * 8, "android.intent.action.MAIN")
+    store64(strs + 28 * 8, "category")
+    store64(strs + 29 * 8, "android.intent.category.LAUNCHER")
+
+    // ---- 1. RES_XML_TYPE header (8 bytes; total size patched at end) ----
+    axml_u16(0x0003)
+    axml_u16(8)
+    axml_u32(0) // patched at end
+
+    // ---- 2. RES_STRING_POOL_TYPE (0x0001) ----
+    uint64 sp_start = axml_len
+    axml_u16(0x0001)
+    axml_u16(28)                // headerSize
+    axml_u32(0)                 // size (patched below)
+    axml_u32(n_strs)            // stringCount
+    axml_u32(0)                 // styleCount
+    axml_u32(0)                 // flags = 0 (UTF-16LE)
+    axml_u32(28 + n_strs * 4)   // stringsStart
+    axml_u32(0)                 // stylesStart
+
+    // Emit string offset table
+    uint64 cur_str_off = 0
+    uint64 i = 0
+    while i < n_strs {
+        axml_u32(cur_str_off)
+        uint64 s = 0
+        uint64 ps = strs + i * 8
+        unsafe { *(ps as uint64) -> s }
+        uint64 sl = str_len(s)
+        // UTF-16LE entry: 2-byte len + sl*2 chars + 2-byte NUL
+        cur_str_off = cur_str_off + 2 + sl * 2 + 2
+        i = i + 1
+    }
+
+    // Emit UTF-16LE string payloads
+    i = 0
+    while i < n_strs {
+        uint64 s = 0
+        uint64 ps = strs + i * 8
+        unsafe { *(ps as uint64) -> s }
+        axml_emit_utf16_str(s)
+        i = i + 1
+    }
+    while (axml_len & 3) != 0 { axml_u8(0) }
+    axml_patch_u32(sp_start + 4, axml_len - sp_start)
+
+    // ---- 3. RES_XML_RESOURCE_MAP_TYPE (0x0180) ----
+    uint64 n_res = 11
+    axml_u16(0x0180)
+    axml_u16(8)
+    axml_u32(8 + n_res * 4)
+    axml_u32(0x01010001) // 0:  label
+    axml_u32(0x01010003) // 1:  name
+    axml_u32(0x0101000c) // 2:  hasCode
+    axml_u32(0x01010010) // 3:  exported
+    axml_u32(0x0101001f) // 4:  configChanges
+    axml_u32(0x01010024) // 5:  value
+    axml_u32(0x0101020c) // 6:  minSdkVersion
+    axml_u32(0x0101021b) // 7:  versionCode
+    axml_u32(0x0101021c) // 8:  versionName
+    axml_u32(0x01010270) // 9:  targetSdkVersion
+    axml_u32(0x010104ea) // 10: extractNativeLibs
+
+    // ---- 4. START_NAMESPACE (android -> http://schemas.android.com/apk/res/android) ----
+    axml_u16(0x0100); axml_u16(16); axml_u32(24)
+    axml_u32(2); axml_u32(0xFFFFFFFF)
+    axml_u32(11); axml_u32(12)
+
+    uint64 NS = 12
+    uint64 NONE = 0xFFFFFFFF
+
+    // ---- 5. <manifest android:versionCode="1" android:versionName="1.0" package=pkg_name> ----
+    axml_start_elem(2, 13, 3)
+    axml_attr(NS,   7,  NONE, 0x10, 1)    // android:versionCode = 1 (TYPE_INT_DEC)
+    axml_attr(NS,   8,  16,   0x03, 16)   // android:versionName = "1.0" (TYPE_STRING)
+    axml_attr(NONE, 14, 15,   0x03, 15)   // package = pkg_name
+
+    // ---- 6. <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" /> ----
+    axml_start_elem(3, 17, 2)
+    axml_attr(NS, 6, NONE, 0x10, 24)      // android:minSdkVersion = 24
+    axml_attr(NS, 9, NONE, 0x10, 34)      // android:targetSdkVersion = 34
+    axml_end_elem(3, 17)
+
+    // ---- 7. <application android:label=app_label android:hasCode="false" android:extractNativeLibs="false"> ----
+    axml_start_elem(4, 18, 3)
+    axml_attr(NS, 0,  19,   0x03, 19)     // android:label = app_label
+    axml_attr(NS, 2,  NONE, 0x12, 0)      // android:hasCode = false
+    axml_attr(NS, 10, NONE, 0x12, 0)      // android:extractNativeLibs = false
+
+    // ---- 8. <activity android:label=app_label android:name="android.app.NativeActivity" android:exported="true" android:configChanges="0x4a0"> ----
+    axml_start_elem(5, 20, 4)
+    axml_attr(NS, 0, 19,   0x03, 19)          // android:label = app_label
+    axml_attr(NS, 1, 21,   0x03, 21)          // android:name = "android.app.NativeActivity"
+    axml_attr(NS, 3, NONE, 0x12, 0xFFFFFFFF)  // android:exported = true
+    axml_attr(NS, 4, NONE, 0x11, 0x000004a0)  // android:configChanges = orientation|keyboardHidden|screenSize
+
+    // ---- 9. <meta-data android:name="android.app.lib_name" android:value=lib_name /> ----
+    axml_start_elem(6, 22, 2)
+    axml_attr(NS, 1, 23, 0x03, 23)        // android:name = "android.app.lib_name"
+    axml_attr(NS, 5, 24, 0x03, 24)        // android:value = lib_name
+    axml_end_elem(6, 22)
+
+    // ---- 10. <intent-filter><action MAIN/><category LAUNCHER/></intent-filter> ----
+    axml_start_elem(7, 25, 0)
+    axml_start_elem(8, 26, 1)
+    axml_attr(NS, 1, 27, 0x03, 27)        // android:name = "android.intent.action.MAIN"
+    axml_end_elem(8, 26)
+    axml_start_elem(9, 28, 1)
+    axml_attr(NS, 1, 29, 0x03, 29)        // android:name = "android.intent.category.LAUNCHER"
+    axml_end_elem(9, 28)
+    axml_end_elem(10, 25)
+
+    // Close </activity>, </application>, </manifest>
+    axml_end_elem(11, 20)
+    axml_end_elem(12, 18)
+    axml_end_elem(13, 13)
+
+    // ---- 11. END_NAMESPACE ----
+    axml_u16(0x0101); axml_u16(16); axml_u32(24)
+    axml_u32(13); axml_u32(0xFFFFFFFF)
+    axml_u32(11); axml_u32(12)
+
+    // Patch root RES_XML_TYPE total size
+    axml_patch_u32(4, axml_len)
+    return axml_buf
+}
