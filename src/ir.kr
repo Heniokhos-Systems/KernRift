@@ -11542,6 +11542,16 @@ fn ir_emit_x86_insn(uint64 ii) {
         }
         // Reset overflow arg count
         ir_overflow_arg_count = 0
+        // C ABI extern fn returning f32/f64 returns in xmm0; KernRift IR carries floats in rax.
+        if extern_fn_lookup(imm) != 0xFFFFFFFF {
+            uint64 ext_fk = ir_vreg_fkind_get(dest_v)
+            if ext_fk == 2 {
+                emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0) // movd eax, xmm0
+            }
+            if ext_fk == 1 {
+                emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0) // movq rax, xmm0
+            }
+        }
         // Result in rax. A statement-level call (`f()` as an ExprStmt) still
         // gets a dest vreg from the lowering, and capturing rax into it wrote
         // a register nobody reads — dead everywhere, and in a @naked body it
