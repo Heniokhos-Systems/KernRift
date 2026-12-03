@@ -1,0 +1,119 @@
+// KernRift Standard Library — Android NativeActivity & ANativeWindow ABI (std/android.kr)
+//
+// Zero-Java, zero-NDK-header bindings for Android's public NDK libraries:
+//   - liblog.so      (__android_log_write)
+//   - libandroid.so  (ANativeWindow_*, AInputQueue_*, AMotionEvent_*)
+//   - libdl.so       (dlopen, dlsym)
+//
+// All extern symbols are resolved dynamically by Android's bionic linker via
+// --emit=apk / --emit=so (.got + R_*_GLOB_DAT + DT_NEEDED).
+
+// ---- Android log priorities ----
+static uint64 ANDROID_LOG_DEBUG = 3
+static uint64 ANDROID_LOG_INFO  = 4
+static uint64 ANDROID_LOG_WARN  = 5
+static uint64 ANDROID_LOG_ERROR = 6
+
+// ---- ANativeWindow pixel formats ----
+static uint64 WINDOW_FORMAT_RGBA_8888 = 1
+static uint64 WINDOW_FORMAT_RGBX_8888 = 2
+static uint64 WINDOW_FORMAT_RGB_565   = 4
+
+// ---- Public NDK externs ----
+extern fn __android_log_write(uint64 prio, uint64 tag, uint64 text) -> uint64
+extern fn ANativeWindow_setBuffersGeometry(uint64 window, uint64 width, uint64 height, uint64 format) -> uint64
+extern fn ANativeWindow_lock(uint64 window, uint64 out_buffer, uint64 dirty_bounds) -> uint64
+extern fn ANativeWindow_unlockAndPost(uint64 window) -> uint64
+extern fn ANativeWindow_getWidth(uint64 window) -> uint64
+extern fn ANativeWindow_getHeight(uint64 window) -> uint64
+extern fn dlopen(uint64 filename, uint64 flags) -> uint64
+extern fn dlsym(uint64 handle, uint64 symbol) -> uint64
+
+// ---- ANativeActivity helpers (64-bit ABI) ----
+// struct ANativeActivity {
+//   +0:  ANativeActivityCallbacks* callbacks;
+//   +8:  JavaVM* vm;
+//   +16: JNIEnv* env;
+//   +24: jobject clazz;
+//   +32: const char* internalDataPath;
+//   +40: const char* externalDataPath;
+//   +48: int32_t sdkVersion;
+//   +56: void* instance;
+//   +64: AAssetManager* assetManager;
+//   +72: const char* obbPath;
+// }
+
+fn android_callbacks(uint64 activity) -> uint64 {
+    return load64(activity)
+}
+
+fn android_set_on_start(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 0, cb)
+}
+
+fn android_set_on_resume(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 8, cb)
+}
+
+fn android_set_on_pause(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 24, cb)
+}
+
+fn android_set_on_stop(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 32, cb)
+}
+
+fn android_set_on_destroy(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 40, cb)
+}
+
+fn android_set_on_window_created(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 56, cb)
+}
+
+fn android_set_on_window_resized(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 64, cb)
+}
+
+fn android_set_on_window_redraw(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 72, cb)
+}
+
+fn android_set_on_window_destroyed(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 80, cb)
+}
+
+fn android_set_on_input_queue_created(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 88, cb)
+}
+
+fn android_set_on_input_queue_destroyed(uint64 activity, uint64 cb) {
+    store64(load64(activity) + 96, cb)
+}
+
+// ---- ANativeWindow_Buffer helpers (48-byte struct on 64-bit) ----
+// +0:  int32_t width
+// +4:  int32_t height
+// +8:  int32_t stride (in pixels)
+// +12: int32_t format
+// +16: void*   bits
+
+fn android_buf_width(uint64 buf) -> uint64 {
+    return load32(buf + 0)
+}
+
+fn android_buf_height(uint64 buf) -> uint64 {
+    return load32(buf + 4)
+}
+
+fn android_buf_stride(uint64 buf) -> uint64 {
+    return load32(buf + 8)
+}
+
+fn android_buf_bits(uint64 buf) -> uint64 {
+    return load64(buf + 16)
+}
+
+fn android_log_info(uint64 tag, uint64 msg) {
+    __android_log_write(4, tag, msg)
+}
