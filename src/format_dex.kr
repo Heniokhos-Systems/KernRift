@@ -156,9 +156,11 @@ fn dex_align4(uint64 pos) -> uint64 {
 }
 
 // Build minimal valid Dalvik v035 classes.dex containing:
-//   1. org.heniokhos.KrMediaCallback extends android.media.session.MediaSession$Callback
+//   1. org.heniokhos.KrAudioReceiver extends BroadcastReceiver implements OnAudioFocusChangeListener
+//      (onReceive -> Pause on AUDIO_BECOMING_NOISY; onAudioFocusChange -> nativeOnMediaCmd(7, focus))
+//   2. org.heniokhos.KrMediaCallback extends android.media.session.MediaSession$Callback
 //      (onPlay, onPause, onSkipToPrevious, onSkipToNext, onSeekTo -> KrMediaService.nativeOnMediaCmd)
-//   2. org.heniokhos.KrMediaService extends android.app.Service
+//   3. org.heniokhos.KrMediaService extends android.app.Service
 //      (onStartCommand -> nativeOnStart, plus nativeOnMediaCmd(I, J)V)
 // Writes length to *out_len_box and returns heap pointer to DEX bytes.
 @export
@@ -167,119 +169,159 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     uint64 zi = 0
     while zi < 4096 { store8(buf + zi, 0); zi = zi + 1 }
 
-    // 24 strictly ASCII-sorted strings
-    u64[24] strs
+    // 31 strictly ASCII-sorted strings
+    u64[31] strs
     store64(strs + 0  * 8, "<init>")
     store64(strs + 1  * 8, "I")
     store64(strs + 2  * 8, "ILII")
     store64(strs + 3  * 8, "J")
     store64(strs + 4  * 8, "LL")
     store64(strs + 5  * 8, "Landroid/app/Service;")
-    store64(strs + 6  * 8, "Landroid/content/Intent;")
-    store64(strs + 7  * 8, "Landroid/media/session/MediaSession$Callback;")
-    store64(strs + 8  * 8, "Landroid/os/IBinder;")
-    store64(strs + 9  * 8, "Lorg/heniokhos/KrMediaCallback;")
-    store64(strs + 10 * 8, "Lorg/heniokhos/KrMediaService;")
-    store64(strs + 11 * 8, "V")
-    store64(strs + 12 * 8, "VIJ")
-    store64(strs + 13 * 8, "VJ")
-    store64(strs + 14 * 8, "VLL")
-    store64(strs + 15 * 8, "nativeOnMediaCmd")
-    store64(strs + 16 * 8, "nativeOnStart")
-    store64(strs + 17 * 8, "onBind")
-    store64(strs + 18 * 8, "onPause")
-    store64(strs + 19 * 8, "onPlay")
-    store64(strs + 20 * 8, "onSeekTo")
-    store64(strs + 21 * 8, "onSkipToNext")
-    store64(strs + 22 * 8, "onSkipToPrevious")
-    store64(strs + 23 * 8, "onStartCommand")
+    store64(strs + 6  * 8, "Landroid/content/BroadcastReceiver;")
+    store64(strs + 7  * 8, "Landroid/content/Context;")
+    store64(strs + 8  * 8, "Landroid/content/Intent;")
+    store64(strs + 9  * 8, "Landroid/media/AudioManager$OnAudioFocusChangeListener;")
+    store64(strs + 10 * 8, "Landroid/media/session/MediaSession$Callback;")
+    store64(strs + 11 * 8, "Landroid/os/IBinder;")
+    store64(strs + 12 * 8, "Lorg/heniokhos/KrAudioReceiver;")
+    store64(strs + 13 * 8, "Lorg/heniokhos/KrMediaCallback;")
+    store64(strs + 14 * 8, "Lorg/heniokhos/KrMediaService;")
+    store64(strs + 15 * 8, "V")
+    store64(strs + 16 * 8, "VI")
+    store64(strs + 17 * 8, "VIJ")
+    store64(strs + 18 * 8, "VJ")
+    store64(strs + 19 * 8, "VLL")
+    store64(strs + 20 * 8, "nativeOnMediaCmd")
+    store64(strs + 21 * 8, "nativeOnStart")
+    store64(strs + 22 * 8, "onAudioFocusChange")
+    store64(strs + 23 * 8, "onBind")
+    store64(strs + 24 * 8, "onPause")
+    store64(strs + 25 * 8, "onPlay")
+    store64(strs + 26 * 8, "onReceive")
+    store64(strs + 27 * 8, "onSeekTo")
+    store64(strs + 28 * 8, "onSkipToNext")
+    store64(strs + 29 * 8, "onSkipToPrevious")
+    store64(strs + 30 * 8, "onStartCommand")
 
     // Fixed section offsets:
     // Header:     0x000..0x070 (112 bytes)
-    // string_ids: 0x070 (24 * 4 = 96 bytes)  -> ends 0x0D0
-    // type_ids:   0x0D0 (9 * 4  = 36 bytes)  -> ends 0x0F4
-    // proto_ids:  0x0F4 (6 * 12 = 72 bytes)  -> ends 0x13C
-    // method_ids: 0x13C (13 * 8 = 104 bytes) -> ends 0x1A4
-    // class_defs: 0x1A4 (2 * 32 = 64 bytes)  -> ends 0x1E4
-    // data_off:   0x1E4
+    // string_ids: 0x070 (31 * 4 = 124 bytes) -> ends 0x0EC
+    // type_ids:   0x0EC (13 * 4 = 52 bytes)  -> ends 0x120
+    // proto_ids:  0x120 (8 * 12 = 96 bytes)  -> ends 0x180
+    // method_ids: 0x180 (17 * 8 = 136 bytes) -> ends 0x208
+    // class_defs: 0x208 (3 * 32 = 96 bytes)  -> ends 0x268
+    // data_off:   0x268
     uint64 str_ids_off   = 0x070
-    uint64 type_ids_off  = 0x0D0
-    uint64 proto_ids_off = 0x0F4
-    uint64 meth_ids_off  = 0x13C
-    uint64 cls_defs_off  = 0x1A4
-    uint64 data_off      = 0x1E4
+    uint64 type_ids_off  = 0x0EC
+    uint64 proto_ids_off = 0x120
+    uint64 meth_ids_off  = 0x180
+    uint64 cls_defs_off  = 0x208
+    uint64 data_off      = 0x268
     uint64 pos           = data_off
 
-    // 1. Write 5 type_list items (4-byte aligned)
-    // tl0: [3 (Intent), 0 (I), 0 (I)]
+    // 1. Write 8 type_list items (4-byte aligned)
+    // tl0: [5 (Intent), 0 (I), 0 (I)]
     pos = dex_align4(pos)
     uint64 tl0_off = pos
-    pos = dex_u32(buf, pos, 3)
-    pos = dex_u16(buf, pos, 3)
-    pos = dex_u16(buf, pos, 0)
-    pos = dex_u16(buf, pos, 0)
+    pos = dex_u32(buf, pos, 3); pos = dex_u16(buf, pos, 5); pos = dex_u16(buf, pos, 0); pos = dex_u16(buf, pos, 0)
 
-    // tl1: [3 (Intent)]
+    // tl1: [5 (Intent)]
     pos = dex_align4(pos)
     uint64 tl1_off = pos
-    pos = dex_u32(buf, pos, 1)
-    pos = dex_u16(buf, pos, 3)
+    pos = dex_u32(buf, pos, 1); pos = dex_u16(buf, pos, 5)
 
-    // tl3: [0 (I), 1 (J)]
+    // tl3: [0 (I)]
     pos = dex_align4(pos)
     uint64 tl3_off = pos
-    pos = dex_u32(buf, pos, 2)
-    pos = dex_u16(buf, pos, 0)
-    pos = dex_u16(buf, pos, 1)
+    pos = dex_u32(buf, pos, 1); pos = dex_u16(buf, pos, 0)
 
-    // tl4: [1 (J)]
+    // tl4: [0 (I), 1 (J)]
     pos = dex_align4(pos)
     uint64 tl4_off = pos
-    pos = dex_u32(buf, pos, 1)
-    pos = dex_u16(buf, pos, 1)
+    pos = dex_u32(buf, pos, 2); pos = dex_u16(buf, pos, 0); pos = dex_u16(buf, pos, 1)
 
-    // tl5: [2 (Service), 3 (Intent)]
+    // tl5: [1 (J)]
     pos = dex_align4(pos)
     uint64 tl5_off = pos
-    pos = dex_u32(buf, pos, 2)
-    pos = dex_u16(buf, pos, 2)
-    pos = dex_u16(buf, pos, 3)
+    pos = dex_u32(buf, pos, 1); pos = dex_u16(buf, pos, 1)
 
-    // 2. Write 9 code_items (4-byte aligned)
-    // code_cb_init: KrMediaCallback.<init>()V -> invoke-direct {v0}, method@1 ; return-void
+    // tl6: [2 (Service), 5 (Intent)]
+    pos = dex_align4(pos)
+    uint64 tl6_off = pos
+    pos = dex_u32(buf, pos, 2); pos = dex_u16(buf, pos, 2); pos = dex_u16(buf, pos, 5)
+
+    // tl7: [4 (Context), 5 (Intent)]
+    pos = dex_align4(pos)
+    uint64 tl7_off = pos
+    pos = dex_u32(buf, pos, 2); pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 5)
+
+    // tl_iface: [6 (OnAudioFocusChangeListener)]
+    pos = dex_align4(pos)
+    uint64 tl_iface_off = pos
+    pos = dex_u32(buf, pos, 1); pos = dex_u16(buf, pos, 6)
+
+    // 2. Write 12 code_items (4-byte aligned)
+    // code_ar_init: KrAudioReceiver.<init>()V -> invoke-direct {v0}, method@1 ; return-void
+    pos = dex_align4(pos)
+    uint64 code_ar_init_off = pos
+    pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 0)
+    pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 4)
+    pos = dex_u16(buf, pos, 0x1070); pos = dex_u16(buf, pos, 0x0001); pos = dex_u16(buf, pos, 0x0000); pos = dex_u16(buf, pos, 0x000E)
+
+    // code_ar_focus: onAudioFocusChange(I)V -> nativeOnMediaCmd(7, (long)focusChange)
+    pos = dex_align4(pos)
+    uint64 code_ar_focus_off = pos
+    pos = dex_u16(buf, pos, 5); pos = dex_u16(buf, pos, 2); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
+    pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 6)
+    pos = dex_u16(buf, pos, 0x7012) // const/4 v0, 7 (AudioFocusChange)
+    pos = dex_u16(buf, pos, 0x4181) // int-to-long v1, v4
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210) // invoke-static {v0,v1,v2}, method@13
+    pos = dex_u16(buf, pos, 0x000E)
+
+    // code_ar_recv: onReceive(Context,Intent)V -> nativeOnMediaCmd(6, 0L) (Pause on AUDIO_BECOMING_NOISY)
+    pos = dex_align4(pos)
+    uint64 code_ar_recv_off = pos
+    pos = dex_u16(buf, pos, 6); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
+    pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 7)
+    pos = dex_u16(buf, pos, 0x6012) // const/4 v0, 6 (Pause)
+    pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210)
+    pos = dex_u16(buf, pos, 0x000E)
+
+    // code_cb_init: KrMediaCallback.<init>()V -> invoke-direct {v0}, method@2 ; return-void
     pos = dex_align4(pos)
     uint64 code_cb_init_off = pos
     pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 4)
-    pos = dex_u16(buf, pos, 0x1070); pos = dex_u16(buf, pos, 0x0001); pos = dex_u16(buf, pos, 0x0000); pos = dex_u16(buf, pos, 0x000E)
+    pos = dex_u16(buf, pos, 0x1070); pos = dex_u16(buf, pos, 0x0002); pos = dex_u16(buf, pos, 0x0000); pos = dex_u16(buf, pos, 0x000E)
 
     // code_cb_pause: onPause()V -> nativeOnMediaCmd(6, 0L)
     pos = dex_align4(pos)
     uint64 code_cb_pause_off = pos
     pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 7)
-    pos = dex_u16(buf, pos, 0x6012) // const/4 v0, 6 (Pause)
-    pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000) // const-wide/16 v1, 0
-    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x0009); pos = dex_u16(buf, pos, 0x0210) // invoke-static {v0,v1,v2}, method@9
-    pos = dex_u16(buf, pos, 0x000E) // return-void
+    pos = dex_u16(buf, pos, 0x6012)
+    pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210)
+    pos = dex_u16(buf, pos, 0x000E)
 
     // code_cb_play: onPlay()V -> nativeOnMediaCmd(5, 0L)
     pos = dex_align4(pos)
     uint64 code_cb_play_off = pos
     pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 7)
-    pos = dex_u16(buf, pos, 0x5012) // const/4 v0, 5 (Play)
+    pos = dex_u16(buf, pos, 0x5012)
     pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000)
-    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x0009); pos = dex_u16(buf, pos, 0x0210)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210)
     pos = dex_u16(buf, pos, 0x000E)
 
-    // code_cb_seek: onSeekTo(J)V -> nativeOnMediaCmd(4, pos)  (v1=this, v2:v3=pos)
+    // code_cb_seek: onSeekTo(J)V -> nativeOnMediaCmd(4, pos)
     pos = dex_align4(pos)
     uint64 code_cb_seek_off = pos
     pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 5)
-    pos = dex_u16(buf, pos, 0x4012) // const/4 v0, 4 (SeekTo)
-    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x0009); pos = dex_u16(buf, pos, 0x0320) // invoke-static {v0,v2,v3}, method@9
+    pos = dex_u16(buf, pos, 0x4012)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0320)
     pos = dex_u16(buf, pos, 0x000E)
 
     // code_cb_next: onSkipToNext()V -> nativeOnMediaCmd(3, 0L)
@@ -287,9 +329,9 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     uint64 code_cb_next_off = pos
     pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 7)
-    pos = dex_u16(buf, pos, 0x3012) // const/4 v0, 3 (Next)
+    pos = dex_u16(buf, pos, 0x3012)
     pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000)
-    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x0009); pos = dex_u16(buf, pos, 0x0210)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210)
     pos = dex_u16(buf, pos, 0x000E)
 
     // code_cb_prev: onSkipToPrevious()V -> nativeOnMediaCmd(1, 0L)
@@ -297,9 +339,9 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     uint64 code_cb_prev_off = pos
     pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 1); pos = dex_u16(buf, pos, 3); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 7)
-    pos = dex_u16(buf, pos, 0x1012) // const/4 v0, 1 (Prev)
+    pos = dex_u16(buf, pos, 0x1012)
     pos = dex_u16(buf, pos, 0x0116); pos = dex_u16(buf, pos, 0x0000)
-    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x0009); pos = dex_u16(buf, pos, 0x0210)
+    pos = dex_u16(buf, pos, 0x3071); pos = dex_u16(buf, pos, 0x000D); pos = dex_u16(buf, pos, 0x0210)
     pos = dex_u16(buf, pos, 0x000E)
 
     // code_svc_init: KrMediaService.<init>()V -> invoke-direct {v0}, method@0 ; return-void
@@ -316,18 +358,18 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 2)
     pos = dex_u16(buf, pos, 0x0012); pos = dex_u16(buf, pos, 0x0011)
 
-    // code_onstart: onStartCommand(Intent,I,I)I -> invoke-static {v1,v2}, method@10 ; const/4 v0, 2 ; return v0
+    // code_onstart: onStartCommand(Intent,I,I)I -> invoke-static {v1,v2}, method@14 ; const/4 v0, 2 ; return v0
     pos = dex_align4(pos)
     uint64 code_start_off = pos
     pos = dex_u16(buf, pos, 5); pos = dex_u16(buf, pos, 4); pos = dex_u16(buf, pos, 2); pos = dex_u16(buf, pos, 0)
     pos = dex_u32(buf, pos, 0); pos = dex_u32(buf, pos, 5)
-    pos = dex_u16(buf, pos, 0x2071); pos = dex_u16(buf, pos, 0x000A); pos = dex_u16(buf, pos, 0x0021)
+    pos = dex_u16(buf, pos, 0x2071); pos = dex_u16(buf, pos, 0x000E); pos = dex_u16(buf, pos, 0x0021)
     pos = dex_u16(buf, pos, 0x2012); pos = dex_u16(buf, pos, 0x000F)
 
-    // 3. Write 24 string_data_items & fill string_ids
+    // 3. Write 31 string_data_items & fill string_ids
     uint64 str_data_start = pos
     uint64 si = 0
-    while si < 24 {
+    while si < 31 {
         dex_u32(buf, str_ids_off + si * 4, pos)
         uint64 s = load64(strs + si * 8)
         uint64 sl = str_len(s)
@@ -339,30 +381,34 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
         si = si + 1
     }
 
-    // 4. Write 2 class_data_items
-    // class_data[0]: KrMediaCallback (1 direct: method 2; 5 virtual: methods 3,4,5,6,7)
+    // 4. Write 3 class_data_items
+    // class_data[0]: KrAudioReceiver (1 direct: method 3; 2 virtual: methods 4,5)
+    uint64 ar_cls_data_off = pos
+    pos = dex_uleb128(buf, pos, 0); pos = dex_uleb128(buf, pos, 0)
+    pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 2)
+    pos = dex_uleb128(buf, pos, 3); pos = dex_uleb128(buf, pos, 0x10001); pos = dex_uleb128(buf, pos, code_ar_init_off)
+    pos = dex_uleb128(buf, pos, 4); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_ar_focus_off)
+    pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_ar_recv_off)
+
+    // class_data[1]: KrMediaCallback (1 direct: method 6; 5 virtual: methods 7,8,9,10,11)
     uint64 cb_cls_data_off = pos
-    pos = dex_uleb128(buf, pos, 0) // static_fields
-    pos = dex_uleb128(buf, pos, 0) // instance_fields
-    pos = dex_uleb128(buf, pos, 1) // direct_methods
-    pos = dex_uleb128(buf, pos, 5) // virtual_methods
-    pos = dex_uleb128(buf, pos, 2); pos = dex_uleb128(buf, pos, 0x10001); pos = dex_uleb128(buf, pos, code_cb_init_off)
-    pos = dex_uleb128(buf, pos, 3); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_pause_off)
+    pos = dex_uleb128(buf, pos, 0); pos = dex_uleb128(buf, pos, 0)
+    pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 5)
+    pos = dex_uleb128(buf, pos, 6); pos = dex_uleb128(buf, pos, 0x10001); pos = dex_uleb128(buf, pos, code_cb_init_off)
+    pos = dex_uleb128(buf, pos, 7); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_pause_off)
     pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_play_off)
     pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_seek_off)
     pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_next_off)
     pos = dex_uleb128(buf, pos, 1); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_cb_prev_off)
 
-    // class_data[1]: KrMediaService (3 direct: methods 8,9,10; 2 virtual: methods 11,12)
+    // class_data[2]: KrMediaService (3 direct: methods 12,13,14; 2 virtual: methods 15,16)
     uint64 svc_cls_data_off = pos
-    pos = dex_uleb128(buf, pos, 0) // static_fields
-    pos = dex_uleb128(buf, pos, 0) // instance_fields
-    pos = dex_uleb128(buf, pos, 3) // direct_methods
-    pos = dex_uleb128(buf, pos, 2) // virtual_methods
-    pos = dex_uleb128(buf, pos, 8);  pos = dex_uleb128(buf, pos, 0x10001); pos = dex_uleb128(buf, pos, code_init_off)
+    pos = dex_uleb128(buf, pos, 0); pos = dex_uleb128(buf, pos, 0)
+    pos = dex_uleb128(buf, pos, 3); pos = dex_uleb128(buf, pos, 2)
+    pos = dex_uleb128(buf, pos, 12); pos = dex_uleb128(buf, pos, 0x10001); pos = dex_uleb128(buf, pos, code_init_off)
     pos = dex_uleb128(buf, pos, 1);  pos = dex_uleb128(buf, pos, 0x0109);  pos = dex_uleb128(buf, pos, 0) // nativeOnMediaCmd
     pos = dex_uleb128(buf, pos, 1);  pos = dex_uleb128(buf, pos, 0x0109);  pos = dex_uleb128(buf, pos, 0) // nativeOnStart
-    pos = dex_uleb128(buf, pos, 11); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_bind_off)
+    pos = dex_uleb128(buf, pos, 15); pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_bind_off)
     pos = dex_uleb128(buf, pos, 1);  pos = dex_uleb128(buf, pos, 0x0001);  pos = dex_uleb128(buf, pos, code_start_off)
 
     // 5. Write map_list (4-byte aligned, 11 entries)
@@ -370,70 +416,89 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     uint64 map_off = pos
     pos = dex_u32(buf, pos, 11)
     pos = dex_u16(buf, pos, 0x0000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, 0)
-    pos = dex_u16(buf, pos, 0x0001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 24); pos = dex_u32(buf, pos, str_ids_off)
-    pos = dex_u16(buf, pos, 0x0002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 9);  pos = dex_u32(buf, pos, type_ids_off)
-    pos = dex_u16(buf, pos, 0x0003); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 6);  pos = dex_u32(buf, pos, proto_ids_off)
-    pos = dex_u16(buf, pos, 0x0005); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 13); pos = dex_u32(buf, pos, meth_ids_off)
-    pos = dex_u16(buf, pos, 0x0006); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 2);  pos = dex_u32(buf, pos, cls_defs_off)
-    pos = dex_u16(buf, pos, 0x1001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 5);  pos = dex_u32(buf, pos, tl0_off)
-    pos = dex_u16(buf, pos, 0x2001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 9);  pos = dex_u32(buf, pos, code_cb_init_off)
-    pos = dex_u16(buf, pos, 0x2002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 24); pos = dex_u32(buf, pos, str_data_start)
-    pos = dex_u16(buf, pos, 0x2000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 2);  pos = dex_u32(buf, pos, cb_cls_data_off)
+    pos = dex_u16(buf, pos, 0x0001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 31); pos = dex_u32(buf, pos, str_ids_off)
+    pos = dex_u16(buf, pos, 0x0002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 13); pos = dex_u32(buf, pos, type_ids_off)
+    pos = dex_u16(buf, pos, 0x0003); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 8);  pos = dex_u32(buf, pos, proto_ids_off)
+    pos = dex_u16(buf, pos, 0x0005); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 17); pos = dex_u32(buf, pos, meth_ids_off)
+    pos = dex_u16(buf, pos, 0x0006); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 3);  pos = dex_u32(buf, pos, cls_defs_off)
+    pos = dex_u16(buf, pos, 0x1001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 8);  pos = dex_u32(buf, pos, tl0_off)
+    pos = dex_u16(buf, pos, 0x2001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 12); pos = dex_u32(buf, pos, code_ar_init_off)
+    pos = dex_u16(buf, pos, 0x2002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 31); pos = dex_u32(buf, pos, str_data_start)
+    pos = dex_u16(buf, pos, 0x2000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 3);  pos = dex_u32(buf, pos, ar_cls_data_off)
     pos = dex_u16(buf, pos, 0x1000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, map_off)
     uint64 file_size = pos
 
-    // 6. Fill type_ids (9 entries)
-    dex_u32(buf, type_ids_off + 0 * 4, 1)  // I
-    dex_u32(buf, type_ids_off + 1 * 4, 3)  // J
-    dex_u32(buf, type_ids_off + 2 * 4, 5)  // Service
-    dex_u32(buf, type_ids_off + 3 * 4, 6)  // Intent
-    dex_u32(buf, type_ids_off + 4 * 4, 7)  // MediaSession$Callback
-    dex_u32(buf, type_ids_off + 5 * 4, 8)  // IBinder
-    dex_u32(buf, type_ids_off + 6 * 4, 9)  // KrMediaCallback
-    dex_u32(buf, type_ids_off + 7 * 4, 10) // KrMediaService
-    dex_u32(buf, type_ids_off + 8 * 4, 11) // V
+    // 6. Fill type_ids (13 entries)
+    dex_u32(buf, type_ids_off + 0  * 4, 1)  // I
+    dex_u32(buf, type_ids_off + 1  * 4, 3)  // J
+    dex_u32(buf, type_ids_off + 2  * 4, 5)  // Service
+    dex_u32(buf, type_ids_off + 3  * 4, 6)  // BroadcastReceiver
+    dex_u32(buf, type_ids_off + 4  * 4, 7)  // Context
+    dex_u32(buf, type_ids_off + 5  * 4, 8)  // Intent
+    dex_u32(buf, type_ids_off + 6  * 4, 9)  // OnAudioFocusChangeListener
+    dex_u32(buf, type_ids_off + 7  * 4, 10) // MediaSession$Callback
+    dex_u32(buf, type_ids_off + 8  * 4, 11) // IBinder
+    dex_u32(buf, type_ids_off + 9  * 4, 12) // KrAudioReceiver
+    dex_u32(buf, type_ids_off + 10 * 4, 13) // KrMediaCallback
+    dex_u32(buf, type_ids_off + 11 * 4, 14) // KrMediaService
+    dex_u32(buf, type_ids_off + 12 * 4, 15) // V
 
-    // 7. Fill proto_ids (6 entries)
-    dex_u32(buf, proto_ids_off + 0 * 12 + 0, 2);  dex_u32(buf, proto_ids_off + 0 * 12 + 4, 0); dex_u32(buf, proto_ids_off + 0 * 12 + 8, tl0_off)
-    dex_u32(buf, proto_ids_off + 1 * 12 + 0, 4);  dex_u32(buf, proto_ids_off + 1 * 12 + 4, 5); dex_u32(buf, proto_ids_off + 1 * 12 + 8, tl1_off)
-    dex_u32(buf, proto_ids_off + 2 * 12 + 0, 11); dex_u32(buf, proto_ids_off + 2 * 12 + 4, 8); dex_u32(buf, proto_ids_off + 2 * 12 + 8, 0)
-    dex_u32(buf, proto_ids_off + 3 * 12 + 0, 12); dex_u32(buf, proto_ids_off + 3 * 12 + 4, 8); dex_u32(buf, proto_ids_off + 3 * 12 + 8, tl3_off)
-    dex_u32(buf, proto_ids_off + 4 * 12 + 0, 13); dex_u32(buf, proto_ids_off + 4 * 12 + 4, 8); dex_u32(buf, proto_ids_off + 4 * 12 + 8, tl4_off)
-    dex_u32(buf, proto_ids_off + 5 * 12 + 0, 14); dex_u32(buf, proto_ids_off + 5 * 12 + 4, 8); dex_u32(buf, proto_ids_off + 5 * 12 + 8, tl5_off)
+    // 7. Fill proto_ids (8 entries)
+    dex_u32(buf, proto_ids_off + 0 * 12 + 0, 2);  dex_u32(buf, proto_ids_off + 0 * 12 + 4, 0);  dex_u32(buf, proto_ids_off + 0 * 12 + 8, tl0_off)
+    dex_u32(buf, proto_ids_off + 1 * 12 + 0, 4);  dex_u32(buf, proto_ids_off + 1 * 12 + 4, 8);  dex_u32(buf, proto_ids_off + 1 * 12 + 8, tl1_off)
+    dex_u32(buf, proto_ids_off + 2 * 12 + 0, 15); dex_u32(buf, proto_ids_off + 2 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 2 * 12 + 8, 0)
+    dex_u32(buf, proto_ids_off + 3 * 12 + 0, 16); dex_u32(buf, proto_ids_off + 3 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 3 * 12 + 8, tl3_off)
+    dex_u32(buf, proto_ids_off + 4 * 12 + 0, 17); dex_u32(buf, proto_ids_off + 4 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 4 * 12 + 8, tl4_off)
+    dex_u32(buf, proto_ids_off + 5 * 12 + 0, 18); dex_u32(buf, proto_ids_off + 5 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 5 * 12 + 8, tl5_off)
+    dex_u32(buf, proto_ids_off + 6 * 12 + 0, 19); dex_u32(buf, proto_ids_off + 6 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 6 * 12 + 8, tl6_off)
+    dex_u32(buf, proto_ids_off + 7 * 12 + 0, 19); dex_u32(buf, proto_ids_off + 7 * 12 + 4, 12); dex_u32(buf, proto_ids_off + 7 * 12 + 8, tl7_off)
 
-    // 8. Fill method_ids (13 entries)
-    dex_u16(buf, meth_ids_off + 0  * 8 + 0, 2); dex_u16(buf, meth_ids_off + 0  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 0  * 8 + 4, 0)
-    dex_u16(buf, meth_ids_off + 1  * 8 + 0, 4); dex_u16(buf, meth_ids_off + 1  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 1  * 8 + 4, 0)
-    dex_u16(buf, meth_ids_off + 2  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 2  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 2  * 8 + 4, 0)
-    dex_u16(buf, meth_ids_off + 3  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 3  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 3  * 8 + 4, 18)
-    dex_u16(buf, meth_ids_off + 4  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 4  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 4  * 8 + 4, 19)
-    dex_u16(buf, meth_ids_off + 5  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 5  * 8 + 2, 4); dex_u32(buf, meth_ids_off + 5  * 8 + 4, 20)
-    dex_u16(buf, meth_ids_off + 6  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 6  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 6  * 8 + 4, 21)
-    dex_u16(buf, meth_ids_off + 7  * 8 + 0, 6); dex_u16(buf, meth_ids_off + 7  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 7  * 8 + 4, 22)
-    dex_u16(buf, meth_ids_off + 8  * 8 + 0, 7); dex_u16(buf, meth_ids_off + 8  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 8  * 8 + 4, 0)
-    dex_u16(buf, meth_ids_off + 9  * 8 + 0, 7); dex_u16(buf, meth_ids_off + 9  * 8 + 2, 3); dex_u32(buf, meth_ids_off + 9  * 8 + 4, 15)
-    dex_u16(buf, meth_ids_off + 10 * 8 + 0, 7); dex_u16(buf, meth_ids_off + 10 * 8 + 2, 5); dex_u32(buf, meth_ids_off + 10 * 8 + 4, 16)
-    dex_u16(buf, meth_ids_off + 11 * 8 + 0, 7); dex_u16(buf, meth_ids_off + 11 * 8 + 2, 1); dex_u32(buf, meth_ids_off + 11 * 8 + 4, 17)
-    dex_u16(buf, meth_ids_off + 12 * 8 + 0, 7); dex_u16(buf, meth_ids_off + 12 * 8 + 2, 0); dex_u32(buf, meth_ids_off + 12 * 8 + 4, 23)
+    // 8. Fill method_ids (17 entries)
+    dex_u16(buf, meth_ids_off + 0  * 8 + 0, 2);  dex_u16(buf, meth_ids_off + 0  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 0  * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 1  * 8 + 0, 3);  dex_u16(buf, meth_ids_off + 1  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 1  * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 2  * 8 + 0, 7);  dex_u16(buf, meth_ids_off + 2  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 2  * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 3  * 8 + 0, 9);  dex_u16(buf, meth_ids_off + 3  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 3  * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 4  * 8 + 0, 9);  dex_u16(buf, meth_ids_off + 4  * 8 + 2, 3); dex_u32(buf, meth_ids_off + 4  * 8 + 4, 22)
+    dex_u16(buf, meth_ids_off + 5  * 8 + 0, 9);  dex_u16(buf, meth_ids_off + 5  * 8 + 2, 7); dex_u32(buf, meth_ids_off + 5  * 8 + 4, 26)
+    dex_u16(buf, meth_ids_off + 6  * 8 + 0, 10); dex_u16(buf, meth_ids_off + 6  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 6  * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 7  * 8 + 0, 10); dex_u16(buf, meth_ids_off + 7  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 7  * 8 + 4, 24)
+    dex_u16(buf, meth_ids_off + 8  * 8 + 0, 10); dex_u16(buf, meth_ids_off + 8  * 8 + 2, 2); dex_u32(buf, meth_ids_off + 8  * 8 + 4, 25)
+    dex_u16(buf, meth_ids_off + 9  * 8 + 0, 10); dex_u16(buf, meth_ids_off + 9  * 8 + 2, 5); dex_u32(buf, meth_ids_off + 9  * 8 + 4, 27)
+    dex_u16(buf, meth_ids_off + 10 * 8 + 0, 10); dex_u16(buf, meth_ids_off + 10 * 8 + 2, 2); dex_u32(buf, meth_ids_off + 10 * 8 + 4, 28)
+    dex_u16(buf, meth_ids_off + 11 * 8 + 0, 10); dex_u16(buf, meth_ids_off + 11 * 8 + 2, 2); dex_u32(buf, meth_ids_off + 11 * 8 + 4, 29)
+    dex_u16(buf, meth_ids_off + 12 * 8 + 0, 11); dex_u16(buf, meth_ids_off + 12 * 8 + 2, 2); dex_u32(buf, meth_ids_off + 12 * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 13 * 8 + 0, 11); dex_u16(buf, meth_ids_off + 13 * 8 + 2, 4); dex_u32(buf, meth_ids_off + 13 * 8 + 4, 20)
+    dex_u16(buf, meth_ids_off + 14 * 8 + 0, 11); dex_u16(buf, meth_ids_off + 14 * 8 + 2, 6); dex_u32(buf, meth_ids_off + 14 * 8 + 4, 21)
+    dex_u16(buf, meth_ids_off + 15 * 8 + 0, 11); dex_u16(buf, meth_ids_off + 15 * 8 + 2, 1); dex_u32(buf, meth_ids_off + 15 * 8 + 4, 23)
+    dex_u16(buf, meth_ids_off + 16 * 8 + 0, 11); dex_u16(buf, meth_ids_off + 16 * 8 + 2, 0); dex_u32(buf, meth_ids_off + 16 * 8 + 4, 30)
 
-    // 9. Fill class_defs (2 entries: KrMediaCallback, KrMediaService)
-    dex_u32(buf, cls_defs_off + 0  + 0,  6)
+    // 9. Fill class_defs (3 entries: KrAudioReceiver, KrMediaCallback, KrMediaService)
+    dex_u32(buf, cls_defs_off + 0  + 0,  9)
     dex_u32(buf, cls_defs_off + 0  + 4,  0x0001)
-    dex_u32(buf, cls_defs_off + 0  + 8,  4)
-    dex_u32(buf, cls_defs_off + 0  + 12, 0)
+    dex_u32(buf, cls_defs_off + 0  + 8,  3)
+    dex_u32(buf, cls_defs_off + 0  + 12, tl_iface_off)
     dex_u32(buf, cls_defs_off + 0  + 16, 0xFFFFFFFF)
     dex_u32(buf, cls_defs_off + 0  + 20, 0)
-    dex_u32(buf, cls_defs_off + 0  + 24, cb_cls_data_off)
+    dex_u32(buf, cls_defs_off + 0  + 24, ar_cls_data_off)
     dex_u32(buf, cls_defs_off + 0  + 28, 0)
 
-    dex_u32(buf, cls_defs_off + 32 + 0,  7)
+    dex_u32(buf, cls_defs_off + 32 + 0,  10)
     dex_u32(buf, cls_defs_off + 32 + 4,  0x0001)
-    dex_u32(buf, cls_defs_off + 32 + 8,  2)
+    dex_u32(buf, cls_defs_off + 32 + 8,  7)
     dex_u32(buf, cls_defs_off + 32 + 12, 0)
     dex_u32(buf, cls_defs_off + 32 + 16, 0xFFFFFFFF)
     dex_u32(buf, cls_defs_off + 32 + 20, 0)
-    dex_u32(buf, cls_defs_off + 32 + 24, svc_cls_data_off)
+    dex_u32(buf, cls_defs_off + 32 + 24, cb_cls_data_off)
     dex_u32(buf, cls_defs_off + 32 + 28, 0)
+
+    dex_u32(buf, cls_defs_off + 64 + 0,  11)
+    dex_u32(buf, cls_defs_off + 64 + 4,  0x0001)
+    dex_u32(buf, cls_defs_off + 64 + 8,  2)
+    dex_u32(buf, cls_defs_off + 64 + 12, 0)
+    dex_u32(buf, cls_defs_off + 64 + 16, 0xFFFFFFFF)
+    dex_u32(buf, cls_defs_off + 64 + 20, 0)
+    dex_u32(buf, cls_defs_off + 64 + 24, svc_cls_data_off)
+    dex_u32(buf, cls_defs_off + 64 + 28, 0)
 
     // 10. Fill DEX v035 header (112 bytes)
     memcpy(buf + 0, "dex\n035\x00", 8)
@@ -443,12 +508,12 @@ fn dex_build_media_service(uint64 out_len_box) -> uint64 {
     dex_u32(buf, 44, 0)
     dex_u32(buf, 48, 0)
     dex_u32(buf, 52, map_off)
-    dex_u32(buf, 56, 24); dex_u32(buf, 60, str_ids_off)
-    dex_u32(buf, 64, 9);  dex_u32(buf, 68, type_ids_off)
-    dex_u32(buf, 72, 6);  dex_u32(buf, 76, proto_ids_off)
+    dex_u32(buf, 56, 31); dex_u32(buf, 60, str_ids_off)
+    dex_u32(buf, 64, 13); dex_u32(buf, 68, type_ids_off)
+    dex_u32(buf, 72, 8);  dex_u32(buf, 76, proto_ids_off)
     dex_u32(buf, 80, 0);  dex_u32(buf, 84, 0)
-    dex_u32(buf, 88, 13); dex_u32(buf, 92, meth_ids_off)
-    dex_u32(buf, 96, 2);  dex_u32(buf, 100, cls_defs_off)
+    dex_u32(buf, 88, 17); dex_u32(buf, 92, meth_ids_off)
+    dex_u32(buf, 96, 3);  dex_u32(buf, 100, cls_defs_off)
     dex_u32(buf, 104, file_size - data_off)
     dex_u32(buf, 108, data_off)
 
