@@ -29,16 +29,25 @@ jobs:
           extern fn dlsym(u64 handle, u64 sym) -> u64
           fn main() -> i64 {
               u64 h = dlopen("/usr/lib/libobjc.A.dylib", 2)
-              if h == 0 { return 2 }
+              u64 hf = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 2)
+              u64 hc = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2)
+              if h == 0 || hf == 0 || hc == 0 { return 2 }
               u64 f_cls = dlsym(h, "objc_getClass")
               u64 f_sel = dlsym(h, "sel_registerName")
               u64 f_msg = dlsym(h, "objc_msgSend")
-              if f_cls == 0 || f_sel == 0 || f_msg == 0 { return 3 }
+              u64 f_cs  = dlsym(hc, "CGColorSpaceCreateDeviceRGB")
+              if f_cls == 0 || f_sel == 0 || f_msg == 0 || f_cs == 0 { return 3 }
               u64 ns_str_cls = call_ptr(f_cls, "NSString")
               u64 sel_utf8 = call_ptr(f_sel, "stringWithUTF8String:")
+              u64 sel_cstr = call_ptr(f_sel, "UTF8String")
               u64 s = call_ptr(f_msg, ns_str_cls, sel_utf8, "KernRift Apple Silicon OK")
               if s == 0 { return 4 }
-              println_str("PASS: Apple Silicon LC_CODE_SIGNATURE + DYLD_CHAINED_FIXUPS + objc_msgSend live!")
+              u64 back = call_ptr(f_msg, s, sel_cstr)
+              if back == 0 { return 5 }
+              u64 cs = call_ptr(f_cs)
+              if cs == 0 { return 6 }
+              println_str(back)
+              println_str("PASS: Apple Silicon LC_CODE_SIGNATURE + DYLD_CHAINED_FIXUPS + Foundation/CoreGraphics + objc_msgSend live!")
               return 0
           }
           EOF
