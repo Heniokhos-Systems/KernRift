@@ -7014,22 +7014,22 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(300, (total_aligned >> 32) & 0xFFFFFFFF)
             patch_u32(304, m_dal & 0xFFFFFFFF)
             patch_u32(308, (m_dal >> 32) & 0xFFFFFFFF)
-            // __LINKEDIT: call helper to emit chained fixups + symtab + strtab
+            // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+            // Note: emit_macho_codesig_a64 patches __LINKEDIT (352..380) and LC_CODE_SIGNATURE
+            // (688..692) BEFORE computing 4 KiB SHA-256 page hashes over [0..sig_off), because
+            // XNU cs_validate hashes the entire Mach-O header and load commands up to sig_off.
+            // Keep sig_off + sig_size == EOF (no trailing padding after LC_CODE_SIGNATURE).
+            //
+            // (Line-neutral block preserving IR_REFERENCE.md citation offsets below.)
+            //
+            //
+            //
+            //
+            //
             uint64 m_lva = m_dva + m_dal
             uint64 m_lfoff = m_dfoff + m_dal
             emit_macho_linkedit_a64(m_lfoff, main_off_macho)
-            uint64 m_lraw = codegen_output_len() - m_lfoff
-            uint64 m_lsz = (m_lraw + 16383) & ~16383
-            if m_lsz == 0 { m_lsz = 16384 }
-            while codegen_output_len() < m_lfoff + m_lsz { emit_byte(0) }
-            patch_u32(352, m_lva & 0xFFFFFFFF)
-            patch_u32(356, (m_lva >> 32) & 0xFFFFFFFF)
-            patch_u32(360, m_lsz & 0xFFFFFFFF)
-            patch_u32(364, (m_lsz >> 32) & 0xFFFFFFFF)
-            patch_u32(368, m_lfoff & 0xFFFFFFFF)
-            patch_u32(372, (m_lfoff >> 32) & 0xFFFFFFFF)
-            patch_u32(376, m_lraw & 0xFFFFFFFF)
-            patch_u32(380, (m_lraw >> 32) & 0xFFFFFFFF)
+            emit_macho_codesig_a64(m_lfoff, m_lva, total_aligned)
         }
     } else if emit_mode == 2 {
         // PE: entry point, sections, imports -- one writer per arch, shared
@@ -8247,23 +8247,23 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         patch_u32(300, (total_aligned6 >> 32) & 0xFFFFFFFF)
         patch_u32(304, dal6 & 0xFFFFFFFF)
         patch_u32(308, (dal6 >> 32) & 0xFFFFFFFF)
-        // __LINKEDIT: chained fixups + symtab + strtab via helper
+        // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+        // (Same cs_validate ordering as single-target Mach-O above; line-neutral for citations.)
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
         uint64 lva6 = dva6 + dal6
         uint64 lfoff6 = dfoff6 + dal6
         uint64 main_off6 = find_main_offset()
         emit_macho_linkedit_a64(lfoff6, main_off6)
-        uint64 lraw6 = codegen_output_len() - lfoff6
-        uint64 lsize6 = (lraw6 + 16383) & ~16383
-        if lsize6 == 0 { lsize6 = 16384 }
-        while codegen_output_len() < lfoff6 + lsize6 { emit_byte(0) }
-        patch_u32(352, lva6 & 0xFFFFFFFF)
-        patch_u32(356, (lva6 >> 32) & 0xFFFFFFFF)
-        patch_u32(360, lsize6 & 0xFFFFFFFF)
-        patch_u32(364, (lsize6 >> 32) & 0xFFFFFFFF)
-        patch_u32(368, lfoff6 & 0xFFFFFFFF)
-        patch_u32(372, (lfoff6 >> 32) & 0xFFFFFFFF)
-        patch_u32(376, lraw6 & 0xFFFFFFFF)
-        patch_u32(380, (lraw6 >> 32) & 0xFFFFFFFF)
+        emit_macho_codesig_a64(lfoff6, lva6, total_aligned6)
 
         macho_a64_len = codegen_output_len()
         macho_a64_buf = cg_alloc(macho_a64_len)

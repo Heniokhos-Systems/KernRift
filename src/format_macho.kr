@@ -93,8 +93,8 @@ fn emit_macho_headers_a64(uint64 code_size) -> uint64 {
     emit_u32_le(0x0100000C)       // ARM64
     emit_u32_le(0x00000000)
     emit_u32_le(0x00000002)       // MH_EXECUTE
-    emit_u32_le(12)               // ncmds
-    emit_u32_le(648)              // sizeofcmds
+    emit_u32_le(13)               // ncmds (+1 for LC_CODE_SIGNATURE)
+    emit_u32_le(664)              // sizeofcmds (648 + 16)
     emit_u32_le(0x00200085)       // NOUNDEFS|DYLDLINK|TWOLEVEL|PIE
     emit_u32_le(0)
 
@@ -239,8 +239,105 @@ fn emit_macho_headers_a64(uint64 code_size) -> uint64 {
     emit_byte(105); emit_byte(98); emit_byte(0); emit_byte(0)
     emit_byte(0); emit_byte(0); emit_byte(0); emit_byte(0)
 
+    // LC_CODE_SIGNATURE (16 bytes, offset 680) — Apple Silicon ad-hoc SHA-256 SuperBlob
+    emit_u32_le(0x1D)             // LC_CODE_SIGNATURE
+    emit_u32_le(16)
+    emit_u32_le(0)                // dataoff (patched at 688)
+    emit_u32_le(0)                // datasize (patched at 692)
+
     while out_len < header_size { emit_byte(0) }
     return header_size
+}
+
+fn macho_be32(uint64 v) {
+    emit_byte((v >> 24) & 0xFF)
+    emit_byte((v >> 16) & 0xFF)
+    emit_byte((v >> 8)  & 0xFF)
+    emit_byte(v & 0xFF)
+}
+
+fn macho_be64(uint64 v) {
+    macho_be32((v >> 32) & 0xFFFFFFFF)
+    macho_be32(v & 0xFFFFFFFF)
+}
+
+// Emit Apple Silicon ad-hoc LC_CODE_SIGNATURE (CS_SuperBlob + CS_CodeDirectory v0x20400,
+// SHA-256 4 KiB page hashes, CS_ADHOC|CS_LINKER_SIGNED = 0x20002) at the end of __LINKEDIT.
+// Patches __LINKEDIT (352..380) and LC_CODE_SIGNATURE (688..692) BEFORE hashing [0..sig_off).
+@export
+fn emit_macho_codesig_a64(uint64 linkedit_off, uint64 linkedit_va, uint64 text_filesize) {
+    while (codegen_output_len() & 15) != 0 { emit_byte(0) }
+    uint64 sig_off = codegen_output_len()
+    uint64 n_pages = (sig_off + 4095) / 4096
+    uint64 ident_len = 8 // "krc.a64\0"
+    uint64 cd_len = 88 + ident_len + n_pages * 32
+    uint64 sig_size = 20 + cd_len
+
+    uint64 le_filesz = (sig_off + sig_size) - linkedit_off
+    uint64 le_vmsz = (le_filesz + 16383) & ~16383
+    if le_vmsz == 0 { le_vmsz = 16384 }
+
+    // Patch __LINKEDIT and LC_CODE_SIGNATURE BEFORE computing page hashes!
+    patch_u32(352, linkedit_va & 0xFFFFFFFF)
+    patch_u32(356, (linkedit_va >> 32) & 0xFFFFFFFF)
+    patch_u32(360, le_vmsz & 0xFFFFFFFF)
+    patch_u32(364, (le_vmsz >> 32) & 0xFFFFFFFF)
+    patch_u32(368, linkedit_off & 0xFFFFFFFF)
+    patch_u32(372, (linkedit_off >> 32) & 0xFFFFFFFF)
+    patch_u32(376, le_filesz & 0xFFFFFFFF)
+    patch_u32(380, (le_filesz >> 32) & 0xFFFFFFFF)
+    patch_u32(688, sig_off & 0xFFFFFFFF)
+    patch_u32(692, sig_size & 0xFFFFFFFF)
+
+    // 1. CS_SuperBlob (20 bytes)
+    macho_be32(0xFADE0CC0) // CSMAGIC_EMBEDDED_SIGNATURE
+    macho_be32(sig_size)
+    macho_be32(1)          // count = 1
+    macho_be32(0)          // CSSLOT_CODEDIRECTORY
+    macho_be32(20)         // offset to CodeDirectory
+
+    // 2. CS_CodeDirectory v0x20400 (88-byte header)
+    macho_be32(0xFADE0C02) // CSMAGIC_CODEDIRECTORY
+    macho_be32(cd_len)
+    macho_be32(0x00020400) // version (CS_SUPPORTSEXECSEG)
+    macho_be32(0x00020002) // flags: CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+    macho_be32(88 + ident_len) // hashOffset
+    macho_be32(88)         // identOffset
+    macho_be32(0)          // nSpecialSlots
+    macho_be32(n_pages)    // nCodeSlots
+    macho_be32(sig_off)    // codeLimit
+    emit_byte(32)          // hashSize (SHA-256)
+    emit_byte(2)           // hashType (CS_HASHTYPE_SHA256)
+    emit_byte(0)           // platform
+    emit_byte(12)          // pageSize (log2(4096) = 12)
+    macho_be32(0)          // spare2
+    macho_be32(0)          // scatterOffset
+    macho_be32(0)          // teamOffset
+    macho_be32(0)          // spare3
+    macho_be64(0)          // codeLimit64
+    macho_be64(0)          // execSegBase (__TEXT fileoff = 0)
+    macho_be64(text_filesize) // execSegLimit (__TEXT filesize)
+    macho_be64(1)          // execSegFlags (CS_EXECSEG_MAIN_BINARY)
+
+    // 3. Identifier "krc.a64\0" (8 bytes)
+    emit_byte(107); emit_byte(114); emit_byte(99); emit_byte(46)
+    emit_byte(97);  emit_byte(54);  emit_byte(52); emit_byte(0)
+
+    // 4. SHA-256 hash of each 4 KiB page over out_buf[0..sig_off)
+    u8[32] dig
+    uint64 pg = 0
+    while pg < n_pages {
+        uint64 poff = pg * 4096
+        uint64 plen = 4096
+        if poff + plen > sig_off { plen = sig_off - poff }
+        sha256_hash(out_buf + poff, plen, dig)
+        uint64 bi = 0
+        while bi < 32 {
+            emit_byte(load8(dig + bi))
+            bi = bi + 1
+        }
+        pg = pg + 1
+    }
 }
 
 
