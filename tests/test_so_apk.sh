@@ -219,4 +219,49 @@ verify_apk(sys.argv[2], True)
 print("  PASS: single-ABI + dual-ABI fat APK 4-way oracle verified!")
 PY
 
+echo "[5/5] Testing --apk-media-service (pure-KernRift Dalvik DEX v035 + AXML FGS) + --apk-asset=..."
+printf 'hello-sovereign-asset-payload\n' > "$TMP/sample.txt"
+"$KRC" --emit=apk --apk-min-sdk=21 \
+    --apk-pkg=com.test.mediasvc \
+    --apk-label="MediaGate" \
+    --apk-media-service \
+    --apk-asset="$TMP/sample.txt:assets/sample.txt" \
+    "$ROOT/examples/android_hello_apk.kr" -o "$TMP/media.apk" >/dev/null
+unzip -tq "$TMP/media.apk"
+python3 - "$TMP/media.apk" "$TMP/sample.txt" <<'PY'
+import sys, struct, zipfile, hashlib, zlib
+
+apk_path, asset_src = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(apk_path, "r") as z:
+    names = set(z.namelist())
+    assert "classes.dex" in names, "classes.dex missing"
+    assert "assets/sample.txt" in names, "bundled --apk-asset missing"
+    assert z.read("assets/sample.txt") == open(asset_src, "rb").read(), "asset payload mismatch"
+
+    dex = z.read("classes.dex")
+    assert dex[:8] == b"dex\n035\x00", f"bad DEX magic: {dex[:8]!r}"
+    adler, = struct.unpack_from("<I", dex, 8)
+    sha1 = dex[12:32]
+    fsz, hsz, endian = struct.unpack_from("<III", dex, 32)
+    assert fsz == len(dex), f"DEX file_size mismatch: {fsz} vs {len(dex)}"
+    assert hsz == 0x70 and endian == 0x12345678
+    assert sha1 == hashlib.sha1(dex[32:]).digest(), "DEX SHA-1 mismatch"
+    assert adler == (zlib.adler32(dex[12:]) & 0xFFFFFFFF), "DEX Adler-32 mismatch"
+    cls_defs_sz, = struct.unpack_from("<I", dex, 96)
+    assert cls_defs_sz == 3, f"expected 3 DEX classes, got {cls_defs_sz}"
+    for sym in (b"Lorg/heniokhos/KrAudioReceiver;", b"Lorg/heniokhos/KrMediaCallback;", b"Lorg/heniokhos/KrMediaService;"):
+        assert sym in dex, f"missing DEX class {sym!r}"
+
+    axml = z.read("AndroidManifest.xml")
+    for perm in ("FOREGROUND_SERVICE_MEDIA_PLAYBACK", "POST_NOTIFICATIONS", "WAKE_LOCK", "org.heniokhos.KrMediaService"):
+        assert perm.encode("utf-16le") in axml, f"missing {perm} in AXML"
+    # Verify foregroundServiceType resource ID (0x01010599) is present in AXML resource map
+    assert struct.pack("<I", 0x01010599) in axml, "missing android:foregroundServiceType (0x01010599)"
+    # Verify v1 MANIFEST.MF covers classes.dex and assets/sample.txt
+    mf = z.read("META-INF/MANIFEST.MF").decode()
+    assert "Name: classes.dex" in mf and "Name: assets/sample.txt" in mf
+
+print(f"  PASS: --apk-media-service (DEX v035 {len(dex)}B, 3 classes, FGS AXML) + --apk-asset= verified!")
+PY
+
 echo "ALL --emit=so AND --emit=apk REGRESSION GATES PASSED!"
