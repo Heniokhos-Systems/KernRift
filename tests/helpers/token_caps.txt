@@ -8,4 +8,4 @@
 # build/krc.kr, measured 2026-11-23 on main 10dbec29 and on tc-token-cap
 # (lexers agree exactly; v2.9.0's parser builds 6 more nodes). cap_headroom.sh
 # fails if a measured run finds another margin.
-bootstrap_pin v2.9.0 sha256 d278c07613948c484146e66b36efd66b79739cf54e6fcf2f68d47e82befb1b6e tokens 524288 nodes 524288 margin_tokens 0 margin_nodes 6
+bootstrap_pin v2.11.0 sha256 c745db1d65264f8b71345e209909a8187807d8121485f53e565668fe2156b676 tokens 524288 nodes 524288 margin_tokens 0 margin_nodes 6
