@@ -299,10 +299,139 @@ fn apk_hash_section_chunks(uint64 data, uint64 len, uint64 chunk_digests, uint64
     return cidx
 }
 
-// ---- ZIP entry emitters (STORE, uncompressed, aligned data offset) ----
+// ---- Pure-KernRift RFC 1951 Fixed-Huffman LZ77 DEFLATE Encoder (method=8) ----
+
+fn apk_rev_bits(uint64 val, uint64 n) -> uint64 {
+    uint64 r = 0
+    uint64 i = 0
+    while i < n {
+        r = (r << 1) | (val & 1)
+        val = val >> 1
+        i = i + 1
+    }
+    return r
+}
+
+// Bit-writer state in st[0]=out_buf, st[1]=out_pos, st[2]=bit_acc, st[3]=bit_cnt, st[4]=out_cap
+fn apk_bw_put(uint64 st, uint64 bits, uint64 n) {
+    uint64 acc = load64(st + 16) | (bits << load64(st + 24))
+    uint64 cnt = load64(st + 24) + n
+    uint64 buf = load64(st + 0)
+    uint64 pos = load64(st + 8)
+    uint64 cap = load64(st + 32)
+    while cnt >= 8 {
+        if pos < cap { store8(buf + pos, acc & 255); pos = pos + 1 }
+        acc = acc >> 8
+        cnt = cnt - 8
+    }
+    store64(st + 8, pos)
+    store64(st + 16, acc)
+    store64(st + 24, cnt)
+}
+
+fn apk_bw_litlen(uint64 st, uint64 sym) {
+    if sym <= 143 { apk_bw_put(st, apk_rev_bits(48 + sym, 8), 8) }
+    else if sym <= 255 { apk_bw_put(st, apk_rev_bits(400 + (sym - 144), 9), 9) }
+    else if sym <= 279 { apk_bw_put(st, apk_rev_bits(sym - 256, 7), 7) }
+    else { apk_bw_put(st, apk_rev_bits(192 + (sym - 280), 8), 8) }
+}
+
+fn apk_deflate_fixed(uint64 src, uint64 slen, uint64 out_len_box) -> uint64 {
+    uint64 cap = slen + slen / 4 + 64
+    uint64 out = cg_alloc_or_die(cap, "apk deflate out")
+    uint64 htab = cg_alloc_or_die(4096 * 4, "apk deflate hash")
+    uint64 hi = 0
+    while hi < 4096 { store32(htab + hi * 4, 0xFFFFFFFF); hi = hi + 1 }
+
+    u64[5] st
+    store64(st + 0, out); store64(st + 8, 0); store64(st + 16, 0); store64(st + 24, 0); store64(st + 32, cap)
+
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    apk_bw_put(st, 3, 3)
+
+    // Length & distance base tables
+    u64[29] lbase
+    store64(lbase + 0*8, 3);    store64(lbase + 1*8, 4);    store64(lbase + 2*8, 5);    store64(lbase + 3*8, 6)
+    store64(lbase + 4*8, 7);    store64(lbase + 5*8, 8);    store64(lbase + 6*8, 9);    store64(lbase + 7*8, 10)
+    store64(lbase + 8*8, 11);   store64(lbase + 9*8, 13);   store64(lbase + 10*8, 15);  store64(lbase + 11*8, 17)
+    store64(lbase + 12*8, 19);  store64(lbase + 13*8, 23);  store64(lbase + 14*8, 27);  store64(lbase + 15*8, 31)
+    store64(lbase + 16*8, 35);  store64(lbase + 17*8, 43);  store64(lbase + 18*8, 51);  store64(lbase + 19*8, 59)
+    store64(lbase + 20*8, 67);  store64(lbase + 21*8, 83);  store64(lbase + 22*8, 99);  store64(lbase + 23*8, 115)
+    store64(lbase + 24*8, 131); store64(lbase + 25*8, 163); store64(lbase + 26*8, 195); store64(lbase + 27*8, 227)
+    store64(lbase + 28*8, 258)
+
+    u64[30] dbase
+    store64(dbase + 0*8, 1);     store64(dbase + 1*8, 2);     store64(dbase + 2*8, 3);     store64(dbase + 3*8, 4)
+    store64(dbase + 4*8, 5);     store64(dbase + 5*8, 7);     store64(dbase + 6*8, 9);     store64(dbase + 7*8, 13)
+    store64(dbase + 8*8, 17);    store64(dbase + 9*8, 25);    store64(dbase + 10*8, 33);   store64(dbase + 11*8, 49)
+    store64(dbase + 12*8, 65);   store64(dbase + 13*8, 97);   store64(dbase + 14*8, 129);  store64(dbase + 15*8, 193)
+    store64(dbase + 16*8, 257);  store64(dbase + 17*8, 385);  store64(dbase + 18*8, 513);  store64(dbase + 19*8, 769)
+    store64(dbase + 20*8, 1025); store64(dbase + 21*8, 1537); store64(dbase + 22*8, 2049); store64(dbase + 23*8, 3073)
+    store64(dbase + 24*8, 4097); store64(dbase + 25*8, 6145); store64(dbase + 26*8, 8193); store64(dbase + 27*8, 12289)
+    store64(dbase + 28*8, 16385);store64(dbase + 29*8, 24577)
+
+    uint64 p = 0
+    while p < slen {
+        uint64 mlen = 0
+        uint64 mdist = 0
+        if p + 3 <= slen {
+            uint64 h = ((load8(src + p) << 10) ^ (load8(src + p + 1) << 5) ^ load8(src + p + 2)) & 4095
+            uint64 prev = load32(htab + h * 4)
+            store32(htab + h * 4, p & 0xFFFFFFFF)
+            if prev != 0xFFFFFFFF && prev < p && (p - prev) <= 32768 {
+                uint64 maxl = slen - p
+                if maxl > 258 { maxl = 258 }
+                uint64 k = 0
+                while k < maxl && load8(src + prev + k) == load8(src + p + k) { k = k + 1 }
+                if k >= 3 { mlen = k; mdist = p - prev }
+            }
+        }
+        if mlen >= 3 {
+            // Find length code 0..28
+            uint64 lc = 28
+            if mlen < 258 {
+                lc = 0
+                while lc < 27 && load64(lbase + (lc + 1) * 8) <= mlen { lc = lc + 1 }
+            }
+            apk_bw_litlen(st, 257 + lc)
+            uint64 lex = 0
+            if lc >= 8 && lc < 28 { lex = (lc - 4) / 4 }
+            if lex > 0 { apk_bw_put(st, mlen - load64(lbase + lc * 8), lex) }
+
+            // Find distance code 0..29
+            uint64 dc = 0
+            while dc < 29 && load64(dbase + (dc + 1) * 8) <= mdist { dc = dc + 1 }
+            apk_bw_put(st, apk_rev_bits(dc, 5), 5)
+            uint64 dex = 0
+            if dc >= 4 { dex = (dc - 2) / 2 }
+            if dex > 0 { apk_bw_put(st, mdist - load64(dbase + dc * 8), dex) }
+
+            // Insert intermediate positions into hash table for better ratio
+            uint64 adv = 1
+            while adv < mlen && p + adv + 3 <= slen {
+                uint64 hp = p + adv
+                uint64 hh = ((load8(src + hp) << 10) ^ (load8(src + hp + 1) << 5) ^ load8(src + hp + 2)) & 4095
+                store32(htab + hh * 4, hp & 0xFFFFFFFF)
+                adv = adv + 1
+            }
+            p = p + mlen
+        } else {
+            apk_bw_litlen(st, load8(src + p))
+            p = p + 1
+        }
+    }
+
+    // End-of-block symbol 256 (7 zero bits) + flush trailing byte
+    apk_bw_litlen(st, 256)
+    if load64(st + 24) > 0 { apk_bw_put(st, 0, 8 - load64(st + 24)) }
+    store64(out_len_box, load64(st + 8))
+    return out
+}
+
+// ---- ZIP entry emitters (STORE=0 or DEFLATE=8, aligned data offset) ----
 
 fn apk_emit_lfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
-                uint64 data, uint64 data_len, uint64 crc, uint64 align) -> uint64 {
+                uint64 cdata, uint64 clen, uint64 ulen, uint64 method, uint64 crc, uint64 align) -> uint64 {
     uint64 base = off + 30 + name_len
     uint64 rem  = base % align
     uint64 pad  = 0
@@ -311,32 +440,32 @@ fn apk_emit_lfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
     off = apk_buf_u32(buf, off, 0x04034b50)
     off = apk_buf_u16(buf, off, 20)
     off = apk_buf_u16(buf, off, 0)
-    off = apk_buf_u16(buf, off, 0)          // STORE
+    off = apk_buf_u16(buf, off, method)
     off = apk_buf_u16(buf, off, 0)
     off = apk_buf_u16(buf, off, 0x5421)
     off = apk_buf_u32(buf, off, crc)
-    off = apk_buf_u32(buf, off, data_len)
-    off = apk_buf_u32(buf, off, data_len)
+    off = apk_buf_u32(buf, off, clen)
+    off = apk_buf_u32(buf, off, ulen)
     off = apk_buf_u16(buf, off, name_len)
     off = apk_buf_u16(buf, off, pad)
     off = apk_buf_bytes(buf, off, name, name_len)
     off = apk_buf_zeros(buf, off, pad)
-    off = apk_buf_bytes(buf, off, data, data_len)
+    off = apk_buf_bytes(buf, off, cdata, clen)
     return off
 }
 
 fn apk_emit_cdfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
-                 uint64 data_len, uint64 crc, uint64 lfh_off) -> uint64 {
+                 uint64 clen, uint64 ulen, uint64 method, uint64 crc, uint64 lfh_off) -> uint64 {
     off = apk_buf_u32(buf, off, 0x02014b50)
     off = apk_buf_u16(buf, off, 20)
     off = apk_buf_u16(buf, off, 20)
     off = apk_buf_u16(buf, off, 0)
-    off = apk_buf_u16(buf, off, 0)          // STORE
+    off = apk_buf_u16(buf, off, method)
     off = apk_buf_u16(buf, off, 0)
     off = apk_buf_u16(buf, off, 0x5421)
     off = apk_buf_u32(buf, off, crc)
-    off = apk_buf_u32(buf, off, data_len)
-    off = apk_buf_u32(buf, off, data_len)
+    off = apk_buf_u32(buf, off, clen)
+    off = apk_buf_u32(buf, off, ulen)
     off = apk_buf_u16(buf, off, name_len)
     off = apk_buf_u16(buf, off, 0)
     off = apk_buf_u16(buf, off, 0)
@@ -444,11 +573,16 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     u64[32] e_nlen
     u64[32] e_data
     u64[32] e_dlen
+    u64[32] e_cdata
+    u64[32] e_clen
+    u64[32] e_meth
     u64[32] e_crc
     u64[32] e_align
     u64[32] e_lfh
     uint64 n_ent = 0
     uint64 extra_asset_bytes = 0
+    uint64 zi = 0
+    while zi < 32 { store64(e_meth + zi * 8, 0); store64(e_cdata + zi * 8, 0); store64(e_clen + zi * 8, 0); zi = zi + 1 }
 
     // Entry: AndroidManifest.xml
     store64(e_name  + n_ent * 8, "AndroidManifest.xml")
@@ -511,7 +645,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         n_ent = n_ent + 1
     }
 
-    // Optional --apk-asset=<host_path>:<apk_path> entries
+    // Optional --apk-asset=<host_path>:<apk_path> entries (DEFLATE-compressed when smaller)
     uint64 ai = 0
     while ai < apk_cfg_asset_cnt {
         uint64 asrc = load64(apk_cfg_asset_src + ai * 8)
@@ -525,7 +659,17 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_dlen  + n_ent * 8, alen)
         store64(e_crc   + n_ent * 8, apk_crc32(abuf, alen))
         store64(e_align + n_ent * 8, 4)
-        extra_asset_bytes = extra_asset_bytes + alen + 512
+        u64[1] clen_box
+        uint64 cbuf = apk_deflate_fixed(abuf, alen, clen_box)
+        uint64 clen = load64(clen_box)
+        if clen > 0 && clen < alen {
+            store64(e_cdata + n_ent * 8, cbuf)
+            store64(e_clen  + n_ent * 8, clen)
+            store64(e_meth  + n_ent * 8, 8)
+            extra_asset_bytes = extra_asset_bytes + clen + 512
+        } else {
+            extra_asset_bytes = extra_asset_bytes + alen + 512
+        }
         n_ent = n_ent + 1
         ai = ai + 1
     }
@@ -623,9 +767,13 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 ei = 0
     while ei < n_ent {
         store64(e_lfh + ei * 8, pos)
+        uint64 cd = load64(e_data + ei * 8)
+        uint64 cl = load64(e_dlen + ei * 8)
+        uint64 md = load64(e_meth + ei * 8)
+        if md == 8 { cd = load64(e_cdata + ei * 8); cl = load64(e_clen + ei * 8) }
         pos = apk_emit_lfh(sec1, pos,
                            load64(e_name + ei * 8), load64(e_nlen + ei * 8),
-                           load64(e_data + ei * 8), load64(e_dlen + ei * 8),
+                           cd, cl, load64(e_dlen + ei * 8), md,
                            load64(e_crc + ei * 8),  load64(e_align + ei * 8))
         ei = ei + 1
     }
@@ -636,10 +784,13 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 cd_pos = 0
     ei = 0
     while ei < n_ent {
+        uint64 cl = load64(e_dlen + ei * 8)
+        uint64 md = load64(e_meth + ei * 8)
+        if md == 8 { cl = load64(e_clen + ei * 8) }
         cd_pos = apk_emit_cdfh(sec3, cd_pos,
                                load64(e_name + ei * 8), load64(e_nlen + ei * 8),
-                               load64(e_dlen + ei * 8), load64(e_crc + ei * 8),
-                               load64(e_lfh + ei * 8))
+                               cl, load64(e_dlen + ei * 8), md,
+                               load64(e_crc + ei * 8), load64(e_lfh + ei * 8))
         ei = ei + 1
     }
     uint64 sec3_len = cd_pos

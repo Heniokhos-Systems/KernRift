@@ -41,6 +41,28 @@ fn so_gnu_hash_tok(uint64 tok_idx) -> uint64 {
     return h
 }
 
+fn so_tok_starts_with(uint64 tok_idx, uint64 pfx, uint64 plen) -> uint64 {
+    uint64 start = tok_text_start(tok_idx)
+    uint64 len   = tok_text_len(tok_idx)
+    if len < plen { return 0 }
+    uint64 i = 0
+    while i < plen {
+        uint64 p1 = cg_source + start + i
+        uint64 p2 = pfx + i
+        uint8 c1 = 0; uint8 c2 = 0
+        unsafe { *(p1 as uint8) -> c1 }
+        unsafe { *(p2 as uint8) -> c2 }
+        if c1 != c2 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn so_tok_eq(uint64 tok_idx, uint64 lit, uint64 llen) -> uint64 {
+    if tok_text_len(tok_idx) != llen { return 0 }
+    return so_tok_starts_with(tok_idx, lit, llen)
+}
+
 fn so_emit_cstr(uint64 s) {
     uint64 i = 0
     while 1 {
@@ -218,17 +240,36 @@ fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
     uint64 soname_off = codegen_output_len() - dynstr_off
     so_emit_cstr(soname_str)
 
-    // Needed shared libraries when @extern imports are present
+    // Needed shared libraries when @extern imports are present (pruned to actually referenced libs on Android)
     uint64 need_lib0 = 0
     uint64 need_lib1 = 0
     uint64 need_lib2 = 0
     uint64 need_lib3 = 0
     if so_imp_count > 0 {
         if target_os == 3 {
-            // Android Bionic + NDK public libraries
-            need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libdl.so")
-            need_lib1 = codegen_output_len() - dynstr_off; so_emit_cstr("libandroid.so")
-            need_lib2 = codegen_output_len() - dynstr_off; so_emit_cstr("liblog.so")
+            uint64 uses_dl = 0
+            uint64 uses_and = 0
+            uint64 uses_log = 0
+            uint64 si = 0
+            while si < so_imp_count {
+                uint64 pt = so_imp_toks + si * 8
+                uint64 wtok = 0
+                unsafe { *(pt as uint64) -> wtok }
+                if so_tok_eq(wtok, "dlopen", 6) != 0 || so_tok_eq(wtok, "dlsym", 5) != 0 ||
+                   so_tok_eq(wtok, "dlclose", 7) != 0 || so_tok_eq(wtok, "dlerror", 7) != 0 {
+                    uses_dl = 1
+                } else if so_tok_starts_with(wtok, "__android_log_", 14) != 0 {
+                    uses_log = 1
+                } else if so_tok_starts_with(wtok, "ANative", 7) != 0 || so_tok_starts_with(wtok, "AAsset", 6) != 0 ||
+                          so_tok_starts_with(wtok, "ALooper", 7) != 0 || so_tok_starts_with(wtok, "AInput", 6) != 0 ||
+                          so_tok_starts_with(wtok, "AConfig", 7) != 0 {
+                    uses_and = 1
+                }
+                si = si + 1
+            }
+            if uses_dl != 0  { need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libdl.so") }
+            if uses_and != 0 { need_lib1 = codegen_output_len() - dynstr_off; so_emit_cstr("libandroid.so") }
+            if uses_log != 0 { need_lib2 = codegen_output_len() - dynstr_off; so_emit_cstr("liblog.so") }
             need_lib3 = codegen_output_len() - dynstr_off; so_emit_cstr("libc.so")
         } else {
             // Linux glibc (dlopen/dlsym/libc all in libc.so.6)
@@ -377,11 +418,11 @@ fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
     while (codegen_output_len() & 7) != 0 { emit_byte(0) }
     uint64 dyn_off = codegen_output_len()
     if so_imp_count > 0 {
-        emit_u64_le(1); emit_u64_le(need_lib0)  // DT_NEEDED
+        if need_lib0 != 0 { emit_u64_le(1); emit_u64_le(need_lib0) }  // DT_NEEDED
         if target_os == 3 {
-            emit_u64_le(1); emit_u64_le(need_lib1)
-            emit_u64_le(1); emit_u64_le(need_lib2)
-            emit_u64_le(1); emit_u64_le(need_lib3)
+            if need_lib1 != 0 { emit_u64_le(1); emit_u64_le(need_lib1) }
+            if need_lib2 != 0 { emit_u64_le(1); emit_u64_le(need_lib2) }
+            if need_lib3 != 0 { emit_u64_le(1); emit_u64_le(need_lib3) }
         }
     }
     emit_u64_le(14);         emit_u64_le(soname_off)   // DT_SONAME
