@@ -1,0 +1,62 @@
+name: macOS Apple Silicon Verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/emit-apk, main]
+    paths:
+      - 'src/format_macho.kr'
+      - 'src/codegen_aarch64.kr'
+      - 'src/ir_aarch64.kr'
+      - '.github/workflows/macos-verify.yml'
+
+jobs:
+  cross-build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build krc2 and cross-compile macOS ARM64 binaries
+        run: |
+          make build
+          ./build/krc2 --arch=arm64 --target=macos build/krc.kr -o /tmp/krc_macos_arm64
+          cat <<'EOF' > /tmp/mac_smoke.kr
+          extern fn dlopen(u64 path, u64 mode) -> u64
+          extern fn dlsym(u64 handle, u64 sym) -> u64
+          fn main() -> i64 {
+              u64 h = dlopen("/usr/lib/libobjc.A.dylib", 2)
+              if h == 0 { return 2 }
+              u64 f_cls = dlsym(h, "objc_getClass")
+              u64 f_sel = dlsym(h, "sel_registerName")
+              u64 f_msg = dlsym(h, "objc_msgSend")
+              if f_cls == 0 || f_sel == 0 || f_msg == 0 { return 3 }
+              u64 ns_str_cls = call_ptr(f_cls, "NSString")
+              u64 sel_utf8 = call_ptr(f_sel, "stringWithUTF8String:")
+              u64 s = call_ptr(f_msg, ns_str_cls, sel_utf8, "KernRift Apple Silicon OK")
+              if s == 0 { return 4 }
+              println_str("PASS: Apple Silicon LC_CODE_SIGNATURE + DYLD_CHAINED_FIXUPS + objc_msgSend live!")
+              return 0
+          }
+          EOF
+          ./build/krc2 --arch=arm64 --target=macos /tmp/mac_smoke.kr -o /tmp/mac_smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-bins
+          path: |
+            /tmp/krc_macos_arm64
+            /tmp/mac_smoke
+
+  verify-apple-silicon:
+    needs: cross-build-linux
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-bins
+          path: /tmp/macbins
+      - name: Verify LC_CODE_SIGNATURE + execute on real Apple Silicon
+        run: |
+          chmod +x /tmp/macbins/mac_smoke /tmp/macbins/krc_macos_arm64
+          codesign --verify --strict --verbose=2 /tmp/macbins/mac_smoke
+          codesign --verify --strict --verbose=2 /tmp/macbins/krc_macos_arm64
+          /tmp/macbins/mac_smoke
+          /tmp/macbins/krc_macos_arm64 --version
