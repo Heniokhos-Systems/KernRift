@@ -198,21 +198,29 @@ fn apk_read_file_all(uint64 path, uint64 out_len_buf) -> uint64 {
 
 // ---- IEEE 802.3 CRC-32 (ZIP standard) ----
 
+static uint64 apk_crc_tbl = 0
+
 fn apk_crc32(uint64 data, uint64 len) -> uint64 {
+    if apk_crc_tbl == 0 {
+        apk_crc_tbl = cg_alloc_or_die(1024, "apk crc32 table")
+        uint64 n = 0
+        while n < 256 {
+            uint64 c = n
+            uint64 k = 0
+            while k < 8 {
+                if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320 }
+                else { c = c >> 1 }
+                k = k + 1
+            }
+            store32(apk_crc_tbl + n * 4, c)
+            n = n + 1
+        }
+    }
     uint64 crc = 0xFFFFFFFF
     uint64 i = 0
     while i < len {
-        uint64 b = load8(data + i)
-        crc = crc ^ b
-        uint64 bit = 0
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB88320
-            } else {
-                crc = crc >> 1
-            }
-            bit = bit + 1
-        }
+        uint64 idx = (crc ^ load8(data + i)) & 0xFF
+        crc = (crc >> 8) ^ load32(apk_crc_tbl + idx * 4)
         i = i + 1
     }
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
@@ -241,11 +249,7 @@ fn apk_buf_u64(uint64 buf, uint64 off, uint64 v) -> uint64 {
 }
 
 fn apk_buf_bytes(uint64 buf, uint64 off, uint64 src, uint64 len) -> uint64 {
-    uint64 i = 0
-    while i < len {
-        store8(buf + off + i, load8(src + i))
-        i = i + 1
-    }
+    if len > 0 { memcpy(buf + off, src, len) }
     return off + len
 }
 
@@ -702,16 +706,20 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     // Patch EOCD cd_offset past APK Signing Block
     apk_buf_u32(eocd, 16, sec1_len + sig_block_total)
 
-    // Write final APK into out_buf
-    out_len = 0
-    uint64 i = 0
-    while i < sec1_len { emit_byte(load8(sec1 + i)); i = i + 1 }
-    i = 0
-    while i < sig_block_total { emit_byte(load8(sig_block + i)); i = i + 1 }
-    i = 0
-    while i < sec3_len { emit_byte(load8(sec3 + i)); i = i + 1 }
-    i = 0
-    while i < 22 { emit_byte(load8(eocd + i)); i = i + 1 }
+    // Write final APK into out_buf in 4 bulk memcpy calls (zero per-byte emit_byte overhead)
+    uint64 final_len = sec1_len + sig_block_total + sec3_len + 22
+    if final_len > out_cap {
+        uint64 new_buf = cg_alloc_or_die(final_len + 4096, "apk out_buf")
+        dealloc(out_buf)
+        out_buf = new_buf
+        out_cap = final_len + 4096
+    }
+    out_vzero = 0
+    memcpy(out_buf, sec1, sec1_len)
+    memcpy(out_buf + sec1_len, sig_block, sig_block_total)
+    memcpy(out_buf + sec1_len + sig_block_total, sec3, sec3_len)
+    memcpy(out_buf + sec1_len + sig_block_total + sec3_len, eocd, 22)
+    out_len = final_len
 }
 
 // Single-ABI --emit=apk finalize
