@@ -17,6 +17,7 @@ import "format_archive.kr"
 import "format_android.kr"
 import "format_elf_so.kr"
 import "format_axml.kr"
+import "format_dex.kr"
 import "apk_p256.kr"
 import "format_apk.kr"
 import "bcj.kr"
@@ -11099,6 +11100,8 @@ fn main() {
                 apk_set_fat(1)
             } else if str_eq_full(arg, "--apk-v1") != 0 {
                 apk_set_v1(1)
+            } else if str_eq_full(arg, "--apk-media-service") != 0 {
+                apk_set_media_service(1)
             } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
                 uint64 ms = 0
                 uint64 msi = 14

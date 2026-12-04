@@ -18,6 +18,7 @@ static uint64 apk_cfg_icon_path = 0
 static uint64 apk_cfg_fat      = 0
 static uint64 apk_cfg_v1       = 0
 static uint64 apk_cfg_min_sdk  = 24
+static uint64 apk_cfg_media_svc = 0
 static uint64 apk_cfg_perms    = 0
 static uint64 apk_cfg_perm_cnt = 0
 static uint64 apk_cfg_asset_src = 0
@@ -50,6 +51,9 @@ fn apk_set_v1(uint64 v) { apk_cfg_v1 = v }
 
 @export
 fn apk_set_min_sdk(uint64 v) { apk_cfg_min_sdk = v }
+
+@export
+fn apk_set_media_service(uint64 v) { apk_cfg_media_svc = v }
 
 @export
 fn apk_is_fat() -> uint64 { return apk_cfg_fat }
@@ -421,9 +425,18 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         has_icon = 1
     }
 
+    // Auto-add required permissions when --apk-media-service is enabled
+    if apk_cfg_media_svc != 0 {
+        apk_add_permission("FOREGROUND_SERVICE")
+        apk_add_permission("FOREGROUND_SERVICE_MEDIA_PLAYBACK")
+        apk_add_permission("POST_NOTIFICATIONS")
+        apk_add_permission("WAKE_LOCK")
+    }
+
     // Build binary AndroidManifest.xml
     uint64 axml_buf = axml_build_manifest(pkg, label, "main", vcode, vname, min_sdk,
-                                          apk_cfg_perms, apk_cfg_perm_cnt, has_icon)
+                                          apk_cfg_perms, apk_cfg_perm_cnt, has_icon,
+                                          apk_cfg_media_svc)
     uint64 axml_len = axml_get_len()
 
     // Collect up to 32 ZIP entries (up to 5 base + 16 assets + 3 META-INF v1 entries)
@@ -445,6 +458,20 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     store64(e_crc   + n_ent * 8, apk_crc32(axml_buf, axml_len))
     store64(e_align + n_ent * 8, 4)
     n_ent = n_ent + 1
+
+    if apk_cfg_media_svc != 0 {
+        u64[1] dex_len_box
+        uint64 dex_buf = dex_build_media_service(dex_len_box)
+        uint64 dex_len = load64(dex_len_box)
+        store64(e_name  + n_ent * 8, "classes.dex")
+        store64(e_nlen  + n_ent * 8, 11)
+        store64(e_data  + n_ent * 8, dex_buf)
+        store64(e_dlen  + n_ent * 8, dex_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(dex_buf, dex_len))
+        store64(e_align + n_ent * 8, 4)
+        extra_asset_bytes = extra_asset_bytes + dex_len + 256
+        n_ent = n_ent + 1
+    }
 
     if has_icon != 0 {
         store64(e_name  + n_ent * 8, "resources.arsc")

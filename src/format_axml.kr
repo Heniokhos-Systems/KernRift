@@ -118,7 +118,8 @@ fn axml_get_len() -> uint64 {
 @export
 fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
                        uint64 ver_code, uint64 ver_name, uint64 min_sdk,
-                       uint64 perm_arr, uint64 perm_count, uint64 has_icon) -> uint64 {
+                       uint64 perm_arr, uint64 perm_count, uint64 has_icon,
+                       uint64 media_svc) -> uint64 {
     axml_len = 0
 
     // Base string pool (32 strings) + perm_count permission strings:
@@ -157,7 +158,7 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
     //   30: "category"
     //   31: "android.intent.category.LAUNCHER"
     //   32..32+perm_count-1: permission strings
-    uint64 base_strs = 32
+    uint64 base_strs = 36
     uint64 n_strs = base_strs + perm_count
     uint64 strs = cg_alloc_or_die(n_strs * 8, "axml string table")
     store64(strs +  0 * 8, "label")
@@ -165,33 +166,37 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
     store64(strs +  2 * 8, "name")
     store64(strs +  3 * 8, "hasCode")
     store64(strs +  4 * 8, "exported")
-    store64(strs +  5 * 8, "configChanges")
-    store64(strs +  6 * 8, "value")
-    store64(strs +  7 * 8, "minSdkVersion")
-    store64(strs +  8 * 8, "versionCode")
-    store64(strs +  9 * 8, "versionName")
-    store64(strs + 10 * 8, "targetSdkVersion")
-    store64(strs + 11 * 8, "extractNativeLibs")
-    store64(strs + 12 * 8, "android")
-    store64(strs + 13 * 8, "http://schemas.android.com/apk/res/android")
-    store64(strs + 14 * 8, "manifest")
-    store64(strs + 15 * 8, "package")
-    store64(strs + 16 * 8, pkg_name)
-    store64(strs + 17 * 8, ver_name)
-    store64(strs + 18 * 8, "uses-sdk")
-    store64(strs + 19 * 8, "uses-permission")
-    store64(strs + 20 * 8, "application")
-    store64(strs + 21 * 8, app_label)
-    store64(strs + 22 * 8, "activity")
-    store64(strs + 23 * 8, "android.app.NativeActivity")
-    store64(strs + 24 * 8, "meta-data")
-    store64(strs + 25 * 8, "android.app.lib_name")
-    store64(strs + 26 * 8, lib_name)
-    store64(strs + 27 * 8, "intent-filter")
-    store64(strs + 28 * 8, "action")
-    store64(strs + 29 * 8, "android.intent.action.MAIN")
-    store64(strs + 30 * 8, "category")
-    store64(strs + 31 * 8, "android.intent.category.LAUNCHER")
+    store64(strs +  5 * 8, "launchMode")
+    store64(strs +  6 * 8, "configChanges")
+    store64(strs +  7 * 8, "value")
+    store64(strs +  8 * 8, "minSdkVersion")
+    store64(strs +  9 * 8, "versionCode")
+    store64(strs + 10 * 8, "versionName")
+    store64(strs + 11 * 8, "targetSdkVersion")
+    store64(strs + 12 * 8, "extractNativeLibs")
+    store64(strs + 13 * 8, "foregroundServiceType")
+    store64(strs + 14 * 8, "android")
+    store64(strs + 15 * 8, "http://schemas.android.com/apk/res/android")
+    store64(strs + 16 * 8, "manifest")
+    store64(strs + 17 * 8, "package")
+    store64(strs + 18 * 8, pkg_name)
+    store64(strs + 19 * 8, ver_name)
+    store64(strs + 20 * 8, "uses-sdk")
+    store64(strs + 21 * 8, "uses-permission")
+    store64(strs + 22 * 8, "application")
+    store64(strs + 23 * 8, app_label)
+    store64(strs + 24 * 8, "activity")
+    store64(strs + 25 * 8, "android.app.NativeActivity")
+    store64(strs + 26 * 8, "meta-data")
+    store64(strs + 27 * 8, "android.app.lib_name")
+    store64(strs + 28 * 8, lib_name)
+    store64(strs + 29 * 8, "intent-filter")
+    store64(strs + 30 * 8, "action")
+    store64(strs + 31 * 8, "android.intent.action.MAIN")
+    store64(strs + 32 * 8, "category")
+    store64(strs + 33 * 8, "android.intent.category.LAUNCHER")
+    store64(strs + 34 * 8, "service")
+    store64(strs + 35 * 8, "org.heniokhos.KrMediaService")
 
     uint64 pi = 0
     while pi < perm_count {
@@ -231,97 +236,111 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
     while (axml_len & 3) != 0 { axml_u8(0) }
     axml_patch_u32(sp_start + 4, axml_len - sp_start)
 
-    // ---- 3. RES_XML_RESOURCE_MAP_TYPE (12 IDs in ascending order) ----
+    // ---- 3. RES_XML_RESOURCE_MAP_TYPE (14 IDs in ascending order) ----
     axml_u16(0x0180)
     axml_u16(8)
-    axml_u32(8 + 12 * 4)
+    axml_u32(8 + 14 * 4)
     axml_u32(0x01010001) // 0:  label
     axml_u32(0x01010002) // 1:  icon
     axml_u32(0x01010003) // 2:  name
     axml_u32(0x0101000c) // 3:  hasCode
     axml_u32(0x01010010) // 4:  exported
-    axml_u32(0x0101001f) // 5:  configChanges
-    axml_u32(0x01010024) // 6:  value
-    axml_u32(0x0101020c) // 7:  minSdkVersion
-    axml_u32(0x0101021b) // 8:  versionCode
-    axml_u32(0x0101021c) // 9:  versionName
-    axml_u32(0x01010270) // 10: targetSdkVersion
-    axml_u32(0x010104ea) // 11: extractNativeLibs
+    axml_u32(0x0101001d) // 5:  launchMode
+    axml_u32(0x0101001f) // 6:  configChanges
+    axml_u32(0x01010024) // 7:  value
+    axml_u32(0x0101020c) // 8:  minSdkVersion
+    axml_u32(0x0101021b) // 9:  versionCode
+    axml_u32(0x0101021c) // 10: versionName
+    axml_u32(0x01010270) // 11: targetSdkVersion
+    axml_u32(0x010104ea) // 12: extractNativeLibs
+    axml_u32(0x01010599) // 13: foregroundServiceType
 
     // ---- 4. START_NAMESPACE ----
     axml_u16(0x0100); axml_u16(16); axml_u32(24)
     axml_u32(2); axml_u32(0xFFFFFFFF)
-    axml_u32(12); axml_u32(13)
+    axml_u32(14); axml_u32(15)
 
-    uint64 NS = 13
+    uint64 NS = 15
     uint64 NONE = 0xFFFFFFFF
 
     // ---- 5. <manifest> ----
-    axml_start_elem(2, 14, 3)
-    axml_attr(NS,   8,  NONE, 0x10, ver_code)
-    axml_attr(NS,   9,  17,   0x03, 17)
-    axml_attr(NONE, 15, 16,   0x03, 16)
+    axml_start_elem(2, 16, 3)
+    axml_attr(NS,   9,  NONE, 0x10, ver_code)
+    axml_attr(NS,   10, 19,   0x03, 19)
+    axml_attr(NONE, 17, 18,   0x03, 18)
 
     // ---- 6. <uses-sdk> ----
-    axml_start_elem(3, 18, 2)
-    axml_attr(NS, 7,  NONE, 0x10, min_sdk)
-    axml_attr(NS, 10, NONE, 0x10, 34)
-    axml_end_elem(3, 18)
+    axml_start_elem(3, 20, 2)
+    axml_attr(NS, 8,  NONE, 0x10, min_sdk)
+    axml_attr(NS, 11, NONE, 0x10, 34)
+    axml_end_elem(3, 20)
 
     // ---- 6b. Optional <uses-permission android:name="..." /> ----
     pi = 0
     while pi < perm_count {
         uint64 sidx = base_strs + pi
-        axml_start_elem(4 + pi, 19, 1)
+        axml_start_elem(4 + pi, 21, 1)
         axml_attr(NS, 2, sidx, 0x03, sidx)
-        axml_end_elem(4 + pi, 19)
+        axml_end_elem(4 + pi, 21)
         pi = pi + 1
     }
 
     // ---- 7. <application> (with optional android:icon="@0x7f010000") ----
     uint64 app_attrs = 3
     if has_icon != 0 { app_attrs = 4 }
-    axml_start_elem(20, 20, app_attrs)
-    axml_attr(NS, 0,  21,   0x03, 21)          // android:label
+    axml_start_elem(20, 22, app_attrs)
+    axml_attr(NS, 0,  23,   0x03, 23)          // android:label
     if has_icon != 0 {
-        axml_attr(NS, 1, NONE, 0x01, 0x7f010000) // android:icon = @drawable/icon (TYPE_REFERENCE)
+        axml_attr(NS, 1, NONE, 0x01, 0x7f010000) // android:icon = @drawable/icon
     }
-    axml_attr(NS, 3,  NONE, 0x12, 0)           // android:hasCode = false
+    uint64 has_code = 0
+    if media_svc != 0 { has_code = 0xFFFFFFFF }
+    axml_attr(NS, 3,  NONE, 0x12, has_code)    // android:hasCode
     uint64 extract_libs = 0
-    if min_sdk < 23 { extract_libs = 0xFFFFFFFF } // Android 5.x requires extracting .so
-    axml_attr(NS, 11, NONE, 0x12, extract_libs)   // android:extractNativeLibs
+    if min_sdk < 23 { extract_libs = 0xFFFFFFFF }
+    axml_attr(NS, 12, NONE, 0x12, extract_libs) // android:extractNativeLibs
 
     // ---- 8. <activity android:name="android.app.NativeActivity"> ----
-    axml_start_elem(21, 22, 4)
-    axml_attr(NS, 0, 21,   0x03, 21)
-    axml_attr(NS, 2, 23,   0x03, 23)
-    axml_attr(NS, 4, NONE, 0x12, 0xFFFFFFFF)
-    axml_attr(NS, 5, NONE, 0x11, 0x000004a0)
+    axml_start_elem(21, 24, 5)
+    axml_attr(NS, 0, 23,   0x03, 23)           // android:label
+    axml_attr(NS, 2, 25,   0x03, 25)           // android:name
+    axml_attr(NS, 4, NONE, 0x12, 0xFFFFFFFF)   // android:exported = true
+    axml_attr(NS, 5, NONE, 0x10, 1)            // android:launchMode = singleTop
+    axml_attr(NS, 6, NONE, 0x11, 0x000004a0)   // android:configChanges
 
     // ---- 9. <meta-data android:name="android.app.lib_name" android:value=lib_name /> ----
-    axml_start_elem(22, 24, 2)
-    axml_attr(NS, 2, 25, 0x03, 25)
-    axml_attr(NS, 6, 26, 0x03, 26)
-    axml_end_elem(22, 24)
+    axml_start_elem(22, 26, 2)
+    axml_attr(NS, 2, 27, 0x03, 27)
+    axml_attr(NS, 7, 28, 0x03, 28)
+    axml_end_elem(22, 26)
 
     // ---- 10. <intent-filter> ----
-    axml_start_elem(23, 27, 0)
-    axml_start_elem(24, 28, 1)
-    axml_attr(NS, 2, 29, 0x03, 29)
-    axml_end_elem(24, 28)
-    axml_start_elem(25, 30, 1)
+    axml_start_elem(23, 29, 0)
+    axml_start_elem(24, 30, 1)
     axml_attr(NS, 2, 31, 0x03, 31)
-    axml_end_elem(25, 30)
-    axml_end_elem(26, 27)
+    axml_end_elem(24, 30)
+    axml_start_elem(25, 32, 1)
+    axml_attr(NS, 2, 33, 0x03, 33)
+    axml_end_elem(25, 32)
+    axml_end_elem(26, 29)
+    axml_end_elem(27, 24)
 
-    // Close </activity>, </application>, </manifest>, END_NAMESPACE
-    axml_end_elem(27, 22)
-    axml_end_elem(28, 20)
-    axml_end_elem(29, 14)
+    // ---- 10b. Optional <service android:name="org.heniokhos.KrMediaService" ... /> ----
+    if media_svc != 0 {
+        axml_start_elem(28, 34, 3)
+        axml_attr(NS, 2,  35,   0x03, 35)          // android:name = org.heniokhos.KrMediaService
+        axml_attr(NS, 4,  NONE, 0x12, 0)           // android:exported = false
+        axml_attr(NS, 13, NONE, 0x11, 0x00000002)  // android:foregroundServiceType = mediaPlayback
+        axml_end_elem(28, 34)
+    }
+
+    // Close </application>, </manifest>, END_NAMESPACE
+    axml_end_elem(29, 22)
+    axml_end_elem(30, 16)
 
     axml_u16(0x0101); axml_u16(16); axml_u32(24)
-    axml_u32(29); axml_u32(0xFFFFFFFF)
-    axml_u32(12); axml_u32(13)
+    axml_u32(31); axml_u32(0xFFFFFFFF)
+    axml_u32(14); axml_u32(15)
 
     axml_patch_u32(4, axml_len)
     return axml_buf

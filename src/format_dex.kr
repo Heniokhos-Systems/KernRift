@@ -1,0 +1,372 @@
+// KernRift self-hosted compiler — Minimal Dalvik DEX v035 Emitter (classes.dex)
+//
+// Zero Java, zero javac, zero Android SDK: emits a valid, ART-verified ~1.2 KiB
+// `classes.dex` containing `org.heniokhos.KrMediaService extends android.app.Service`
+// so pure-KernRift Android apps can run real Android 14-17 Foreground Media Services
+// (`foregroundServiceType="mediaPlayback"`) and handle notification Prev/Play/Next actions
+// directly in `@export fn Java_org_heniokhos_KrMediaService_nativeOnStart(...)`.
+
+// ---- Pure-KernRift Adler-32 & SHA-1 for DEX Header Integrity ----
+
+fn dex_adler32(uint64 buf, uint64 len) -> uint64 {
+    uint64 a = 1
+    uint64 b = 0
+    uint64 i = 0
+    while i < len {
+        a = (a + load8(buf + i)) % 65521
+        b = (b + a) % 65521
+        i = i + 1
+    }
+    return ((b << 16) | a) & 0xFFFFFFFF
+}
+
+fn dex_rotl32(uint64 v, uint64 s) -> uint64 {
+    v = v & 0xFFFFFFFF
+    return ((v << s) | (v >> (32 - s))) & 0xFFFFFFFF
+}
+
+fn dex_sha1(uint64 msg, uint64 len, uint64 out20) {
+    uint64 h0 = 0x67452301
+    uint64 h1 = 0xEFCDAB89
+    uint64 h2 = 0x98BADCFE
+    uint64 h3 = 0x10325476
+    uint64 h4 = 0xC3D2E1F0
+
+    // Pad message to 64-byte blocks (msg + 0x80 + zeros + 8-byte big-endian bitlen)
+    uint64 pad_len = ((len + 9 + 63) / 64) * 64
+    uint64 padded = cg_alloc_or_die(pad_len, "dex sha1 pad")
+    uint64 i = 0
+    while i < pad_len { store8(padded + i, 0); i = i + 1 }
+    if len > 0 { memcpy(padded, msg, len) }
+    store8(padded + len, 0x80)
+    uint64 bitlen = len * 8
+    store8(padded + pad_len - 8, (bitlen >> 56) & 0xFF)
+    store8(padded + pad_len - 7, (bitlen >> 48) & 0xFF)
+    store8(padded + pad_len - 6, (bitlen >> 40) & 0xFF)
+    store8(padded + pad_len - 5, (bitlen >> 32) & 0xFF)
+    store8(padded + pad_len - 4, (bitlen >> 24) & 0xFF)
+    store8(padded + pad_len - 3, (bitlen >> 16) & 0xFF)
+    store8(padded + pad_len - 2, (bitlen >> 8)  & 0xFF)
+    store8(padded + pad_len - 1, bitlen & 0xFF)
+
+    u64[80] w
+    uint64 off = 0
+    while off < pad_len {
+        uint64 t = 0
+        while t < 16 {
+            uint64 p = padded + off + t * 4
+            uint64 v = (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+            store64(w + t * 8, v)
+            t = t + 1
+        }
+        while t < 80 {
+            uint64 x = load64(w + (t - 3) * 8) ^ load64(w + (t - 8) * 8) ^
+                       load64(w + (t - 14) * 8) ^ load64(w + (t - 16) * 8)
+            store64(w + t * 8, dex_rotl32(x, 1))
+            t = t + 1
+        }
+        uint64 a = h0
+        uint64 b = h1
+        uint64 c = h2
+        uint64 d = h3
+        uint64 e = h4
+        t = 0
+        while t < 80 {
+            uint64 f = 0
+            uint64 k = 0
+            if t < 20 {
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                k = 0x5A827999
+            } else if t < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            } else if t < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            }
+            uint64 tmp = (dex_rotl32(a, 5) + f + e + k + load64(w + t * 8)) & 0xFFFFFFFF
+            e = d
+            d = c
+            c = dex_rotl32(b, 30)
+            b = a
+            a = tmp
+            t = t + 1
+        }
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+        off = off + 64
+    }
+    dealloc(padded)
+
+    // Store 20-byte big-endian digest
+    u64[5] hs
+    store64(hs + 0, h0); store64(hs + 8, h1); store64(hs + 16, h2)
+    store64(hs + 24, h3); store64(hs + 32, h4)
+    uint64 j = 0
+    while j < 5 {
+        uint64 hv = load64(hs + j * 8)
+        store8(out20 + j * 4 + 0, (hv >> 24) & 0xFF)
+        store8(out20 + j * 4 + 1, (hv >> 16) & 0xFF)
+        store8(out20 + j * 4 + 2, (hv >> 8)  & 0xFF)
+        store8(out20 + j * 4 + 3, hv & 0xFF)
+        j = j + 1
+    }
+}
+
+// ---- DEX Buffer Writers ----
+
+fn dex_u16(uint64 buf, uint64 pos, uint64 v) -> uint64 {
+    store8(buf + pos,     v & 0xFF)
+    store8(buf + pos + 1, (v >> 8) & 0xFF)
+    return pos + 2
+}
+
+fn dex_u32(uint64 buf, uint64 pos, uint64 v) -> uint64 {
+    store8(buf + pos,     v & 0xFF)
+    store8(buf + pos + 1, (v >> 8) & 0xFF)
+    store8(buf + pos + 2, (v >> 16) & 0xFF)
+    store8(buf + pos + 3, (v >> 24) & 0xFF)
+    return pos + 4
+}
+
+fn dex_uleb128(uint64 buf, uint64 pos, uint64 v) -> uint64 {
+    while 1 == 1 {
+        uint64 b = v & 0x7F
+        v = v >> 7
+        if v != 0 {
+            store8(buf + pos, b | 0x80)
+            pos = pos + 1
+        } else {
+            store8(buf + pos, b)
+            pos = pos + 1
+            break
+        }
+    }
+    return pos
+}
+
+fn dex_align4(uint64 pos) -> uint64 {
+    return (pos + 3) & (0 - 4)
+}
+
+// Build minimal valid Dalvik v035 classes.dex for org.heniokhos.KrMediaService.
+// Writes length to *out_len_box and returns heap pointer to DEX bytes.
+@export
+fn dex_build_media_service(uint64 out_len_box) -> uint64 {
+    uint64 buf = cg_alloc_or_die(4096, "dex classes.dex")
+    uint64 zi = 0
+    while zi < 4096 { store8(buf + zi, 0); zi = zi + 1 }
+
+    // 13 sorted strings
+    u64[13] strs
+    store64(strs + 0 * 8,  "<init>")
+    store64(strs + 1 * 8,  "I")
+    store64(strs + 2 * 8,  "ILII")
+    store64(strs + 3 * 8,  "LL")
+    store64(strs + 4 * 8,  "Landroid/app/Service;")
+    store64(strs + 5 * 8,  "Landroid/content/Intent;")
+    store64(strs + 6 * 8,  "Landroid/os/IBinder;")
+    store64(strs + 7 * 8,  "Lorg/heniokhos/KrMediaService;")
+    store64(strs + 8 * 8,  "V")
+    store64(strs + 9 * 8,  "VLL")
+    store64(strs + 10 * 8, "nativeOnStart")
+    store64(strs + 11 * 8, "onBind")
+    store64(strs + 12 * 8, "onStartCommand")
+
+    // Fixed section offsets:
+    // Header:     0x000..0x070 (112 bytes)
+    // string_ids: 0x070 (13 * 4 = 52 bytes) -> ends 0x0A4
+    // type_ids:   0x0A4 (6 * 4  = 24 bytes) -> ends 0x0BC
+    // proto_ids:  0x0BC (4 * 12 = 48 bytes) -> ends 0x0EC
+    // method_ids: 0x0EC (5 * 8  = 40 bytes) -> ends 0x114
+    // class_defs: 0x114 (1 * 32 = 32 bytes) -> ends 0x134
+    // data_off:   0x134
+    uint64 str_ids_off  = 0x070
+    uint64 type_ids_off = 0x0A4
+    uint64 proto_ids_off = 0x0BC
+    uint64 meth_ids_off = 0x0EC
+    uint64 cls_defs_off = 0x114
+    uint64 data_off     = 0x134
+    uint64 pos          = data_off
+
+    // 1. Write type_list items (4-byte aligned)
+    // tl0: [2 (Intent), 0 (I), 0 (I)]
+    pos = dex_align4(pos)
+    uint64 tl0_off = pos
+    pos = dex_u32(buf, pos, 3)
+    pos = dex_u16(buf, pos, 2)
+    pos = dex_u16(buf, pos, 0)
+    pos = dex_u16(buf, pos, 0)
+
+    // tl1: [2 (Intent)]
+    pos = dex_align4(pos)
+    uint64 tl1_off = pos
+    pos = dex_u32(buf, pos, 1)
+    pos = dex_u16(buf, pos, 2)
+
+    // tl3: [1 (Service), 2 (Intent)]
+    pos = dex_align4(pos)
+    uint64 tl3_off = pos
+    pos = dex_u32(buf, pos, 2)
+    pos = dex_u16(buf, pos, 1)
+    pos = dex_u16(buf, pos, 2)
+
+    // 2. Write code_items (4-byte aligned)
+    // code_init: <init>()V -> invoke-direct {v0}, Service.<init>()V ; return-void
+    pos = dex_align4(pos)
+    uint64 code_init_off = pos
+    pos = dex_u16(buf, pos, 1)      // registers_size
+    pos = dex_u16(buf, pos, 1)      // ins_size
+    pos = dex_u16(buf, pos, 1)      // outs_size
+    pos = dex_u16(buf, pos, 0)      // tries_size
+    pos = dex_u32(buf, pos, 0)      // debug_info_off
+    pos = dex_u32(buf, pos, 4)      // insns_size (4 u16 units)
+    pos = dex_u16(buf, pos, 0x1070) // invoke-direct {v0}
+    pos = dex_u16(buf, pos, 0x0000) // method@0 (Service.<init>)
+    pos = dex_u16(buf, pos, 0x0000) // C=v0
+    pos = dex_u16(buf, pos, 0x000E) // return-void
+
+    // code_onbind: onBind(Intent)IBinder -> const/4 v0, 0 ; return-object v0
+    pos = dex_align4(pos)
+    uint64 code_bind_off = pos
+    pos = dex_u16(buf, pos, 3)      // registers_size (v0=scratch, v1=this, v2=intent)
+    pos = dex_u16(buf, pos, 2)      // ins_size
+    pos = dex_u16(buf, pos, 0)      // outs_size
+    pos = dex_u16(buf, pos, 0)      // tries_size
+    pos = dex_u32(buf, pos, 0)      // debug_info_off
+    pos = dex_u32(buf, pos, 2)      // insns_size (2 u16 units)
+    pos = dex_u16(buf, pos, 0x0012) // const/4 v0, 0
+    pos = dex_u16(buf, pos, 0x0011) // return-object v0
+
+    // code_onstart: onStartCommand(Intent,I,I)I -> invoke-static {v1,v2}, nativeOnStart ; const/4 v0,1 ; return v0
+    pos = dex_align4(pos)
+    uint64 code_start_off = pos
+    pos = dex_u16(buf, pos, 5)      // registers_size (v0=scratch, v1=this, v2=intent, v3=flags, v4=startId)
+    pos = dex_u16(buf, pos, 4)      // ins_size
+    pos = dex_u16(buf, pos, 2)      // outs_size
+    pos = dex_u16(buf, pos, 0)      // tries_size
+    pos = dex_u32(buf, pos, 0)      // debug_info_off
+    pos = dex_u32(buf, pos, 5)      // insns_size (5 u16 units)
+    pos = dex_u16(buf, pos, 0x2071) // invoke-static {v1, v2}
+    pos = dex_u16(buf, pos, 0x0002) // method@2 (KrMediaService.nativeOnStart)
+    pos = dex_u16(buf, pos, 0x0021) // C=v1, D=v2
+    pos = dex_u16(buf, pos, 0x2012) // const/4 v0, 2 (START_NOT_STICKY)
+    pos = dex_u16(buf, pos, 0x000F) // return v0
+
+    // 3. Write string_data_items & fill string_ids
+    uint64 str_data_start = pos
+    uint64 si = 0
+    while si < 13 {
+        dex_u32(buf, str_ids_off + si * 4, pos)
+        uint64 s = load64(strs + si * 8)
+        uint64 sl = str_len(s)
+        pos = dex_uleb128(buf, pos, sl)
+        if sl > 0 { memcpy(buf + pos, s, sl) }
+        pos = pos + sl
+        store8(buf + pos, 0)
+        pos = pos + 1
+        si = si + 1
+    }
+
+    // 4. Write class_data_item for KrMediaService
+    uint64 cls_data_off = pos
+    pos = dex_uleb128(buf, pos, 0) // static_fields_size
+    pos = dex_uleb128(buf, pos, 0) // instance_fields_size
+    pos = dex_uleb128(buf, pos, 2) // direct_methods_size
+    pos = dex_uleb128(buf, pos, 2) // virtual_methods_size
+    // direct[0]: method 1 (<init>), ACC_PUBLIC|ACC_CONSTRUCTOR (0x10001)
+    pos = dex_uleb128(buf, pos, 1)
+    pos = dex_uleb128(buf, pos, 0x10001)
+    pos = dex_uleb128(buf, pos, code_init_off)
+    // direct[1]: method 2 (nativeOnStart), diff=1, ACC_PUBLIC|ACC_STATIC|ACC_NATIVE (0x0109), code_off=0
+    pos = dex_uleb128(buf, pos, 1)
+    pos = dex_uleb128(buf, pos, 0x0109)
+    pos = dex_uleb128(buf, pos, 0)
+    // virtual[0]: method 3 (onBind), diff=3, ACC_PUBLIC (0x0001)
+    pos = dex_uleb128(buf, pos, 3)
+    pos = dex_uleb128(buf, pos, 0x0001)
+    pos = dex_uleb128(buf, pos, code_bind_off)
+    // virtual[1]: method 4 (onStartCommand), diff=1, ACC_PUBLIC (0x0001)
+    pos = dex_uleb128(buf, pos, 1)
+    pos = dex_uleb128(buf, pos, 0x0001)
+    pos = dex_uleb128(buf, pos, code_start_off)
+
+    // 5. Write map_list (4-byte aligned, 11 entries)
+    pos = dex_align4(pos)
+    uint64 map_off = pos
+    pos = dex_u32(buf, pos, 11)
+    // (type, unused, size, offset)
+    pos = dex_u16(buf, pos, 0x0000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, 0)              // HEADER_ITEM
+    pos = dex_u16(buf, pos, 0x0001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 13); pos = dex_u32(buf, pos, str_ids_off)    // STRING_ID_ITEM
+    pos = dex_u16(buf, pos, 0x0002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 6);  pos = dex_u32(buf, pos, type_ids_off)   // TYPE_ID_ITEM
+    pos = dex_u16(buf, pos, 0x0003); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 4);  pos = dex_u32(buf, pos, proto_ids_off)  // PROTO_ID_ITEM
+    pos = dex_u16(buf, pos, 0x0005); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 5);  pos = dex_u32(buf, pos, meth_ids_off)   // METHOD_ID_ITEM
+    pos = dex_u16(buf, pos, 0x0006); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, cls_defs_off)   // CLASS_DEF_ITEM
+    pos = dex_u16(buf, pos, 0x1001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 3);  pos = dex_u32(buf, pos, tl0_off)        // TYPE_LIST
+    pos = dex_u16(buf, pos, 0x2001); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 3);  pos = dex_u32(buf, pos, code_init_off)  // CODE_ITEM
+    pos = dex_u16(buf, pos, 0x2002); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 13); pos = dex_u32(buf, pos, str_data_start) // STRING_DATA_ITEM
+    pos = dex_u16(buf, pos, 0x2000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, cls_data_off)   // CLASS_DATA_ITEM
+    pos = dex_u16(buf, pos, 0x1000); pos = dex_u16(buf, pos, 0); pos = dex_u32(buf, pos, 1);  pos = dex_u32(buf, pos, map_off)        // MAP_LIST
+    uint64 file_size = pos
+
+    // 6. Fill type_ids (6 entries)
+    dex_u32(buf, type_ids_off + 0 * 4, 1)  // I
+    dex_u32(buf, type_ids_off + 1 * 4, 4)  // Service
+    dex_u32(buf, type_ids_off + 2 * 4, 5)  // Intent
+    dex_u32(buf, type_ids_off + 3 * 4, 6)  // IBinder
+    dex_u32(buf, type_ids_off + 4 * 4, 7)  // KrMediaService
+    dex_u32(buf, type_ids_off + 5 * 4, 8)  // V
+
+    // 7. Fill proto_ids (4 entries: shorty_idx, return_type_idx, parameters_off)
+    dex_u32(buf, proto_ids_off + 0 * 12 + 0, 2); dex_u32(buf, proto_ids_off + 0 * 12 + 4, 0); dex_u32(buf, proto_ids_off + 0 * 12 + 8, tl0_off)
+    dex_u32(buf, proto_ids_off + 1 * 12 + 0, 3); dex_u32(buf, proto_ids_off + 1 * 12 + 4, 3); dex_u32(buf, proto_ids_off + 1 * 12 + 8, tl1_off)
+    dex_u32(buf, proto_ids_off + 2 * 12 + 0, 8); dex_u32(buf, proto_ids_off + 2 * 12 + 4, 5); dex_u32(buf, proto_ids_off + 2 * 12 + 8, 0)
+    dex_u32(buf, proto_ids_off + 3 * 12 + 0, 9); dex_u32(buf, proto_ids_off + 3 * 12 + 4, 5); dex_u32(buf, proto_ids_off + 3 * 12 + 8, tl3_off)
+
+    // 8. Fill method_ids (5 entries: class_idx u16, proto_idx u16, name_idx u32)
+    dex_u16(buf, meth_ids_off + 0 * 8 + 0, 1); dex_u16(buf, meth_ids_off + 0 * 8 + 2, 2); dex_u32(buf, meth_ids_off + 0 * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 1 * 8 + 0, 4); dex_u16(buf, meth_ids_off + 1 * 8 + 2, 2); dex_u32(buf, meth_ids_off + 1 * 8 + 4, 0)
+    dex_u16(buf, meth_ids_off + 2 * 8 + 0, 4); dex_u16(buf, meth_ids_off + 2 * 8 + 2, 3); dex_u32(buf, meth_ids_off + 2 * 8 + 4, 10)
+    dex_u16(buf, meth_ids_off + 3 * 8 + 0, 4); dex_u16(buf, meth_ids_off + 3 * 8 + 2, 1); dex_u32(buf, meth_ids_off + 3 * 8 + 4, 11)
+    dex_u16(buf, meth_ids_off + 4 * 8 + 0, 4); dex_u16(buf, meth_ids_off + 4 * 8 + 2, 0); dex_u32(buf, meth_ids_off + 4 * 8 + 4, 12)
+
+    // 9. Fill class_defs (1 entry: KrMediaService extends Service)
+    dex_u32(buf, cls_defs_off + 0,  4)            // class_idx = KrMediaService
+    dex_u32(buf, cls_defs_off + 4,  0x0001)       // ACC_PUBLIC
+    dex_u32(buf, cls_defs_off + 8,  1)            // superclass_idx = android.app.Service
+    dex_u32(buf, cls_defs_off + 12, 0)            // interfaces_off
+    dex_u32(buf, cls_defs_off + 16, 0xFFFFFFFF)   // source_file_idx = NO_INDEX
+    dex_u32(buf, cls_defs_off + 20, 0)            // annotations_off
+    dex_u32(buf, cls_defs_off + 24, cls_data_off) // class_data_off
+    dex_u32(buf, cls_defs_off + 28, 0)            // static_values_off
+
+    // 10. Fill DEX v035 header (112 bytes)
+    memcpy(buf + 0, "dex\n035\x00", 8)
+    dex_u32(buf, 32, file_size)
+    dex_u32(buf, 36, 0x70)        // header_size
+    dex_u32(buf, 40, 0x12345678)  // ENDIAN_CONSTANT
+    dex_u32(buf, 44, 0)           // link_size
+    dex_u32(buf, 48, 0)           // link_off
+    dex_u32(buf, 52, map_off)
+    dex_u32(buf, 56, 13); dex_u32(buf, 60, str_ids_off)
+    dex_u32(buf, 64, 6);  dex_u32(buf, 68, type_ids_off)
+    dex_u32(buf, 72, 4);  dex_u32(buf, 76, proto_ids_off)
+    dex_u32(buf, 80, 0);  dex_u32(buf, 84, 0)           // field_ids
+    dex_u32(buf, 88, 5);  dex_u32(buf, 92, meth_ids_off)
+    dex_u32(buf, 96, 1);  dex_u32(buf, 100, cls_defs_off)
+    dex_u32(buf, 104, file_size - data_off)
+    dex_u32(buf, 108, data_off)
+
+    // 11. Compute SHA-1 signature over [32..file_size) and Adler-32 checksum over [12..file_size)
+    dex_sha1(buf + 32, file_size - 32, buf + 12)
+    dex_u32(buf, 8, dex_adler32(buf + 12, file_size - 12))
+
+    store64(out_len_box, file_size)
+    return buf
+}
