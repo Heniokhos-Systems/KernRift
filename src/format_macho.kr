@@ -84,8 +84,14 @@ fn emit_macho_headers_x64(uint64 code_size) -> uint64 {
 //   [600]  LC_MAIN          (24)  → 624
 //   [624]  LC_LOAD_DYLIB    (56)  → 680
 // sizeofcmds = 648, ncmds = 12
+static uint64 macho_got_off_in_data = 0
+static uint64 macho_data_foff       = 0
+
 @export
 fn emit_macho_headers_a64(uint64 code_size) -> uint64 {
+    so_imp_count = 0
+    macho_got_off_in_data = 0
+    macho_data_foff = 0
     uint64 header_size = 16384
 
     // Mach-O header (32 bytes)
@@ -341,34 +347,139 @@ fn emit_macho_codesig_a64(uint64 linkedit_off, uint64 linkedit_va, uint64 text_f
 }
 
 
+// Emit __DATA GOT slots (DYLD_CHAINED_PTR_64_BIND) for any extern fn imports on macOS arm64
+// and patch the adrp/ldr/br x16 stubs in __TEXT.
+@export
+fn emit_macho_got_a64(uint64 data_fileoff) {
+    macho_data_foff = data_fileoff
+    if so_imp_count == 0 { return }
+    // Place GOT at a fresh 16 KiB page boundary inside __DATA if needed so all slots sit in 1 page
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 off_in_data = codegen_output_len() - data_fileoff
+    if (off_in_data & 16383) + so_imp_count * 8 > 16384 {
+        while ((codegen_output_len() - data_fileoff) & 16383) != 0 { emit_byte(0) }
+        off_in_data = codegen_output_len() - data_fileoff
+    }
+    macho_got_off_in_data = off_in_data
+
+    uint64 got_foff = codegen_output_len()
+    uint64 k = 0
+    while k < so_imp_count {
+        // DYLD_CHAINED_PTR_64_BIND: bit63=1, bits62..51=next(stride 4 => 2 for +8B, 0 at end), bits23..0=ordinal
+        uint64 nxt = 0
+        if k + 1 < so_imp_count { nxt = 2 }
+        uint64 bind_val = (1 << 63) | (nxt << 51) | (k & 0xFFFFFF)
+        emit_u64_le(bind_val)
+
+        uint64 slot_va = 0x100000000 + got_foff + k * 8
+        uint64 ps = so_imp_stubs + k * 8
+        uint64 stub_foff = 0
+        unsafe { *(ps as uint64) -> stub_foff }
+        uint64 stub_va = 0x100000000 + stub_foff
+        uint64 page_delta = (slot_va >> 12) - (stub_va >> 12)
+        uint64 immlo = page_delta & 3
+        uint64 immhi = (page_delta >> 2) & 0x7FFFF
+        uint64 inst0 = 0x90000010 | (immlo << 29) | (immhi << 5)
+        uint64 imm12 = (slot_va & 0xFFF) >> 3
+        uint64 inst1 = 0xF9400210 | (imm12 << 10)
+        patch_u32(stub_foff, inst0)
+        patch_u32(stub_foff + 4, inst1)
+        k = k + 1
+    }
+}
+
 // Emit arm64 __LINKEDIT content (chained fixups + symtab + strtab) and patch
 // the LC_DYLD_CHAINED_FIXUPS, LC_SYMTAB, LC_DYSYMTAB, LC_MAIN header fields.
-// Keeps emit-site count low via a loop to sidestep a krc 2.6.1 codegen
-// issue where enough individual emit_byte calls in one function trigger a
-// memory corruption.
 @export
 fn emit_macho_linkedit_a64(uint64 linkedit_off, uint64 main_file_off) {
-    // Chained fixups: 48 zero bytes with a few fields set.
-    // header (32) + starts (4 seg_count = 0) + 4 pad + 4 imports + 4 symbols
     uint64 off = linkedit_off
-    // 48 bytes of zero
-    uint64 zi = 0
-    while zi < 48 {
+    if so_imp_count == 0 {
+        // Empty chained fixups: 48 bytes
+        uint64 zi = 0
+        while zi < 48 { emit_byte(0); zi = zi + 1 }
+        patch_u32(off + 4, 32)
+        patch_u32(off + 8, 40)
+        patch_u32(off + 12, 48)
+        patch_u32(off + 20, 1)
+        patch_u32(408, off & 0xFFFFFFFF)
+        patch_u32(412, 48)
+    } else {
+        // Full DYLD_CHAINED_FIXUPS binding so_imp_count symbols from libSystem.B.dylib (ordinal 1)
+        // Header (32B)
+        uint64 zi = 0
+        while zi < 32 { emit_byte(0); zi = zi + 1 }
+
+        // dyld_chained_starts_in_image (24B: seg_count=4 + 4*u32 + 4B pad -> seg2 at +24)
+        uint64 starts_off = codegen_output_len() - off
+        emit_u32_le(4)  // seg_count
+        emit_u32_le(0)  // __PAGEZERO
+        emit_u32_le(0)  // __TEXT
+        emit_u32_le(24) // __DATA starts_in_segment offset relative to starts_off
+        emit_u32_le(0)  // __LINKEDIT
+        emit_u32_le(0)  // 8-byte alignment pad
+
+        // dyld_chained_starts_in_segment for __DATA
+        uint64 got_pg = macho_got_off_in_data / 16384
+        uint64 got_po = macho_got_off_in_data & 16383
+        uint64 npgs   = got_pg + 1
+        uint64 seg_sz = 22 + npgs * 2
+        if (seg_sz & 3) != 0 { seg_sz = (seg_sz + 3) & ~3 }
+        emit_u32_le(seg_sz)          // size
+        emit_u16_le(16384)           // page_size
+        emit_u16_le(2)               // pointer_format = DYLD_CHAINED_PTR_64
+        emit_u64_le(macho_data_foff) // segment_offset
+        emit_u32_le(0)               // max_valid_pointer
+        emit_u16_le(npgs)            // page_count
+        uint64 pi = 0
+        while pi < npgs {
+            if pi == got_pg { emit_u16_le(got_po) }
+            else { emit_u16_le(0xFFFF) } // DYLD_CHAINED_PTR_START_NONE
+            pi = pi + 1
+        }
+        while ((codegen_output_len() - off) & 3) != 0 { emit_byte(0) }
+
+        // dyld_chained_import[so_imp_count] (4B each)
+        uint64 imports_off = codegen_output_len() - off
+        uint64 k = 0
+        while k < so_imp_count { emit_u32_le(0); k = k + 1 }
+
+        // symbols pool: "\0_<name>\0..."
+        uint64 symbols_off = codegen_output_len() - off
         emit_byte(0)
-        zi = zi + 1
+        k = 0
+        while k < so_imp_count {
+            uint64 nm_off = (codegen_output_len() - off) - symbols_off
+            // lib_ordinal=1 (bits 0..7), weak=0 (bit 8), name_offset (bits 9..31)
+            uint64 imp_word = 1 | (nm_off << 9)
+            patch_u32(off + imports_off + k * 4, imp_word & 0xFFFFFFFF)
+            uint64 pt = so_imp_toks + k * 8
+            uint64 tok = 0
+            unsafe { *(pt as uint64) -> tok }
+            emit_byte(95) // leading '_' for Mach-O C symbol ABI
+            uint64 ns = tok_text_start(tok)
+            uint64 nl = tok_text_len(tok)
+            uint64 ci = 0
+            while ci < nl {
+                uint64 cp = cg_source + ns + ci
+                uint8 ch = 0
+                unsafe { *(cp as uint8) -> ch }
+                emit_byte(ch)
+                ci = ci + 1
+            }
+            emit_byte(0)
+            k = k + 1
+        }
+        while ((codegen_output_len() - off) & 7) != 0 { emit_byte(0) }
+        uint64 fix_sz = codegen_output_len() - off
+
+        patch_u32(off + 4,  starts_off & 0xFFFFFFFF)
+        patch_u32(off + 8,  imports_off & 0xFFFFFFFF)
+        patch_u32(off + 12, symbols_off & 0xFFFFFFFF)
+        patch_u32(off + 16, so_imp_count & 0xFFFFFFFF)
+        patch_u32(off + 20, 1) // DYLD_CHAINED_IMPORT
+        patch_u32(408, off & 0xFFFFFFFF)
+        patch_u32(412, fix_sz & 0xFFFFFFFF)
     }
-    // Now write non-zero fields by patching:
-    //   [off+0]  fixups_version  = 0 (already)
-    //   [off+4]  starts_offset   = 32
-    //   [off+8]  imports_offset  = 40
-    //   [off+12] symbols_offset  = 48
-    //   [off+20] imports_format  = 1
-    patch_u32(off + 4, 32)
-    patch_u32(off + 8, 40)
-    patch_u32(off + 12, 48)
-    patch_u32(off + 20, 1)
-    patch_u32(408, off & 0xFFFFFFFF)
-    patch_u32(412, 48)
 
     // Symbol table: 16 bytes for _main.
     uint64 sym_off = codegen_output_len()

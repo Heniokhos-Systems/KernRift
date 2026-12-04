@@ -5412,7 +5412,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    if (emit_mode == 12 || emit_mode == 13) && (ast_data4(wchild) & 8) != 0 {
+                    if (emit_mode == 12 || emit_mode == 13 || emit_mode == 1) && (ast_data4(wchild) & 8) != 0 {
                         so_emit_extern_stub(1, fn_name)
                     } else {
                         fn_register(fn_name, out_len)
@@ -6999,7 +6999,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(220, (m_textsz >> 32) & 0xFFFFFFFF)
             while (codegen_output_len() & 7) != 0 { emit_byte(0) }
             uint64 m_dfoff = codegen_output_len()
-            emit_static_data()
+            emit_static_data(); emit_macho_got_a64(m_dfoff)
             uint64 m_draw = codegen_output_len() - m_dfoff
             uint64 m_dal = (m_draw + 16383) & ~16383
             if m_dal == 0 { m_dal = 16384 }
