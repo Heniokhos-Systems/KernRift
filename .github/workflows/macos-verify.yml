@@ -17,6 +17,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build krc2 and cross-compile macOS ARM64 binaries
         run: |
+          mkdir -p build
+          curl --fail --location --silent --show-error --retry 5 \
+            -o build/krc2 \
+            https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.9.0/krc-linux-x86_64
+          chmod +x build/krc2
           make build
           ./build/krc2 --arch=arm64 --target=macos build/krc.kr -o /tmp/krc_macos_arm64
           cat <<'EOF' > /tmp/mac_smoke.kr
