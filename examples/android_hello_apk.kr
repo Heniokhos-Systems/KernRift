@@ -1,0 +1,64 @@
+// Pure-KernRift Android NativeActivity APK Demo
+//
+// Build (ARM64 phone):    krc --arch=arm64  --target=android --emit=apk examples/android_hello_apk.kr -o hello_arm64.apk
+// Build (x86_64 emu):     krc --arch=x86_64 --target=android --emit=apk examples/android_hello_apk.kr -o hello_x64.apk
+// Install & launch:       adb install -r hello_x64.apk && adb shell am start -n org.heniokhos.app/android.app.NativeActivity
+
+import "../std/android.kr"
+
+fn paint_window(uint64 window) {
+    ANativeWindow_setBuffersGeometry(window, 0, 0, 1) // WINDOW_FORMAT_RGBA_8888
+
+    u8[48] buf
+    uint64 rc = ANativeWindow_lock(window, buf, 0)
+    if rc != 0 {
+        android_log_info("KernRift", "ANativeWindow_lock failed")
+        return
+    }
+
+    uint64 w      = android_buf_width(buf)
+    uint64 h      = android_buf_height(buf)
+    uint64 stride = android_buf_stride(buf)
+    uint64 bits   = android_buf_bits(buf)
+
+    // Paint sovereign dark-indigo / cyan / amber geometric gradient (RGBA_8888 little-endian: 0xAABBGGRR)
+    uint64 y = 0
+    while y < h {
+        uint64 row = bits + y * stride * 4
+        uint64 x = 0
+        while x < w {
+            uint64 r = (x * 255) / w
+            uint64 g = (y * 255) / h
+            uint64 b = 180
+            // Center sovereign gold band
+            if y > (h * 45) / 100 && y < (h * 55) / 100 {
+                r = 245
+                g = 190
+                b = 45
+            }
+            uint64 px = 0xFF000000 | (b << 16) | (g << 8) | r
+            store32(row + x * 4, px)
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    ANativeWindow_unlockAndPost(window)
+    android_log_info("KernRift", "Rendered RGBA framebuffer from pure-KernRift APK!")
+}
+
+fn on_window_created(uint64 activity, uint64 window) {
+    android_log_info("KernRift", "onNativeWindowCreated fired!")
+    paint_window(window)
+}
+
+fn on_window_redraw(uint64 activity, uint64 window) {
+    paint_window(window)
+}
+
+@export
+fn ANativeActivity_onCreate(uint64 activity, uint64 saved_state, uint64 saved_state_size) {
+    android_log_info("KernRift", "Hello from pure-KernRift NativeActivity APK!")
+    android_set_on_window_created(activity, fn_addr("on_window_created"))
+    android_set_on_window_redraw(activity, fn_addr("on_window_redraw"))
+}

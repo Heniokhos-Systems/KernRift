@@ -2393,7 +2393,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/11811, mirror of ir_riscv.kr:1796-1847): dest =
+    // Semantics (ir.kr:95/11821, mirror of ir_riscv.kr:1796-1847): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
     // the one emit site, ir.kr:2193). Assume-equal result preset AFTER the
@@ -2747,7 +2747,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_ASM_BLOCK (96): inline asm passthrough -----
-    // Mirror of ir_riscv.kr:2237 / ir_aarch64.kr:2768: walk the AsmBlock node's
+    // Mirror of ir_riscv.kr:2237 / ir_aarch64.kr:2774: walk the AsmBlock node's
     // string children (data1 = single-line `asm("...")` form; child list =
     // multi-line `asm { "..."; ... }` form) and hand each to asm_emit_xt. I/O
     // constraints are NOT handled here: their moves are the IR_ARG / IR_COPY
@@ -2886,7 +2886,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     }
 
     // 4a. Outgoing-argument overflow reserve — sized to THIS function.
-    //     Port of ir_aarch64.kr:3754-3817 (a64_ovf_slots). Scan the lowered +
+    //     Port of ir_aarch64.kr:3760-3823 (a64_ovf_slots). Scan the lowered +
     //     optimised IR for IR_ARG(51) whose imm selects the overflow path:
     //     imm < XT_NUM_ARG_REGS is a register arg (a2..a7) and imm >= 100 is a
     //     direct physical AR (ASM I/O constraints) — only 6..99 reaches the
@@ -2894,7 +2894,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     //     A function with no such arg (every leaf, and every caller passing
     //     <= 6 args) now reserves ZERO bytes instead of the historical 64.
     //
-    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3815: an IR_ASM_BLOCK body
+    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3821: an IR_ASM_BLOCK body
     //     is opaque to this scan and can store outgoing stack args itself, so
     //     an asm-containing function keeps at least the full historical 64-byte
     //     reserve. (aarch64 assigns its 128 flat; here it is a floor, so an asm

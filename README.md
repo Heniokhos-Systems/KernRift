@@ -41,13 +41,13 @@ wins.
 
 | Target | Status | What was actually run |
 |---|---|---|
-| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5082-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
+| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5086-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
 | Linux ARM64 | 🔵 CI-verified | Self-compiles to a fixed point; suite runs on a native ARM64 runner. |
 | Windows x86_64 | 🔵 CI-verified + hardware | Self-compile chain on a `windows-latest` runner every push. Also verified 2026-08-14 on a physical **Intel Core Ultra 9 275HX / Windows 11 Pro** laptop: the compiler rebuilt its own source twice on the machine and stages 1-3 are byte-identical (`sha256 5b21ae16…`), with the laptop-built compiler then compiling and running a program correctly. |
 | Windows ARM64 | 🔵 CI-verified | Self-compile chain through a fixed point on a `windows-11-arm` runner. |
 | macOS x86_64 | 🔵 CI-verified | `cross-platform.yml` runs the x86_64 test binaries and the x86_64 self-compile on a native Intel `macos-26-intel` runner. `ci.yml`'s fat-binary job runs on `macos-26` (ARM64) and executes the x86_64 slice through `arch -x86_64`, i.e. **Rosetta translation**. |
-| macOS ARM64 | 🟡 Partly verified | CI runs cross-compiled test binaries on `macos-26`, but there is **no self-compile step for macOS ARM64 in CI**. Treat "self-hosts on ARM Macs" as untested by CI. |
-| Android ARM64 | 🟢 Real hardware | **Self-compiles to a bootstrap fixed point on a physical phone.** Verified 2026-08-14 on a Redmi Note 8 Pro (Android 11, arm64-v8a): the compiler was pushed over `adb`, rebuilt its own 3.1 MB source on the device in 4.9 s, and the stage-2 and stage-3 binaries are **byte-identical** (`sha256 8a39f8f6…`) to each other and to the cross-compiled one. The phone-built compiler then compiled and ran a program correctly. This runs under **bionic** — `/system/bin/linker64` is the Android runtime linker and the device has no glibc loader at all. CI cannot reproduce this: its Android jobs run PIE ELFs under the *glibc* loader on Linux. |
+| macOS ARM64 | 🔵 CI-verified (partial self-host) | `macos-verify.yml` cross-compiles `krc` and a dynamic `dlopen`/`dlsym`/`objc_msgSend` smoke binary on Linux and verifies both on a real Apple Silicon `macos-15` runner: `codesign --verify --strict --verbose=2` passes on `krc`-emitted ad-hoc `LC_CODE_SIGNATURE` blobs without invoking `codesign`, `LC_DYLD_CHAINED_FIXUPS` resolves `libSystem`/`Foundation`/`CoreGraphics`/`libobjc`, and `krc_macos_arm64 --version` runs natively. Full self-compile on ARM Macs is still not run in CI. |
+| Android ARM64 | 🟢 Real hardware | **Self-compiles to a bootstrap fixed point on a physical phone, and emits signed installable APKs.** Verified 2026-08-14 on a Redmi Note 8 Pro (Android 11, arm64-v8a) under bionic (`/system/bin/linker64`): stage-2 and stage-3 binaries are byte-identical (`sha256 8a39f8f6…`). `--emit=apk` (binary AXML, `resources.arsc`, 16 KiB ZIP alignment, v1 PKCS#7 + v2 ECDSA P-256 signing, `--apk-asset=`, and `--apk-media-service` 1,760-byte Dalvik DEX v035 bridge) verified live on physical Android 5.1.1 (SDK 22), Android 12 (SDK 31), and Android 17 (SDK 37, Galaxy Z Fold 5) handsets with zero Java/Gradle/Android SDK/NDK. |
 | Android x86_64 | 🟡 Emulated in CI | The Android artifact is executed by invoking `/lib64/ld-linux-x86-64.so.2` directly on the x86_64 Linux CI box. **No bionic, no device.** |
 
 ### Bare metal
@@ -112,6 +112,8 @@ v2.10.0 also fixed a long list of silent miscompiles, the worst of which made `b
 - **Cross-platform** — Linux, Windows, macOS, Android on x86_64 and ARM64 from a single source tree.
 - **Embedded backends** — 32-bit RISC-V (RV32IMC) and Xtensa LX6 from the same IR, plus an ESP32 direct-boot image writer. Reduced feature set (no floats, no 64-bit integers); see [Embedded targets](#embedded-targets-riscv32--xtensa--esp32).
 - **Linux kernel modules** — `--emit=lkm` produces a loadable `.ko` relocatable object. See [docs/LKM.md](docs/LKM.md).
+- **Shared libraries & Android APKs (`--emit=so`, `--emit=apk`)** — emits dynamic ELF `.so` libraries (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT` + indirect stubs) and complete, installable Android APKs (single-ABI or `--apk-fat` dual-ABI) with binary AXML, `resources.arsc`, 16 KiB-aligned ZIP, pure-KernRift v1 PKCS#7 + v2 ECDSA P-256 signing, signed `--apk-asset=` bundling, and `--apk-media-service` (pure-KernRift 1,760-byte Dalvik DEX v035 emitter for `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`, `MediaSession.Callback`, and `AUDIO_BECOMING_NOISY`). Zero Java, Gradle, Android SDK/NDK, or OpenSSL.
+- **macOS Apple Silicon self-signing & dynamic binding** — `--arch=arm64 --target=macos` emits Apple Silicon ad-hoc `LC_CODE_SIGNATURE` (`CS_SuperBlob` + v`0x20400` 4 KiB SHA-256 `CodeDirectory`) and `LC_DYLD_CHAINED_FIXUPS` for `extern fn` imports from `libSystem.B.dylib` (`dlopen`, `dlsym`, POSIX), verified with `codesign --verify --strict` on `macos-15`.
 - **Floating-point** — `f32` and `f64` types with full arithmetic, comparisons, conversions, and a math library (`sin`, `cos`, `exp`, `log`, `pow`, `sqrt`, `fmt_f64`). `f16` for storage. Hardware `sqrt`, software trig/exp/log.
 - **Multi-return** — `return (a, b)` and `(u64 x, u64 y) = call()` for 2-tuple destructuring.
 - **Inline asm I/O** — `asm { "rdtsc" } out(rax -> lo, rdx -> hi)` with in/out/clobbers clauses.
@@ -159,6 +161,14 @@ krc --arch=xtensa --freestanding --target=esp32 hello.kr -o hello.bin
 # Linux loadable kernel module (.ko)
 krc --emit=lkm driver.kr -o driver.ko
 
+# Dynamic shared library (.so) and standalone signed Android APK (zero SDK/Gradle/javac)
+krc --arch=x86_64 --target=linux --emit=so lib.kr -o libfoo.so
+krc --emit=apk --apk-fat --apk-pkg=org.example.app --apk-label="MyApp" \
+    --apk-media-service --apk-asset=data.bin:assets/data.bin app.kr -o MyApp.apk
+
+# macOS Apple Silicon (self-signed LC_CODE_SIGNATURE + DYLD_CHAINED_FIXUPS)
+krc --arch=arm64 --target=macos app.kr -o app_macos_arm64
+
 # Multi-file projects — imports resolved automatically
 krc main.kr -o program    # main.kr can import "utils.kr", etc.
 
@@ -171,7 +181,7 @@ krc lc program.kr
 
 ### Self-compilation (about 420 000 tokens, 270 000 AST nodes, 3.9 MiB of source)
 
-The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5082 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.11.0 either.
+The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5086 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.11.0 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
@@ -436,7 +446,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 92 000 lines of KernRift across the 28 source files the compiler is built from, plus 55 stdlib modules (about 13 000 lines). Self-compiles to a 1.5 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.3 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5082 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
+About 92 000 lines of KernRift across the 28 source files the compiler is built from, plus 55 stdlib modules (about 13 000 lines). Self-compiles to a 1.5 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.3 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5086 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
 
 | File | Purpose |
 |------|---------|
@@ -475,7 +485,7 @@ a thing works, that column says who watched it work.
 
 | Platform | Compile | Run | Self-host | File I/O | How it is checked |
 |----------|---------|-----|-----------|----------|-------------------|
-| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5082-test suite |
+| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5086-test suite |
 | Linux ARM64 | ✅ | ✅ | ✅ | ✅ | CI, native ARM64 runner; bootstrap fixed point |
 | Windows x86_64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-latest`; self-compile chain |
 | Windows ARM64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-11-arm`; self-compile chain to fixed point |

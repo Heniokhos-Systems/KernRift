@@ -62,6 +62,16 @@ static uint64 IAT_LoadLibraryA = 23
 static uint64 IAT_GetProcAddress = 24
 // slot 25: null qword -- kernel32's thunk terminator. Never a call target.
 // --- ws2_32.dll: FirstThunk = IAT region + 208 (slot 26) ---
+static uint64 pe_minimal_imports = 0
+static uint64 pe_used_ws2_32     = 0
+static uint64 pe_used_bcrypt     = 0
+
+fn pe_set_minimal_imports(uint64 v) { pe_minimal_imports = v }
+fn pe_note_iat_slot(uint64 slot) {
+    if slot >= 26 && slot <= 47 { pe_used_ws2_32 = 1 }
+    if slot == 49 { pe_used_bcrypt = 1 }
+}
+
 static uint64 IAT_WSAStartup = 26
 static uint64 IAT_WSAGetLastError = 27
 static uint64 IAT_socket = 28
@@ -333,23 +343,26 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     emit_u32_le(idata_rva + kernel32_name)              // Name
     emit_u32_le(idata_rva + iat_off + kernel32_thunk)  // FirstThunk
 
-    // IDT entry: ws2_32.dll
-    emit_u32_le(idata_rva + ilt_off + ws2_32_thunk)
-    emit_u32_le(0)
-    emit_u32_le(0)
-    emit_u32_le(idata_rva + ws2_32_name)
-    emit_u32_le(idata_rva + iat_off + ws2_32_thunk)
+    // IDT entry: ws2_32.dll (skipped when --minimal-imports and no WinSock slot used)
+    if pe_minimal_imports == 0 || pe_used_ws2_32 != 0 {
+        emit_u32_le(idata_rva + ilt_off + ws2_32_thunk)
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_u32_le(idata_rva + ws2_32_name)
+        emit_u32_le(idata_rva + iat_off + ws2_32_thunk)
+    }
 
-    // IDT entry: bcrypt.dll
-    emit_u32_le(idata_rva + ilt_off + bcrypt_thunk)
-    emit_u32_le(0)
-    emit_u32_le(0)
-    emit_u32_le(idata_rva + bcrypt_name)
-    emit_u32_le(idata_rva + iat_off + bcrypt_thunk)
+    // IDT entry: bcrypt.dll (skipped when --minimal-imports and BCryptGenRandom unused)
+    if pe_minimal_imports == 0 || pe_used_bcrypt != 0 {
+        emit_u32_le(idata_rva + ilt_off + bcrypt_thunk)
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_u32_le(idata_rva + bcrypt_name)
+        emit_u32_le(idata_rva + iat_off + bcrypt_thunk)
+    }
 
-    // Null IDT terminator (20 bytes)
-    uint64 z = 0
-    while z < 20 { emit_byte(0); z = z + 1 }
+    // Null IDT terminator + zero-pad to fixed ilt_off (80 bytes)
+    while out_len - base < ilt_off { emit_byte(0) }
 
     if out_len - base != ilt_off { pe_idata_fail("IDT size drifted from ilt_off") }
     pe_emit_thunk_region(idata_rva + hints_off)     // ILT region

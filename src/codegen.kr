@@ -5418,6 +5418,7 @@ fn emit_mov_rdx_rax() {
 // ---------------------------------------------------------------------------
 
 fn win_fixup_add(uint64 patch_off, uint64 slot) {
+    pe_note_iat_slot(slot)
     if win_iat_fixup_count >= 4096 {
         cap_overflow("too many Windows import fixups", 4096, 0)
         fatal_exit()
@@ -17895,6 +17896,8 @@ fn refuse_unresolved_externs(uint64 check) {
     // A compile_fat slice that --targets did not select is generated and
     // discarded; its externs resolve nothing that ships (main.kr).
     if fat_slice_ships() == 0 { return }
+    // Shared library (.so), APK, and macOS arm64 Mach-O resolve extern fn via GOT + dyld/GLOB_DAT
+    if cg_emit_mode == 12 || cg_emit_mode == 13 || (cg_emit_mode == 1 && target_os == 1) { return }
     uint64 i = 0
     while i < extern_fn_count {
         uint64 entry = extern_fn_table + i * 8
@@ -22792,8 +22795,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1967 (asm listing) and
-// main.kr:5924 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
+// main.kr:5925 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

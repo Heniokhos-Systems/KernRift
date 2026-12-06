@@ -1,0 +1,556 @@
+// KernRift self-hosted compiler — ELF64 Shared Library (.so, ET_DYN) output format
+//
+// Emits a position-independent ELF64 shared object for Linux and Android (x86_64 and arm64):
+//   - e_type = ET_DYN (3), e_entry = 0, no PT_INTERP
+//   - 5 Program Headers: PT_PHDR, PT_LOAD(RX, 64 KiB align), PT_DYNAMIC, PT_LOAD(RW, 64 KiB align), PT_GNU_STACK(RW)
+//   - Exports every @export function in .dynsym + .dynstr + .gnu.hash (dlsym / ctypes / NativeActivity)
+//   - Imports every @extern function via .got + .rela.dyn (GLOB_DAT + DF_BIND_NOW) + indirect-jump stub in .text
+//   - 64 KiB PT_LOAD alignment satisfies Android 15+ 16 KiB page-size requirement
+//
+// Header layout (5 phdrs, padded to 1024 bytes):
+//   ELF header:   [0..64)      e_shoff @40, e_shnum @60, e_shstrndx @62
+//   PT_PHDR:      [64..120)
+//   PT_LOAD RX:   [120..176)   p_filesz @152, p_memsz @160
+//   PT_DYNAMIC:   [176..232)   p_offset @184, p_vaddr @192, p_paddr @200, p_filesz @208, p_memsz @216
+//   PT_LOAD RW:   [232..288)   p_offset @240, p_vaddr @248, p_paddr @256, p_filesz @264, p_memsz @272
+//   PT_GNU_STACK: [288..344)
+
+static uint64 so_imp_toks  = 0
+static uint64 so_imp_stubs = 0
+static uint64 so_imp_count = 0
+static uint64 so_imp_cap   = 0
+
+fn so_patch_u64(uint64 off, uint64 val) {
+    patch_u32(off, val & 0xFFFFFFFF)
+    patch_u32(off + 4, (val >> 32) & 0xFFFFFFFF)
+}
+
+fn so_gnu_hash_tok(uint64 tok_idx) -> uint64 {
+    uint64 start = tok_text_start(tok_idx)
+    uint64 len   = tok_text_len(tok_idx)
+    uint64 h     = 5381
+    uint64 i     = 0
+    while i < len {
+        uint64 p = cg_source + start + i
+        uint8 ch = 0
+        unsafe { *(p as uint8) -> ch }
+        uint64 c = ch
+        h = ((h << 5) + h + c) & 0xFFFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+fn so_tok_starts_with(uint64 tok_idx, uint64 pfx, uint64 plen) -> uint64 {
+    uint64 start = tok_text_start(tok_idx)
+    uint64 len   = tok_text_len(tok_idx)
+    if len < plen { return 0 }
+    uint64 i = 0
+    while i < plen {
+        uint64 p1 = cg_source + start + i
+        uint64 p2 = pfx + i
+        uint8 c1 = 0; uint8 c2 = 0
+        unsafe { *(p1 as uint8) -> c1 }
+        unsafe { *(p2 as uint8) -> c2 }
+        if c1 != c2 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn so_tok_eq(uint64 tok_idx, uint64 lit, uint64 llen) -> uint64 {
+    if tok_text_len(tok_idx) != llen { return 0 }
+    return so_tok_starts_with(tok_idx, lit, llen)
+}
+
+fn so_emit_cstr(uint64 s) {
+    uint64 i = 0
+    while 1 {
+        uint64 p = s + i
+        uint8 ch = 0
+        unsafe { *(p as uint8) -> ch }
+        emit_byte(ch)
+        if ch == 0 { break }
+        i = i + 1
+    }
+}
+
+fn so_emit_tok_cstr(uint64 tok_idx) {
+    uint64 start = tok_text_start(tok_idx)
+    uint64 len   = tok_text_len(tok_idx)
+    uint64 i     = 0
+    while i < len {
+        uint64 p = cg_source + start + i
+        uint8 ch = 0
+        unsafe { *(p as uint8) -> ch }
+        emit_byte(ch)
+        i = i + 1
+    }
+    emit_byte(0)
+}
+
+@export
+fn so_emit_extern_stub(uint64 arch, uint64 fn_name) {
+    if so_imp_cap == 0 {
+        so_imp_cap   = 256
+        so_imp_toks  = cg_alloc_or_die(so_imp_cap * 8, "elf_so imp toks")
+        so_imp_stubs = cg_alloc_or_die(so_imp_cap * 8, "elf_so imp stubs")
+    }
+    if arch == 1 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    }
+    uint64 stub_off = codegen_output_len()
+    fn_register(fn_name, stub_off)
+    if so_imp_count < so_imp_cap {
+        uint64 pt = so_imp_toks + so_imp_count * 8
+        uint64 ps = so_imp_stubs + so_imp_count * 8
+        unsafe { *(pt as uint64) = fn_name }
+        unsafe { *(ps as uint64) = stub_off }
+        so_imp_count = so_imp_count + 1
+    }
+    if arch == 0 {
+        // x86_64: jmp qword ptr [rip + disp32] (6 bytes, patched in finalize_elf_so)
+        emit_byte(0xFF)
+        emit_byte(0x25)
+        emit_u32_le(0)
+    } else if arch == 1 {
+        // arm64: adrp x16, page; ldr x16, [x16, #off]; br x16 (12 bytes, patched in finalize_elf_so)
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_u32_le(0xD61F0200)
+    }
+}
+
+@export
+fn emit_elf_so_header(uint64 e_machine) {
+    so_imp_count = 0
+
+    // ---- ELF64 header [0..64) ----
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)
+    emit_byte(2); emit_byte(1); emit_byte(1); emit_byte(0)
+    uint64 i = 0
+    while i < 8 { emit_byte(0); i = i + 1 }
+    emit_u16_le(3)          // e_type = ET_DYN
+    emit_u16_le(e_machine)  // 0x3E x86_64 | 0xB7 arm64
+    emit_u32_le(1)          // e_version
+    emit_u64_le(0)          // e_entry = 0 (shared library)
+    emit_u64_le(64)         // e_phoff
+    emit_u64_le(0)          // e_shoff @40 (patched at finalize)
+    emit_u32_le(0)          // e_flags
+    emit_u16_le(64)         // e_ehsize
+    emit_u16_le(56)         // e_phentsize
+    emit_u16_le(5)          // e_phnum = 5
+    emit_u16_le(64)         // e_shentsize
+    emit_u16_le(7)          // e_shnum = 7 (NULL, .text, .dynstr, .dynsym, .gnu.hash, .dynamic, .shstrtab)
+    emit_u16_le(6)          // e_shstrndx = 6
+
+    // ---- PT_PHDR [64..120) ----
+    emit_u32_le(6); emit_u32_le(4)  // PT_PHDR, PF_R
+    emit_u64_le(64); emit_u64_le(64); emit_u64_le(64)
+    emit_u64_le(280); emit_u64_le(280); emit_u64_le(8)  // 5 phdrs * 56 = 280
+
+    // ---- PT_LOAD RX [120..176) ----
+    emit_u32_le(1); emit_u32_le(5)  // PT_LOAD, PF_R|PF_X
+    emit_u64_le(0); emit_u64_le(0); emit_u64_le(0)
+    emit_u64_le(0)          // p_filesz @152 (patched)
+    emit_u64_le(0)          // p_memsz  @160 (patched)
+    emit_u64_le(0x10000)    // 64 KiB alignment (Android 15+ 16 KiB safe)
+
+    // ---- PT_DYNAMIC [176..232) ----
+    emit_u32_le(2); emit_u32_le(4)  // PT_DYNAMIC, PF_R
+    emit_u64_le(0)          // p_offset @184 (patched)
+    emit_u64_le(0)          // p_vaddr  @192 (patched)
+    emit_u64_le(0)          // p_paddr  @200 (patched)
+    emit_u64_le(0)          // p_filesz @208 (patched)
+    emit_u64_le(0)          // p_memsz  @216 (patched)
+    emit_u64_le(8)
+
+    // ---- PT_LOAD RW [232..288) ----
+    emit_u32_le(1); emit_u32_le(6)  // PT_LOAD, PF_R|PF_W
+    emit_u64_le(0)          // p_offset @240 (patched)
+    emit_u64_le(0)          // p_vaddr  @248 (patched)
+    emit_u64_le(0)          // p_paddr  @256 (patched)
+    emit_u64_le(0)          // p_filesz @264 (patched)
+    emit_u64_le(0)          // p_memsz  @272 (patched)
+    emit_u64_le(0x10000)
+
+    // ---- PT_GNU_STACK [288..344) (non-executable stack; required by glibc/Android dlopen) ----
+    emit_u32_le(0x6474e551); emit_u32_le(6)  // PT_GNU_STACK, PF_R|PF_W
+    emit_u64_le(0); emit_u64_le(0); emit_u64_le(0)
+    emit_u64_le(0); emit_u64_le(0); emit_u64_le(16)
+
+    // Pad header to 1024 bytes so .text starts at 0x400
+    while out_len < 1024 { emit_byte(0) }
+}
+
+// Extract basename of a path for DT_SONAME (returns pointer inside path)
+fn so_basename(uint64 path) -> uint64 {
+    uint64 last = path
+    uint64 i = 0
+    while 1 {
+        uint64 p = path + i
+        uint8 ch = 0
+        unsafe { *(p as uint8) -> ch }
+        if ch == 0 { break }
+        if ch == 47 { last = path + i + 1 }
+        i = i + 1
+    }
+    return last
+}
+
+@export
+fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
+    uint64 text_end = codegen_output_len()
+    uint64 text_sz  = text_end - 1024
+
+    // Collect valid exported functions (those present in fn_table)
+    uint64 max_exp = export_fn_count + 4
+    uint64 exp_toks = cg_alloc_or_die(max_exp * 8, "elf_so export table")
+    uint64 exp_offs = cg_alloc_or_die(max_exp * 8, "elf_so offset table")
+    uint64 exp_strs = cg_alloc_or_die(max_exp * 8, "elf_so str offset table")
+    uint64 n_exp    = 0
+
+    uint64 ei = 0
+    while ei < export_fn_count {
+        uint64 ep = export_fn_table + ei * 8
+        uint32 tok32 = 0
+        unsafe { *(ep as uint32) -> tok32 }
+        uint64 wtok = tok32
+        uint64 foff = fn_lookup(wtok)
+        if foff != 0xFFFFFFFF {
+            uint64 p1 = exp_toks + n_exp * 8
+            uint64 p2 = exp_offs + n_exp * 8
+            unsafe { *(p1 as uint64) = wtok }
+            unsafe { *(p2 as uint64) = foff }
+            n_exp = n_exp + 1
+        }
+        ei = ei + 1
+    }
+
+    uint64 imp_strs = 0
+    if so_imp_count > 0 {
+        imp_strs = cg_alloc_or_die(so_imp_count * 8, "elf_so imp str offsets")
+    }
+
+    // ---- 1. .dynstr (inside PT_LOAD RX) ----
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 dynstr_off = codegen_output_len()
+    emit_byte(0) // str offset 0 = ""
+    uint64 soname_str = so_basename(output_path)
+    uint64 soname_off = codegen_output_len() - dynstr_off
+    so_emit_cstr(soname_str)
+
+    // Needed shared libraries when @extern imports are present (pruned to actually referenced libs on Android)
+    uint64 need_lib0 = 0
+    uint64 need_lib1 = 0
+    uint64 need_lib2 = 0
+    uint64 need_lib3 = 0
+    if so_imp_count > 0 {
+        if target_os == 3 {
+            uint64 uses_dl = 0
+            uint64 uses_and = 0
+            uint64 uses_log = 0
+            uint64 si = 0
+            while si < so_imp_count {
+                uint64 pt = so_imp_toks + si * 8
+                uint64 wtok = 0
+                unsafe { *(pt as uint64) -> wtok }
+                if so_tok_eq(wtok, "dlopen", 6) != 0 || so_tok_eq(wtok, "dlsym", 5) != 0 ||
+                   so_tok_eq(wtok, "dlclose", 7) != 0 || so_tok_eq(wtok, "dlerror", 7) != 0 {
+                    uses_dl = 1
+                } else if so_tok_starts_with(wtok, "__android_log_", 14) != 0 {
+                    uses_log = 1
+                } else if so_tok_starts_with(wtok, "ANative", 7) != 0 || so_tok_starts_with(wtok, "AAsset", 6) != 0 ||
+                          so_tok_starts_with(wtok, "ALooper", 7) != 0 || so_tok_starts_with(wtok, "AInput", 6) != 0 ||
+                          so_tok_starts_with(wtok, "AConfig", 7) != 0 {
+                    uses_and = 1
+                }
+                si = si + 1
+            }
+            if uses_dl != 0  { need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libdl.so") }
+            if uses_and != 0 { need_lib1 = codegen_output_len() - dynstr_off; so_emit_cstr("libandroid.so") }
+            if uses_log != 0 { need_lib2 = codegen_output_len() - dynstr_off; so_emit_cstr("liblog.so") }
+            need_lib3 = codegen_output_len() - dynstr_off; so_emit_cstr("libc.so")
+        } else {
+            // Linux glibc (dlopen/dlsym/libc all in libc.so.6)
+            need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libc.so.6")
+        }
+    }
+
+    // Imported symbol names
+    uint64 k = 0
+    while k < so_imp_count {
+        uint64 pt = so_imp_toks + k * 8
+        uint64 wtok = 0
+        unsafe { *(pt as uint64) -> wtok }
+        uint64 soff = codegen_output_len() - dynstr_off
+        uint64 ps = imp_strs + k * 8
+        unsafe { *(ps as uint64) = soff }
+        so_emit_tok_cstr(wtok)
+        k = k + 1
+    }
+
+    // Exported symbol names
+    k = 0
+    while k < n_exp {
+        uint64 pt = exp_toks + k * 8
+        uint64 wtok = 0
+        unsafe { *(pt as uint64) -> wtok }
+        uint64 soff = codegen_output_len() - dynstr_off
+        uint64 ps = exp_strs + k * 8
+        unsafe { *(ps as uint64) = soff }
+        so_emit_tok_cstr(wtok)
+        k = k + 1
+    }
+    uint64 dynstr_sz = codegen_output_len() - dynstr_off
+
+    // ---- 2. .dynsym (inside PT_LOAD RX) ----
+    // Layout: [0] STN_UNDEF, [1..so_imp_count] SHN_UNDEF imports, [1+so_imp_count..] defined exports
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 dynsym_off = codegen_output_len()
+    uint64 z = 0
+    while z < 24 { emit_byte(0); z = z + 1 }
+
+    // Imported symbols: STB_GLOBAL | STT_FUNC (0x12), st_shndx = 0 (SHN_UNDEF)
+    k = 0
+    while k < so_imp_count {
+        uint64 ps = imp_strs + k * 8
+        uint64 st_name = 0
+        unsafe { *(ps as uint64) -> st_name }
+        emit_u32_le(st_name)
+        emit_byte(0x12)       // STB_GLOBAL | STT_FUNC
+        emit_byte(0)          // STV_DEFAULT
+        emit_u16_le(0)        // SHN_UNDEF
+        emit_u64_le(0)        // st_value = 0
+        emit_u64_le(0)        // st_size = 0
+        k = k + 1
+    }
+
+    // Exported symbols: STB_GLOBAL | STT_FUNC (0x12), st_shndx = 1 (.text)
+    k = 0
+    while k < n_exp {
+        uint64 ps = exp_strs + k * 8
+        uint64 po = exp_offs + k * 8
+        uint64 st_name = 0
+        uint64 st_val  = 0
+        unsafe { *(ps as uint64) -> st_name }
+        unsafe { *(po as uint64) -> st_val }
+        emit_u32_le(st_name)
+        emit_byte(0x12)       // STB_GLOBAL | STT_FUNC
+        emit_byte(0)          // STV_DEFAULT
+        emit_u16_le(1)        // .text
+        emit_u64_le(st_val)   // VA (base 0 + file offset)
+        emit_u64_le(0)        // st_size
+        k = k + 1
+    }
+    uint64 dynsym_sz = codegen_output_len() - dynsym_off
+
+    // ---- 3. .gnu.hash (nbuckets=1, symndx=1+so_imp_count, maskwords=1, shift2=6) ----
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 gnuhash_off = codegen_output_len()
+    uint64 first_exp_sym = 1 + so_imp_count
+    emit_u32_le(1)              // nbuckets
+    emit_u32_le(first_exp_sym)  // symndx (first defined exported symbol)
+    emit_u32_le(1)              // maskwords
+    emit_u32_le(6)              // shift2
+    if n_exp > 0 {
+        emit_u64_le(0xFFFFFFFFFFFFFFFF)  // bloom[0]
+        emit_u32_le(first_exp_sym)       // buckets[0]
+        k = 0
+        while k < n_exp {
+            uint64 pt = exp_toks + k * 8
+            uint64 wtok = 0
+            unsafe { *(pt as uint64) -> wtok }
+            uint64 h = so_gnu_hash_tok(wtok) & 0xFFFFFFFE
+            if k + 1 == n_exp { h = h | 1 }
+            emit_u32_le(h)
+            k = k + 1
+        }
+    } else {
+        emit_u64_le(0)
+        emit_u32_le(0)
+    }
+    uint64 gnuhash_sz = codegen_output_len() - gnuhash_off
+
+    // ---- 3b. SysV .hash (DT_HASH=4; required by Android 5.0-5.1 Bionic linker64) ----
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 sysvhash_off = codegen_output_len()
+    uint64 total_syms = 1 + so_imp_count + n_exp
+    emit_u32_le(1)          // nbucket = 1
+    emit_u32_le(total_syms) // nchain = total_syms
+    if total_syms > 1 {
+        emit_u32_le(1)      // bucket[0] -> sym 1
+    } else {
+        emit_u32_le(0)
+    }
+    emit_u32_le(0)          // chain[0] = STN_UNDEF
+    k = 1
+    while k < total_syms {
+        if k + 1 < total_syms {
+            emit_u32_le(k + 1)
+        } else {
+            emit_u32_le(0)
+        }
+        k = k + 1
+    }
+
+    // ---- 4. .rela.dyn (R_X86_64_GLOB_DAT=6 / R_AARCH64_GLOB_DAT=1025, r_offset patched after got_va) ----
+    uint64 rela_off = 0
+    uint64 rela_sz  = 0
+    if so_imp_count > 0 {
+        while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+        rela_off = codegen_output_len()
+        uint64 r_type = 6
+        if arch == 1 { r_type = 1025 }
+        k = 0
+        while k < so_imp_count {
+            uint64 sym_idx = 1 + k
+            uint64 r_info  = (sym_idx << 32) | r_type
+            emit_u64_le(0)       // r_offset (patched once got_va is known)
+            emit_u64_le(r_info)  // r_info
+            emit_u64_le(0)       // r_addend
+            k = k + 1
+        }
+        rela_sz = codegen_output_len() - rela_off
+    }
+
+    // ---- 5. .dynamic ----
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 dyn_off = codegen_output_len()
+    if so_imp_count > 0 {
+        if need_lib0 != 0 { emit_u64_le(1); emit_u64_le(need_lib0) }  // DT_NEEDED
+        if target_os == 3 {
+            if need_lib1 != 0 { emit_u64_le(1); emit_u64_le(need_lib1) }
+            if need_lib2 != 0 { emit_u64_le(1); emit_u64_le(need_lib2) }
+            if need_lib3 != 0 { emit_u64_le(1); emit_u64_le(need_lib3) }
+        }
+    }
+    emit_u64_le(14);         emit_u64_le(soname_off)   // DT_SONAME
+    emit_u64_le(5);          emit_u64_le(dynstr_off)   // DT_STRTAB
+    emit_u64_le(10);         emit_u64_le(dynstr_sz)    // DT_STRSZ
+    emit_u64_le(6);          emit_u64_le(dynsym_off)   // DT_SYMTAB
+    emit_u64_le(11);         emit_u64_le(24)           // DT_SYMENT
+    emit_u64_le(4);          emit_u64_le(sysvhash_off) // DT_HASH (Android 5.x Bionic compat)
+    emit_u64_le(0x6FFFFEF5); emit_u64_le(gnuhash_off)  // DT_GNU_HASH
+    if so_imp_count > 0 {
+        emit_u64_le(7);  emit_u64_le(rela_off)  // DT_RELA
+        emit_u64_le(8);  emit_u64_le(rela_sz)   // DT_RELASZ
+        emit_u64_le(9);  emit_u64_le(24)        // DT_RELAENT
+        emit_u64_le(30); emit_u64_le(8)         // DT_FLAGS = DF_BIND_NOW
+    }
+    emit_u64_le(0);          emit_u64_le(0)            // DT_NULL
+    uint64 dyn_sz = codegen_output_len() - dyn_off
+
+    // Patch PT_LOAD RX and PT_DYNAMIC
+    uint64 rx_size = codegen_output_len()
+    so_patch_u64(152, rx_size)
+    so_patch_u64(160, rx_size)
+    so_patch_u64(184, dyn_off)
+    so_patch_u64(192, dyn_off)
+    so_patch_u64(200, dyn_off)
+    so_patch_u64(208, dyn_sz)
+    so_patch_u64(216, dyn_sz)
+
+    // ---- 6. PT_LOAD RW (64 KiB aligned static data + .got) ----
+    uint64 rx_aligned = (rx_size + 0xFFFF) & ~0xFFFF
+    while codegen_output_len() < rx_aligned { emit_byte(0) }
+    uint64 rw_off = codegen_output_len()
+    emit_static_data()
+
+    // Emit .got for imported @extern functions and patch .rela.dyn + .text stubs
+    if so_imp_count > 0 {
+        while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+        uint64 got_va = codegen_output_len()
+        k = 0
+        while k < so_imp_count {
+            emit_u64_le(0)
+            uint64 slot_va = got_va + k * 8
+            // Patch .rela.dyn entry k's r_offset
+            so_patch_u64(rela_off + k * 24, slot_va)
+            // Patch .text stub k
+            uint64 ps = so_imp_stubs + k * 8
+            uint64 stub_va = 0
+            unsafe { *(ps as uint64) -> stub_va }
+            if arch == 0 {
+                uint64 disp = slot_va - (stub_va + 6)
+                patch_u32(stub_va + 2, disp & 0xFFFFFFFF)
+            } else if arch == 1 {
+                uint64 page_delta = (slot_va >> 12) - (stub_va >> 12)
+                uint64 immlo = page_delta & 3
+                uint64 immhi = (page_delta >> 2) & 0x7FFFF
+                uint64 inst0 = 0x90000010 | (immlo << 29) | (immhi << 5)
+                uint64 imm12 = (slot_va & 0xFFF) >> 3
+                uint64 inst1 = 0xF9400210 | (imm12 << 10)
+                patch_u32(stub_va, inst0)
+                patch_u32(stub_va + 4, inst1)
+            }
+            k = k + 1
+        }
+    }
+
+    uint64 rw_raw = codegen_output_len() - rw_off
+    uint64 rw_al  = (rw_raw + 0xFFFF) & ~0xFFFF
+    if rw_al == 0 { rw_al = 0x10000 }
+    while codegen_output_len() < rw_off + rw_al { emit_byte(0) }
+
+    if arch == 0 {
+        resolve_static_fixups(rw_off)
+    } else if arch == 1 {
+        resolve_static_fixups_a64(rw_off)
+    }
+
+    so_patch_u64(240, rw_off)
+    so_patch_u64(248, rw_off)
+    so_patch_u64(256, rw_off)
+    so_patch_u64(264, rw_raw)
+    so_patch_u64(272, rw_al)
+
+    // ---- 7. .shstrtab + 7 Section Headers (non-loaded metadata) ----
+    uint64 shstr_off = codegen_output_len()
+    emit_byte(0)
+    uint64 s_text    = codegen_output_len() - shstr_off; so_emit_cstr(".text")
+    uint64 s_dynstr  = codegen_output_len() - shstr_off; so_emit_cstr(".dynstr")
+    uint64 s_dynsym  = codegen_output_len() - shstr_off; so_emit_cstr(".dynsym")
+    uint64 s_gnuhash = codegen_output_len() - shstr_off; so_emit_cstr(".gnu.hash")
+    uint64 s_dynamic = codegen_output_len() - shstr_off; so_emit_cstr(".dynamic")
+    uint64 s_shstr   = codegen_output_len() - shstr_off; so_emit_cstr(".shstrtab")
+    uint64 shstr_sz  = codegen_output_len() - shstr_off
+
+    while (codegen_output_len() & 7) != 0 { emit_byte(0) }
+    uint64 shoff = codegen_output_len()
+    so_patch_u64(40, shoff)
+
+    // Section 0: SHT_NULL
+    z = 0
+    while z < 64 { emit_byte(0); z = z + 1 }
+
+    // Section 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    emit_u32_le(s_text);    emit_u32_le(1); emit_u64_le(6)
+    emit_u64_le(1024);      emit_u64_le(1024); emit_u64_le(text_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u64_le(16); emit_u64_le(0)
+
+    // Section 2: .dynstr (SHT_STRTAB=3, SHF_ALLOC=2)
+    emit_u32_le(s_dynstr);  emit_u32_le(3); emit_u64_le(2)
+    emit_u64_le(dynstr_off); emit_u64_le(dynstr_off); emit_u64_le(dynstr_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u64_le(1); emit_u64_le(0)
+
+    // Section 3: .dynsym (SHT_DYNSYM=11, SHF_ALLOC=2, sh_link=2 .dynstr, sh_info=1)
+    emit_u32_le(s_dynsym);  emit_u32_le(11); emit_u64_le(2)
+    emit_u64_le(dynsym_off); emit_u64_le(dynsym_off); emit_u64_le(dynsym_sz)
+    emit_u32_le(2);         emit_u32_le(1); emit_u64_le(8); emit_u64_le(24)
+
+    // Section 4: .gnu.hash (SHT_GNU_HASH=0x6FFFFFF6, SHF_ALLOC=2, sh_link=3 .dynsym)
+    emit_u32_le(s_gnuhash); emit_u32_le(0x6FFFFFF6); emit_u64_le(2)
+    emit_u64_le(gnuhash_off); emit_u64_le(gnuhash_off); emit_u64_le(gnuhash_sz)
+    emit_u32_le(3);         emit_u32_le(0); emit_u64_le(8); emit_u64_le(0)
+
+    // Section 5: .dynamic (SHT_DYNAMIC=6, SHF_ALLOC=2, sh_link=2 .dynstr)
+    emit_u32_le(s_dynamic); emit_u32_le(6); emit_u64_le(2)
+    emit_u64_le(dyn_off);   emit_u64_le(dyn_off); emit_u64_le(dyn_sz)
+    emit_u32_le(2);         emit_u32_le(0); emit_u64_le(8); emit_u64_le(16)
+
+    // Section 6: .shstrtab (SHT_STRTAB=3, flags=0)
+    emit_u32_le(s_shstr);   emit_u32_le(3); emit_u64_le(0)
+    emit_u64_le(0);         emit_u64_le(shstr_off); emit_u64_le(shstr_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u64_le(1); emit_u64_le(0)
+}

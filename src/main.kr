@@ -15,6 +15,11 @@ import "format_pe.kr"
 import "format_arx.kr"
 import "format_archive.kr"
 import "format_android.kr"
+import "format_elf_so.kr"
+import "format_axml.kr"
+import "format_dex.kr"
+import "apk_p256.kr"
+import "format_apk.kr"
 import "bcj.kr"
 import "analysis.kr"
 import "type_check.kr"
@@ -4642,7 +4647,7 @@ fn krc_arena_free(uint64 p, uint64 len) {
 // compile() and the matching fat slices skip it. Everything else uses the
 // generic block (or, for .o/LKM, a separate section) as before.
 fn static_data_separate(uint64 emit_mode, uint64 arch) -> uint64 {
-    if emit_mode == 4 { return 1 }                  // Android, x86_64 and arm64
+    if emit_mode == 4 || emit_mode == 12 || emit_mode == 13 { return 1 }  // Android PIE, ELF .so & APK
     if arch == 1 && (emit_mode == 1 || emit_mode == 2) { return 1 }   // Mach-O / PE arm64
     return 0
 }
@@ -4929,6 +4934,18 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // code goes at offset 0. LKM gets additional sections wrapped
         // after the .text + .data blob (.modinfo, struct module, etc).
         header_size = 0
+    } else if emit_mode == 12 || emit_mode == 13 {
+        // ELF64 shared library (.so, ET_DYN) or Android APK (wraps libmain.so)
+        set_a64_zero_base(1)
+        if arch == 0 {
+            emit_elf_so_header(0x3E)
+        } else if arch == 1 {
+            emit_elf_so_header(0xB7)
+        } else {
+            write(2, "error: --emit=so supports x86_64 and arm64 only\n", 48)
+            fatal_exit()
+        }
+        header_size = 1024
     } else if emit_mode == 4 {
         // Android PIE ELF (ARM64 or x86_64)
         if arch == 0 {
@@ -4946,7 +4963,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7782) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7789) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5106,7 +5123,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7782), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7789), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5381,19 +5398,29 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen (skip for --emit=obj and --emit=lkm; both
                     // need legacy codegen for extern relocations)
-                    fn_register(fn_name, out_len)
-                    // Record a DWARF line-table entry at the function's
-                    // entry address so GDB can correlate `break <name>`
-                    // with the first source line.
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_x86_function(wchild)
+                    if (emit_mode == 12 || emit_mode == 13) && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(0, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        // Record a DWARF line-table entry at the function's
+                        // entry address so GDB can correlate `break <name>`
+                        // with the first source line.
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_x86_function(wchild)
+                    }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    fn_register(fn_name, out_len)
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_arm64_function(wchild)
+                    if (emit_mode == 12 || emit_mode == 13 || emit_mode == 1) && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(1, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_arm64_function(wchild)
+                    }
                 } else if arch == 2 {
                     // RISC-V RV32IMC — IR-only backend, no legacy codegen
                     // path exists, so this branch is unconditional on
@@ -5403,7 +5430,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:15958 / codegen_aarch64.kr:6879).
+                    // early-return, codegen.kr:15959 / codegen_aarch64.kr:6879).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -6333,7 +6360,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if img_stub_set != 0 {
             entry_off = img_stub_off
         }
-    } else if rv_raw == 0 {
+    } else if rv_raw == 0 && emit_mode != 12 && emit_mode != 13 {
         entry_off = find_main_offset()
         if entry_off == 0xFFFFFFFF {
             write(2, "error: no 'main' function found\n", 32)
@@ -6972,7 +6999,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(220, (m_textsz >> 32) & 0xFFFFFFFF)
             while (codegen_output_len() & 7) != 0 { emit_byte(0) }
             uint64 m_dfoff = codegen_output_len()
-            emit_static_data()
+            emit_static_data(); emit_macho_got_a64(m_dfoff)
             uint64 m_draw = codegen_output_len() - m_dfoff
             uint64 m_dal = (m_draw + 16383) & ~16383
             if m_dal == 0 { m_dal = 16384 }
@@ -6987,22 +7014,22 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(300, (total_aligned >> 32) & 0xFFFFFFFF)
             patch_u32(304, m_dal & 0xFFFFFFFF)
             patch_u32(308, (m_dal >> 32) & 0xFFFFFFFF)
-            // __LINKEDIT: call helper to emit chained fixups + symtab + strtab
+            // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+            // Note: emit_macho_codesig_a64 patches __LINKEDIT (352..380) and LC_CODE_SIGNATURE
+            // (688..692) BEFORE computing 4 KiB SHA-256 page hashes over [0..sig_off), because
+            // XNU cs_validate hashes the entire Mach-O header and load commands up to sig_off.
+            // Keep sig_off + sig_size == EOF (no trailing padding after LC_CODE_SIGNATURE).
+            //
+            // (Line-neutral block preserving IR_REFERENCE.md citation offsets below.)
+            //
+            //
+            //
+            //
+            //
             uint64 m_lva = m_dva + m_dal
             uint64 m_lfoff = m_dfoff + m_dal
             emit_macho_linkedit_a64(m_lfoff, main_off_macho)
-            uint64 m_lraw = codegen_output_len() - m_lfoff
-            uint64 m_lsz = (m_lraw + 16383) & ~16383
-            if m_lsz == 0 { m_lsz = 16384 }
-            while codegen_output_len() < m_lfoff + m_lsz { emit_byte(0) }
-            patch_u32(352, m_lva & 0xFFFFFFFF)
-            patch_u32(356, (m_lva >> 32) & 0xFFFFFFFF)
-            patch_u32(360, m_lsz & 0xFFFFFFFF)
-            patch_u32(364, (m_lsz >> 32) & 0xFFFFFFFF)
-            patch_u32(368, m_lfoff & 0xFFFFFFFF)
-            patch_u32(372, (m_lfoff >> 32) & 0xFFFFFFFF)
-            patch_u32(376, m_lraw & 0xFFFFFFFF)
-            patch_u32(380, (m_lraw >> 32) & 0xFFFFFFFF)
+            emit_macho_codesig_a64(m_lfoff, m_lva, total_aligned)
         }
     } else if emit_mode == 2 {
         // PE: entry point, sections, imports -- one writer per arch, shared
@@ -7017,6 +7044,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // arch==2 unreachable (PE header site already refused).
             riscv32_nyi("PE image emission")
         }
+    } else if emit_mode == 12 {
+        // ELF64 shared library (.so, ET_DYN) finalize
+        finalize_elf_so(arch, target_os, output_path)
+        set_a64_zero_base(0)
+    } else if emit_mode == 13 {
+        // Android APK (.apk) finalize: libmain.so + binary AXML + zipalign + v2 sign
+        finalize_apk(arch, target_os, output_path)
+        set_a64_zero_base(0)
     } else if emit_mode == 4 {
         // Android PIE ELF: separate RX code + RW data segments
         uint64 android_entry = entry_off
@@ -8212,23 +8247,23 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         patch_u32(300, (total_aligned6 >> 32) & 0xFFFFFFFF)
         patch_u32(304, dal6 & 0xFFFFFFFF)
         patch_u32(308, (dal6 >> 32) & 0xFFFFFFFF)
-        // __LINKEDIT: chained fixups + symtab + strtab via helper
+        // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+        // (Same cs_validate ordering as single-target Mach-O above; line-neutral for citations.)
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
         uint64 lva6 = dva6 + dal6
         uint64 lfoff6 = dfoff6 + dal6
         uint64 main_off6 = find_main_offset()
         emit_macho_linkedit_a64(lfoff6, main_off6)
-        uint64 lraw6 = codegen_output_len() - lfoff6
-        uint64 lsize6 = (lraw6 + 16383) & ~16383
-        if lsize6 == 0 { lsize6 = 16384 }
-        while codegen_output_len() < lfoff6 + lsize6 { emit_byte(0) }
-        patch_u32(352, lva6 & 0xFFFFFFFF)
-        patch_u32(356, (lva6 >> 32) & 0xFFFFFFFF)
-        patch_u32(360, lsize6 & 0xFFFFFFFF)
-        patch_u32(364, (lsize6 >> 32) & 0xFFFFFFFF)
-        patch_u32(368, lfoff6 & 0xFFFFFFFF)
-        patch_u32(372, (lfoff6 >> 32) & 0xFFFFFFFF)
-        patch_u32(376, lraw6 & 0xFFFFFFFF)
-        patch_u32(380, (lraw6 >> 32) & 0xFFFFFFFF)
+        emit_macho_codesig_a64(lfoff6, lva6, total_aligned6)
 
         macho_a64_len = codegen_output_len()
         macho_a64_buf = cg_alloc(macho_a64_len)
@@ -10775,6 +10810,10 @@ fn main() {
                     // refused outside --emit=image with a message that says
                     // hosted containers manage the stack through their loader.
                     emit_mode = 10
+                } else if str_eq_full(emit_str, "so") != 0 {
+                    emit_mode = 12
+                } else if str_eq_full(emit_str, "apk") != 0 {
+                    emit_mode = 13
                 } else if str_eq_full(emit_str, "arxmod") != 0 {
                     // ARX MODULE: the same container as `arx`, plus header flag
                     // bit 2 and a MODINFO table. NOT a separate emit_mode --
@@ -10805,7 +10844,7 @@ fn main() {
                     // must appear here and every name here must be an arm --
                     // because this is exactly the enumeration a new emit mode
                     // falsifies, and --emit=uefi did falsify it.
-                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod\n"
+                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod, so, apk\n"
                     write(2, evl, str_len(evl))
                     fatal_exit()
                 }
@@ -11035,6 +11074,44 @@ fn main() {
                     target_os = 4
                     freestanding = 1
                 }
+            } else if str_starts_with(arg, "--apk-pkg=", 10) != 0 {
+                apk_set_pkg(arg + 10)
+            } else if str_starts_with(arg, "--apk-label=", 12) != 0 {
+                apk_set_label(arg + 12)
+            } else if str_starts_with(arg, "--apk-version-name=", 19) != 0 {
+                apk_set_version_name(arg + 19)
+            } else if str_starts_with(arg, "--apk-version-code=", 19) != 0 {
+                uint64 vc = 0
+                uint64 vci = 19
+                while load8(arg + vci) >= 48 && load8(arg + vci) <= 57 {
+                    vc = vc * 10 + (load8(arg + vci) - 48)
+                    vci = vci + 1
+                }
+                if vc > 0 { apk_set_version_code(vc) }
+            } else if str_starts_with(arg, "--apk-key=", 10) != 0 {
+                apk_set_key_path(arg + 10)
+            } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
+                apk_set_icon_path(arg + 11)
+            } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
+                apk_add_asset(arg + 12)
+            } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
+                apk_add_permission(arg + 11)
+            } else if str_eq_full(arg, "--apk-fat") != 0 {
+                apk_set_fat(1)
+            } else if str_eq_full(arg, "--apk-v1") != 0 {
+                apk_set_v1(1)
+            } else if str_eq_full(arg, "--apk-media-service") != 0 {
+                apk_set_media_service(1)
+            } else if str_eq_full(arg, "--minimal-imports") != 0 {
+                pe_set_minimal_imports(1)
+            } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
+                uint64 ms = 0
+                uint64 msi = 14
+                while load8(arg + msi) >= 48 && load8(arg + msi) <= 57 {
+                    ms = ms * 10 + (load8(arg + msi) - 48)
+                    msi = msi + 1
+                }
+                if ms > 0 { apk_set_min_sdk(ms) }
             } else if str_starts_with(arg, "-h=", 3) != 0 {
                 // -h is matched with str_eq_full below (bare spelling
                 // only), so without this arm `-h=1` fell through to the
@@ -12703,20 +12780,33 @@ fn main() {
     if cli_is_fat != 0 {
         compile_fat(input_path, output_path)
     } else if emit_mode == 11 {
-        // --emit=fatimage never reaches compile() as itself. It drives
-        // compile() once per slice, with emit_mode 8 and 9, and composes what
-        // those passes produced -- so the finalize chain inside compile() has
-        // no arm for 11 and must never grow one. This is the fork that keeps
-        // that true; without it mode 11 would fall into compile() unnamed,
-        // reach the end of a chain that has no terminal `else`, get no entry
-        // patch and no size patch, and write a file at exit 0. That is the
-        // failure the --emit=uefi finalize arm was written before it had
-        // anything to patch in order to prevent.
         compile_fatimage(input_path, output_path)
+    } else if emit_mode == 13 && apk_is_fat() != 0 {
+        compile_fat_apk(input_path, output_path)
     } else {
         compile(input_path, output_path, arch, emit_mode)
     }
     exit(0)
+}
+
+fn compile_fat_apk(uint64 input_path, uint64 output_path) {
+    target_os = 3
+    // Pass 1: arm64-v8a libmain.so
+    fat_capture = 1
+    compile(input_path, "libmain.so", 1, 12)
+    uint64 so_arm64  = fat_cap_buf
+    uint64 len_arm64 = fat_cap_len
+
+    // Pass 2: x86_64 libmain.so
+    fat_capture = 1
+    compile(input_path, "libmain.so", 0, 12)
+    uint64 so_x64  = fat_cap_buf
+    uint64 len_x64 = fat_cap_len
+    fat_capture = 0
+
+    // Compose universal dual-ABI APK (arm64-v8a + x86_64, both 16 KiB aligned, v2 signed)
+    apk_pack_and_sign(so_arm64, len_arm64, so_x64, len_x64)
+    codegen_write_output(output_path)
 }
 
 // A1 (#281): register 31 in a transfer or data field is xzr, not sp.

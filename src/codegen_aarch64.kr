@@ -7764,6 +7764,13 @@ fn resolve_fnaddr_fixups_a64() {
 //   PE:     VA = 0x140000000 + 0x1000 + (file_offset - PE_A64_HEADER_SIZE)
 //           (header size 0x400 since #143: VA = 0x140000C00 + file_offset)
 
+static uint64 a64_zero_base = 0
+
+@export
+fn set_a64_zero_base(uint64 v) {
+    a64_zero_base = v
+}
+
 // Compute VA from a raw file offset based on target_os
 fn a64_compute_va(uint64 file_offset) -> uint64 {
     if target_os == 2 {
@@ -7774,8 +7781,8 @@ fn a64_compute_va(uint64 file_offset) -> uint64 {
         // Mach-O: vmaddr(0x100000000) + file_offset
         return 0x100000000 + file_offset
     }
-    if target_os == 3 {
-        // Android PIE: PT_LOAD maps file offset 0 to VA 0
+    if target_os == 3 || a64_zero_base != 0 {
+        // Android PIE or ELF shared library (.so): PT_LOAD maps file offset 0 to VA 0
         return file_offset
     }
     // ELF: load at 0x400000
