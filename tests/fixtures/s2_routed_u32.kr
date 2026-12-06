@@ -1,16 +1,11 @@
 // The control of s2_routed_i32.kr: the same calls with the return declared uint32 -- not sign-extended, so no
 // widening instruction follows any of the three calls. Never run; its image is only compared with the int32 one.
-// Windows only: the calls sit under `get_target_os() == 2`, pruned on every other target, where connect is no
-// import at all (exit 29).
 extern fn connect(uint64 s, uint64 name, uint64 namelen) -> uint32
 fn main() {
-    if get_target_os() == 2 {
-        uint64 low = connect(0xFFFFFFFFFFFFFFFF, 0, 0) & 0xFFFFFFFF
-        if low != 0xFFFFFFFF { exit(30) }
-        if connect(0xFFFFFFFFFFFFFFFF, 0, 0) >= 0 { exit(31) }
-        int64 sh = connect(0xFFFFFFFFFFFFFFFF, 0, 0) >> 4
-        if sh != 0 - 1 { exit(32) }
-        exit(7)
-    }
-    exit(29)
+    uint64 low = connect(0xFFFFFFFFFFFFFFFF, 0, 0) & 0xFFFFFFFF
+    if low != 0xFFFFFFFF { exit(30) }
+    if connect(0xFFFFFFFFFFFFFFFF, 0, 0) >= 0 { exit(31) }
+    int64 sh = connect(0xFFFFFFFFFFFFFFFF, 0, 0) >> 4
+    if sh != 0 - 1 { exit(32) }
+    exit(7)
 }
