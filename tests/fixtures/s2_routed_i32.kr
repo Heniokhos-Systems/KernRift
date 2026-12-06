@@ -1,0 +1,13 @@
+// S2 #399 on a routed Windows import: connect on an invalid socket returns SOCKET_ERROR (-1) as a C int, through
+// the IAT. The result must be sign-extended after the call on every backend (the legacy ones returned before it).
+// Exit 7 = sign-extended; 30 = connect did not return -1 at all (the leg would be vacuous); 31 = `< 0` false;
+// 32 = `>> 4` not -1. s2_routed_u32.kr is the same program declaring the return uint32 (the control).
+extern fn connect(uint64 s, uint64 name, uint64 namelen) -> int32
+fn main() {
+    uint64 low = connect(0xFFFFFFFFFFFFFFFF, 0, 0) & 0xFFFFFFFF
+    if low != 0xFFFFFFFF { exit(30) }
+    if connect(0xFFFFFFFFFFFFFFFF, 0, 0) >= 0 { exit(31) }
+    int64 sh = connect(0xFFFFFFFFFFFFFFFF, 0, 0) >> 4
+    if sh != 0 - 1 { exit(32) }
+    exit(7)
+}

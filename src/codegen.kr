@@ -12374,7 +12374,12 @@ fn gen_expr_node(uint64 node) {
         // If the callee is an extern fn, record a call site for the linker
         // relocation and skip the internal fixup table — the linker fills the
         // disp32 at .o emit time with R_X86_64_PLT32.
-        if lg_iat_slot != PE_IMPORT_NO_SLOT { return }
+        // A routed Windows import is an extern fn too: the same #399 widening
+        // before the early return (no extern call record -- the loader binds the slot).
+        if lg_iat_slot != PE_IMPORT_NO_SLOT {
+            emit_sx_rax(extern_ret_sx_size(callee_tok))   // #399: narrow signed return
+            return
+        }
         uint64 wct_ext = callee_tok
         uint64 ext_idx = extern_fn_lookup(wct_ext)
         if ext_idx != 0xFFFFFFFF {

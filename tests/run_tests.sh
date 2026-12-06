@@ -13570,6 +13570,48 @@ fi
 [ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
 s2_end sign_flow_obj_reproducer "-c + C caller, ran:$S2_RAN"
 
+# 21b. #399 on a routed Windows import (G-REV of 65f3c15b): a call through the IAT is an extern call too, so an
+# int8/16/32 result is sign-extended after it -- the legacy x86_64 and arm64 backends returned before the widening.
+# tests/fixtures/s2_routed_i32.kr calls connect on an invalid socket (SOCKET_ERROR, -1 as a C int) three times.
+#  * s2_routed_narrow_ret_{ir,legacy}_windows_x86_64_wine run it (Wine, or natively under G-WIN): exit 7; 31 or 32
+#    is the unwidened result, 30 means connect did not return -1 (the leg would prove nothing).
+#  * s2_routed_narrow_ret_windows_static decodes the images, no runner, every host: on arm64 each `blr x16` (the
+#    IAT call) followed by `sxtw x0, w0` (0x93407C00), on x86_64 each `movsxd rax, eax` (48 63 C0) -- 3 in the int32
+#    image, 0 in s2_routed_u32.kr's (the same program returning uint32), for IR and --legacy. arm64 Windows also
+#    runs it on the windows-11-arm CI runner (ci.yml).
+s2_rt_a64() { od -An -v -tx4 -w4 "$1" | tr -d ' ' | awk 'p == "d63f0200" && $0 == "93407c00" { n++ } { p = $0 } END { print n + 0 }'; }
+s2_rt_x86() { od -An -v -tx1 "$1" | tr -s ' \n' ' ' | grep -o '48 63 c0' | wc -l; }
+S2_WHY=""; S2_SK=""; S2_RAN=""
+TOTAL=$((TOTAL + 1))
+for s2_a in x86_64 arm64; do
+    for s2_m in "" --legacy; do
+        s2_l=$s2_a${s2_m:+_legacy}; s2_c=""
+        for s2_v in i32 u32; do
+            rm -f "$S2_D/rt_$s2_v.exe"
+            if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a --target=windows --emit=pe $s2_m "$S2_F/s2_routed_$s2_v.kr" -o "$S2_D/rt_$s2_v.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rt_$s2_v.exe" ]; then
+                S2_WHY="$S2_WHY [$s2_l $s2_v: build: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue 2
+            fi
+            if [ $s2_a = arm64 ]; then s2_c="$s2_c $(s2_rt_a64 "$S2_D/rt_$s2_v.exe")"; else s2_c="$s2_c $(s2_rt_x86 "$S2_D/rt_$s2_v.exe")"; fi
+        done
+        [ "$s2_c" = " 3 0" ] || S2_WHY="$S2_WHY [$s2_l: int32/uint32 widenings after the IAT calls:$s2_c, want 3 0]"
+        S2_RAN="$S2_RAN $s2_l"
+    done
+done
+s2_end s2_routed_narrow_ret_windows_static "3 widenings in the int32 image, 0 in the uint32 one:$S2_RAN"
+S2_RTW=$(wine_path)
+for s2_k in ir legacy; do
+    s2_n=s2_routed_narrow_ret_${s2_k}_windows_x86_64_wine; s2_m=""; [ $s2_k = legacy ] && s2_m=--legacy
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$S2_RTW" ]; then wine_na $s2_n; continue; fi
+    rm -rf "$S2_D/rtw"; mkdir -p "$S2_D/rtw"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=windows --emit=pe $s2_m "$S2_F/s2_routed_i32.kr" -o "$S2_D/rtw/p.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rtw/p.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (build: $(grep -m1 error "$S2_D/err" | cut -c1-120))"; continue
+    fi
+    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    if [ "$s2_r" = 7 ]; then PASS=$((PASS + 1)); echo "  $s2_n: PASS (connect's -1 through the IAT is negative: exit 7)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (exit $s2_r, want 7: 30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; fi
+done
+
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "shift_rule_left_operand $s2_a" shift $s2_a; done

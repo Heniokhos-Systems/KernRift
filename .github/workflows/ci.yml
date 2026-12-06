@@ -303,6 +303,14 @@ jobs:
           file /tmp/windynload-arm.exe | grep -q "PE32+"
           echo "Windows dynamic-load probes: OK"
 
+          # #399 on a routed Windows import: connect on an invalid socket returns -1 as a C int through the IAT;
+          # each image exits 7 only if that result is sign-extended (tests/fixtures/s2_routed_i32.kr), IR and --legacy.
+          for A in x86_64:x64 arm64:arm; do for M in "" --legacy; do
+            ./build/krc2 --arch=${A%%:*} --target=windows --emit=pe $M tests/fixtures/s2_routed_i32.kr -o /tmp/s2routed-${A##*:}${M:+-legacy}.exe
+            file /tmp/s2routed-${A##*:}${M:+-legacy}.exe | grep -q "PE32+"
+          done; done
+          echo "Windows routed narrow-return probes: OK"
+
           ./build/krc2 --emit=android /tmp/cross.kr -o /tmp/cross-android-arm
           file /tmp/cross-android-arm | grep -q "ARM aarch64"
           echo "Android ARM64 PIE: OK"
@@ -528,6 +536,10 @@ jobs:
             /tmp/winret-arm.exe
             /tmp/windynload-x64.exe
             /tmp/windynload-arm.exe
+            /tmp/s2routed-x64.exe
+            /tmp/s2routed-x64-legacy.exe
+            /tmp/s2routed-arm.exe
+            /tmp/s2routed-arm-legacy.exe
             /tmp/peu-arm64/
             /tmp/obj-rows/
 
@@ -1062,6 +1074,18 @@ jobs:
           Write-Host "PASS: Windows x86_64 LoadLibraryA + GetProcAddress"
           exit 0
 
+      - name: Windows x86_64 routed import narrow return is sign-extended (#399, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($v in "", "-legacy") {
+            & "C:\tmp\bins\s2routed-x64$v.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: s2routed-x64$v (connect's -1 is negative)" }
+            else { Write-Host "FAIL: s2routed-x64$v exit $code, want 7 (30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; $bad = 1 }
+          }
+          exit $bad
+
       - name: Fat-binary krc via kr runner (Windows x86_64)
         shell: pwsh
         continue-on-error: true
@@ -1179,6 +1203,18 @@ jobs:
           }
           Write-Host "PASS: Windows ARM64 LoadLibraryA + GetProcAddress"
           exit 0
+
+      - name: Windows ARM64 routed import narrow return is sign-extended (#399, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($v in "", "-legacy") {
+            & "C:\tmp\bins\s2routed-arm$v.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: s2routed-arm$v (connect's -1 is negative)" }
+            else { Write-Host "FAIL: s2routed-arm$v exit $code, want 7 (30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; $bad = 1 }
+          }
+          exit $bad
 
       # #143 A18: the arm64 dynamic proof (see "Build pe-unwind arm64 Windows
       # fixtures"). Before anything runs: exactly 22 cases (14 fault, 8 exec)
