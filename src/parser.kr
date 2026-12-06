@@ -3841,6 +3841,7 @@ fn parse_module() -> uint64 {
                 // one (96 = f64, 95 = f32).
                 uint64 ext_rk = tok_kind_at_raw(ret_tok)
                 if ext_rk >= 84 && ext_rk <= 87 { fn_ret_signed_register(ext_name_tok) }
+                extern_ret_kind_set(ext_name_tok, ext_rk)
                 if ext_rk == 96 { fn_ret_float_register(ext_name_tok, 1) }
                 if ext_rk == 95 { fn_ret_float_register(ext_name_tok, 2) }
             }

@@ -13492,8 +13492,14 @@ s2_sf "shift_rule_left_operand x86_64" shift x86_64 FAT
 s2_sf "shift_rule_left_operand arm64" shift arm64
 
 # 21. #399, the report's reproducer as a -c object called from C: f4b shifts
-# a signed call result, g an extern's signed result. Both run right, and the
-# object has the arithmetic shift (x86_64 sar, arm64 asr) and no logical one.
+# a signed call result, g an extern's signed result, g8/g16/g32 an extern's
+# int8/int16/int32 result (sign-extended after the call: a C callee leaves the
+# bits above that width undefined). All run right, and the object has only
+# arithmetic shifts (x86_64 sar, arm64 asr). A second object shifts an extern's
+# f16 result, which is not signed (#428): logical shifts only. The IR backends
+# get the same narrow legs: an x86_64 --emit=so library run from a dynamic C
+# executable, the arm64 library's sign extensions (build-side), and a riscv32
+# -c object whose C callees (assembly) return garbage above the declared width.
 TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_SK=""; S2_RAN=""
 for s2_a in x86_64 arm64; do
@@ -13512,14 +13518,55 @@ for s2_a in x86_64 arm64; do
         S2_WHY="$S2_WHY [$s2_a: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; continue
     fi
     s2_r=$(l1_status $ARCH_RUNNER "$S2_D/rp")
-    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [$s2_a: exit $s2_r, want 0 (1: f4b(1000) != -219, 2: g(64) != -4)]"
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [$s2_a: exit $s2_r, want 0 (1: f4b(1000) != -219, 2: g(64) != -4, 4/8/16: g8/g16/g32(64) != -4)]"
     "$s2_od" -d "$S2_D/rp.o" > "$S2_D/rp.dis" 2> /dev/null
     case $s2_a in x86_64) s2_ar='sar'; s2_lo='shr' ;; arm64) s2_ar='asr'; s2_lo='lsr' ;; esac
     s2_n=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_ar[a-z]*[[:space:]]" "$S2_D/rp.dis")
     s2_l=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_lo[a-z]*[[:space:]]" "$S2_D/rp.dis")
-    [ "$s2_n" -ge 2 ] && [ "$s2_l" = 0 ] || S2_WHY="$S2_WHY [$s2_a: $s2_n $s2_ar and $s2_l $s2_lo in the object, want >= 2 and 0]"
+    [ "$s2_n" -ge 5 ] && [ "$s2_l" = 0 ] || S2_WHY="$S2_WHY [$s2_a: $s2_n $s2_ar and $s2_l $s2_lo in the object, want >= 5 and 0]"
+    # the f16 leg: its own object, logical shifts only
+    rm -f "$S2_D/rh.o"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a -c "$S2_F/s2_repro_f16.kr" -o "$S2_D/rh.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rh.o" ]; then
+        S2_WHY="$S2_WHY [$s2_a: krc (f16 leg): $(grep -m1 error "$S2_D/err" | cut -c1-120)]"
+    else
+        "$s2_od" -d "$S2_D/rh.o" > "$S2_D/rh.dis" 2> /dev/null
+        s2_n=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_ar[a-z]*[[:space:]]" "$S2_D/rh.dis")
+        s2_l=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_lo[a-z]*[[:space:]]" "$S2_D/rh.dis")
+        [ "$s2_n" = 0 ] && [ "$s2_l" -ge 1 ] || S2_WHY="$S2_WHY [$s2_a: the f16 extern's result shifted by $s2_n $s2_ar and $s2_l $s2_lo, want 0 and >= 1 (#428)]"
+    fi
     S2_RAN="$S2_RAN $s2_a"
 done
+# the IR paths (-c is legacy on x86_64 and arm64): --emit=so goes through IR there, riscv32 is IR only
+s2_od=$(command -v llvm-objdump)
+rm -f "$S2_D/rs.so" "$S2_D/rs"
+if [ "$RUN_ARCH" != x86_64 ] || ! command -v cc > /dev/null 2>&1; then S2_SK="$S2_SK so_x86_64(not an x86_64 host with cc)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=linux --emit=so "$S2_F/s2_repro_so.kr" -o "$S2_D/rs.so" > "$S2_D/err" 2>&1 \
+     || ! cc -O1 -rdynamic "$S2_F/s2_repro_so_main.c" "$S2_D/rs.so" -o "$S2_D/rs" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [so_x86_64: build: $(grep -m1 -i error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_r=$(LD_LIBRARY_PATH="$S2_D" l1_status "$S2_D/rs")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [so_x86_64: exit $s2_r, want 0 (1/2/4: h8/h16/h32(64) != -4)]"
+    S2_RAN="$S2_RAN so_x86_64"
+fi
+rm -f "$S2_D/rsa.so"
+if [ -z "$s2_od" ]; then S2_SK="$S2_SK so_arm64(no llvm-objdump)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=arm64 --target=linux --emit=so "$S2_F/s2_repro_so.kr" -o "$S2_D/rsa.so" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [so_arm64: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_n=$("$s2_od" -d "$S2_D/rsa.so" 2> /dev/null | grep -cE '[[:space:]](sxtb|sxth|sxtw)[[:space:]]')
+    [ "$s2_n" = 3 ] || S2_WHY="$S2_WHY [so_arm64: $s2_n sxtb/sxth/sxtw in the library, want 3 (one per narrow extern call; build-side, no arm64 loader here)]"
+    S2_RAN="$S2_RAN so_arm64"
+fi
+rm -f "$S2_D/rv.o" "$S2_D/rv"
+if [ -z "$QEMU_RV32" ] || ! command -v clang > /dev/null 2>&1 || ! command -v ld.lld > /dev/null 2>&1; then S2_SK="$S2_SK rv32(no qemu-riscv32 / clang+ld.lld)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=riscv32 -c "$S2_F/s2_repro_rv.kr" -o "$S2_D/rv.o" > "$S2_D/err" 2>&1 \
+     || ! clang --target=riscv32-linux-gnu -march=rv32imac $S2_FF -fuse-ld=lld "$S2_D/rv.o" "$S2_F/s2_repro_rv_main.c" -o "$S2_D/rv" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [rv32: build: $(grep -m1 -i error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_r=$(l1_status $QEMU_RV32 "$S2_D/rv")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [rv32: exit $s2_r, want 0 (1/2: r8/r16(64) != -4)]"
+    S2_RAN="$S2_RAN rv32"
+fi
 [ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
 s2_end sign_flow_obj_reproducer "-c + C caller, ran:$S2_RAN"
 

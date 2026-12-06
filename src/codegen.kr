@@ -4156,8 +4156,35 @@ fn extern_fn_register(uint64 name_tok) -> uint64 {
     uint64 entry = extern_fn_table + extern_fn_count * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
+    uint64 e4k = entry + 4
+    uint32 zk = 0
+    unsafe { *(e4k as uint32) = zk }
     extern_fn_count = extern_fn_count + 1
     return idx
+}
+
+// #399: the declared return kind of an extern fn rides in its table entry's
+// second word. A C callee returning int8/int16/int32 leaves the bits above
+// that width undefined (an int's upper 32 are zero), so the caller
+// sign-extends the result from the width the call returns: 1, 2 or 4 bytes
+// (extern_ret_sx_size), 0 for every other return.
+fn extern_ret_kind_set(uint64 name_tok, uint64 kind) {
+    uint64 idx = extern_fn_lookup(name_tok)
+    if idx == 0xFFFFFFFF { return }
+    uint64 e4 = extern_fn_table + idx * 8 + 4
+    uint32 k32 = kind
+    unsafe { *(e4 as uint32) = k32 }
+}
+fn extern_ret_sx_size(uint64 name_tok) -> uint64 {
+    uint64 idx = extern_fn_lookup(name_tok)
+    if idx == 0xFFFFFFFF { return 0 }
+    uint64 e4 = extern_fn_table + idx * 8 + 4
+    uint32 k = 0
+    unsafe { *(e4 as uint32) -> k }
+    if k == 84 { return 1 }
+    if k == 85 { return 2 }
+    if k == 86 { return 4 }
+    return 0
 }
 
 // Register a @builtin_override fn name. Called from the parser's
@@ -12352,6 +12379,7 @@ fn gen_expr_node(uint64 node) {
         uint64 ext_idx = extern_fn_lookup(wct_ext)
         if ext_idx != 0xFFFFFFFF {
             extern_call_record(fixup_off, ext_idx)
+            emit_sx_rax(extern_ret_sx_size(wct_ext))   // #399: narrow signed return
             return
         }
 

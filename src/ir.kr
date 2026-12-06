@@ -11623,6 +11623,7 @@ fn ir_emit_x86_insn(uint64 ii) {
             if ext_fk == 1 {
                 emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0) // movq rax, xmm0
             }
+            emit_sx_rax(extern_ret_sx_size(imm))   // #399: an int8/16/32 return, sign-extended
         }
         // Result in rax. A statement-level call (`f()` as an ExprStmt) still
         // gets a dest vreg from the lowering, and capturing rax into it wrote

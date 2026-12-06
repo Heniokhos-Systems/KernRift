@@ -5,3 +5,14 @@ fn f4b(i64 x) -> i64 { return (56 * s(x)) >> 8 }
 extern fn ext_neg(int64 x) -> int64
 @export
 fn g(int64 x) -> int64 { return ext_neg(x) >> 4 }
+// The narrow signed returns (#399 follow-up): a C callee returning int8 / int16 / int32 leaves the bits above that
+// width undefined (an int's upper 32 are zero), so each result is sign-extended after the call.
+extern fn ext_n8(int64 x) -> int8
+extern fn ext_n16(int64 x) -> int16
+extern fn ext_n32(int64 x) -> int32
+@export
+fn g8(int64 x) -> int64 { return ext_n8(x) >> 4 }
+@export
+fn g16(int64 x) -> int64 { return ext_n16(x) >> 4 }
+@export
+fn g32(int64 x) -> int64 { return ext_n32(x) >> 4 }

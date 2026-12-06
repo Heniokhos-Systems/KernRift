@@ -5625,6 +5625,7 @@ fn gen_expr_a64_node(uint64 node) {
         uint64 ext_idx_a = extern_fn_lookup(wct_ext_a)
         if ext_idx_a != 0xFFFFFFFF {
             extern_call_record(fixup_off, ext_idx_a)
+            emit_a64_sx_x0(extern_ret_sx_size(wct_ext_a))   // #399: narrow signed return
             return
         }
 

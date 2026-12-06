@@ -1583,7 +1583,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // low 32 bits of src1, rotates by src2 mod 32, and zeroes the upper
     // half — bit-identical to x86's `ROR r32, cl` lowering, so the result
     // is w32-clean and downstream `& 0xFFFFFFFF` masks stay elided
-    // (const-fold relies on that, see ir.kr:14121). The hardware count is
+    // (const-fold relies on that, see ir.kr:14122). The hardware count is
     // taken mod datasize, matching the documented `src2 mod imm` contract
     // without an explicit mask (unlike riscv, which must AND with 31).
     if op == 137 {
@@ -2053,6 +2053,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             uint64 ext_fk = ir_vreg_fkind_get(dest_v)
             if ext_fk == 2 { emit_a64(0x1E260000) } // fmov w0, s0
             if ext_fk == 1 { emit_a64(0x9E660000) } // fmov x0, d0
+            emit_a64_sx_x0(extern_ret_sx_size(imm))   // #399: an int8/16/32 return, sign-extended
         }
         // Result in x0. A statement-level call still gets a dest vreg from
         // the lowering; capturing x0 into it wrote a register nobody reads.
@@ -2734,8 +2735,8 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 vw = dest_v
         // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt.
         // An unrecognised width takes the narrowest form, matching x86
-        // (ir.kr:12091): losing data locally beats corrupting neighbours.
-        // Unreachable today — parser.kr:4379-4384 is the only producer and it
+        // (ir.kr:12092): losing data locally beats corrupting neighbours.
+        // Unreachable today — parser.kr:4380-4385 is the only producer and it
         // yields 1/2/4/8 only — but defensive, and cheap.
         uint64 vs_base = 0x089FFC00
         if vw == 2 { vs_base = 0x489FFC00 } else if vw == 4 { vs_base = 0x889FFC00 } else if vw == 8 { vs_base = 0xC89FFC00 }

@@ -246,7 +246,10 @@ gave `SHR`), both backends treated statics and array elements as unsigned, IR re
 then-arm, and `extern fn` returns were never registered -- so `>>`, `/`, `%` and the ordered
 compares silently produced unsigned results for negative values. An `int8`, `int16` or `int32`
 field, element or static is now also sign-extended when read; it was zero-extended (`-100` read back
-as `156`). A newly signed operand makes the whole expression signed, as LANGUAGE.md §4 always said:
+as `156`). So is the result of an `extern fn` declared to return one: a C callee leaves the bits above
+that width undefined (an `int`'s upper 32 are zero), and `-64` from an `int32` extern read back as
+`4294967232`. An extern returning `f16` is not signed (#428: an unreleased change registered it as
+signed). A newly signed operand makes the whole expression signed, as LANGUAGE.md §4 always said:
 with `static int64 g = -1000` and `uint64 n = 7`, `n < g` is now a signed compare and false, and
 `u / s()` under `--legacy` divides signed. What stays unsigned (`call_ptr` results, functions with no
 declared return type, the raw-memory built-ins) is listed in LANGUAGE.md §4.
