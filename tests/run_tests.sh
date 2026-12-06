@@ -42246,9 +42246,14 @@ for TH_A in x86_64 arm64; do
             TH_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$TH_P.kr")
             if [ "$TH_CN" -lt 1 ]; then th_fail $TH_R "stress_$TH_P.kr has no '// LOCK' lines -- the control would be the program itself"
             elif th_build $TH_A "$DIR/threads/.ctl_$TH_P.$$.kr" $TH_D/c_$TH_P; then
-                TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N)
-                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC (wrong result or no progress)"
-                else th_fail $TH_R "the program without its synchronisation still exited 42 -- the stress row cannot tell the primitive from none"; fi
+                # A race is probabilistic: up to 5 runs, and one wrong result
+                # (or no progress) is enough; 5 lucky runs in a row FAIL the row.
+                TH_K=0; TH_RC=42
+                while [ $TH_K -lt 5 ] && [ "$TH_RC" = 42 ]; do
+                    TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N); TH_K=$((TH_K + 1))
+                done
+                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result or no progress)"
+                else th_fail $TH_R "the program without its synchronisation exited 42 in 5 runs out of 5 -- the stress row cannot tell the primitive from none"; fi
             else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
             rm -f "$DIR/threads/.ctl_$TH_P.$$.kr"
         fi
@@ -42375,7 +42380,8 @@ for TH_A in x86_64 arm64; do
             TH_M=join; [ $TH_V = clone_fail ] && TH_M=fail; [ $TH_V = mprotect_fail ] && TH_M=mpfail
             TH_RC=$(th_exec $TH_A $TH_D/ao 30 $TH_M)
             case $TH_RC in
-                42) th_pass $TH_R "the reused stack block was writable end to end" ;;
+                42) if [ $TH_V = mprotect_fail ]; then th_pass $TH_R "the guard page's re-protect failed: the stack was leaked, not handed back"
+                    else th_pass $TH_R "the reused stack block was writable end to end"; fi ;;
                 139) th_fail $TH_R "SIGSEGV writing the reused block: its guard page was still PROT_NONE when the library freed it" ;;
                 5) th_fail $TH_R "the block came back to the allocator although re-protecting its guard page failed (it must be leaked)" ;;
                 *) th_fail $TH_R "exit $TH_RC, want 42 (2 spawn/join, 3 block not reused, 4 clone did not fail)" ;;
@@ -42473,25 +42479,31 @@ done
 rm -f "$DIR/threads/.dekker_ctl.$$.kr"
 
 # ---- H1: pool submit->wait latency vs a frozen thread.mlr (x86_64 hardware) ----
-# An INTERLEAVED A/B, valid on a loaded box: the library build and the
-# thread.mlr build run alternately, 10 runs each; each run prints the median of
-# 1000 submit->wait rounds; the row compares the median of the library's 10
-# medians with thread.mlr's, limit x1.10 (load hits both sides alike).
+# A PAIRED, INTERLEAVED A/B, valid on a loaded box: 15 pairs, each a library run
+# next to a thread.mlr run (order alternating A,B / B,A to cancel drift); each
+# run prints its median of 1000 submit->wait rounds; the row takes the median
+# of the 15 per-pair ratios library/thread.mlr, limit x1.10. (Medians taken per
+# side drift with the load; a ratio inside a pair sees the same load.)
 TH_R=threads_pool_latency_vs_threadmlr; TOTAL=$((TOTAL + 1))
 if [ "$ARCH" != x86_64 ]; then skip_row $TH_R "host is $ARCH: thread.mlr is x86_64-only"
 else
     sed 's#^import "../../std/thread.kr"$#import "thread_mlr_baseline.kr"#' "$DIR/threads/pool_latency.kr" > "$DIR/threads/.lat_bl.$$.kr"
     if th_build x86_64 "$DIR/threads/pool_latency.kr" $TH_D/la && th_build x86_64 "$DIR/threads/.lat_bl.$$.kr" $TH_D/lb; then
-        : > $TH_D/la.all; : > $TH_D/lb.all
-        for TH_I in 1 2 3 4 5 6 7 8 9 10; do
-            th_exec x86_64 $TH_D/la 30 > /dev/null; head -1 $TH_D/la.out | grep -E '^[0-9]+$' >> $TH_D/la.all
-            th_exec x86_64 $TH_D/lb 30 > /dev/null; head -1 $TH_D/lb.out | grep -E '^[0-9]+$' >> $TH_D/lb.all
+        : > $TH_D/lr.all
+        for TH_I in $(seq 15); do
+            if [ $((TH_I % 2)) = 1 ]; then
+                th_exec x86_64 $TH_D/la 30 > /dev/null; th_exec x86_64 $TH_D/lb 30 > /dev/null
+            else
+                th_exec x86_64 $TH_D/lb 30 > /dev/null; th_exec x86_64 $TH_D/la 30 > /dev/null
+            fi
+            TH_VA=$(head -1 $TH_D/la.out); TH_VB=$(head -1 $TH_D/lb.out)
+            case "$TH_VA$TH_VB" in ''|*[!0-9]*) ;; *) [ "$TH_VB" -gt 0 ] && echo $(( TH_VA * 1000 / TH_VB )) >> $TH_D/lr.all ;; esac
         done
-        TH_NA=$(wc -l < $TH_D/la.all); TH_NB=$(wc -l < $TH_D/lb.all)
-        TH_LA=$(sort -n $TH_D/la.all | sed -n "$(( (TH_NA + 1) / 2 ))p"); TH_LB=$(sort -n $TH_D/lb.all | sed -n "$(( (TH_NB + 1) / 2 ))p")
-        if [ "$TH_NA" != 10 ] || [ "$TH_NB" != 10 ]; then th_fail $TH_R "only $TH_NA library and $TH_NB thread.mlr runs printed a median"
-        elif [ $(( TH_LA * 100 )) -le $(( TH_LB * 110 )) ]; then th_pass $TH_R "interleaved A/B, 10 runs each: median of medians $TH_LA ns vs thread.mlr $TH_LB ns (limit x1.10)"
-        else th_fail $TH_R "interleaved A/B, 10 runs each: median of medians $TH_LA ns vs thread.mlr $TH_LB ns, over x1.10"; fi
+        TH_NR=$(wc -l < $TH_D/lr.all)
+        TH_MR=$(sort -n $TH_D/lr.all | sed -n "$(( (TH_NR + 1) / 2 ))p")
+        if [ "$TH_NR" != 15 ]; then th_fail $TH_R "only $TH_NR of 15 pairs printed both medians"
+        elif [ "$TH_MR" -le 1100 ]; then th_pass $TH_R "paired interleaved A/B, 15 pairs: median ratio library/thread.mlr $TH_MR/1000 (limit 1100/1000)"
+        else th_fail $TH_R "paired interleaved A/B, 15 pairs: median ratio library/thread.mlr $TH_MR/1000, over 1100/1000 (pairs: $(sort -n $TH_D/lr.all | tr '\n' ' '))"; fi
     else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
     rm -f "$DIR/threads/.lat_bl.$$.kr"
 fi

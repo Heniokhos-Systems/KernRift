@@ -47,7 +47,8 @@
 // stack_bytes is 0) plus two pages, and makes the first page boundary at or
 // above the allocation a PROT_NONE guard page; the stack is the part above it.
 // thr_join frees it, after making the guard page readable and writable again
-// (so a user's @builtin_override allocator may reuse the block). A
+// (so a user's @builtin_override allocator may reuse the block); if that
+// mprotect fails, the stack is leaked instead of freed. A
 // caller-provided stack is never freed, and is free to reuse once thr_join has
 // returned.
 //
@@ -90,6 +91,9 @@
 //   nonzero, thr_spawn writes 0xFFFFFFFF00000000 into a new handle's tid slot
 //   before zeroing it, so a test can show that the slot is zeroed and read
 //   with a 32-bit mask.
+//   _kr_thr_test_mprotect_fail is TEST-ONLY (0, the default, is off): when it
+//   is nonzero, re-protecting a provider stack's guard page before freeing it
+//   fails (EINVAL), so a test can show that the stack is then leaked.
 //   _kr_tp_test_pickup_gate is TEST-ONLY (0, the default, is off): when it
 //   holds the address of a word, each worker waits, before every load of its
 //   state word, until that word is nonzero and then 50 ms more.
@@ -115,6 +119,7 @@ static u64 _kr_tp_a2 = 0
 static u64 _kr_tp_state = 0          // 0 idle, 1 job, 2 done, 3 stop requested, 4 exiting
 static u64 _kr_tp_test_pickup_gate = 0
 static u64 _kr_thr_test_tid_dirty = 0   // TEST-ONLY (see the header); 0 = off
+static u64 _kr_thr_test_mprotect_fail = 0   // TEST-ONLY (see the header); 0 = off
 
 static u64 _kr_thr_inited = 0
 static u64 _kr_thr_mode_b = 0        // arm64: 1 when TPIDR_EL0 belonged to someone else at thr_init
@@ -435,10 +440,15 @@ fn _kr_thr_exit_now(u64 rc) {
 // Give a provider stack back: its guard page (the first page boundary at or
 // above the allocation) is made readable and writable again first, so an
 // allocator that reuses the block -- a user's @builtin_override alloc may --
-// never hands out memory with a PROT_NONE page inside it.
+// never hands out memory with a PROT_NONE page inside it. If the re-protect
+// fails, the block is LEAKED rather than returned with that page inside it.
 fn _kr_thr_stack_free(u64 sa) {
     u64 guard = (sa + 4095) & 0xFFFFFFFFFFFFF000
-    _kr_thr_sys(10, 226, guard, 4096, 3, 0, 0, 0)
+    // Test hook: a misaligned address makes the kernel refuse (EINVAL), so the
+    // real error path runs.
+    if _kr_thr_test_mprotect_fail != 0 { guard = guard + 1 }
+    u64 r = _kr_thr_sys(10, 226, guard, 4096, 3, 0, 0, 0)
+    if r != 0 { return }
     _kr_thr_dealloc(sa)
 }
 

@@ -24,7 +24,7 @@ table when foreign TLS owns it); on `--target=none` cooperative fibers on the bo
 (`thr_bare_config`; every SMP mode records reason 8 until the SMP providers land). Windows and macOS
 get the single-threaded fallback until their providers. MLRift's `thread_pool_*` API with its
 statics: `wid >= tp_n` runs inline, `thread_pool_init(0)` is valid, and `thread_pool_shutdown` waits
-for submitted jobs, then joins every worker before freeing anything (MLRift #343). A failed slot-array allocation leaves `tp_n = 0` (jobs run inline); a freed provider stack has its guard page made writable again first, so a user `@builtin_override` allocator may reuse it. Locks in caller
+for submitted jobs, then joins every worker before freeing anything (MLRift #343). A failed slot-array allocation leaves `tp_n = 0` (jobs run inline); a freed provider stack has its guard page made writable again first, so a user `@builtin_override` allocator may reuse it (if that fails, the stack is leaked rather than returned). Locks in caller
 memory: ticket spin, 3-state futex mutex, sequence condvar, semaphore, sense-reversing barrier,
 `once`. All IR-only, Linux/Android/bare x86_64 and arm64.
 
