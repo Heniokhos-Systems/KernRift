@@ -1,0 +1,302 @@
+// KernRift std/ctx.kr -- execution contexts: build, start and switch stacks.
+//
+//   ctx_make(stack, bytes, fn, arg, on_exit) -> frame_sp
+//   ctx_switch(save_slot, new_sp)        // @naked
+//   ctx_tramp                            // @naked, the first "return" of a frame
+//
+// A context is a stack pointer. ctx_switch saves the callee-saved registers
+// of the running code on its own stack, stores the resulting stack pointer
+// to *save_slot, loads new_sp and restores the registers saved there, then
+// returns into that context. ctx_make builds a frame of the same layout on a
+// fresh stack, so the first ctx_switch to it "returns" into ctx_tramp, which
+// calls fn(arg) and then on_exit(result). on_exit must never return; if it
+// does, ctx_tramp stops the program loudly (hosted: an illegal instruction /
+// breakpoint trap) or parks the CPU (bare metal).
+//
+// What is saved: x86_64 rbx rbp r12-r15 (SysV callee-saved; every xmm is
+// caller-saved, so a switch -- which is a call -- needs none), arm64 x19-x30
+// and d8-d15 (the AAPCS64 callee-saved low halves of v8-v15). Not saved: the
+// x86 MXCSR and x87 control word, which no KernRift code changes. A program
+// that changes them must keep them equal across contexts itself.
+//
+// Frames (sp = the frame's address, (stack + bytes) rounded down to 16 = top):
+//   x86_64  CTX_FRAME_BYTES = 72, sp = top - 72
+//     +0 r15 = 0, +8 r14 = on_exit, +16 r13 = fn, +24 r12 = arg,
+//     +32 rbx = 0, +40 rbp = 0, +48 return address = ctx_tramp, +56..71 0.
+//     After the six pops and the ret, rsp = top - 16, so ctx_tramp's
+//     `call r13` enters fn with rsp = 8 (mod 16), the SysV entry state.
+//   arm64   CTX_FRAME_BYTES = 160, sp = top - 160
+//     +0 x19 = arg, +8 x20 = fn, +16 x21 = on_exit, +24..+72 x22-x28 = 0,
+//     +80 x29 = 0, +88 x30 = ctx_tramp, +96..+159 d8-d15 = 0.
+//
+// Targets: Linux and Android x86_64/arm64 and --target=none x86_64/arm64
+// (get_arch_id 1, 8, 9 and 2, 7, 10). Each body sits in its own
+// single-literal `if get_arch_id() == N` arm. Windows uses Fibers and macOS
+// arrives with its provider; on those targets these functions are empty.
+//
+// Imports nothing.
+
+const u64 CTX_FRAME_BYTES_X86 = 72
+const u64 CTX_FRAME_BYTES_A64 = 160
+
+// The frame size for this target (72 x86_64, 160 arm64, 0 where ctx.kr has
+// no body).
+fn ctx_frame_bytes() -> u64 {
+    if get_arch_id() == 1 { return CTX_FRAME_BYTES_X86 }
+    if get_arch_id() == 8 { return CTX_FRAME_BYTES_X86 }
+    if get_arch_id() == 9 { return CTX_FRAME_BYTES_X86 }
+    if get_arch_id() == 2 { return CTX_FRAME_BYTES_A64 }
+    if get_arch_id() == 7 { return CTX_FRAME_BYTES_A64 }
+    if get_arch_id() == 10 { return CTX_FRAME_BYTES_A64 }
+    return 0
+}
+
+fn _kr_ctx_make_x86(u64 top, u64 fn_ptr, u64 arg, u64 on_exit) -> u64 {
+    u64 sp = top - CTX_FRAME_BYTES_X86
+    memset(sp, 0, CTX_FRAME_BYTES_X86)
+    store64(sp + 8, on_exit)
+    store64(sp + 16, fn_ptr)
+    store64(sp + 24, arg)
+    store64(sp + 48, fn_addr("ctx_tramp"))
+    return sp
+}
+
+fn _kr_ctx_make_a64(u64 top, u64 fn_ptr, u64 arg, u64 on_exit) -> u64 {
+    u64 sp = top - CTX_FRAME_BYTES_A64
+    memset(sp, 0, CTX_FRAME_BYTES_A64)
+    store64(sp, arg)
+    store64(sp + 8, fn_ptr)
+    store64(sp + 16, on_exit)
+    store64(sp + 88, fn_addr("ctx_tramp"))
+    return sp
+}
+
+// Build a frame on [stack, stack + bytes) that starts fn(arg) and then calls
+// on_exit(fn's result). Returns the frame's stack pointer, for ctx_switch.
+fn ctx_make(u64 stack, u64 bytes, u64 fn_ptr, u64 arg, u64 on_exit) -> u64 {
+    u64 top = (stack + bytes) & 0xFFFFFFFFFFFFFFF0
+    if get_arch_id() == 1 { return _kr_ctx_make_x86(top, fn_ptr, arg, on_exit) }
+    if get_arch_id() == 8 { return _kr_ctx_make_x86(top, fn_ptr, arg, on_exit) }
+    if get_arch_id() == 9 { return _kr_ctx_make_x86(top, fn_ptr, arg, on_exit) }
+    if get_arch_id() == 2 { return _kr_ctx_make_a64(top, fn_ptr, arg, on_exit) }
+    if get_arch_id() == 7 { return _kr_ctx_make_a64(top, fn_ptr, arg, on_exit) }
+    if get_arch_id() == 10 { return _kr_ctx_make_a64(top, fn_ptr, arg, on_exit) }
+    return 0
+}
+
+// Save the running context's callee-saved registers on its stack, store its
+// stack pointer to *save_slot, then resume the context whose stack pointer is
+// new_sp (made by ctx_make, or saved by an earlier ctx_switch). Returns when
+// some other context switches back to the slot written here.
+@naked
+fn ctx_switch(u64 save_slot, u64 new_sp) {
+    if get_arch_id() == 1 {
+        asm {
+            "push rbp";
+            "push rbx";
+            "push r12";
+            "push r13";
+            "push r14";
+            "push r15";
+            "mov [rdi], rsp";
+            "mov rsp, rsi";
+            "pop r15";
+            "pop r14";
+            "pop r13";
+            "pop r12";
+            "pop rbx";
+            "pop rbp";
+            "ret"
+        }
+    }
+    if get_arch_id() == 8 {
+        asm {
+            "push rbp";
+            "push rbx";
+            "push r12";
+            "push r13";
+            "push r14";
+            "push r15";
+            "mov [rdi], rsp";
+            "mov rsp, rsi";
+            "pop r15";
+            "pop r14";
+            "pop r13";
+            "pop r12";
+            "pop rbx";
+            "pop rbp";
+            "ret"
+        }
+    }
+    if get_arch_id() == 9 {
+        asm {
+            "push rbp";
+            "push rbx";
+            "push r12";
+            "push r13";
+            "push r14";
+            "push r15";
+            "mov [rdi], rsp";
+            "mov rsp, rsi";
+            "pop r15";
+            "pop r14";
+            "pop r13";
+            "pop r12";
+            "pop rbx";
+            "pop rbp";
+            "ret"
+        }
+    }
+    if get_arch_id() == 2 {
+        asm {
+            "sub sp, sp, #160";
+            "stp x19, x20, [sp]";
+            "stp x21, x22, [sp, #16]";
+            "stp x23, x24, [sp, #32]";
+            "stp x25, x26, [sp, #48]";
+            "stp x27, x28, [sp, #64]";
+            "stp x29, x30, [sp, #80]";
+            "0x6D0627E8";              // stp d8, d9, [sp, #96]
+            "0x6D072FEA";              // stp d10, d11, [sp, #112]
+            "0x6D0837EC";              // stp d12, d13, [sp, #128]
+            "0x6D093FEE";              // stp d14, d15, [sp, #144]
+            "mov x9, sp";
+            "str x9, [x0]";
+            "mov sp, x1";
+            "ldp x19, x20, [sp]";
+            "ldp x21, x22, [sp, #16]";
+            "ldp x23, x24, [sp, #32]";
+            "ldp x25, x26, [sp, #48]";
+            "ldp x27, x28, [sp, #64]";
+            "ldp x29, x30, [sp, #80]";
+            "0x6D4627E8";              // ldp d8, d9, [sp, #96]
+            "0x6D472FEA";              // ldp d10, d11, [sp, #112]
+            "0x6D4837EC";              // ldp d12, d13, [sp, #128]
+            "0x6D493FEE";              // ldp d14, d15, [sp, #144]
+            "add sp, sp, #160";
+            "ret"
+        }
+    }
+    if get_arch_id() == 7 {
+        asm {
+            "sub sp, sp, #160";
+            "stp x19, x20, [sp]";
+            "stp x21, x22, [sp, #16]";
+            "stp x23, x24, [sp, #32]";
+            "stp x25, x26, [sp, #48]";
+            "stp x27, x28, [sp, #64]";
+            "stp x29, x30, [sp, #80]";
+            "0x6D0627E8";              // stp d8, d9, [sp, #96]
+            "0x6D072FEA";              // stp d10, d11, [sp, #112]
+            "0x6D0837EC";              // stp d12, d13, [sp, #128]
+            "0x6D093FEE";              // stp d14, d15, [sp, #144]
+            "mov x9, sp";
+            "str x9, [x0]";
+            "mov sp, x1";
+            "ldp x19, x20, [sp]";
+            "ldp x21, x22, [sp, #16]";
+            "ldp x23, x24, [sp, #32]";
+            "ldp x25, x26, [sp, #48]";
+            "ldp x27, x28, [sp, #64]";
+            "ldp x29, x30, [sp, #80]";
+            "0x6D4627E8";              // ldp d8, d9, [sp, #96]
+            "0x6D472FEA";              // ldp d10, d11, [sp, #112]
+            "0x6D4837EC";              // ldp d12, d13, [sp, #128]
+            "0x6D493FEE";              // ldp d14, d15, [sp, #144]
+            "add sp, sp, #160";
+            "ret"
+        }
+    }
+    if get_arch_id() == 10 {
+        asm {
+            "sub sp, sp, #160";
+            "stp x19, x20, [sp]";
+            "stp x21, x22, [sp, #16]";
+            "stp x23, x24, [sp, #32]";
+            "stp x25, x26, [sp, #48]";
+            "stp x27, x28, [sp, #64]";
+            "stp x29, x30, [sp, #80]";
+            "0x6D0627E8";              // stp d8, d9, [sp, #96]
+            "0x6D072FEA";              // stp d10, d11, [sp, #112]
+            "0x6D0837EC";              // stp d12, d13, [sp, #128]
+            "0x6D093FEE";              // stp d14, d15, [sp, #144]
+            "mov x9, sp";
+            "str x9, [x0]";
+            "mov sp, x1";
+            "ldp x19, x20, [sp]";
+            "ldp x21, x22, [sp, #16]";
+            "ldp x23, x24, [sp, #32]";
+            "ldp x25, x26, [sp, #48]";
+            "ldp x27, x28, [sp, #64]";
+            "ldp x29, x30, [sp, #80]";
+            "0x6D4627E8";              // ldp d8, d9, [sp, #96]
+            "0x6D472FEA";              // ldp d10, d11, [sp, #112]
+            "0x6D4837EC";              // ldp d12, d13, [sp, #128]
+            "0x6D493FEE";              // ldp d14, d15, [sp, #144]
+            "add sp, sp, #160";
+            "ret"
+        }
+    }
+}
+
+// The first return of every ctx_make frame lands here, with fn, arg and
+// on_exit in callee-saved registers (x86_64 r13, r12, r14; arm64 x20, x19,
+// x21): call fn(arg), then on_exit(result). on_exit never returns; the
+// instruction after it is reached only if it does (a contract violation).
+@naked
+fn ctx_tramp() {
+    if get_arch_id() == 1 {
+        asm {
+            "mov rdi, r12";
+            "call r13";
+            "mov rdi, rax";
+            "call r14";
+            "0x0F 0x0B"               // ud2: on_exit returned
+        }
+    }
+    if get_arch_id() == 8 {
+        asm {
+            "mov rdi, r12";
+            "call r13";
+            "mov rdi, rax";
+            "call r14";
+            "0x0F 0x0B"               // ud2: on_exit returned
+        }
+    }
+    if get_arch_id() == 9 {
+        asm {
+            "mov rdi, r12";
+            "call r13";
+            "mov rdi, rax";
+            "call r14";
+            "cli";
+            "hlt";                    // on_exit returned: park here,
+            "0xEB 0xFD"               // jmp back to the hlt
+        }
+    }
+    if get_arch_id() == 2 {
+        asm {
+            "mov x0, x19";
+            "blr x20";
+            "blr x21";
+            "brk #0"                  // on_exit returned
+        }
+    }
+    if get_arch_id() == 7 {
+        asm {
+            "mov x0, x19";
+            "blr x20";
+            "blr x21";
+            "brk #0"                  // on_exit returned
+        }
+    }
+    if get_arch_id() == 10 {
+        asm {
+            "mov x0, x19";
+            "blr x20";
+            "blr x21";
+            "wfe";                    // on_exit returned: park here,
+            "0x17FFFFFF"              // b back to the wfe
+        }
+    }
+}

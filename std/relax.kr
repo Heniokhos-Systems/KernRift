@@ -1,0 +1,20 @@
+// KernRift std/relax.kr -- the spin-loop hint, in one place.
+//
+//   spin_relax()   // x86_64 `pause`, arm64 `yield`; nothing on other targets
+//
+// A leaf module (imports nothing) so that std/thread.kr and std/sync.kr share
+// one body. Call it in every iteration of a loop that spins on a word another
+// CPU or thread writes (read the word with atomic_load).
+//
+// Targets: Linux, Android and --target=none on x86_64 (get_arch_id 1, 8, 9)
+// and arm64 (2, 7, 10). Each body sits in its own single-literal
+// `if get_arch_id() == N` arm.
+
+fn spin_relax() {
+    if get_arch_id() == 1 { asm("pause") }
+    if get_arch_id() == 8 { asm("pause") }
+    if get_arch_id() == 9 { asm("pause") }
+    if get_arch_id() == 2 { asm("yield") }
+    if get_arch_id() == 7 { asm("yield") }
+    if get_arch_id() == 10 { asm("yield") }
+}

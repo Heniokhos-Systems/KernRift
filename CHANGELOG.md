@@ -8,6 +8,16 @@ Changes on the freestanding-threads branch; not part of v2.11.1.
 
 ### Added
 
+**`std/ctx.kr`: execution contexts (freestanding threads, FT-L1).** `ctx_make(stack, bytes, fn, arg,
+on_exit)` builds a frame on a caller's stack whose first switch starts `fn(arg)` and hands its
+result to `on_exit`; `ctx_switch(save_slot, new_sp)` saves the running context's callee-saved
+registers (x86_64 `rbx` `rbp` `r12`-`r15`; arm64 `x19`-`x30` and `d8`-`d15`) and resumes another;
+`ctx_tramp` is the frame's first return. Linux, Android and `--target=none`, x86_64 and arm64, IR
+only. The core the fiber and thread modules are built on.
+
+**`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
+leaf module, so every module of the threads library shares one body.
+
 **arm64 inline asm: `yield` (#333).** The spin-loop hint (`HINT #1`, `D503203F`) is an accepted
 mnemonic with the usual exact-parse rules (`"yield x"` is the located trailing-text error, #245); it
 was refused as "unrecognized asm instruction" and had to be written as raw hex.

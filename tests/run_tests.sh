@@ -3509,26 +3509,32 @@ TOTAL=$((TOTAL + 1))
 RV_OK=1
 RV_SEEN=0
 RV_BAD=0
+# relax.kr (FT-L1) holds no 64-bit integer at all -- spin_relax() takes and
+# returns nothing -- so riscv32 rejects it at its first x86_64 asm string
+# instead (`pause`, in a get_arch_id() arm the riscv32 backend still assembles,
+# #430). Rejected all the same; the row asserts that error for it.
 for _std in "$DIR"/../std/*.kr; do
     RV_SEEN=$((RV_SEEN + 1))
     rv_out=$($KRC --arch=riscv32 "$_std" -o $SUITE_TMP/krc_rv_$$ 2>&1)
     rm -f $SUITE_TMP/krc_rv_$$
-    if ! printf '%s' "$rv_out" | grep -q 'error: 64-bit integers not supported on riscv32; use uint32'; then
+    rv_want='error: 64-bit integers not supported on riscv32; use uint32'
+    [ "$(basename "$_std")" = relax.kr ] && rv_want="riscv32: unrecognized asm instruction 'pause'"
+    if ! printf '%s' "$rv_out" | grep -qF "$rv_want"; then
         RV_OK=0
         RV_BAD=$((RV_BAD + 1))
         [ "$RV_BAD" -le 3 ] && echo "  $(basename "$_std"): not rejected at a u64 -- got: $(printf '%s' "$rv_out" | head -1)"
     fi
 done
 # Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
-# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
-# is still rejected at its first u64.
-if [ "$RV_SEEN" != "56" ]; then
+# 58 since FT-L1's relax.kr and ctx.kr (56 since android.kr joined std/; 55
+# before; sys.kr, win32.kr and args.kr joined after the GPU bring-up modules
+# at f54921f..5f1cb95); every one is still rejected.
+if [ "$RV_SEEN" != "58" ]; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
+    echo "  swept $RV_SEEN std modules, expected 58 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
+    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected: at their first u64, relax.kr at its asm)"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: std_rejected_on_riscv32 ($RV_BAD of $RV_SEEN modules not rejected as expected)"
@@ -24544,7 +24550,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:484) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:490) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
