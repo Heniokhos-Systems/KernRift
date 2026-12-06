@@ -42356,7 +42356,9 @@ done
 # tests/threads/alloc_override.kr: an overriding alloc/dealloc keeps one freed
 # large block and reuses it; a freed provider stack must come back with its
 # guard page writable again -- after thr_join, and on thr_spawn's clone-failure
-# path (forced with RLIMIT_NPROC soft 0). tests/threads/pool_alloc_fail.kr: a
+# path (forced with RLIMIT_NPROC soft 0); and if re-protecting the guard page
+# fails (test hook _kr_thr_test_mprotect_fail), the block is leaked, never
+# handed back. tests/threads/pool_alloc_fail.kr: a
 # failed slot-array allocation leaves tp_n = 0, gives back what was taken, and
 # jobs run inline (no write through an array at address 0).
 # The clone_fail leg is PLATFORM-GATED to the host's own arch (counted there,
@@ -42365,16 +42367,17 @@ done
 # fails too; measured: a defunct multi-threaded qemu-aarch64 after the guest's
 # thr_spawn had returned 0). G-ARM checks the arm64 name in the Pi's log.
 for TH_A in x86_64 arm64; do
-    for TH_V in join clone_fail; do
+    for TH_V in join clone_fail mprotect_fail; do
         [ $TH_V = clone_fail ] && [ $TH_A != "$RUN_ARCH" ] && continue
         TH_R=threads_stack_free_to_override_allocator_${TH_V}_$TH_A; TOTAL=$((TOTAL + 1))
         or_runner $TH_A "$TH_R" || continue
         if th_build $TH_A "$DIR/threads/alloc_override.kr" $TH_D/ao; then
-            TH_M=join; [ $TH_V = clone_fail ] && TH_M=fail
+            TH_M=join; [ $TH_V = clone_fail ] && TH_M=fail; [ $TH_V = mprotect_fail ] && TH_M=mpfail
             TH_RC=$(th_exec $TH_A $TH_D/ao 30 $TH_M)
             case $TH_RC in
                 42) th_pass $TH_R "the reused stack block was writable end to end" ;;
                 139) th_fail $TH_R "SIGSEGV writing the reused block: its guard page was still PROT_NONE when the library freed it" ;;
+                5) th_fail $TH_R "the block came back to the allocator although re-protecting its guard page failed (it must be leaked)" ;;
                 *) th_fail $TH_R "exit $TH_RC, want 42 (2 spawn/join, 3 block not reused, 4 clone did not fail)" ;;
             esac
         else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
