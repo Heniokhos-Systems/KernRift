@@ -1,0 +1,745 @@
+// KernRift std/thread.kr -- threads, parking, thread identity, and the
+// thread.mlr-compatible worker pool. No libc: raw clone/futex on Linux and
+// Android, cooperative fibers on bare metal.
+//
+//   thr_init()                                   // idempotent; every entry point calls it
+//   thr_bare_config(ncpu, smp_mode, stack_base, stack_bytes_per_cpu)  // --target=none
+//   thr_spawn(fn_ptr, arg, stack, stack_bytes) -> h   // 0 = not started
+//   thr_join(h) -> u64        // fn's return value (or thr_exit's rc); frees h
+//   thr_exit(rc)              // end the calling thread; never returns
+//   thr_yield()
+//   thr_self() -> u64         // the calling thread's TCB (its handle; main has a static one)
+//   thr_cpu_count() -> u64    // >= 1
+//   thr_park(addr, expected)  // sleep while the low 32 bits of *addr equal expected's;
+//                             // spurious wakeups allowed -- callers loop on their condition
+//   thr_wake(addr, n)         // wake up to n parked on addr; n = 0xFFFFFFFFFFFFFFFF wakes all
+//
+//   static u64 tp_n, TP_MAX = 32, TP_STACK_SIZE = 0x200000
+//   thread_pool_init(n)  thread_pool_submit(wid, fn_ptr, a0, a1, a2)
+//   thread_pool_wait()   thread_pool_shutdown()
+//
+// PROVIDERS. Each body sits in a single-literal `if get_arch_id() == N` arm:
+//   L  -- Linux x86_64 (1), Linux arm64 (2), Android arm64 (7), Android x86_64 (8):
+//         clone + futex threads, below.
+//   B0 -- --target=none x86_64 (9) and arm64 (10): cooperative fibers
+//         (std/fiber.kr) on the boot CPU. thr_spawn = a fiber on the CALLER'S
+//         stack (stack == 0 halts, see thr_spawn); thr_join yields until the
+//         fiber ends; thr_park yields while the word is unchanged (spinning
+//         when nothing else can run); thr_wake does nothing (a parked fiber
+//         re-checks its word). The pool runs every job inline (tp_n = 0).
+//   Windows (3, 4) and macOS (5, 6) have no provider yet: thr_spawn returns 0,
+//   thr_join returns 0, thr_park and thr_wake return at once, thr_self is one
+//   static TCB, thr_cpu_count is 1, and the pool runs every job inline. A fat
+//   build of a program that imports this file compiles for every slice.
+//
+// HANDLES (provider L). A handle is a 128-byte, 64-aligned TCB block that
+// thr_spawn allocates and thr_join frees, so JOIN EVERY HANDLE EXACTLY ONCE
+// (a second join is a use after free):
+//   +0 self  +8 tid (u64 slot; the kernel writes the low 32 bits at clone and
+//   zeroes them, then futex-wakes, when the thread has left its stack)
+//   +16 fn  +24 arg  +32 rc  +40 stack_alloc (0: the caller's stack)
+//   +48 stack_bytes  +56 block_alloc  +64 arm64 mode-B slot  +72..127 reserved
+// thr_join waits on the tid word with a SHARED futex wait (op 0): the kernel's
+// CLONE_CHILD_CLEARTID wake is shared, and a private waiter is never woken by
+// it. Every other wait in this library is private (op 128 / wake 129).
+//
+// STACKS. stack == 0: the provider allocates stack_bytes (TP_STACK_SIZE when
+// stack_bytes is 0) plus two pages, and makes the first page boundary at or
+// above the allocation a PROT_NONE guard page; the stack is the part above it.
+// thr_join frees it. A caller-provided stack is never freed, and is free to
+// reuse once thr_join has returned.
+//
+// IDENTITY. x86_64: arch_prctl(ARCH_SET_GS) points gs at the TCB, whose +0 is
+// itself, so thr_self is `mov rax, gs:[0]`. arm64: if TPIDR_EL0 reads 0 at
+// thr_init (mode A, the normal case: KernRift programs have no libc TLS), each
+// thread writes its TCB there. If it is already in use (mode B), a 256-slot
+// table maps gettid() to the TCB -- slower, and at most 256 live threads
+// including main: thr_spawn returns 0 when the table is full.
+//
+// PARKING AND 32 BITS. Linux futexes compare 32 bits, so thr_park compares
+// the low 32 bits of the word on every provider, and a counter used as a
+// futex word wraps at 2^32 for this purpose (see std/sync.kr's condvar).
+//
+// THE POOL (the API and statics of MLRift's std/thread.mlr):
+//   * thread_pool_init(n): n workers (capped at TP_MAX), idempotent and
+//     growable -- it returns at once when tp_n >= n. thread_pool_init(0) is
+//     valid. A worker that cannot be started stops the init there: tp_n is the
+//     number that did start, possibly 0, and the pool still works (inline).
+//   * thread_pool_submit(wid, fn, a0, a1, a2): worker wid runs fn(a0, a1, a2).
+//     wid >= tp_n runs it inline, on the caller, at once.
+//   * thread_pool_wait(): returns when every submitted job has finished.
+//   * thread_pool_shutdown(): waits for submitted jobs to finish, stops every
+//     worker, JOINS each one (so none is still on its stack), frees the stacks
+//     and the slot arrays and sets tp_n = 0. A later thread_pool_init starts
+//     afresh.
+//   SINGLE SUBMITTER: thread_pool_submit, thread_pool_wait and
+//   thread_pool_shutdown are called only from the thread that called
+//   thread_pool_init, never from inside a job. A submit from a job or from
+//   another thread can race shutdown -- the job may be lost, or a worker may
+//   never see the stop request and shutdown's join hangs -- and a submit from
+//   a job to its own worker deadlocks thread_pool_wait. Not checked at run time.
+//   A JOB MUST NOT WAIT FOR ANYTHING THE CALLER DOES AFTER thread_pool_shutdown
+//   RETURNS (a flag it sets later, a lock it holds across the call, the result
+//   of a later submit): shutdown waits for every submitted job, so that is a
+//   deadlock.
+//   _kr_thr_test_tid_dirty is TEST-ONLY (0, the default, is off): when it is
+//   nonzero, thr_spawn writes 0xFFFFFFFF00000000 into a new handle's tid slot
+//   before zeroing it, so a test can show that the slot is zeroed and read
+//   with a 32-bit mask.
+//   _kr_tp_test_pickup_gate is TEST-ONLY (0, the default, is off): when it
+//   holds the address of a word, each worker waits, before every load of its
+//   state word, until that word is nonzero and then 50 ms more.
+//
+// BARE METAL: thr_bare_config records the region for the SMP providers. Every
+// smp_mode other than 0 is unavailable in this build: it records
+// _kr_smp_fail_reason = 8, sets tp_n = 0 and continues cooperatively. thr_spawn
+// with stack == 0 halts (records _kr_thr_fail_reason = 1, then parks).
+
+import "ctx.kr"
+import "fiber.kr"
+import "relax.kr"
+
+static u64 tp_n = 0
+static u64 TP_MAX = 32
+static u64 TP_STACK_SIZE = 0x200000
+
+static u64 _kr_tp_h = 0              // TP_MAX handles
+static u64 _kr_tp_fn = 0
+static u64 _kr_tp_a0 = 0
+static u64 _kr_tp_a1 = 0
+static u64 _kr_tp_a2 = 0
+static u64 _kr_tp_state = 0          // 0 idle, 1 job, 2 done, 3 stop requested, 4 exiting
+static u64 _kr_tp_test_pickup_gate = 0
+static u64 _kr_thr_test_tid_dirty = 0   // TEST-ONLY (see the header); 0 = off
+
+static u64 _kr_thr_inited = 0
+static u64 _kr_thr_mode_b = 0        // arm64: 1 when TPIDR_EL0 belonged to someone else at thr_init
+static u64[24] _kr_thr_main_blk      // 192 bytes: the main thread's 64-aligned TCB is carved out of it
+static u64 _kr_thr_main_tcb = 0
+static u64[512] _kr_thr_tid_tab      // arm64 mode B: 256 x {tid word, tcb}
+static u64[1] _kr_thr_tid_rot
+static u64 THR_SLOT_RESERVED = 0xFFFFFFFE
+
+static u64 _kr_thr_fail_reason = 0
+static u64 _kr_smp_fail_reason = 0
+static u64 _kr_smp_fail_cpu = 0
+static u64 _kr_thr_bare_ncpu = 1
+static u64 _kr_thr_bare_mode = 0
+static u64 _kr_thr_bare_stack_base = 0
+static u64 _kr_thr_bare_stack_bytes = 0
+
+// ---------------------------------------------------------------- helpers
+
+fn _kr_thr_provider_l() -> u64 {
+    if get_arch_id() == 1 { return 1 }
+    if get_arch_id() == 2 { return 1 }
+    if get_arch_id() == 7 { return 1 }
+    if get_arch_id() == 8 { return 1 }
+    return 0
+}
+
+fn _kr_thr_provider_b0() -> u64 {
+    if get_arch_id() == 9 { return 1 }
+    if get_arch_id() == 10 { return 1 }
+    return 0
+}
+
+fn _kr_thr_x86() -> u64 {
+    if get_arch_id() == 1 { return 1 }
+    if get_arch_id() == 8 { return 1 }
+    return 0
+}
+
+fn _kr_thr_a64() -> u64 {
+    if get_arch_id() == 2 { return 1 }
+    if get_arch_id() == 7 { return 1 }
+    return 0
+}
+
+fn _kr_thr_sys(u64 x86, u64 a64, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6) -> u64 {
+    if get_arch_id() == 1 { return syscall_raw(x86, a1, a2, a3, a4, a5, a6) }
+    if get_arch_id() == 8 { return syscall_raw(x86, a1, a2, a3, a4, a5, a6) }
+    if get_arch_id() == 2 { return syscall_raw(a64, a1, a2, a3, a4, a5, a6) }
+    if get_arch_id() == 7 { return syscall_raw(a64, a1, a2, a3, a4, a5, a6) }
+    return 0
+}
+
+// alloc / dealloc / time_ns exist only where provider L runs: a bare-metal
+// slice refuses the builtins themselves, so every use sits in a literal arm.
+fn _kr_thr_alloc(u64 n) -> u64 {
+    if get_arch_id() == 1 { return alloc(n) }
+    if get_arch_id() == 2 { return alloc(n) }
+    if get_arch_id() == 7 { return alloc(n) }
+    if get_arch_id() == 8 { return alloc(n) }
+    return 0
+}
+
+fn _kr_thr_dealloc(u64 p) {
+    if get_arch_id() == 1 { dealloc(p) }
+    if get_arch_id() == 2 { dealloc(p) }
+    if get_arch_id() == 7 { dealloc(p) }
+    if get_arch_id() == 8 { dealloc(p) }
+}
+
+fn _kr_thr_now() -> u64 {
+    if get_arch_id() == 1 { return time_ns() }
+    if get_arch_id() == 2 { return time_ns() }
+    if get_arch_id() == 7 { return time_ns() }
+    if get_arch_id() == 8 { return time_ns() }
+    return 0
+}
+
+// FUTEX_WAIT_PRIVATE (128): park, wake, mutex, condvar, sem, barrier, once, pool.
+fn _kr_thr_futex_wait_private(u64 addr, u64 val) -> u64 {
+    return _kr_thr_sys(202, 98, addr, 128, val, 0, 0, 0)
+}
+
+// FUTEX_WAKE_PRIVATE (129).
+fn _kr_thr_futex_wake_private(u64 addr, u64 n) -> u64 {
+    return _kr_thr_sys(202, 98, addr, 129, n, 0, 0, 0)
+}
+
+// Plain, SHARED FUTEX_WAIT (0): ONLY for the CLONE_CHILD_CLEARTID tid word
+// (thr_join), whose exit-time wake from the kernel is a shared wake.
+fn _kr_thr_futex_wait_shared(u64 addr, u64 val) -> u64 {
+    return _kr_thr_sys(202, 98, addr, 0, val, 0, 0, 0)
+}
+
+fn _kr_thr_gettid() -> u64 { return _kr_thr_sys(186, 178, 0, 0, 0, 0, 0, 0) }
+
+fn _kr_thr_tpidr_el0() -> u64 {
+    u64 r = 0
+    if get_arch_id() == 2 { asm { "mrs x0, tpidr_el0" } out(x0 -> r) }
+    if get_arch_id() == 7 { asm { "mrs x0, tpidr_el0" } out(x0 -> r) }
+    return r
+}
+
+fn _kr_thr_set_tpidr_el0(u64 v) {
+    if get_arch_id() == 2 { asm { "msr tpidr_el0, x0" } in(v -> x0) }
+    if get_arch_id() == 7 { asm { "msr tpidr_el0, x0" } in(v -> x0) }
+}
+
+// Point this thread's identity at TCB h (provider L).
+fn _kr_thr_set_self(u64 h) {
+    if _kr_thr_x86() != 0 { _kr_thr_sys(158, 0, 0x1001, h, 0, 0, 0, 0) }
+    if _kr_thr_a64() != 0 {
+        if _kr_thr_mode_b == 0 { _kr_thr_set_tpidr_el0(h) }
+    }
+}
+
+// --- arm64 mode B slot table: reserve in the parent, fill in the child,
+// empty at exit. A lookup scans all 256 slots for the caller's own tid, so a
+// slot another thread is emptying or reserving can never match it.
+
+// Reserve a slot for TCB tcb; its index, or 0xFFFFFFFFFFFFFFFF when full.
+fn _kr_thr_slot_reserve(u64 tcb) -> u64 {
+    u64 start = atomic_add(_kr_thr_tid_rot, 1)
+    u64 k = 0
+    while k < 256 {
+        u64 i = (start + k) & 255
+        u64 s = _kr_thr_tid_tab + i * 16
+        if atomic_cas(s, 0, THR_SLOT_RESERVED) != 0 {
+            atomic_store(s + 8, tcb)
+            return i
+        }
+        k = k + 1
+    }
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+fn _kr_thr_slot_lookup() -> u64 {
+    u64 t = _kr_thr_gettid()
+    u64 i = 0
+    while i < 256 {
+        u64 s = _kr_thr_tid_tab + i * 16
+        if atomic_load(s) == t { return atomic_load(s + 8) }
+        i = i + 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------ init
+
+fn thr_init() {
+    if _kr_thr_inited != 0 { return }
+    _kr_thr_inited = 1
+    u64 h = (_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0
+    memset(h, 0, 128)
+    store64(h, h)
+    _kr_thr_main_tcb = h
+    if _kr_thr_provider_l() != 0 {
+        if _kr_thr_a64() != 0 {
+            if _kr_thr_tpidr_el0() != 0 { _kr_thr_mode_b = 1 }
+            if _kr_thr_mode_b != 0 {
+                u64 i = _kr_thr_slot_reserve(h)
+                store64(h + 64, i)
+                atomic_store(_kr_thr_tid_tab + i * 16, _kr_thr_gettid())
+            }
+        }
+        _kr_thr_set_self(h)
+    }
+    if _kr_thr_provider_b0() != 0 { _kr_thr_bare_init_self() }
+}
+
+// Bare metal: IA32_GS_BASE / TPIDR_EL1 -> the per-CPU block, whose +0 the
+// fiber switch keeps pointing at the running fiber's record.
+fn _kr_thr_bare_init_self() {
+    u64 blk = _kr_fib_cpu_blk
+    u64 r = fib_self()
+    store64(blk, r)
+    if get_arch_id() == 9 {
+        u64 m = 0xC0000101
+        u64 lo = blk & 0xFFFFFFFF
+        u64 hi = blk >> 32
+        asm { "wrmsr" } in(m -> rcx, lo -> rax, hi -> rdx)
+    }
+    if get_arch_id() == 10 { asm { "msr tpidr_el1, x0" } in(blk -> x0) }
+}
+
+fn thr_bare_config(u64 ncpu, u64 smp_mode, u64 stack_base, u64 stack_bytes_per_cpu) {
+    thr_init()
+    _kr_thr_bare_ncpu = ncpu
+    _kr_thr_bare_mode = smp_mode
+    _kr_thr_bare_stack_base = stack_base
+    _kr_thr_bare_stack_bytes = stack_bytes_per_cpu
+    if smp_mode != 0 {
+        // 8: the requested smp_mode is not available in this build or on this arch.
+        if _kr_smp_fail_reason == 0 { _kr_smp_fail_reason = 8 }
+        tp_n = 0
+    }
+}
+
+// Programming error on bare metal: record the first reason and park.
+fn _kr_thr_halt(u64 reason) {
+    if _kr_thr_fail_reason == 0 { _kr_thr_fail_reason = reason }
+    loop { spin_relax() }
+}
+
+// ------------------------------------------------------------ provider L
+
+// clone(flags, frame_sp, ptid = ctid = tid_ptr, tls = 0). Called through
+// call_ptr, which reads the result register: the parent gets the new tid (or
+// -errno) back; the child starts on frame_sp by running ctx_switch's restore
+// half on it (the frame is ctx_make's), which "returns" into ctx_tramp.
+@naked
+fn _kr_thr_clone(u64 flags, u64 frame_sp, u64 tid_ptr) {
+    if get_arch_id() == 1 {
+        asm {
+            "mov r10, rdx";                   // ctid = ptid = tid_ptr
+            "0x4D 0x31 0xC0";                 // xor r8, r8          (tls = 0)
+            "0xB8 0x38 0x00 0x00 0x00";       // mov eax, 56         (clone)
+            "syscall";
+            "0x48 0x85 0xC0";                 // test rax, rax
+            "0x75 0x0B";                      // jnz +11: the parent skips the child's 11 bytes
+            "pop r15";                        // child: the frame's restore half
+            "pop r14";
+            "pop r13";
+            "pop r12";
+            "pop rbx";
+            "pop rbp";
+            "ret";
+            "ret"                             // parent: rax = tid or -errno
+        }
+    }
+    if get_arch_id() == 8 {
+        asm {
+            "mov r10, rdx";                   // ctid = ptid = tid_ptr
+            "0x4D 0x31 0xC0";                 // xor r8, r8          (tls = 0)
+            "0xB8 0x38 0x00 0x00 0x00";       // mov eax, 56         (clone)
+            "syscall";
+            "0x48 0x85 0xC0";                 // test rax, rax
+            "0x75 0x0B";                      // jnz +11: the parent skips the child's 11 bytes
+            "pop r15";                        // child: the frame's restore half
+            "pop r14";
+            "pop r13";
+            "pop r12";
+            "pop rbx";
+            "pop rbp";
+            "ret";
+            "ret"                             // parent: rax = tid or -errno
+        }
+    }
+    if get_arch_id() == 2 {
+        asm {
+            "mov x4, x2";                     // ctid = ptid = tid_ptr
+            "mov x3, xzr";                    // tls = 0
+            "mov x8, #220";                   // clone
+            "svc #0";
+            "0xB50001A0";                     // cbnz x0, +13 instructions (the parent's ret)
+            "ldp x19, x20, [sp]";             // child: the frame's restore half
+            "ldp x21, x22, [sp, #16]";
+            "ldp x23, x24, [sp, #32]";
+            "ldp x25, x26, [sp, #48]";
+            "ldp x27, x28, [sp, #64]";
+            "ldp x29, x30, [sp, #80]";
+            "0x6D4627E8";                     // ldp d8, d9, [sp, #96]
+            "0x6D472FEA";                     // ldp d10, d11, [sp, #112]
+            "0x6D4837EC";                     // ldp d12, d13, [sp, #128]
+            "0x6D493FEE";                     // ldp d14, d15, [sp, #144]
+            "add sp, sp, #160";
+            "ret";
+            "ret"                             // parent: x0 = tid or -errno
+        }
+    }
+    if get_arch_id() == 7 {
+        asm {
+            "mov x4, x2";                     // ctid = ptid = tid_ptr
+            "mov x3, xzr";                    // tls = 0
+            "mov x8, #220";                   // clone
+            "svc #0";
+            "0xB50001A0";                     // cbnz x0, +13 instructions (the parent's ret)
+            "ldp x19, x20, [sp]";             // child: the frame's restore half
+            "ldp x21, x22, [sp, #16]";
+            "ldp x23, x24, [sp, #32]";
+            "ldp x25, x26, [sp, #48]";
+            "ldp x27, x28, [sp, #64]";
+            "ldp x29, x30, [sp, #80]";
+            "0x6D4627E8";                     // ldp d8, d9, [sp, #96]
+            "0x6D472FEA";                     // ldp d10, d11, [sp, #112]
+            "0x6D4837EC";                     // ldp d12, d13, [sp, #128]
+            "0x6D493FEE";                     // ldp d14, d15, [sp, #144]
+            "add sp, sp, #160";
+            "ret";
+            "ret"                             // parent: x0 = tid or -errno
+        }
+    }
+}
+
+// The new thread's first function (ctx_tramp calls it with the handle).
+fn _kr_thr_entry(u64 h) -> u64 {
+    if _kr_thr_mode_b != 0 {
+        atomic_store(_kr_thr_tid_tab + load64(h + 64) * 16, _kr_thr_gettid())
+    }
+    _kr_thr_set_self(h)
+    u64 rc = call_ptr(load64(h + 16), load64(h + 24))
+    atomic_store(h + 32, rc)
+    return rc
+}
+
+// ctx_tramp's on_exit for provider-L threads: leave the thread (exit, never
+// exit_group). The kernel then zeroes the tid word and wakes thr_join.
+fn _kr_thr_exit_now(u64 rc) {
+    if _kr_thr_mode_b != 0 {
+        u64 h = _kr_thr_slot_lookup()
+        if h != 0 {
+            atomic_cas(_kr_thr_tid_tab + load64(h + 64) * 16, _kr_thr_gettid(), 0)
+        }
+    }
+    loop { _kr_thr_sys(60, 93, rc, 0, 0, 0, 0, 0) }
+}
+
+fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
+    u64 blk = _kr_thr_alloc(192)
+    if blk == 0 { return 0 }
+    u64 h = (blk + 63) & 0xFFFFFFFFFFFFFFC0
+    memset(h, 0, 128)
+    store64(h, h)
+    store64(h + 16, fn_ptr)
+    store64(h + 24, arg)
+    store64(h + 56, blk)
+    // Test hook: leave the tid slot's upper half dirty, as a reused block
+    // would, before the zeroing store below.
+    if _kr_thr_test_tid_dirty != 0 { store64(h + 8, 0xFFFFFFFF00000000) }
+    if _kr_thr_mode_b != 0 {
+        u64 i = _kr_thr_slot_reserve(h)
+        if i == 0xFFFFFFFFFFFFFFFF {
+            _kr_thr_dealloc(blk)
+            return 0
+        }
+        store64(h + 64, i)
+    }
+    u64 bytes = stack_bytes
+    if stack == 0 {
+        if bytes == 0 { bytes = TP_STACK_SIZE }
+        u64 sa = _kr_thr_alloc(bytes + 8192)
+        if sa == 0 {
+            _kr_thr_spawn_undo(h, blk)
+            return 0
+        }
+        u64 guard = (sa + 4095) & 0xFFFFFFFFFFFFF000
+        _kr_thr_sys(10, 226, guard, 4096, 0, 0, 0, 0)
+        stack = guard + 4096
+        bytes = sa + bytes + 8192 - stack
+        store64(h + 40, sa)
+    }
+    store64(h + 48, bytes)
+    atomic_store(h + 8, 0)
+    u64 frame = ctx_make(stack, bytes, fn_addr("_kr_thr_entry"), h, fn_addr("_kr_thr_exit_now"))
+    u64 r = call_ptr(fn_addr("_kr_thr_clone"), 0x350F00, frame, h + 8)
+    if r > 0x7FFFFFFFFFFFFFFF || r == 0 {
+        // clone failed (-errno): give back what was taken, in reverse order.
+        if load64(h + 40) != 0 { _kr_thr_dealloc(load64(h + 40)) }
+        _kr_thr_spawn_undo(h, blk)
+        return 0
+    }
+    return h
+}
+
+// Release a not-started handle: its mode-B slot (RESERVED -> EMPTY), then the block.
+fn _kr_thr_spawn_undo(u64 h, u64 blk) {
+    if _kr_thr_mode_b != 0 {
+        atomic_cas(_kr_thr_tid_tab + load64(h + 64) * 16, THR_SLOT_RESERVED, 0)
+    }
+    _kr_thr_dealloc(blk)
+}
+
+fn _kr_thr_join_l(u64 h) -> u64 {
+    loop {
+        u64 t = atomic_load(h + 8) & 0xFFFFFFFF
+        if t == 0 { break }
+        _kr_thr_futex_wait_shared(h + 8, t)
+    }
+    u64 rc = atomic_load(h + 32)
+    u64 sa = load64(h + 40)
+    if sa != 0 { _kr_thr_dealloc(sa) }
+    _kr_thr_dealloc(load64(h + 56))
+    return rc
+}
+
+fn _kr_thr_cpu_count_l() -> u64 {
+    u8[128] buf
+    memset(buf, 0, 128)
+    u64 n = _kr_thr_sys(204, 123, 0, 128, buf, 0, 0, 0)
+    if n > 128 { return 1 }
+    u64 c = 0
+    u64 i = 0
+    while i < n {
+        u64 b = buf[i]
+        while b != 0 {
+            c = c + (b & 1)
+            b = b >> 1
+        }
+        i = i + 1
+    }
+    if c == 0 { return 1 }
+    return c
+}
+
+// ----------------------------------------------------------- provider B0
+
+fn _kr_thr_spawn_b0(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
+    // 1: thr_spawn with stack 0 on bare metal (there is no allocator to use).
+    if stack == 0 { _kr_thr_halt(1) }
+    return fib_create(fn_ptr, arg, stack, stack_bytes)
+}
+
+fn _kr_thr_join_b0(u64 h) -> u64 {
+    while fib_done(h) == 0 { fib_yield() }
+    u64 rc = fib_rc(h)
+    fib_free(h)
+    return rc
+}
+
+fn _kr_thr_park_b0(u64 addr, u64 expected) {
+    while (atomic_load(addr) & 0xFFFFFFFF) == (expected & 0xFFFFFFFF) {
+        if fib_others_runnable() != 0 { fib_yield() } else { spin_relax() }
+    }
+}
+
+// --------------------------------------------------------------- the API
+
+fn thr_spawn(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
+    thr_init()
+    if _kr_thr_provider_l() != 0 { return _kr_thr_spawn_l(fn_ptr, arg, stack, stack_bytes) }
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_spawn_b0(fn_ptr, arg, stack, stack_bytes) }
+    return 0
+}
+
+fn thr_join(u64 h) -> u64 {
+    if h == 0 { return 0 }
+    if _kr_thr_provider_l() != 0 { return _kr_thr_join_l(h) }
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_join_b0(h) }
+    return 0
+}
+
+fn thr_exit(u64 rc) {
+    thr_init()
+    if _kr_thr_provider_l() != 0 {
+        atomic_store(thr_self() + 32, rc)
+        _kr_thr_exit_now(rc)
+    }
+    if _kr_thr_provider_b0() != 0 { fib_exit(rc) }
+    // No provider (Windows, macOS): the only thread is the process.
+    if get_arch_id() == 3 { exit(rc) }
+    if get_arch_id() == 4 { exit(rc) }
+    if get_arch_id() == 5 { exit(rc) }
+    if get_arch_id() == 6 { exit(rc) }
+}
+
+fn thr_yield() {
+    if _kr_thr_provider_l() != 0 { _kr_thr_sys(24, 124, 0, 0, 0, 0, 0, 0) }
+    if _kr_thr_provider_b0() != 0 { fib_yield() }
+}
+
+fn thr_self() -> u64 {
+    thr_init()
+    u64 r = _kr_thr_main_tcb
+    if get_arch_id() == 1 { asm { "mov rax, gs:[0]" } out(rax -> r) }
+    if get_arch_id() == 8 { asm { "mov rax, gs:[0]" } out(rax -> r) }
+    if _kr_thr_a64() != 0 {
+        if _kr_thr_mode_b != 0 { r = _kr_thr_slot_lookup() } else { r = _kr_thr_tpidr_el0() }
+    }
+    if get_arch_id() == 9 { asm { "mov rax, gs:[0]" } out(rax -> r) }
+    if get_arch_id() == 10 {
+        u64 blk = 0
+        asm { "mrs x0, tpidr_el1" } out(x0 -> blk)
+        r = load64(blk)
+    }
+    return r
+}
+
+fn thr_cpu_count() -> u64 {
+    if _kr_thr_provider_l() != 0 { return _kr_thr_cpu_count_l() }
+    return 1
+}
+
+fn thr_park(u64 addr, u64 expected) {
+    if _kr_thr_provider_l() != 0 { _kr_thr_futex_wait_private(addr, expected & 0xFFFFFFFF) }
+    if _kr_thr_provider_b0() != 0 { _kr_thr_park_b0(addr, expected) }
+}
+
+fn thr_wake(u64 addr, u64 n) {
+    if _kr_thr_provider_l() != 0 {
+        u64 k = n
+        if k > 0x7FFFFFFF { k = 0x7FFFFFFF }
+        _kr_thr_futex_wake_private(addr, k)
+    }
+}
+
+// -------------------------------------------------------------- the pool
+
+// Test-only pickup hook (see the header): off unless a test sets the gate.
+fn _kr_tp_pickup_hook() {
+    u64 g = _kr_tp_test_pickup_gate
+    if g == 0 { return }
+    while atomic_load(g) == 0 { spin_relax() }
+    u64 t0 = _kr_thr_now()
+    while _kr_thr_now() - t0 < 50000000 { spin_relax() }
+}
+
+fn _kr_tp_worker(u64 wid) -> u64 {
+    u64 st = _kr_tp_state + wid * 8
+    loop {
+        _kr_tp_pickup_hook()
+        u64 s = atomic_load(st)
+        while s != 1 && s != 3 {
+            thr_park(st, s)
+            _kr_tp_pickup_hook()
+            s = atomic_load(st)
+        }
+        if s == 3 {
+            if atomic_cas(st, 3, 4) != 0 { return 0 }
+        }
+        if s == 1 {
+            u64 o = wid * 8
+            call_ptr(load64(_kr_tp_fn + o), load64(_kr_tp_a0 + o), load64(_kr_tp_a1 + o), load64(_kr_tp_a2 + o))
+            // CAS, not a store: never turn shutdown's 3 back into 2. (With the
+            // single-submitter contract shutdown waits while the word is 1, so
+            // this CAS cannot fail; it stays as a guard.)
+            if atomic_cas(st, 1, 2) == 0 {
+                if atomic_cas(st, 3, 4) != 0 {
+                    thr_wake(st, 1)
+                    return 0
+                }
+            }
+            thr_wake(st, 1)
+        }
+    }
+}
+
+fn thread_pool_init(u64 n) {
+    if n > TP_MAX { n = TP_MAX }
+    if tp_n >= n { return }
+    thr_init()
+    if _kr_thr_provider_l() == 0 { return }
+    if _kr_tp_state == 0 {
+        _kr_tp_h = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_fn = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a0 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a1 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a2 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_state = _kr_thr_alloc(TP_MAX * 8)
+    }
+    u64 worker = fn_addr("_kr_tp_worker")
+    u64 i = tp_n
+    while i < n {
+        atomic_store(_kr_tp_state + i * 8, 0)
+        u64 h = thr_spawn(worker, i, 0, TP_STACK_SIZE)
+        if h == 0 { break }
+        store64(_kr_tp_h + i * 8, h)
+        i = i + 1
+    }
+    tp_n = i
+}
+
+fn thread_pool_submit(u64 wid, u64 fn_ptr, u64 a0, u64 a1, u64 a2) {
+    if wid >= tp_n {
+        call_ptr(fn_ptr, a0, a1, a2)
+        return
+    }
+    u64 o = wid * 8
+    store64(_kr_tp_fn + o, fn_ptr)
+    store64(_kr_tp_a0 + o, a0)
+    store64(_kr_tp_a1 + o, a1)
+    store64(_kr_tp_a2 + o, a2)
+    u64 st = _kr_tp_state + o
+    atomic_store(st, 1)
+    thr_wake(st, 1)
+}
+
+fn thread_pool_wait() {
+    u64 i = 0
+    while i < tp_n {
+        u64 st = _kr_tp_state + i * 8
+        u64 s = atomic_load(st)
+        if s != 0 {
+            while s != 2 {
+                thr_park(st, s)
+                s = atomic_load(st)
+            }
+            atomic_cas(st, 2, 0)
+        }
+        i = i + 1
+    }
+}
+
+fn thread_pool_shutdown() {
+    u64 i = 0
+    while i < tp_n {
+        u64 st = _kr_tp_state + i * 8
+        // A submitted job always runs: wait while the word is 1 (the worker's
+        // CAS 1->2 wakes us), then move 0 or 2 to 3.
+        loop {
+            u64 c = atomic_load(st)
+            if c == 1 {
+                thr_park(st, 1)
+            } else if c == 3 || c == 4 {
+                break
+            } else if atomic_cas(st, c, 3) != 0 {
+                break
+            }
+        }
+        thr_wake(st, 1)
+        i = i + 1
+    }
+    i = 0
+    while i < tp_n {
+        thr_join(load64(_kr_tp_h + i * 8))
+        i = i + 1
+    }
+    if _kr_tp_state != 0 {
+        _kr_thr_dealloc(_kr_tp_h)
+        _kr_thr_dealloc(_kr_tp_fn)
+        _kr_thr_dealloc(_kr_tp_a0)
+        _kr_thr_dealloc(_kr_tp_a1)
+        _kr_thr_dealloc(_kr_tp_a2)
+        _kr_thr_dealloc(_kr_tp_state)
+    }
+    _kr_tp_h = 0
+    _kr_tp_fn = 0
+    _kr_tp_a0 = 0
+    _kr_tp_a1 = 0
+    _kr_tp_a2 = 0
+    _kr_tp_state = 0
+    tp_n = 0
+}

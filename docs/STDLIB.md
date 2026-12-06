@@ -1,8 +1,8 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **58 modules, 780 functions**. This
+The standard library lives in `std/*.kr` — **61 modules, 862 functions**. This
 document covers the **19 general-purpose modules** in the index below (307 of
-those functions). The other **39 modules (473 functions) are not documented
+those functions). The other **42 modules (555 functions) are not documented
 here** — read their source directly. They fall into six groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
@@ -20,10 +20,11 @@ here** — read their source directly. They fall into six groups:
   (3 modules, 54 functions);
 - `android` (NativeActivity, ANativeWindow, input, EGL/GLES and AAudio
   bindings; 19 functions);
-- the threads library, freestanding (in progress) — `relax` (`spin_relax`, the
-  spin-loop hint) and `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`, execution
-  contexts on Linux, Android and `--target=none`, x86_64 and arm64)
-  (2 modules, 7 functions);
+- the threads library, freestanding (in progress) — `relax` (`spin_relax`),
+  `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`), `fiber` (cooperative
+  fibers), `thread` (`thr_*` on Linux/Android and bare-metal fibers, the
+  thread.mlr-compatible pool) and `sync` (spin, mutex, condvar, semaphore,
+  barrier, once); the API is in each file's header (5 modules, 89 functions);
 - `apexrift` (18 functions).
 
 **Three of those modules define no functions at all** — `gmc_constants`,

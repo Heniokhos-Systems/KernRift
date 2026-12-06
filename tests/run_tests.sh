@@ -3526,12 +3526,12 @@ for _std in "$DIR"/../std/*.kr; do
     fi
 done
 # Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 58 since FT-L1's relax.kr and ctx.kr (56 since android.kr joined std/; 55
+# 61 since FT-L1's relax, ctx, fiber, thread and sync (56 since android.kr joined std/; 55
 # before; sys.kr, win32.kr and args.kr joined after the GPU bring-up modules
 # at f54921f..5f1cb95); every one is still rejected.
-if [ "$RV_SEEN" != "58" ]; then
+if [ "$RV_SEEN" != "61" ]; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 58 -- the glob found the wrong set"
+    echo "  swept $RV_SEEN std modules, expected 61 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected: at their first u64, relax.kr at its asm)"
@@ -24550,7 +24550,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:490) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:491) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #

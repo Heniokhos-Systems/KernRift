@@ -15,6 +15,19 @@ registers (x86_64 `rbx` `rbp` `r12`-`r15`; arm64 `x19`-`x30` and `d8`-`d15`) and
 `ctx_tramp` is the frame's first return. Linux, Android and `--target=none`, x86_64 and arm64, IR
 only. The core the fiber and thread modules are built on.
 
+**`std/fiber.kr`, `std/thread.kr`, `std/sync.kr`: the threads library core (FT-L1).** Fibers
+(`fib_create/yield/switch/exit/run`, caller stacks, no allocation). Threads: `thr_spawn/join/exit/
+yield/self/cpu_count/park/wake` -- on Linux and Android raw `clone` + futex threads (join waits on
+the CLONE_CHILD_CLEARTID tid word with a shared futex wait, so a stack is reused only after its
+thread has left it; identity through `gs` on x86_64 and `tpidr_el0` on arm64, with a gettid slot
+table when foreign TLS owns it); on `--target=none` cooperative fibers on the boot CPU
+(`thr_bare_config`; every SMP mode records reason 8 until the SMP providers land). Windows and macOS
+get the single-threaded fallback until their providers. MLRift's `thread_pool_*` API with its
+statics: `wid >= tp_n` runs inline, `thread_pool_init(0)` is valid, and `thread_pool_shutdown` waits
+for submitted jobs, then joins every worker before freeing anything (MLRift #343). Locks in caller
+memory: ticket spin, 3-state futex mutex, sequence condvar, semaphore, sense-reversing barrier,
+`once`. All IR-only, Linux/Android/bare x86_64 and arm64.
+
 **`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
 leaf module, so every module of the threads library shares one body.
 
