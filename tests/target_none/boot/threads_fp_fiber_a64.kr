@@ -1,0 +1,135 @@
+// FT-L1 boot-gate subject (L_threads_fp_fiber_switch_a64, B7 boot-CPU leg): floating point across
+// fiber switches on bare metal, arm64, with FP/SIMD enabled by the entry
+// stub (F1). Two fibers run f64 recurrences, yielding every step, and check
+// the result against the same arithmetic done without a switch.
+// Also: d8-d15 (AAPCS64 callee-saved) are set in one asm block that calls
+// fib_yield(), while the other fiber overwrites all of them.
+// Prints `FPFIB PASS` or `FPFIB FAIL <check>`.
+import "../std/uart_pl011.kr"
+import "../std/thread.kr"
+
+static u64[4096] stk_a
+static u64[4096] stk_b
+static u64[8] fails
+static u64[16] got
+static u64[8] clob_ready
+
+fn rec(f64 x0, f64 m, f64 c, u64 steps, u64 yield_each) -> f64 {
+    f64 x = x0
+    u64 i = 0
+    while i < steps {
+        x = x * m + c
+        if x > 1000000.0 { x = x / 1000.0 }
+        if yield_each != 0 { thr_yield() }
+        i = i + 1
+    }
+    return x
+}
+
+fn fa(u64 arg) -> u64 {
+    f64 want = rec(1.25, 1.5, 0.25, 40, 0)
+    f64 x = rec(1.25, 1.5, 0.25, 40, 1)
+    if x != want { store64(fails, 1) }
+    // Only once fb is in its clobber-then-yield loop, so the yield inside
+    // keep_d always resumes after fb overwrote d8-d15.
+    while atomic_load(clob_ready) == 0 { thr_yield() }
+    keep_d()
+    return 0
+}
+
+fn fb(u64 arg) -> u64 {
+    f64 want = rec(3.5, 1.25, 0.125, 60, 0)
+    f64 x = rec(3.5, 1.25, 0.125, 60, 1)
+    if x != want { store64(fails + 8, 1) }
+    atomic_store(clob_ready, 1)
+    u64 k = 0
+    while k < 4 {
+        clobber_d()
+        thr_yield()
+        k = k + 1
+    }
+    return 0
+}
+
+// d8-d15 set in one asm block, fib_yield() called from inside it, read back:
+// the other fiber overwrites all eight meanwhile.
+fn keep_d() {
+    u64 sw = fn_addr("fib_yield")
+    u64 b = 0x4000
+    u64 g = got
+    asm {
+            "add x12, x10, #0";
+            "0x9E670188";              // fmov d8, x12
+            "add x12, x10, #1";
+            "0x9E670189";              // fmov d9, x12
+            "add x12, x10, #2";
+            "0x9E67018A";              // fmov d10, x12
+            "add x12, x10, #3";
+            "0x9E67018B";              // fmov d11, x12
+            "add x12, x10, #4";
+            "0x9E67018C";              // fmov d12, x12
+            "add x12, x10, #5";
+            "0x9E67018D";              // fmov d13, x12
+            "add x12, x10, #6";
+            "0x9E67018E";              // fmov d14, x12
+            "add x12, x10, #7";
+            "0x9E67018F";              // fmov d15, x12
+            "stp x10, x11, [sp, #-16]!";
+            "blr x9";                     // fib_yield()
+            "ldp x10, x11, [sp], #16";
+            "0x9E66010C";              // fmov x12, d8
+            "str x12, [x11, #0]";
+            "0x9E66012C";              // fmov x12, d9
+            "str x12, [x11, #8]";
+            "0x9E66014C";              // fmov x12, d10
+            "str x12, [x11, #16]";
+            "0x9E66016C";              // fmov x12, d11
+            "str x12, [x11, #24]";
+            "0x9E66018C";              // fmov x12, d12
+            "str x12, [x11, #32]";
+            "0x9E6601AC";              // fmov x12, d13
+            "str x12, [x11, #40]";
+            "0x9E6601CC";              // fmov x12, d14
+            "str x12, [x11, #48]";
+            "0x9E6601EC";              // fmov x12, d15
+            "str x12, [x11, #56]"
+    } in(sw -> x9, b -> x10, g -> x11)
+      clobbers(x0, x1, x2, x3, x4, x5, x6, x7, x8, x12, x13, x14, x15, x16, x17, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30)
+    u64 i = 0
+    while i < 8 {
+        if load64(got + i * 8) != b + i { store64(fails + 16, i + 1) }
+        i = i + 1
+    }
+}
+
+fn clobber_d() {
+    u64 j = 0xBAD
+    asm {
+            "0x9E670128";              // fmov d8, x9
+            "0x9E670129";              // fmov d9, x9
+            "0x9E67012A";              // fmov d10, x9
+            "0x9E67012B";              // fmov d11, x9
+            "0x9E67012C";              // fmov d12, x9
+            "0x9E67012D";              // fmov d13, x9
+            "0x9E67012E";              // fmov d14, x9
+            "0x9E67012F";              // fmov d15, x
+    } in(j -> x9)
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    u64 ha = thr_spawn(fn_addr("fa"), 0, stk_a, 32768)
+    u64 hb = thr_spawn(fn_addr("fb"), 1, stk_b, 32768)
+    thr_join(ha)
+    thr_join(hb)
+    u64 r = 0
+    if load64(fails) != 0 { r = 1 }
+    if load64(fails + 8) != 0 { r = 2 }
+    if load64(fails + 16) != 0 { r = 10 + load64(fails + 16) }
+    if r == 0 { println_str("FPFIB PASS") } else {
+        print_str("FPFIB FAIL ")
+        print(r)
+        println_str("")
+    }
+    return 0
+}

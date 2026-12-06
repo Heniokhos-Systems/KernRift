@@ -1,0 +1,70 @@
+// FT-L1 boot-gate subject (L_threads_fibers_x86, B1): provider B0, cooperative fibers on the
+// boot CPU, x86_64. Prints one line: `THREADS PASS <rounds>` or
+// `THREADS FAIL <check>`. Checks: two threads (fibers on caller stacks) ping-pong
+// through thr_park/thr_wake and thr_yield; thr_self is each one's own record
+// (IA32_GS_BASE / TPIDR_EL1 -> the per-CPU block), checked against each one's
+// spawn handle; thr_join returns each
+// result; thr_bare_config with smp_mode 1 records reason 8 and leaves tp_n 0,
+// and pool jobs then run inline.
+import "../std/uart_16550.kr"
+import "../std/thread.kr"
+
+static u64[4096] stk_a
+static u64[4096] stk_b
+static u64[8] word
+static u64[8] trace
+static u64[8] bad
+static u64[8] inl
+static u64[2] hs
+
+fn side(u64 who) -> u64 {
+    u64 me = thr_self()
+    if me != load64(hs + who * 8) || load64(me) != me { store64(bad, 1) }
+    u64 i = 0
+    while i < 50 {
+        // wait for my turn: word's low bit says whose turn it is
+        while (atomic_load(word) & 1) != who { thr_park(word, atomic_load(word)) }
+        if thr_self() != me { store64(bad, 2) }
+        store64(trace, load64(trace) + 1)
+        atomic_add(word, 1)
+        thr_wake(word, 1)
+        thr_yield()
+        i = i + 1
+    }
+    return 100 + who
+}
+
+fn job(u64 a, u64 b, u64 c) { store64(inl, a + b + c) }
+
+fn main() -> uint64 {
+    uart16550_init()
+    thr_bare_config(4, 1, 0, 0)
+    u64 r = 0
+    if _kr_smp_fail_reason != 8 { r = 1 }
+    if tp_n != 0 { r = 2 }
+    thread_pool_init(4)
+    thread_pool_submit(0, fn_addr("job"), 1, 2, 3)
+    thread_pool_wait()
+    if load64(inl) != 6 { r = 3 }
+    u64 ha = thr_spawn(fn_addr("side"), 0, stk_a, 32768)
+    u64 hb = thr_spawn(fn_addr("side"), 1, stk_b, 32768)
+    store64(hs, ha)
+    store64(hs + 8, hb)
+    if ha == 0 || hb == 0 { r = 4 }
+    if r == 0 {
+        if thr_join(ha) != 100 { r = 5 }
+        if thr_join(hb) != 101 { r = 6 }
+        if load64(trace) != 100 { r = 7 }
+        if load64(bad) != 0 { r = 8 + load64(bad) }
+        if thr_self() != load64(thr_self()) { r = 11 }
+    }
+    if r == 0 {
+        print_str("THREADS PASS ")
+        print(load64(trace))
+    } else {
+        print_str("THREADS FAIL ")
+        print(r)
+    }
+    println_str("")
+    return 0
+}

@@ -42169,6 +42169,336 @@ for TC_A in x86_64 arm64; do
 done
 rm -rf $TC_D
 
+# --- FT-L1: the threads library (std/relax.kr, ctx.kr, fiber.kr, thread.kr,
+# sync.kr) on Linux -- spec rows H1-H3, H6, H7, L1, FH1, N1 and the note's
+# pool and identity rows. Programs in tests/threads/, each importing the REAL
+# modules (../../std/...). A mutation control builds the same program against a
+# copy of std/ with exactly one documented edit (th_mutant), and the row checks
+# the edit applied. IR only: the library is not in --legacy's matrix. Red before
+# the library exists (the imports do not resolve).
+# Counts: x86_64 native full; arm64 under qemu-user small (emulated exclusives
+# are slow); arm64 native (the Pi, G-ARM) full.
+TH_D=$SUITE_TMP/ft_threads; rm -rf $TH_D; mkdir -p $TH_D
+TH_NATIVE_A64=0; [ "$RUN_ARCH" = arm64 ] && TH_NATIVE_A64=1
+# th_build ARCH SRC OUT [TREE] -> 0 when built (TREE: a copied repo root for mutants)
+th_build() {
+    local src="$2"
+    [ -n "${4:-}" ] && src="$4/tests/threads/$(basename "$2")"
+    rm -f "$3"
+    TH_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 --target=linux "$src" -o "$3" 2>&1)
+    [ -f "$3" ] && chmod +x "$3"
+}
+# th_exec ARCH BIN SECS [ARGS...] -> echoes the exit status (124/137 = timed out)
+th_exec() {
+    local a=$1 b=$2 s=$3; shift 3
+    local r=""
+    [ "$a" = arm64 ] && [ "$RUN_ARCH" != arm64 ] && r="$ARCH_QEMU_A64"
+    [ "$a" = x86_64 ] && [ "$RUN_ARCH" != x86_64 ] && r="$ARCH_QEMU_X86"
+    ( ulimit -c 0; timeout -k 2 "$s" $r "$b" "$@" < /dev/null > "$b.out" 2>&1; echo $? ) 2>/dev/null
+}
+# th_mutant NAME FILE PY-OLD PY-NEW -> a repo copy at $TH_D/m_NAME with one edit
+# (python literal strings, exact match, exactly once); 0 if applied.
+th_mutant() {
+    rm -rf "$TH_D/m_$1"; mkdir -p "$TH_D/m_$1/std" "$TH_D/m_$1/tests"
+    cp "$DIR"/../std/*.kr "$TH_D/m_$1/std/"; cp -r "$DIR/threads" "$TH_D/m_$1/tests/"
+    [ -f "$TH_D/m_$1/$2" ] || return 1
+    python3 - "$TH_D/m_$1/$2" "$3" "$4" <<'THPY'
+import sys
+p, a, b = sys.argv[1], sys.argv[2].encode().decode('unicode_escape'), sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, b))
+THPY
+}
+th_pass() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
+th_fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; }
+
+for TH_A in x86_64 arm64; do
+    TH_QEMU=0; [ $TH_A = arm64 ] && [ $TH_NATIVE_A64 = 0 ] && TH_QEMU=1
+    # ---- H1/H2: thread_pool_hello (ML's example, import line only) ----
+    TH_R=threads_pool_hello_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        TH_N=100; [ $TH_QEMU = 1 ] && TH_N=10
+        if th_build $TH_A "$DIR/threads/pool_hello.kr" $TH_D/ph; then
+            TH_OK=0; TH_LAST=""
+            for TH_I in $(seq $TH_N); do
+                TH_LAST=$(th_exec $TH_A $TH_D/ph 30)
+                [ "$TH_LAST" = 0 ] && grep -q '^PASS$' $TH_D/ph.out && TH_OK=$((TH_OK + 1))
+            done
+            if [ $TH_OK = $TH_N ]; then th_pass $TH_R "$TH_N/$TH_N runs counter=6000 PASS"
+            else th_fail $TH_R "$TH_OK/$TH_N runs passed; last exit $TH_LAST: $(tail -2 $TH_D/ph.out | tr '\n' ' ')"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    fi
+    # ---- H1/H2: stress rows and their _nolock_controls ----
+    for TH_P in spin mutex cond sem barrier once; do
+        TH_N=100000; [ $TH_P = barrier ] && TH_N=20000; [ $TH_QEMU = 1 ] && TH_N=5000
+        TH_R=threads_${TH_P}_$TH_A; TOTAL=$((TOTAL + 1))
+        if or_runner $TH_A "$TH_R"; then
+            if th_build $TH_A "$DIR/threads/stress_$TH_P.kr" $TH_D/s_$TH_P; then
+                TH_RC=$(th_exec $TH_A $TH_D/s_$TH_P 60 $TH_N)
+                if [ "$TH_RC" = 42 ]; then th_pass $TH_R "4 threads x $TH_N"
+                else th_fail $TH_R "exit $TH_RC, want 42 (4 threads x $TH_N; exit codes in tests/threads/stress_$TH_P.kr)"; fi
+            else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+        fi
+        TH_R=threads_${TH_P}_nolock_control_$TH_A; TOTAL=$((TOTAL + 1))
+        if or_runner $TH_A "$TH_R"; then
+            sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
+            TH_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$TH_P.kr")
+            if [ "$TH_CN" -lt 1 ]; then th_fail $TH_R "stress_$TH_P.kr has no '// LOCK' lines -- the control would be the program itself"
+            elif th_build $TH_A "$DIR/threads/.ctl_$TH_P.$$.kr" $TH_D/c_$TH_P; then
+                TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N)
+                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC (wrong result or no progress)"
+                else th_fail $TH_R "the program without its synchronisation still exited 42 -- the stress row cannot tell the primitive from none"; fi
+            else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+            rm -f "$DIR/threads/.ctl_$TH_P.$$.kr"
+        fi
+    done
+    # ---- H6: join with stack reuse, dirty tid upper half, and controls ----
+    TH_N=1000; [ $TH_QEMU = 1 ] && TH_N=200
+    for TH_V in plain dirty; do
+        TH_R=threads_join_stack_reuse_$TH_A; [ $TH_V = dirty ] && TH_R=threads_join_dirty_tid_slot_$TH_A
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jr; then
+            TH_RC=$(th_exec $TH_A $TH_D/jr 30 $TH_N $TH_V)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_N spawn/join on one stack${TH_V:+ ($TH_V tid slot)}"
+            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a join never returned)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    # op-128 control: thr_join's shared wait made private -> never woken
+    TH_R=threads_join_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant op128 std/thread.kr '    return _kr_thr_sys(202, 98, addr, 0, val, 0, 0, 0)' '    return _kr_thr_sys(202, 98, addr, 128, val, 0, 0, 0)'; then th_fail $TH_R "the op-0 wait in _kr_thr_futex_wait_shared was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jm $TH_D/m_op128; then
+            TH_RC=$(th_exec $TH_A $TH_D/jm 10 $TH_N plain)
+            case $TH_RC in 124|137) th_pass $TH_R "thr_join with FUTEX_WAIT_PRIVATE timed out: the kernel's CHILD_CLEARTID wake is shared" ;;
+                *) th_fail $TH_R "the op-128 join exited $TH_RC instead of hanging -- the row does not tell the two waits apart" ;; esac
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+    # dirty-slot double mutant: no zeroing store AND no 32-bit mask (each alone
+    # survives by design: note section 3) -> a join never sees 0
+    TH_R=threads_join_dirty_tid_double_mutant_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_mutant dbl std/thread.kr '    atomic_store(h + 8, 0)\n' '' && python3 - "$TH_D/m_dbl/std/thread.kr" 2>/dev/null <<'THPY'
+import sys
+p = sys.argv[1]; s = open(p).read(); a = '        u64 t = atomic_load(h + 8) & 0xFFFFFFFF\n'
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, '        u64 t = atomic_load(h + 8)\n'))
+THPY
+        then
+            if th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jd $TH_D/m_dbl; then
+                TH_RC=$(th_exec $TH_A $TH_D/jd 10 $TH_N dirty)
+                case $TH_RC in 124|137) th_pass $TH_R "without the zeroing store and the mask the tid word never read 0 (upper half dirty): timed out" ;;
+                    *) th_fail $TH_R "exit $TH_RC: the double mutant did not hang -- the dirty-slot leg does not test the tid word's width" ;; esac
+            else th_fail $TH_R "mutant does not compile"; fi
+        else th_fail $TH_R "the zeroing store or the mask was not found exactly once -- the control never ran"; fi
+    fi
+    # ---- H7: shutdown -> init cycles, and the op-128 control ----
+    TH_R=threads_pool_shutdown_init_cycles_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pc; then
+            TH_RC=$(th_exec $TH_A $TH_D/pc 60)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown"
+            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    fi
+    TH_R=threads_pool_shutdown_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if [ -d $TH_D/m_op128 ] && th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pm $TH_D/m_op128; then
+            TH_RC=$(th_exec $TH_A $TH_D/pm 10)
+            case $TH_RC in 124|137) th_pass $TH_R "shutdown's join with FUTEX_WAIT_PRIVATE timed out" ;;
+                *) th_fail $TH_R "exit $TH_RC instead of a hang -- the cycles row does not tell the two waits apart" ;; esac
+        else th_fail $TH_R "the op-128 mutant tree is missing or does not compile"; fi
+    fi
+    # ---- note section 5: shutdown while jobs run, hook off / on, two mutants ----
+    for TH_G in off on; do
+        TH_R=threads_pool_shutdown_during_job_$TH_A; [ $TH_G = on ] && TH_R=threads_pool_shutdown_during_job_pickup_gate_$TH_A
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        TH_GA=x; [ $TH_G = on ] && TH_GA=gate
+        if th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sj; then
+            TH_RC=$(th_exec $TH_A $TH_D/sj 20 $TH_GA)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every submitted job ran; shutdown returned (pickup hook $TH_G)"
+            else th_fail $TH_R "exit $TH_RC, want 42 (5 = a submitted job never ran, 124 = shutdown hung)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    TH_NOWAIT_A='            if c == 1 {\n                thr_park(st, 1)\n            } else if c == 3 || c == 4 {'
+    TH_NOWAIT_B='            if c == 3 || c == 4 {'
+    TH_R=threads_pool_shutdown_nowait_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant nowait std/thread.kr "$TH_NOWAIT_A" "$TH_NOWAIT_B"; then th_fail $TH_R "shutdown's wait-while-1 was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sn $TH_D/m_nowait; then
+            TH_RC=$(th_exec $TH_A $TH_D/sn 20 gate)
+            if [ "$TH_RC" = 5 ]; then th_pass $TH_R "shutdown without the wait-for-1 lost the submitted jobs (exit 5, pickup hook on)"
+            else th_fail $TH_R "exit $TH_RC, want 5: the no-wait shutdown did not lose a job -- the row does not test the wait"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+    TH_R=threads_pool_shutdown_overwrite_hang_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant hang std/thread.kr "$TH_NOWAIT_A" "$TH_NOWAIT_B"; then th_fail $TH_R "shutdown's wait-while-1 was not found exactly once -- the control never ran"
+        elif ! python3 - "$TH_D/m_hang/std/thread.kr" 2>/dev/null <<'THPY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '            if atomic_cas(st, 1, 2) == 0 {\n                if atomic_cas(st, 3, 4) != 0 {\n                    thr_wake(st, 1)\n                    return 0\n                }\n            }\n'
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, '            atomic_store(st, 2)\n'))
+THPY
+        then th_fail $TH_R "the worker's CAS 1->2 block was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sh $TH_D/m_hang; then
+            TH_RC=$(th_exec $TH_A $TH_D/sh 10 x)
+            case $TH_RC in 124|137) th_pass $TH_R "store-2 worker + no-wait shutdown: shutdown hung (timed out), pickup hook off" ;;
+                *) th_fail $TH_R "exit $TH_RC instead of a hang -- the row does not reach the overwrite path" ;; esac
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+done
+
+# ---- arm64 mode B identity (preset TPIDR_EL0) and its stop-at-hole control ----
+for TH_V in real hole; do
+    TH_R=threads_self_mode_b_arm64; [ $TH_V = hole ] && TH_R=threads_self_mode_b_stop_at_hole_control_arm64
+    TOTAL=$((TOTAL + 1))
+    or_runner arm64 "$TH_R" || continue
+    TH_T=""
+    if [ $TH_V = hole ]; then
+        if ! th_mutant hole std/thread.kr '        if atomic_load(s) == t { return atomic_load(s + 8) }\n' '        if atomic_load(s) == t { return atomic_load(s + 8) }\n        if atomic_load(s) == 0 { return 0 }\n'; then
+            th_fail $TH_R "the slot lookup was not found exactly once -- the control never ran"; continue
+        fi
+        TH_T=$TH_D/m_hole
+    fi
+    if th_build arm64 "$DIR/threads/self_mode_b.kr" $TH_D/mb $TH_T; then
+        TH_RC=$(th_exec arm64 $TH_D/mb 120)
+        if [ $TH_V = real ]; then
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "300 threads in waves of 64, then main + 255 live fill 256 slots, the next spawn returns 0, one join frees a slot"
+            else th_fail $TH_R "exit $TH_RC, want 42 (codes in tests/threads/self_mode_b.kr)"; fi
+        else
+            if [ "$TH_RC" != 42 ]; then th_pass $TH_R "a lookup that stops at the first EMPTY slot fails (exit $TH_RC)"
+            else th_fail $TH_R "the stop-at-hole lookup still passed -- the waves leave no holes before live slots"; fi
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+
+# ---- L1: Dekker litmus. x86_64: on x86_64 hardware only (TSO store buffering
+# is a hardware effect). arm64: under qemu-user an execution check only --
+# qemu does not order an arm64 STLR before a later LDAR (#431) -- and natively
+# the ordering check, with the store64 control.
+sed 's#        atomic_store(mine + o, 1)               // FLAG STORE#        store64(mine + o, 1)                    // FLAG STORE#' "$DIR/threads/dekker.kr" > "$DIR/threads/.dekker_ctl.$$.kr"
+TH_DC_OK=1; grep -q '^        store64(mine + o, 1)  ' "$DIR/threads/.dekker_ctl.$$.kr" || TH_DC_OK=0
+for TH_R in threads_dekker_litmus_x86_64 threads_dekker_litmus_store64_control_x86_64; do
+    TOTAL=$((TOTAL + 1))
+    if [ "$ARCH" != x86_64 ]; then skip_row $TH_R "host is $ARCH, not x86_64 hardware (TSO store buffering is a hardware effect)"; continue; fi
+    TH_S="$DIR/threads/dekker.kr"; [ $TH_R = threads_dekker_litmus_store64_control_x86_64 ] && TH_S="$DIR/threads/.dekker_ctl.$$.kr"
+    if [ $TH_DC_OK = 0 ]; then th_fail $TH_R "the FLAG STORE line was not found -- the control cannot be generated"; continue; fi
+    if th_build x86_64 "$TH_S" $TH_D/dk; then
+        TH_RC=$(th_exec x86_64 $TH_D/dk 60 1000000)
+        if [ $TH_R = threads_dekker_litmus_x86_64 ]; then
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "0 of 10^6 rounds both-zero (atomic_store / atomic_load)"
+            else th_fail $TH_R "exit $TH_RC: both-zero rounds (capped 250), 251 = no thread, 252 = bad result; want 0"; fi
+        else
+            case $TH_RC in [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "store64 flag: $TH_RC both-zero rounds (capped at 250) -- the litmus sees the reordering" ;;
+                *) th_fail $TH_R "exit $TH_RC: the plain-store control saw no both-zero round, so the litmus cannot tell SC from plain" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+TH_R=threads_dekker_litmus_arm64; TOTAL=$((TOTAL + 1))
+if or_runner arm64 "$TH_R"; then
+    if th_build arm64 "$DIR/threads/dekker.kr" $TH_D/da; then
+        if [ $TH_NATIVE_A64 = 1 ]; then
+            TH_RC=$(th_exec arm64 $TH_D/da 120 1000000)
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "native: 0 of 10^6 rounds both-zero (STLR / LDAR)"
+            else th_fail $TH_R "native: exit $TH_RC both-zero rounds (capped 250; 251/252 setup/result), want 0"; fi
+        else
+            TH_RC=$(th_exec arm64 $TH_D/da 120 20000)
+            case $TH_RC in [0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "qemu-user: execution check only -- 20000 rounds ran, every result 0 or 1; ordering is not judged under qemu, whose TCG does not order STLR before a later LDAR (#431); the native leg judges it" ;;
+                *) th_fail $TH_R "qemu-user: exit $TH_RC (251 = a thread did not start, 252 = a result not 0/1, 124 = hung)" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+fi
+# The native legs are PLATFORM-GATED: they exist (and count) only on an arm64
+# host, like the x86_64-hardware rows on the Pi; there every name must run
+# and pass (REQUIRE_FULL_RUN=1 fails anything less), and G-ARM checks both
+# names in the Pi log. On any other host they are not rows at all.
+for TH_R in threads_dekker_litmus_arm64_native threads_dekker_litmus_store64_control_arm64_native; do
+    [ $TH_NATIVE_A64 = 1 ] || continue
+    TOTAL=$((TOTAL + 1))
+    TH_S="$DIR/threads/dekker.kr"; [ $TH_R = threads_dekker_litmus_store64_control_arm64_native ] && TH_S="$DIR/threads/.dekker_ctl.$$.kr"
+    if th_build arm64 "$TH_S" $TH_D/dn; then
+        TH_RC=$(th_exec arm64 $TH_D/dn 120 1000000)
+        if [ $TH_R = threads_dekker_litmus_arm64_native ]; then
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "0 of 10^6 rounds both-zero"; else th_fail $TH_R "exit $TH_RC, want 0"; fi
+        else
+            case $TH_RC in [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "store64 flag: $TH_RC both-zero rounds" ;;
+                *) th_fail $TH_R "exit $TH_RC: the plain-store control saw no reordering -- the native leg does not discriminate" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+rm -f "$DIR/threads/.dekker_ctl.$$.kr"
+
+# ---- H1: pool submit->wait latency vs a frozen thread.mlr (x86_64 hardware) ----
+# An INTERLEAVED A/B, valid on a loaded box: the library build and the
+# thread.mlr build run alternately, 10 runs each; each run prints the median of
+# 1000 submit->wait rounds; the row compares the median of the library's 10
+# medians with thread.mlr's, limit x1.10 (load hits both sides alike).
+TH_R=threads_pool_latency_vs_threadmlr; TOTAL=$((TOTAL + 1))
+if [ "$ARCH" != x86_64 ]; then skip_row $TH_R "host is $ARCH: thread.mlr is x86_64-only"
+else
+    sed 's#^import "../../std/thread.kr"$#import "thread_mlr_baseline.kr"#' "$DIR/threads/pool_latency.kr" > "$DIR/threads/.lat_bl.$$.kr"
+    if th_build x86_64 "$DIR/threads/pool_latency.kr" $TH_D/la && th_build x86_64 "$DIR/threads/.lat_bl.$$.kr" $TH_D/lb; then
+        : > $TH_D/la.all; : > $TH_D/lb.all
+        for TH_I in 1 2 3 4 5 6 7 8 9 10; do
+            th_exec x86_64 $TH_D/la 30 > /dev/null; head -1 $TH_D/la.out | grep -E '^[0-9]+$' >> $TH_D/la.all
+            th_exec x86_64 $TH_D/lb 30 > /dev/null; head -1 $TH_D/lb.out | grep -E '^[0-9]+$' >> $TH_D/lb.all
+        done
+        TH_NA=$(wc -l < $TH_D/la.all); TH_NB=$(wc -l < $TH_D/lb.all)
+        TH_LA=$(sort -n $TH_D/la.all | sed -n "$(( (TH_NA + 1) / 2 ))p"); TH_LB=$(sort -n $TH_D/lb.all | sed -n "$(( (TH_NB + 1) / 2 ))p")
+        if [ "$TH_NA" != 10 ] || [ "$TH_NB" != 10 ]; then th_fail $TH_R "only $TH_NA library and $TH_NB thread.mlr runs printed a median"
+        elif [ $(( TH_LA * 100 )) -le $(( TH_LB * 110 )) ]; then th_pass $TH_R "interleaved A/B, 10 runs each: median of medians $TH_LA ns vs thread.mlr $TH_LB ns (limit x1.10)"
+        else th_fail $TH_R "interleaved A/B, 10 runs each: median of medians $TH_LA ns vs thread.mlr $TH_LB ns, over x1.10"; fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    rm -f "$DIR/threads/.lat_bl.$$.kr"
+fi
+# ---- the frozen baseline cannot drift: its body's sha256 is the header's ----
+TH_R=threads_thread_mlr_baseline_provenance; TOTAL=$((TOTAL + 1))
+TH_F="$DIR/threads/thread_mlr_baseline.kr"
+TH_WANT=$(sed -n 's#^// sha256 of the original: \([0-9a-f]\{64\}\)$#\1#p' "$TH_F" 2>/dev/null)
+TH_GOT=$(awk 'h { print; next } /^\/\/ ---- end of provenance header ----$/ { h = 1 }' "$TH_F" 2>/dev/null | sha256sum | cut -d' ' -f1)
+if [ -n "$TH_WANT" ] && [ "$TH_WANT" = "$TH_GOT" ] && [ "$TH_WANT" = e5bc85f35b60370dc0dcef373d77ec1ab8ad55cd513f1d03bbe203e0635ff88e ]; then
+    th_pass $TH_R "body sha256 $TH_GOT = ML 44ad992 std/thread.mlr"
+else th_fail $TH_R "header says '${TH_WANT:-none}', body hashes to $TH_GOT, ML 44ad992's std/thread.mlr is e5bc85f3..."; fi
+
+# ---- H3: Android builds; FH1: the default fat build ----
+for TH_A in x86_64 arm64; do
+    TH_R=threads_android_${TH_A}_builds; TOTAL=$((TOTAL + 1))
+    rm -f $TH_D/an
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_A --target=android "$DIR/threads/pool_hello.kr" -o $TH_D/an 2>&1)
+    if [ -s $TH_D/an ] && ! printf '%s\n' "$TH_E" | grep -qi 'error'; then th_pass $TH_R "--target=android builds a program using the library"
+    else th_fail $TH_R "$(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-160)"; fi
+done
+TH_R=threads_fat_hosted_builds; TOTAL=$((TOTAL + 1))
+rm -f $TH_D/fat
+TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" "$DIR/threads/pool_hello.kr" -o $TH_D/fat 2>&1)
+if [ -s $TH_D/fat ] && ! printf '%s\n' "$TH_E" | grep -qi 'error'; then th_pass $TH_R "the default 8-slice build of a program importing std/thread.kr"
+else th_fail $TH_R "$(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-160)"; fi
+# ---- N1: --target=none images hold no trap instruction of any arch ----
+TH_R=threads_target_none_no_syscalls; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+for TH_A in "x86_64 0x90000 0x400000" "arm64 0x40800000 0x40400000"; do
+    read -r TH_X TH_ST TH_LD <<< "$TH_A"
+    rm -f $TH_D/n1_$TH_X
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_X --target=none --emit=image --stack-top=$TH_ST --load-addr=$TH_LD "$DIR/threads/bare_all.kr" -o $TH_D/n1_$TH_X 2>&1)
+    if [ ! -s $TH_D/n1_$TH_X ]; then TH_BAD="$TH_BAD $TH_X: no image ($(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-120));"; continue; fi
+    TH_T=$(python3 - $TH_D/n1_$TH_X <<'THPY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+T = {"x86_SYSCALL": b"\x0f\x05", "x86_SYSENTER": b"\x0f\x34", "arm64_SVC": b"\x01\x00\x00\xd4",
+     "riscv32_ECALL": b"\x73\x00\x00\x00", "xtensa_SIMCALL": b"\x00\x51\x00"}
+print(" ".join("%d x %s" % (d.count(v), k) for k, v in T.items() if d.count(v)))
+THPY
+)
+    [ -n "$TH_T" ] && TH_BAD="$TH_BAD $TH_X: $TH_T;"
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "x86_64 and arm64 --target=none images of every library entry point: no SYSCALL/SYSENTER/SVC/ECALL/SIMCALL bytes"
+else th_fail $TH_R "$TH_BAD"; fi
+rm -rf $TH_D
+
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
 # SAME compile as the image, so it equals the image byte for byte -- also for

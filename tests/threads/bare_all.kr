@@ -1,0 +1,47 @@
+// FT-L1 row threads_target_none_no_syscalls (N1): a --target=none program that
+// reaches every entry point of the threads library (relax, ctx, fiber, thread,
+// sync, the pool) so none of it is pruned; the row scans the image for every
+// architecture's trap encoding. It must build, and hold none.
+import "../../std/sync.kr"
+
+static u64[2048] stk
+static u64[8] w
+static u64 sink = 0
+
+fn f(u64 a) -> u64 { return a + 1 }
+fn j(u64 a, u64 b, u64 c) { sink = a + b + c }
+
+fn main() -> uint64 {
+    thr_bare_config(1, 0, 0, 0)
+    u64 h = thr_spawn(fn_addr("f"), 1, stk, 16384)
+    sink = thr_join(h) + thr_self() + thr_cpu_count()
+    thr_park(w, 1)
+    thr_wake(w, 1)
+    thr_yield()
+    spin_init(w)
+    spin_lock(w)
+    sink = sink + spin_trylock(w)
+    spin_unlock(w)
+    u64 fl = spin_lock_irqsave(w)
+    spin_unlock_irqrestore(w, fl)
+    mutex_init(w)
+    mutex_lock(w)
+    sink = sink + mutex_trylock(w)
+    mutex_unlock(w)
+    cond_init(w + 8)
+    cond_signal(w + 8)
+    cond_broadcast(w + 8)
+    sem_init(w, 1)
+    sem_wait(w)
+    sink = sink + sem_trywait(w)
+    sem_post(w)
+    barrier_init(w, 1)
+    sink = sink + barrier_wait(w)
+    once(w + 32, fn_addr("f"), 0)
+    thread_pool_init(2)
+    thread_pool_submit(0, fn_addr("j"), 1, 2, 3)
+    thread_pool_wait()
+    thread_pool_shutdown()
+    fib_run()
+    loop { }
+}

@@ -4065,6 +4065,105 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
     done
 }
 
+
+# L12 -- the threads library on bare metal, provider B0 (FT-L1; spec rows B1,
+#        B2 and B7's boot-CPU legs). Subjects boot/threads_fibers_{x86,a64}.kr
+#        (two threads -- fibers on caller stacks -- ping-pong through
+#        thr_park/thr_wake/thr_yield; thr_self via IA32_GS_BASE / TPIDR_EL1;
+#        thr_join results; thr_bare_config smp_mode 1 -> reason 8, tp_n 0,
+#        inline pool jobs) print `THREADS PASS 100`; boot/threads_fp_fiber_
+#        {x86,a64}.kr (f64 recurrences across fiber switches; arm64 also
+#        d8-d15 set around a switch while the other fiber overwrites them)
+#        print `FPFIB PASS`. x86_64 `-kernel`, arm64 the emitted stub; FP/SIMD
+#        is the entry stub's (F1), the subjects enable nothing.
+#        CONTROLS build the same subjects against a copy of std/ with one
+#        edit: the fiber switch no longer publishes the running record in the
+#        per-CPU block (so thr_self is stale -> THREADS FAIL), and, arm64
+#        only, ctx_switch loses the d12/d13 save and restore -> FPFIB FAIL.
+#        A control that still passes means the leg cannot tell. The x86_64
+#        FP leg has no control: the library keeps no x86 FP state across a
+#        switch (every xmm register is caller-saved, spec 5.4), so there is
+#        nothing in it to break; the leg is a guard that FP works through the
+#        switch with the stub's FP enable.
+# =============================================================================
+l12_boot() {   # $1 arch, $2 image, $3 entry, $4 serial, $5 expect
+    if [ "$1" = a64 ]; then a64_self_boot "$A64_LOAD" "$2" "$3" "$4" "$5"
+    else PARKED_PC=NOQMPRUN; boot_run x86 "$4" "$5" -kernel "$2"; fi
+}
+l12_line() { tr -d '\r' < "$1" 2>/dev/null | grep -aoE "$2 .*|$2\$" | head -1; }
+l12_mstd() {   # $1 dir, $2 file, $3 python old, $4 python new -> 0 if applied once
+    rm -rf "$1"; mkdir -p "$1"; cp "$REPO"/std/*.kr "$1/"
+    python3 - "$1/$2" "$3" "$4" <<'L12PY'
+import sys
+p = sys.argv[1]; a = sys.argv[2].encode().decode('unicode_escape'); b = sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+if a == '': sys.exit(0)
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, b))
+L12PY
+}
+leg12() {
+    echo "--- L12: the threads library on bare metal, provider B0 (FT-L1) ---"
+    local a st e line ok_pub ok_ctx
+    ok_pub=1; ok_ctx=1
+    l12_mstd "$WORK/l12_pub" fiber.kr '    if get_arch_id() == 9 { store64(_kr_fib_cpu_blk, r) }\n    if get_arch_id() == 10 { store64(_kr_fib_cpu_blk, r) }\n' '' || ok_pub=0
+    l12_mstd "$WORK/l12_ctx" ctx.kr '' '' || ok_ctx=0
+    if [ $ok_ctx = 1 ]; then
+        python3 - "$WORK/l12_ctx/ctx.kr" <<'L12PY' || ok_ctx=0
+import sys
+p = sys.argv[1]; s = open(p).read()
+d1 = '            "0x6D0837EC";              // stp d12, d13, [sp, #128]\n'
+d2 = '            "0x6D4837EC";              // ldp d12, d13, [sp, #128]\n'
+if s.count(d1) != 3 or s.count(d2) != 3: sys.exit(1)
+open(p, 'w').write(s.replace(d1, '').replace(d2, ''))
+L12PY
+    fi
+    for a in x86 a64; do
+        st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
+        # B1/B2: fibers
+        cp "$BOOT/threads_fibers_$a.kr" "$WORK/thf_$a.kr"
+        if e=$(build_image $a "$WORK/thf_$a.kr" "$WORK/thf_$a.img" "$st"); then
+            l12_boot $a "$WORK/thf_$a.img" "$e" "$WORK/thf_$a.ser" "THREADS (PASS|FAIL)"
+            line=$(l12_line "$WORK/thf_$a.ser" THREADS)
+            if [ "$line" = "THREADS PASS 100" ]; then ok "L_threads_fibers_$a" "$line"
+            else bad "L_threads_fibers_$a" "want 'THREADS PASS 100', got '${line:-no THREADS line}'"; fi
+        else bad "L_threads_fibers_$a" "threads_fibers_$a.kr did not compile"; fi
+        if [ $ok_pub = 0 ]; then bad "L_threads_fibers_control_unpublished_self_$a" "the per-CPU publish lines were not found exactly once -- the control never ran"
+        else
+            sed 's#^import "../std/thread.kr"$#import "l12_pub/thread.kr"#' "$BOOT/threads_fibers_$a.kr" > "$WORK/thfc_$a.kr"
+            if e=$(build_image $a "$WORK/thfc_$a.kr" "$WORK/thfc_$a.img" "$st"); then
+                l12_boot $a "$WORK/thfc_$a.img" "$e" "$WORK/thfc_$a.ser" "THREADS (PASS|FAIL)"
+                line=$(l12_line "$WORK/thfc_$a.ser" THREADS)
+                case "$line" in
+                    "THREADS PASS"*) bad "L_threads_fibers_control_unpublished_self_$a" "still '$line' with the per-CPU block never updated: the leg does not check thr_self" ;;
+                    *) ok "L_threads_fibers_control_unpublished_self_$a" "${line:-no THREADS line}" ;;
+                esac
+            else bad "L_threads_fibers_control_unpublished_self_$a" "the control did not compile"; fi
+        fi
+        # B7, boot CPU: floating point across fiber switches
+        cp "$BOOT/threads_fp_fiber_$a.kr" "$WORK/thp_$a.kr"
+        if e=$(build_image $a "$WORK/thp_$a.kr" "$WORK/thp_$a.img" "$st"); then
+            l12_boot $a "$WORK/thp_$a.img" "$e" "$WORK/thp_$a.ser" "FPFIB (PASS|FAIL)"
+            line=$(l12_line "$WORK/thp_$a.ser" FPFIB)
+            if [ "$line" = "FPFIB PASS" ]; then ok "L_threads_fp_fiber_switch_$a" "$line"
+            else bad "L_threads_fp_fiber_switch_$a" "want 'FPFIB PASS', got '${line:-no FPFIB line}'"; fi
+        else bad "L_threads_fp_fiber_switch_$a" "threads_fp_fiber_$a.kr did not compile"; fi
+        [ $a = x86 ] && continue
+        if [ $ok_ctx = 0 ]; then bad "L_threads_fp_fiber_control_lost_save_$a" "the d12/d13 save/restore lines were not found -- the control never ran"
+        else
+            sed 's#^import "../std/thread.kr"$#import "l12_ctx/thread.kr"#' "$BOOT/threads_fp_fiber_$a.kr" > "$WORK/thpc_$a.kr"
+            if e=$(build_image $a "$WORK/thpc_$a.kr" "$WORK/thpc_$a.img" "$st"); then
+                l12_boot $a "$WORK/thpc_$a.img" "$e" "$WORK/thpc_$a.ser" "FPFIB (PASS|FAIL)"
+                line=$(l12_line "$WORK/thpc_$a.ser" FPFIB)
+                case "$line" in
+                    "FPFIB PASS") bad "L_threads_fp_fiber_control_lost_save_$a" "still FPFIB PASS with a callee-saved save lost: the leg does not discriminate" ;;
+                    *) ok "L_threads_fp_fiber_control_lost_save_$a" "${line:-no FPFIB line (the switch derailed)}" ;;
+                esac
+            else bad "L_threads_fp_fiber_control_lost_save_$a" "the control did not compile"; fi
+        fi
+    done
+}
+
 run_leg leg0 L0_deadboot_x86 L0_deadboot_a64 L0_liveboot_not_flagged L0_alarm_not_a_dead_boot
 run_leg leg1 L1_multiboot_header L1_no_header_image_refused L1_self_boot_sentinel \
              L1_halt_parked L1_control_entry_addr_honoured L1_control_no_return \
@@ -4106,6 +4205,10 @@ run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
               L11_fp_a64_el2_tfp_max L11_fp_a64_el2_e2h_max L11_fp_a64_el3_refused \
               L11_control_a64_el1_block_nopped L11_control_a64_el2_tfp_block_nopped \
               L11_control_a64_el2_e2h_block_nopped
+run_leg leg12 L_threads_fibers_x86 L_threads_fibers_control_unpublished_self_x86 \
+              L_threads_fp_fiber_switch_x86 L_threads_fibers_a64 \
+              L_threads_fibers_control_unpublished_self_a64 L_threads_fp_fiber_switch_a64 \
+              L_threads_fp_fiber_control_lost_save_a64
 
 echo ""
 echo "boot gate: $PASS pass, $FAIL FAIL, $SKIP SKIP"

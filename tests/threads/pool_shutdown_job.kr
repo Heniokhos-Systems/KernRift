@@ -1,0 +1,77 @@
+// FT-L1 row threads_pool_shutdown_during_job_<arch> (note section 5).
+// argv[1] = "gate" sets the test-only pickup hook (_kr_tp_test_pickup_gate) to
+// the "entering shutdown" flag; anything else leaves it off.
+// Workers 0-2 get a job that spins until `release` (hook off: main waits until
+// all three are running); worker 3 gets one submitted right before shutdown,
+// so it may not have started. Main, the only submitter,
+// sets `entering` (a pure publication) immediately before thread_pool_shutdown;
+// a helper thread (not a pool worker) waits for it, 50 ms more, then releases
+// the jobs. thread_pool_shutdown must return (the row's bounded timeout) with
+// every job's canary set and no worker left running.
+// With the hook ON this is the "queued, none started" case: no worker can load
+// its state before `entering`, so all four jobs are queued and unstarted when
+// shutdown begins, and the spec's behaviour -- shutdown drains them, every
+// submitted job runs -- must hold (the row's no-wait mutant loses them).
+// Exit 42 = pass; 5 = a submitted job never ran; 6 = a worker ran after
+// shutdown returned; 3 = setup.
+import "../../std/thread.kr"
+import "../../std/relax.kr"
+import "../../std/args.kr"
+
+static u64[8] entering
+static u64[8] release
+static u64[8] canary
+static u64[8] after
+static u64[8] started
+
+fn spin_job(u64 wid, u64 b, u64 c) {
+    atomic_add(started, 1)
+    while atomic_load(release) == 0 { spin_relax() }
+    atomic_store(canary + wid * 8, 1)
+    atomic_add(after, 1)
+}
+
+fn helper(u64 x) -> u64 {
+    while atomic_load(entering) == 0 { spin_relax() }
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 50000000 { spin_relax() }
+    atomic_store(release, 1)
+    return 0
+}
+
+fn main() {
+    u64 gate = 0
+    if sys_argc() > 1 {
+        if load8(sys_arg(1)) == 103 { gate = 1 }
+    }
+    if gate != 0 { _kr_tp_test_pickup_gate = entering }
+    thread_pool_init(4)
+    if tp_n != 4 { exit(3) }
+    u64 hp = thr_spawn(fn_addr("helper"), 0, 0, 0)
+    if hp == 0 { exit(3) }
+    u64 w = 0
+    while w < 3 {
+        thread_pool_submit(w, fn_addr("spin_job"), w, 0, 0)
+        w = w + 1
+    }
+    // Hook off: jobs 0-2 are RUNNING before shutdown starts (so the
+    // overwrite-hang mutant reliably meets a running job's 1). Hook on: no
+    // worker may load its state before `entering`, so nothing can start yet.
+    if gate == 0 {
+        while atomic_load(started) < 3 { spin_relax() }
+    }
+    thread_pool_submit(3, fn_addr("spin_job"), 3, 0, 0)
+    atomic_store(entering, 1)
+    thread_pool_shutdown()
+    u64 seen = atomic_load(after)
+    thr_join(hp)
+    w = 0
+    while w < 4 {
+        if atomic_load(canary + w * 8) != 1 { exit(5) }
+        w = w + 1
+    }
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 20000000 { thr_yield() }
+    if atomic_load(after) != seen { exit(6) }
+    exit(42)
+}
