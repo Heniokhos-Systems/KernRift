@@ -3,6 +3,7 @@
 # `skip <lkm|obj-extern|bare-metal|riscv|xtensa|library>` (must NOT build as a
 # hosted default fat binary). A file missing here, or listed but absent, reddens
 # the examples_manifest_sweep row in tests/run_tests.sh.
+examples/android_hello_apk.kr skip library
 examples/bare-console/main.kr skip bare-metal
 examples/codegen_bare_ident_repro.kr fat
 examples/codegen_consecutive_struct_returns.kr fat

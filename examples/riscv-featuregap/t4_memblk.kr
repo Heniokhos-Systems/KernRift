@@ -36,8 +36,8 @@ fn putc(u8 c) {
     Uart.thr = c
 }
 
-static uint8[8] setbuf = [0, 0, 0, 0, 0, 0, 0, 0]
-static uint8[8] cpybuf = [0, 0, 0, 0, 0, 0, 0, 0]
+static uint8[8] setbuf
+static uint8[8] cpybuf
 
 fn main() {
     // MEMSET: fill the first 4 bytes of setbuf with 'A' (65).

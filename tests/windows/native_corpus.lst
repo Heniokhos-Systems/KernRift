@@ -482,6 +482,9 @@ legacy_scalar_param_method_windows_x86_64_wine
 wine_unwind_chain_formats
 wine_fault_text_not_native_accepted
 
+# pe-dynamic-load: LoadLibraryA + GetProcAddress in kernel32 IAT
+pe_dynamic_load_x86_64_ir_wine
+pe_dynamic_load_x86_64_legacy_wine
 # FT-K2 / FT-K10 (freestanding threads P0)
 win_asm_a64_yield_accepted
 win_asm_mov_rbp_from_mem_refused

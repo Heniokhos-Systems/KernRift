@@ -1,0 +1,135 @@
+// KernRift Standard Library — Android NativeActivity, ANativeWindow, AInputQueue, EGL/GLESv3, AAudio
+//
+// Zero-Java, zero-NDK-header bindings for Android's public NDK libraries:
+//   - liblog.so      (__android_log_write)
+//   - libandroid.so  (ANativeWindow_*, AInputQueue_*, AInputEvent_*, AMotionEvent_*, ALooper_*)
+//   - libdl.so       (dlopen, dlsym)
+//   - libEGL.so / libGLESv3.so / libaaudio.so (loaded lazily via dlopen/dlsym)
+
+// ---- Android log priorities ----
+static uint64 ANDROID_LOG_DEBUG = 3
+static uint64 ANDROID_LOG_INFO  = 4
+static uint64 ANDROID_LOG_WARN  = 5
+static uint64 ANDROID_LOG_ERROR = 6
+
+// ---- ANativeWindow pixel formats ----
+static uint64 WINDOW_FORMAT_RGBA_8888 = 1
+static uint64 WINDOW_FORMAT_RGBX_8888 = 2
+static uint64 WINDOW_FORMAT_RGB_565   = 4
+
+// ---- AInputEvent / AMotionEvent constants ----
+static uint64 AINPUT_EVENT_TYPE_KEY    = 1
+static uint64 AINPUT_EVENT_TYPE_MOTION = 2
+static uint64 AMOTION_EVENT_ACTION_MASK = 0xFF
+static uint64 AMOTION_EVENT_ACTION_DOWN = 0
+static uint64 AMOTION_EVENT_ACTION_UP   = 1
+static uint64 AMOTION_EVENT_ACTION_MOVE = 2
+
+// ---- ALooper constants ----
+static uint64 ALOOPER_PREPARE_ALLOW_NON_CALLBACKS = 1
+
+// ---- Public NDK externs (resolved via .got + GLOB_DAT) ----
+extern fn __android_log_write(uint64 prio, uint64 tag, uint64 text) -> uint64
+extern fn ANativeWindow_setBuffersGeometry(uint64 window, uint64 width, uint64 height, uint64 format) -> uint64
+extern fn ANativeWindow_lock(uint64 window, uint64 out_buffer, uint64 dirty_bounds) -> uint64
+extern fn ANativeWindow_unlockAndPost(uint64 window) -> uint64
+extern fn ANativeWindow_getWidth(uint64 window) -> uint64
+extern fn ANativeWindow_getHeight(uint64 window) -> uint64
+extern fn AInputQueue_attachLooper(uint64 queue, uint64 looper, uint64 ident, uint64 callback, uint64 data)
+extern fn AInputQueue_detachLooper(uint64 queue)
+extern fn AInputQueue_getEvent(uint64 queue, uint64 out_event_ptr) -> uint64
+extern fn AInputQueue_preDispatchEvent(uint64 queue, uint64 event) -> uint64
+extern fn AInputQueue_finishEvent(uint64 queue, uint64 event, uint64 handled)
+extern fn AInputEvent_getType(uint64 event) -> uint64
+extern fn AMotionEvent_getAction(uint64 event) -> uint64
+extern fn AMotionEvent_getPointerCount(uint64 event) -> uint64
+extern fn ALooper_forThread() -> uint64
+extern fn ALooper_prepare(uint64 opts) -> uint64
+extern fn ALooper_pollOnce(uint64 timeout_ms, uint64 out_fd, uint64 out_events, uint64 out_data) -> uint64
+extern fn dlopen(uint64 filename, uint64 flags) -> uint64
+extern fn dlsym(uint64 handle, uint64 symbol) -> uint64
+
+// ---- ANativeActivity callback setters (64-bit ABI) ----
+
+fn android_callbacks(uint64 activity) -> uint64 { return load64(activity) }
+
+fn android_set_on_start(uint64 activity, uint64 cb)                 { store64(load64(activity) + 0, cb) }
+fn android_set_on_resume(uint64 activity, uint64 cb)                { store64(load64(activity) + 8, cb) }
+fn android_set_on_pause(uint64 activity, uint64 cb)                 { store64(load64(activity) + 24, cb) }
+fn android_set_on_stop(uint64 activity, uint64 cb)                  { store64(load64(activity) + 32, cb) }
+fn android_set_on_destroy(uint64 activity, uint64 cb)               { store64(load64(activity) + 40, cb) }
+fn android_set_on_window_created(uint64 activity, uint64 cb)        { store64(load64(activity) + 56, cb) }
+fn android_set_on_window_resized(uint64 activity, uint64 cb)        { store64(load64(activity) + 64, cb) }
+fn android_set_on_window_redraw(uint64 activity, uint64 cb)         { store64(load64(activity) + 72, cb) }
+fn android_set_on_window_destroyed(uint64 activity, uint64 cb)      { store64(load64(activity) + 80, cb) }
+fn android_set_on_input_queue_created(uint64 activity, uint64 cb)   { store64(load64(activity) + 88, cb) }
+fn android_set_on_input_queue_destroyed(uint64 activity, uint64 cb) { store64(load64(activity) + 96, cb) }
+
+// ---- ANativeWindow_Buffer accessors (48-byte struct on 64-bit) ----
+
+fn android_buf_width(uint64 buf) -> uint64  { return load32(buf + 0) }
+fn android_buf_height(uint64 buf) -> uint64 { return load32(buf + 4) }
+fn android_buf_stride(uint64 buf) -> uint64 { return load32(buf + 8) }
+fn android_buf_bits(uint64 buf) -> uint64   { return load64(buf + 16) }
+
+fn android_log_info(uint64 tag, uint64 msg) {
+    __android_log_write(4, tag, msg)
+}
+
+// ---- Lazy EGL / GLESv3 loader (dlopen "libEGL.so" + "libGLESv3.so") ----
+
+static uint64 egl_lib  = 0
+static uint64 gles_lib = 0
+static uint64 p_eglGetDisplay          = 0
+static uint64 p_eglInitialize          = 0
+static uint64 p_eglChooseConfig        = 0
+static uint64 p_eglCreateWindowSurface = 0
+static uint64 p_eglCreateContext       = 0
+static uint64 p_eglMakeCurrent         = 0
+static uint64 p_eglSwapBuffers         = 0
+static uint64 p_glViewport             = 0
+static uint64 p_glClear                = 0
+
+fn android_egl_load() -> uint64 {
+    if egl_lib != 0 { return 1 }
+    egl_lib  = dlopen("libEGL.so", 1)     // RTLD_LAZY
+    gles_lib = dlopen("libGLESv3.so", 1)
+    if egl_lib == 0 || gles_lib == 0 { return 0 }
+    p_eglGetDisplay          = dlsym(egl_lib,  "eglGetDisplay")
+    p_eglInitialize          = dlsym(egl_lib,  "eglInitialize")
+    p_eglChooseConfig        = dlsym(egl_lib,  "eglChooseConfig")
+    p_eglCreateWindowSurface = dlsym(egl_lib,  "eglCreateWindowSurface")
+    p_eglCreateContext       = dlsym(egl_lib,  "eglCreateContext")
+    p_eglMakeCurrent         = dlsym(egl_lib,  "eglMakeCurrent")
+    p_eglSwapBuffers         = dlsym(egl_lib,  "eglSwapBuffers")
+    p_glViewport             = dlsym(gles_lib, "glViewport")
+    p_glClear                = dlsym(gles_lib, "glClear")
+    return 1
+}
+
+// ---- Lazy AAudio loader (dlopen "libaaudio.so", Android 8.0+ / API 26+) ----
+
+static uint64 aaudio_lib = 0
+static uint64 p_AAudio_createStreamBuilder          = 0
+static uint64 p_AAudioStreamBuilder_setFormat       = 0
+static uint64 p_AAudioStreamBuilder_setSampleRate   = 0
+static uint64 p_AAudioStreamBuilder_setChannelCount = 0
+static uint64 p_AAudioStreamBuilder_openStream      = 0
+static uint64 p_AAudioStream_requestStart           = 0
+static uint64 p_AAudioStream_write                  = 0
+static uint64 p_AAudioStream_close                  = 0
+
+fn android_aaudio_load() -> uint64 {
+    if aaudio_lib != 0 { return 1 }
+    aaudio_lib = dlopen("libaaudio.so", 1)
+    if aaudio_lib == 0 { return 0 }
+    p_AAudio_createStreamBuilder          = dlsym(aaudio_lib, "AAudio_createStreamBuilder")
+    p_AAudioStreamBuilder_setFormat       = dlsym(aaudio_lib, "AAudioStreamBuilder_setFormat")
+    p_AAudioStreamBuilder_setSampleRate   = dlsym(aaudio_lib, "AAudioStreamBuilder_setSampleRate")
+    p_AAudioStreamBuilder_setChannelCount = dlsym(aaudio_lib, "AAudioStreamBuilder_setChannelCount")
+    p_AAudioStreamBuilder_openStream      = dlsym(aaudio_lib, "AAudioStreamBuilder_openStream")
+    p_AAudioStream_requestStart           = dlsym(aaudio_lib, "AAudioStream_requestStart")
+    p_AAudioStream_write                  = dlsym(aaudio_lib, "AAudioStream_write")
+    p_AAudioStream_close                  = dlsym(aaudio_lib, "AAudioStream_close")
+    return 1
+}

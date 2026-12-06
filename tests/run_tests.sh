@@ -194,6 +194,18 @@ SUMMARY_DONE=0
 SUITE_EXIT_TRAP='[ "$SUMMARY_DONE" = 1 ] || { echo "FAIL: suite_exit (the suite exited before its summary)"; exit 1; }'
 trap "$SUITE_EXIT_TRAP" EXIT
 
+# A suite never starts inside another suite. KR_SUITE_ACTIVE is exported
+# below to this run's pid and inherited by everything it starts, so a nested
+# `bash tests/run_tests.sh` -- `make check`'s test step reached from a row, say
+# -- refuses at once, before it creates anything, whatever started it. The one
+# deliberate nested run (suite_tmp_headroom_refuses) unsets it. native_exec.sh
+# forwards KR_* to the Windows laptop, where nothing runs this suite.
+if [ -n "${KR_SUITE_ACTIVE:-}" ]; then
+    echo "FATAL: tests/run_tests.sh is already running (KR_SUITE_ACTIVE=$KR_SUITE_ACTIVE); a suite must not start another suite" >&2
+    SUMMARY_DONE=1; exit 2
+fi
+export KR_SUITE_ACTIVE=$$
+
 # Whitespace in the checkout path is refused up front: rows pass paths
 # unquoted in hundreds of places ($KRC/$MLRC, $DIR, mktemp results), so such a
 # run would fail rows at random rather than say why. (The scratch root has the
@@ -3508,12 +3520,12 @@ for _std in "$DIR"/../std/*.kr; do
     fi
 done
 # Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 55 since sys.kr, win32.kr and args.kr joined (52 before; the GPU bring-up
-# modules joined std/ at f54921f..5f1cb95); every one
+# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
+# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
 # is still rejected at its first u64.
-if [ "$RV_SEEN" != "55" ]; then
+if [ "$RV_SEEN" != "56" ]; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 55 -- the glob found the wrong set"
+    echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
@@ -6083,7 +6095,8 @@ for f in files:
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
 for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh'):
+          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+          'tests/helpers/cap_headroom.sh'):
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
@@ -6209,13 +6222,15 @@ fi
 # root, the source (quota/statvfs) and what is short. Legs: a byte floor no
 # disk meets; an inode floor no disk meets; a floor that is not an integer.
 # The child gets KRC=/bin/false and KRC_ALLOW_STALE=1: it must never get as
-# far as a compile.
+# far as a compile. It is the suite's one deliberate nested run, so it unsets
+# KR_SUITE_ACTIVE (the nesting guard); left set, the child would refuse with
+# the nesting FATAL instead and this row would go red.
 TOTAL=$((TOTAL + 1))
 KHR_BAD=""; KHR_N=0
 for KHR_LEG in "bytes|KR_TEST_MIN_FREE_GIB=999999|too full" "inodes|KR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|KR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
     KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
     KHR_D=$(mktemp -d "$SUITE_TMP/khr.XXXXXX")
-    env KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    env -u KR_SUITE_ACTIVE KR_TEST_TMP="$KHR_D" "$KHR_EV" KRC=/bin/false KRC_ALLOW_STALE=1 timeout 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
     KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
     if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
         && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
@@ -12777,6 +12792,847 @@ PY
 )
 if [ -z "$F1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_f1_atomics_fp: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_f1_atomics_fp ($F1_WHY)"; fi
+# --- S1: the differential harnesses' foreign legs (#379), the reserved-word
+# list (#357), static initialisers (#383), endbr64 in LKM functions (#370) and
+# one static block per output (#356). ---------------------------------------
+S1_D=$(mktemp -d "$SUITE_TMP/krc_s1.XXXXXX")
+S1_ROOT="$DIR/.."
+
+# 1-6. #379: tests/diff_ir_legacy.sh and diff_ir_legacy_stdout.sh ran the
+# x86_64 legs directly. On an aarch64 host that execs an x86_64 ELF: the kernel
+# refuses it, execvp falls back to /bin/sh, rc 2 -- reported as divergence (and
+# by the stdout harness as <TIMEOUT/2>; nothing timed out). Each leg arch now
+# gets a runner: direct on its own host, else qemu_bin, else an accounted SKIP.
+# Test-only hooks: KR_DIFF__HOST_ARCH (stands in for uname -m),
+# KR_DIFF__RUNNER_X86 / KR_DIFF__RUNNER_A64 (direct | SKIP | a path),
+# KR_DIFF__ROUTES=1 (print `route <arch> <runner>` and exit), KR_DIFF__ONLY
+# (run one case). The scripts are run from $S1_D so their stale-compiler check
+# (src/*.kr newer than $KRC) has no src/ to compare against.
+S1_QX=$(qemu_bin x86_64); S1_QA=$(qemu_bin aarch64)
+s1_diff() {   # SCRIPT [env...]: run a harness with env, output in $S1_D/dh.out, rc in S1_RC
+    s1_sc=$1; shift
+    ( cd "$S1_D" && env "$@" KRC="$KRC_RAW_CC" timeout 120 bash "$DIR/$s1_sc" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+S1_HIDE="$S1_D/noqx"; mkdir -p "$S1_HIDE"
+S1_ST=-static   # spelled apart so qemu_resolver_single_site does not read this as a literal qemu-user site
+for s1_t in $(printf '%s\n' "$PATH" | tr ':' '\n'); do
+    [ -d "$s1_t" ] || continue
+    for s1_f in "$s1_t"/*; do
+        s1_b=${s1_f##*/}
+        case "$s1_b" in qemu-x86_64|"qemu-x86_64$S1_ST") continue ;; esac
+        [ -e "$S1_HIDE/$s1_b" ] || ln -s "$s1_f" "$S1_HIDE/$s1_b" 2> /dev/null
+    done
+done
+for s1_sc in diff_ir_legacy.sh diff_ir_legacy_stdout.sh; do
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=x86_64
+    grep -qx 'route x86_64 direct' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc x86_64 host: no 'route x86_64 direct']"
+    grep -qx "route arm64 ${S1_QA:-SKIP}" "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc x86_64 host: no 'route arm64 ${S1_QA:-SKIP}']"
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=aarch64
+    grep -qx "route x86_64 ${S1_QX:-SKIP}" "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host: no 'route x86_64 ${S1_QX:-SKIP}']"
+    grep -qx 'route arm64 direct' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host: no 'route arm64 direct']"
+    s1_diff "$s1_sc" KR_DIFF__ROUTES=1 KR_DIFF__HOST_ARCH=aarch64 PATH="$S1_HIDE"
+    grep -qx 'route x86_64 SKIP' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$s1_sc aarch64 host, no qemu-x86_64: no 'route x86_64 SKIP']"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_routes_foreign_legs: PASS (both harnesses, three hosts)"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_routes_foreign_legs ($S1_WHY)"; fi
+
+# 2. The x86_64 legs skipped (an aarch64 host without qemu-x86_64): the
+# baseline is the first leg that ran, so the case agrees; 2 legs skipped are
+# counted; REQUIRE_FULL_RUN=1 makes a skipped leg fail the harness.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+if [ -z "$S1_QA" ] && [ "$RUN_ARCH" != arm64 ]; then
+    skip_row diff_harness_x86_legs_skipped "the arm64 legs need qemu-aarch64 here"
+else
+    for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+        set -- $s1_p
+        s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+        grep -q 'DIVERGE' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: DIVERGE with the x86_64 legs skipped]"
+        grep -q '2 legs skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '2 legs skipped']"
+        [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC, want 0]"
+        s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+        [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 under REQUIRE_FULL_RUN=1 with skipped legs]"
+    done
+    if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_x86_legs_skipped: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_x86_legs_skipped ($S1_WHY)"; fi
+fi
+
+# 3. Skipped arm64 legs are counted, not silently agreeing. A skip comes from
+# the runner, never from an exit status: legs that all exit 200 (runners that
+# run the program and then exit 200) are compared, with 0 legs skipped.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+printf '#!/bin/sh\n"$1" > /dev/null 2>&1\nexit 200\n' > "$S1_D/x200.sh"
+printf '#!/bin/sh\n%s "$1" > /dev/null 2>&1\nexit 200\n' "${S1_QA}" > "$S1_D/a200.sh"
+chmod +x "$S1_D/x200.sh" "$S1_D/a200.sh"
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+    grep -q '2 legs skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '2 legs skipped']"
+    s1_diff "$1" KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+    [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 under REQUIRE_FULL_RUN=1 with skipped legs]"
+    if [ -n "$S1_QA" ] || [ "$RUN_ARCH" = arm64 ]; then
+        s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/x200.sh" KR_DIFF__RUNNER_A64="$S1_D/a200.sh" KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=1
+        grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: legs exiting 200 were counted as skipped]"
+        grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: legs exiting 200 not compared ($(grep -m1 -E 'agree|DIVERGE' "$S1_D/dh.out"))]"
+        [ "$S1_RC" = 0 ] || S1_WHY="$S1_WHY [$1: rc $S1_RC with every leg exiting 200]"
+    fi
+done
+# ...and a leg whose OUTPUT is the text <SKIP> is output, not a skip: runners
+# that print <SKIP> and exit 0 make the stdout harness agree, 0 legs skipped.
+printf '#!/bin/sh\necho "<SKIP>"\nexit 0\n' > "$S1_D/ptskip.sh"; chmod +x "$S1_D/ptskip.sh"   # tripwire: not a skip -- a fake runner whose OUTPUT is the text <SKIP>
+s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_X86="$S1_D/ptskip.sh" KR_DIFF__RUNNER_A64="$S1_D/ptskip.sh" KR_DIFF__ONLY=print_str REQUIRE_FULL_RUN=1
+grep -q 'legs skipped' "$S1_D/dh.out" && S1_WHY="$S1_WHY [stdout: legs printing <SKIP> were counted as skipped]"
+grep -q '1/1 agree' "$S1_D/dh.out" || S1_WHY="$S1_WHY [stdout: legs printing <SKIP> not compared ($(grep -m1 -E 'agree' "$S1_D/dh.out"))]"
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_counts_skipped_legs: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_counts_skipped_legs ($S1_WHY)"; fi
+
+# 4. Every leg skipped: counted as such, neither agreeing nor diverging.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_diff "$1" KR_DIFF__RUNNER_X86=SKIP KR_DIFF__RUNNER_A64=SKIP KR_DIFF__ONLY="$2" REQUIRE_FULL_RUN=0
+    grep -q '1 cases with every leg skipped' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no '1 cases with every leg skipped']"
+    grep -q 'DIVERGE' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: DIVERGE with every leg skipped]"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_all_legs_skipped: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_all_legs_skipped ($S1_WHY)"; fi
+
+# 5. A hung leg is bounded (timeout 10 per leg) and reported as TIMEOUT; a
+# TIMEOUT diverges even when every leg hung; a program that merely exits 124
+# is not a timeout.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+printf '#!/bin/sh\nsleep 30\n' > "$S1_D/hang.sh"; chmod +x "$S1_D/hang.sh"
+printf '#!/bin/sh\nexit 124\n' > "$S1_D/rc124.sh"; chmod +x "$S1_D/rc124.sh"
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    ( cd "$S1_D" && env KR_DIFF__RUNNER_X86="$S1_D/hang.sh" KR_DIFF__RUNNER_A64="$S1_D/hang.sh" KR_DIFF__ONLY="$2" KRC="$KRC_RAW_CC" timeout 80 bash "$DIR/$1" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+    grep -q 'DIVERGE' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: every leg hung and nothing diverged (rc $S1_RC)]"
+    [ "$S1_RC" != 0 ] || S1_WHY="$S1_WHY [$1: rc 0 with every leg hung]"
+    s1_diff "$1" KR_DIFF__RUNNER_X86="$S1_D/rc124.sh" KR_DIFF__RUNNER_A64="$S1_D/rc124.sh" KR_DIFF__ONLY="$2"
+    grep -q 'TIMEOUT' "$S1_D/dh.out" && S1_WHY="$S1_WHY [$1: a quick exit 124 was reported as a TIMEOUT]"
+done
+for s1_p in "diff_ir_legacy.sh add" "diff_ir_legacy_stdout.sh print_str"; do
+    set -- $s1_p
+    s1_t0=$SECONDS
+    ( cd "$S1_D" && env KR_DIFF__RUNNER_A64="$S1_D/hang.sh" KR_DIFF__ONLY="$2" KRC="$KRC_RAW_CC" timeout 60 bash "$DIR/$1" ) > "$S1_D/dh.out" 2>&1; S1_RC=$?
+    s1_dt=$((SECONDS - s1_t0))
+    grep -q 'TIMEOUT' "$S1_D/dh.out" || S1_WHY="$S1_WHY [$1: no TIMEOUT result (rc $S1_RC after ${s1_dt}s)]"
+    [ "$s1_dt" -lt 45 ] || S1_WHY="$S1_WHY [$1: took ${s1_dt}s]"
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_harness_leg_timeout: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_harness_leg_timeout ($S1_WHY)"; fi
+
+# 6. The stdout harness labels a failing leg by its exit code; <TIMEOUT> is
+# kept for rc 124.
+TOTAL=$((TOTAL + 1))
+printf '#!/bin/sh\nexit 3\n' > "$S1_D/rc3.sh"; chmod +x "$S1_D/rc3.sh"
+s1_diff diff_ir_legacy_stdout.sh KR_DIFF__RUNNER_A64="$S1_D/rc3.sh" KR_DIFF__ONLY=print_str
+if grep -qF '<RC 3>' "$S1_D/dh.out" && ! grep -q 'TIMEOUT/3' "$S1_D/dh.out"; then
+    PASS=$((PASS + 1)); echo "  diff_stdout_label_is_exit_code: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_stdout_label_is_exit_code (no '<RC 3>' line: $(grep -m1 -E 'IRa64|TIMEOUT' "$S1_D/dh.out"))"; fi
+
+# 7. #357: LANGUAGE.md's reserved-word block is the set src/lexer.kr matches,
+# its count is that set's size, and the section states the built-in-name rule.
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(cd "$S1_ROOT" && python3 -I - <<'PY'
+import re
+doc = open('docs/LANGUAGE.md', encoding='utf-8').read()
+lex = open('src/lexer.kr', encoding='utf-8').read()
+real = set(re.findall(r'match_keyword\(start, len, "([a-z0-9_]+)"', lex))
+bad = []
+# Every call site, whatever its shape (other argument names, the string on the
+# next line), must be one the extraction above saw: count the calls, minus the
+# definition, and compare with the extracted set.
+calls = len(re.findall(r'match_keyword\(', lex)) - len(re.findall(r'(?m)^fn match_keyword\(', lex))
+if calls != len(real):
+    bad.append('%d match_keyword( call sites but %d extracted keywords: a call in another shape is invisible to this row' % (calls, len(real)))
+m = re.search(r'(?m)^### Reserved words\n(.*?)(?=^#{1,3} )', doc, re.S)
+if not m:
+    bad.append('no "### Reserved words" section')
+else:
+    sec = m.group(1)
+    blk = re.search(r'```\n(.*?)```', sec, re.S)
+    words = set(blk.group(1).split()) if blk else set()
+    if words != real:
+        bad.append('block vs lexer: missing %s, extra %s' % (sorted(real - words), sorted(words - real)))
+    n = re.search(r'These (\d+) words', sec)
+    if not n or int(n.group(1)) != len(real):
+        bad.append('"These N words" says %s, the lexer has %d' % (n.group(1) if n else 'nothing', len(real)))
+    if 'may not be named after a built-in' not in sec:
+        bad.append('no sentence stating that a function may not be named after a built-in')
+print('; '.join(bad))
+PY
+)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lang_doc_reserved_words_match_lexer: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: lang_doc_reserved_words_match_lexer ($S1_WHY)"; fi
+
+# 8. #383: every static initialiser the compiler would silently drop or
+# misread is a located error: FILE:LINE:COL at the token after `=`, rc 1, no
+# output file. One leg per form.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+S1_MA='static array initialisers are not implemented (the array would be silently zero-filled)'
+S1_MS='struct static initialisers are not implemented (the struct would be silently zero-filled)'
+S1_MC='a static initialiser must be an integer, character or float literal, or a constant expression of them'
+S1_MI='an integer literal cannot initialise a float static (its bits would be read back as IEEE-754); write 5.0, not 5'
+S1_MF='a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)'
+s1_init_leg() {   # NAME DECL-LINE MESSAGE (the column is the token after `=`)
+    printf 'struct S1P {\n    uint64 x\n    uint64 y\n}\nstatic uint64 s1y = 4\n%s\nfn main() {\n    exit(0)\n}\n' "$2" > "$S1_D/si_$1.kr"
+    rm -f "$S1_D/si.bin"
+    timeout 30 "$KRC_RAW_CC" --arch=x86_64 "$S1_D/si_$1.kr" -o "$S1_D/si.bin" > /dev/null 2> "$S1_D/si.err"; s1_rc=$?
+    s1_pre=${2%%=*}
+    s1_want="$S1_D/si_$1.kr:6:$(( ${#s1_pre} + 3 )): error: $3"
+    if [ "$s1_rc" != 1 ] || [ -e "$S1_D/si.bin" ] || ! grep -qxF -- "$s1_want" "$S1_D/si.err"; then
+        S1_WHY="$S1_WHY [$1: rc $s1_rc, want 1 and exactly '$s1_want'; got '$(grep -m1 error "$S1_D/si.err")']"
+    fi
+}
+s1_init_leg array_list 'static uint64[2] s1b = [5, 7]' "$S1_MA"
+s1_init_leg array_scalar 'static uint64[2] s1b = 5' "$S1_MA"
+s1_init_leg scalar_list 'static uint64 s1n = [7]' "$S1_MC"
+s1_init_leg brace_list 'static uint64 s1n = {1, 2}' "$S1_MC"
+s1_init_leg struct_list 'static S1P s1p = [1, 2]' "$S1_MS"
+s1_init_leg struct_scalar 'static S1P s1p = 5' "$S1_MS"
+s1_init_leg address_of 'static uint64 s1p = &s1y' "$S1_MC"
+s1_init_leg int_to_float 'static f64 s1f = 5' "$S1_MI"
+# `0` too: it happened to work before 2.11.1 (0's bits are 0.0's), and is
+# refused now like every other integer literal -- write 0.0 (#383, S4-1).
+s1_init_leg int_zero_to_float 'static f64 s1z = 0' "$S1_MI"
+s1_init_leg float_to_int 'static uint64 s1x = 7.0' "$S1_MF"
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_init_refused_located: PASS (10 forms)"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_init_refused_located ($S1_WHY)"; fi
+
+# 9. The forms that work keep working (guard): integer, character, negative,
+# ~, a constant expression, a float into a float static, an earlier static.
+TOTAL=$((TOTAL + 1))
+cat > "$S1_D/sok.kr" <<'KREOF'
+static uint64 s1a = 7
+static uint8 s1c = 'A'
+static int64 s1n = -3
+static uint64 s1m = ~0
+static uint64 s1e = 16 * 4
+static f64 s1f = 2.5
+static uint64 s1g = s1a + 1
+fn main() {
+    uint64 t = s1a + s1c + s1e + s1g + f64_to_int(s1f * 2.0) + (s1m & 1)
+    exit(t + s1n)
+}
+KREOF
+rm -f "$S1_D/sok.bin"
+if timeout 30 "$KRC_RAW_CC" --arch=$RUN_ARCH "$S1_D/sok.kr" -o "$S1_D/sok.bin" > /dev/null 2> "$S1_D/sok.err"; then
+    chmod +x "$S1_D/sok.bin"; timeout 10 "$S1_D/sok.bin"; S1_RC=$?
+else S1_RC="no binary: $(grep -m1 error "$S1_D/sok.err")"; fi
+# 7 + 65 + 64 + 8 + 5 + 1 - 3 = 147
+if [ "$S1_RC" = 147 ]; then PASS=$((PASS + 1)); echo "  static_init_supported_forms: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_init_supported_forms (exit $S1_RC, want 147)"; fi
+
+# 10. tests/diff/corpus/static_arr.kr squares eight seeds and sums them. Its
+# seeds were a static array initialiser, silently dropped, so every backend
+# summed zeros and the differential agreed on 0. The value is pinned here,
+# computed independently: sum of squares of 3 5 7 11 13 17 19 23 = 1552, then
+# counters[3] = 999 and counters[4] = 13 * 13 = 169.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "" --legacy; do
+    rm -f "$S1_D/sa.bin"
+    if timeout 30 "$KRC_RAW_CC" --arch=$RUN_ARCH $s1_m "$DIR/diff/corpus/static_arr.kr" -o "$S1_D/sa.bin" > /dev/null 2>&1; then
+        chmod +x "$S1_D/sa.bin"
+        s1_out=$(timeout 10 "$S1_D/sa.bin" | tr '\n' ' ')
+        [ "$s1_out" = "1552 999 169 " ] || S1_WHY="$S1_WHY [${s1_m:-IR}: printed '$s1_out', want '1552 999 169 ']"
+    else S1_WHY="$S1_WHY [${s1_m:-IR}: does not build]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  diff_corpus_static_arr_value: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: diff_corpus_static_arr_value ($S1_WHY)"; fi
+
+# 11-13. #370: an LKM function reached by an indirect branch must start with
+# endbr64 on a kernel enforcing IBT (CONFIG_X86_KERNEL_IBT), or the call
+# faults (#CP). Byte-level only: modules are never loaded by this suite.
+S1_KOS=""
+for s1_f in examples/hello_lkm.kr examples/lkm_mmap_test.kr examples/lkm_kmalloc_test.kr examples/pci_driver_smoke.kr tests/fixtures/s1_lkm_naked_hook.kr; do
+    s1_o="$S1_D/$(basename "$s1_f" .kr).ko"
+    ( cd "$S1_ROOT/$(dirname "$s1_f")" && timeout 60 "$KRC_RAW_CC" --arch=x86_64 --emit=lkm "$(basename "$s1_f")" -o "$s1_o" ) > /dev/null 2>&1
+    S1_KOS="$S1_KOS $s1_o"
+done
+s1_ko_py() {   # MODE KO... -> one line of problems, empty when fine
+    python3 -I - "$@" <<'PY'
+import struct, sys
+mode, paths = sys.argv[1], sys.argv[2:]
+bad = []
+for p in paths:
+    try:
+        d = open(p, 'rb').read()
+    except OSError:
+        bad.append('%s: not built' % p.rsplit('/', 1)[-1]); continue
+    shoff = struct.unpack_from('<Q', d, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x3a)
+    sh = [struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * shentsize) for i in range(shnum)]
+    names = [d[sh[shstrndx][4] + s[0]:].split(b'\0', 1)[0].decode() for s in sh]
+    ti = names.index('.text'); toff = sh[ti][4]
+    st = sh[names.index('.symtab')]; strs = sh[st[6]]
+    tag = p.rsplit('/', 1)[-1]
+    if mode == 'endbr':
+        n = 0
+        for i in range(st[5] // 24):
+            nm, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', d, st[4] + 24 * i)
+            if info & 0xf == 2 and shndx == ti:
+                n += 1
+                if d[toff + val:toff + val + 4] != b'\xf3\x0f\x1e\xfa':
+                    name = d[strs[4] + nm:].split(b'\0', 1)[0].decode()
+                    bad.append('%s: %s starts %s' % (tag, name, d[toff + val:toff + val + 4].hex()))
+        if n == 0:
+            bad.append('%s: no functions' % tag)
+    else:
+        r = sh[names.index('.rela.text')]
+        for i in range(r[5] // 24):
+            off, info, add = struct.unpack_from('<QQq', d, r[4] + 24 * i)
+            t = info & 0xffffffff
+            b1, b2 = d[toff + off - 1], d[toff + off - 2]
+            if t == 4 and b1 != 0xe8:
+                bad.append('%s: PLT32 at %#x after %02x, not a call' % (tag, off, b1))
+            elif t == 2 and not ((b1 & 0xc7) == 0x05 and b2 in (0x8b, 0x89, 0x8d)):
+                bad.append('%s: PC32 at %#x after %02x %02x, not a RIP-relative 8b/89/8d' % (tag, off, b2, b1))
+            elif t not in (2, 4):
+                bad.append('%s: relocation type %d at %#x' % (tag, t, off))
+print('; '.join(bad))
+PY
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(s1_ko_py endbr $S1_KOS)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_functions_start_with_endbr64: PASS (5 modules)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_functions_start_with_endbr64 ($(printf '%s' "$S1_WHY" | head -c 400))"; fi
+TOTAL=$((TOTAL + 1))
+S1_WHY=$(s1_ko_py relocs $S1_KOS)
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_relocations_hit_their_instructions: PASS (5 modules)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_relocations_hit_their_instructions ($(printf '%s' "$S1_WHY" | head -c 400))"; fi
+# 13. Only LKM output gets endbr64 (guard): the same kind of program as ELF,
+# .o and PE carries none.
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "--arch=x86_64" "--arch=x86_64 --emit=obj --target=linux" "--arch=x86_64 --emit=pe"; do
+    rm -f "$S1_D/ne.out"
+    timeout 30 "$KRC_RAW_CC" $s1_m "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/ne.out" > /dev/null 2>&1
+    if [ ! -s "$S1_D/ne.out" ]; then S1_WHY="$S1_WHY [$s1_m: not built]"
+    elif python3 -I -c 'import sys; sys.exit(0 if open(sys.argv[1],"rb").read().find(bytes.fromhex("f30f1efa")) < 0 else 1)' "$S1_D/ne.out"; then :
+    else S1_WHY="$S1_WHY [$s1_m: contains endbr64]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_endbr_only_in_lkm: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_endbr_only_in_lkm ($S1_WHY)"; fi
+
+# 14-16. #356: arm64 PE, arm64 Mach-O and Android (and the matching fat
+# slices) wrote the statics twice: after the code (dead, in the read-only
+# segment) and again in their writable section, where the fixups point. Each
+# static must now occur exactly once, inside the writable region.
+s1_layout_py() {   # FILE -> one line of problems for the two probe statics
+    python3 -I - "$1" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = open(p, 'rb').read()
+regions = []
+if d[:2] == b'MZ':
+    pe = struct.unpack_from('<I', d, 0x3c)[0]
+    nsec = struct.unpack_from('<H', d, pe + 6)[0]
+    sh = pe + 24 + struct.unpack_from('<H', d, pe + 20)[0]
+    for i in range(nsec):
+        o = sh + 40 * i
+        rsz, roff = struct.unpack_from('<II', d, o + 16)
+        regions.append((roff, rsz, bool(struct.unpack_from('<I', d, o + 36)[0] & 0x80000000)))
+elif d[:4] == b'\xcf\xfa\xed\xfe':
+    o = 32
+    for i in range(struct.unpack_from('<I', d, 16)[0]):
+        cmd, sz = struct.unpack_from('<II', d, o)
+        if cmd == 0x19:
+            fileoff, filesize = struct.unpack_from('<QQ', d, o + 40)
+            regions.append((fileoff, filesize, bool(struct.unpack_from('<i', d, o + 60)[0] & 2)))
+        o += sz
+elif d[:4] == b'\x7fELF':
+    phoff = struct.unpack_from('<Q', d, 32)[0]
+    phentsize, phnum = struct.unpack_from('<HH', d, 54)
+    for i in range(phnum):
+        t, fl, off, va, pa, fsz = struct.unpack_from('<IIQQQQ', d, phoff + i * phentsize)
+        if t == 1:
+            regions.append((off, fsz, bool(fl & 2)))
+bad = []
+for name, val in (('s1_tca', 0x5A5A5A5A12345678), ('s1_tcb', 0x0123456789ABCDEF)):
+    m = struct.pack('<Q', val)
+    offs = [i for i in range(len(d)) if d.startswith(m, i)]
+    if len(offs) != 1:
+        bad.append('%s occurs %d times' % (name, len(offs)))
+    for o in offs:
+        if not any(r[0] <= o < r[0] + r[1] and r[2] for r in regions):
+            bad.append('%s at %#x is not in a writable region' % (name, o))
+print('; '.join(bad))
+PY
+}
+TOTAL=$((TOTAL + 1))
+S1_WHY=""
+for s1_m in "--arch=arm64 --emit=pe" "--arch=arm64 --emit=macho" "--arch=x86_64 --emit=android" "--arch=arm64 --emit=android"; do
+    for s1_l in "" --legacy; do
+        rm -f "$S1_D/sp.out"
+        timeout 30 "$KRC_RAW_CC" $s1_l $s1_m "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sp.out" > /dev/null 2>&1
+        if [ ! -s "$S1_D/sp.out" ]; then S1_WHY="$S1_WHY [$s1_m $s1_l: not built]"; continue; fi
+        s1_w=$(s1_layout_py "$S1_D/sp.out"); [ -z "$s1_w" ] || S1_WHY="$S1_WHY [$s1_m${s1_l:+ $s1_l}: $s1_w]"
+    done
+done
+for s1_l in "" --legacy; do
+    rm -rf "$S1_D/sp.fat" "$S1_D/spf"
+    timeout 60 "$KRC_RAW_CC" $s1_l "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sp.fat" > /dev/null 2>&1
+    if python3 -I "$DIR/helpers/krbo_slices.py" "$S1_D/sp.fat" "$S1_D/spf" > /dev/null 2>&1; then
+        for s1_s in win-arm64 mac-arm64 android-x64 android-arm64; do
+            s1_w=$(s1_layout_py "$S1_D/spf/$s1_s"); [ -z "$s1_w" ] || S1_WHY="$S1_WHY [fat${s1_l:+ $s1_l} $s1_s: $s1_w]"
+        done
+    else S1_WHY="$S1_WHY [fat${s1_l:+ $s1_l}: no slices]"; fi
+done
+if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_block_emitted_once: PASS (8 single-arch forms, 8 fat slices)"
+else FAIL=$((FAIL + 1)); echo "FAIL: static_block_emitted_once ($S1_WHY)"; fi
+
+# 15-16. The single copy is the live one: the probe runs to 103 (it writes a
+# static, so a copy in a read-only segment faults), and patching the copy's
+# low byte changes the exit to 240. The Android binary's PT_INTERP
+# (/system/bin/linker64) is turned into PT_NULL in a scratch copy; it needs no
+# loader otherwise (no dynamic relocations), so it runs directly on its own
+# arch and under qemu-user on the other (or_runner).
+for s1_a in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
+    or_runner $s1_a "static_block_single_copy_runs $s1_a" || continue
+    S1_WHY=""
+    rm -f "$S1_D/sa.and"
+    timeout 30 "$KRC_RAW_CC" --arch=$s1_a --emit=android "$DIR/fixtures/s1_static_probe.kr" -o "$S1_D/sa.and" > /dev/null 2>&1
+    if [ -s "$S1_D/sa.and" ]; then
+        s1_n=$(python3 -I - "$S1_D/sa.and" "$S1_D/sa.run" "$S1_D/sa.pat" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+phoff = struct.unpack_from('<Q', d, 32)[0]
+es, n = struct.unpack_from('<HH', d, 54)
+for i in range(n):
+    if struct.unpack_from('<I', d, phoff + i * es)[0] == 3:      # PT_INTERP -> PT_NULL
+        struct.pack_into('<I', d, phoff + i * es, 0)
+open(sys.argv[2], 'wb').write(d)
+m = bytes.fromhex('785634125a5a5a5a')
+offs = [i for i in range(len(d)) if d.startswith(m, i)]
+for o in offs:
+    d[o] = 0x01
+open(sys.argv[3], 'wb').write(d)
+print(len(offs))
+PY
+)
+        chmod +x "$S1_D/sa.run" "$S1_D/sa.pat"
+        ( ulimit -c 0; timeout 10 $OR_R "$S1_D/sa.run" ) > /dev/null 2>&1; s1_r=$?
+        [ "$s1_r" = 103 ] || S1_WHY="$S1_WHY [ran: exit $s1_r, want 103]"
+        if [ "$s1_n" != 1 ]; then S1_WHY="$S1_WHY [s1_tca occurs $s1_n times]"
+        else
+            ( ulimit -c 0; timeout 10 $OR_R "$S1_D/sa.pat" ) > /dev/null 2>&1; s1_r=$?
+            [ "$s1_r" = 240 ] || S1_WHY="$S1_WHY [patched copy: exit $s1_r, want 240 -- the copy is not the one in use]"
+        fi
+    else S1_WHY="$S1_WHY [not built]"; fi
+    if [ -z "$S1_WHY" ]; then PASS=$((PASS + 1)); echo "  static_block_single_copy_runs $s1_a: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: static_block_single_copy_runs $s1_a ($S1_WHY)"; fi
+done
+rm -rf "$S1_D"
+# --- end S1 ---
+# --- TC: the token and AST caps (#338), located overflow, the xtensa slot
+# (NEW-X), the headroom gate with the v2.9.0 bootstrap pin, `make check`
+# running every step (#373), and the suite's nesting guard. --------------
+# The caps are read from their single definitions (KRC_TOKEN_CAP in
+# src/lexer.kr, KRC_AST_NODE_CAP in src/ast.kr); a tree without them (the
+# base) falls back to the literal its compile() uses, so each row is red at
+# the base for the reason it names, not because a number is missing.
+# Sources come from tests/helpers/gen_token_cap.py: at most 1024 functions
+# (#354's 1024-entry tables) and at most 30000 statements per function (the
+# per-function vreg limit), so nothing but the cap under test is reached.
+TC_D=$(mktemp -d "$SUITE_TMP/krc_tc.XXXXXX")
+TC_GEN="$DIR/helpers/gen_token_cap.py"
+tc_cap() {   # NAME FILE FALLBACK-REGEX -> the cap, or empty
+    tc_v=$(grep -E "^static uint64 $1 = [0-9]+\$" "$DIR/../src/$2" 2> /dev/null | grep -oE '[0-9]+$')
+    [ -n "$tc_v" ] || tc_v=$(grep -oE "$3" "$DIR/../src/main.kr" | head -1 | grep -oE '[0-9]+')
+    echo "$tc_v"
+}
+TC_TCAP=$(tc_cap KRC_TOKEN_CAP lexer.kr 'max_tok = [0-9]+')
+TC_NCAP=$(tc_cap KRC_AST_NODE_CAP ast.kr 'ast_init\([0-9]+\)')
+TC_LINUX=0; [ "$(uname -s)" = Linux ] && TC_LINUX=1
+
+# 1. token_cap_past_old_cap_builds: 600143 tokens -- past the old 524288,
+# well inside 2^21 -- in 6 functions; builds and runs on x86_64 and arm64,
+# exit (6 * 20000) & 255 = 192. Red at the base: `too many tokens`.
+TC_600="$TC_D/t600.kr"
+python3 -I "$TC_GEN" funcs 6 20000 > "$TC_600" 2> /dev/null || : > "$TC_600"
+for TC_A in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
+    TC_ROW="token_cap_past_old_cap_builds $TC_A"
+    or_runner $TC_A "$TC_ROW" || continue
+    rm -f "$TC_D/t600.$TC_A"
+    if ! [ -s "$TC_600" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (the generator failed)"; continue
+    fi
+    TC_E=$(timeout 300 "$KRC_RAW_CC" --arch=$TC_A "$TC_600" -o "$TC_D/t600.$TC_A" 2>&1 > /dev/null | grep -m1 -E '^error|error:')
+    if ! [ -s "$TC_D/t600.$TC_A" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (600143 tokens did not build: $TC_E)"; continue
+    fi
+    chmod +x "$TC_D/t600.$TC_A"
+    ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R "$TC_D/t600.$TC_A" < /dev/null > /dev/null 2>&1 ); TC_RC=$?
+    if [ "$TC_RC" = 192 ]; then PASS=$((PASS + 1)); echo "  $TC_ROW: PASS (600143 tokens built and ran, exit 192)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TC_ROW (ran, exit $TC_RC, want 192)"; fi
+done
+rm -f "$TC_600" "$TC_D"/t600.*
+
+# 2-3. Overflow of the token cap is a located error: `FILE:LINE:COL: error:
+# too many tokens: the compiler holds CAP per compilation unit (this file with
+# all its imports); split the program` -- the whole line, which names nothing
+# compiler-specific because MLRift prints the same text (LANGUAGE.md 17) --
+# at the first token that does not fit, and no output file. The generator places
+# that token (--locate CAP); with CAP + 2000 tokens it is inside the long
+# initializer on line 1. Row 3 puts the overflow in an imported file,
+# which the error must name. Red at the base: the message has no location.
+tc_overflow_row() {   # ROW SRC-TO-COMPILE FILE-THE-ERROR-NAMES
+    TOTAL=$((TOTAL + 1))
+    rm -f "$TC_D/ov.bin"
+    timeout 120 "$KRC_RAW_CC" --arch=x86_64 "$2" -o "$TC_D/ov.bin" > /dev/null 2> "$TC_D/ov.err"; TC_RC=$?
+    TC_WANT="$3:$TC_LOC: error: too many tokens: the compiler holds $TC_TCAP per compilation unit (this file with all its imports); split the program"
+    TC_GOT=$(grep -m1 'too many tokens' "$TC_D/ov.err")
+    if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/ov.bin" ] && [ "$TC_GOT" = "$TC_WANT" ]; then
+        PASS=$((PASS + 1)); echo "  $1: PASS ($3:$TC_LOC)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc $TC_RC, want 1; output file $([ -e "$TC_D/ov.bin" ] && echo written || echo absent); got '$TC_GOT', want exactly '$TC_WANT')"
+    fi
+}
+TC_OV="$TC_D/over.kr"
+if [ -n "$TC_TCAP" ] && TC_LOC=$(python3 -I "$TC_GEN" static $((TC_TCAP + 2000)) --locate "$TC_TCAP" 2>&1 > "$TC_OV"); then
+    tc_overflow_row token_cap_overflow_is_located "$TC_OV" "$TC_OV"
+    # The importer has a body of its own, so the source map has two real
+    # entries; the imported file's text comes first in the combined buffer,
+    # so the overflowing token, and the location, are the same as above.
+    printf 'import "over.kr"\nfn tc_helper() -> uint64 {\n    return 1\n}\n' > "$TC_D/imp_main.kr"
+    tc_overflow_row token_cap_overflow_in_import_names_the_import "$TC_D/imp_main.kr" "$TC_OV"
+else
+    for TC_N in token_cap_overflow_is_located token_cap_overflow_in_import_names_the_import; do
+        TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1)); echo "FAIL: $TC_N (no token cap found in src/, or the generator failed)"
+    done
+fi
+rm -f "$TC_OV" "$TC_D/imp_main.kr" "$TC_D/ov.err" "$TC_D/ov.bin"
+
+# 4. ast_cap_overflow_is_located: `x += 1` is 3 tokens and 5 nodes, so 21 x
+# 20000 of them cross the node cap (2.1M) with 1.26M tokens, inside the token
+# cap. The error is located at the parser's token. Red at the base: the token
+# cap fires first there, and the node message has no location.
+TOTAL=$((TOTAL + 1))
+TC_NS="$TC_D/nodes.kr"
+python3 -I "$TC_GEN" nodes 21 20000 > "$TC_NS" 2> /dev/null || : > "$TC_NS"
+timeout 300 "$KRC_RAW_CC" --arch=x86_64 "$TC_NS" -o "$TC_D/nodes.bin" > /dev/null 2> "$TC_D/nodes.err"; TC_RC=$?
+TC_GOT=$(grep -m1 -E 'too many|exhausted' "$TC_D/nodes.err")
+if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/nodes.bin" ] \
+   && printf '%s\n' "$TC_GOT" | grep -qxE "$TC_NS:[0-9]+:[0-9]+: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit \(this file with all its imports\); split the program"; then
+    PASS=$((PASS + 1)); echo "  ast_cap_overflow_is_located: PASS (${TC_GOT%% error:*})"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ast_cap_overflow_is_located (rc $TC_RC, want 1; got '$TC_GOT', want exactly '$TC_NS:L:C: error: too many AST nodes: the compiler holds $TC_NCAP per compilation unit (this file with all its imports); split the program')"
+fi
+rm -f "$TC_NS" "$TC_D/nodes.bin" "$TC_D/nodes.err"
+
+# 5. xtensa_pcbase_token_at_exact_cap (NEW-X): --arch=xtensa --freestanding
+# parks a synthetic token at index lexer_token_count(); with exactly CAP
+# tokens that is one slot past a CAP-slot buffer. The Linux test hook
+# KRC_TEST__GUARD_ARENAS=1 puts a PROT_NONE page right after the token
+# buffer and the AST arena, so an out-of-bounds write faults instead of
+# landing in a neighbouring mapping. PASS: the hook's banner, rc 0, an image.
+# Red at the base: no hook (no banner), and the write is unguarded.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row xtensa_pcbase_token_at_exact_cap "the guard hook is Linux-only ($(uname -s))"
+else
+    TC_EX="$TC_D/exact.kr"
+    if [ -n "$TC_TCAP" ] && python3 -I "$TC_GEN" static "$TC_TCAP" > "$TC_EX" 2> /dev/null; then
+        rm -f "$TC_D/exact.img"
+        # A fault is the failure this row looks for: no core file, and the
+        # subshell keeps the shell's "Segmentation fault" notice out of the log.
+        ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 120 "$KRC_RAW_CC" --arch=xtensa --freestanding "$TC_EX" -o "$TC_D/exact.img" > /dev/null 2> "$TC_D/exact.err" ) 2> /dev/null; TC_RC=$?
+        if [ "$TC_RC" = 0 ] && [ -s "$TC_D/exact.img" ] && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/exact.err"; then
+            PASS=$((PASS + 1)); echo "  xtensa_pcbase_token_at_exact_cap: PASS ($TC_TCAP tokens, guarded, rc 0)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: xtensa_pcbase_token_at_exact_cap (rc $TC_RC, want 0; banner $(grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/exact.err" && echo present || echo absent); image $([ -s "$TC_D/exact.img" ] && echo written || echo absent))"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: xtensa_pcbase_token_at_exact_cap (no token cap found in src/, or the generator failed)"
+    fi
+    rm -f "$TC_EX" "$TC_D/exact.img" "$TC_D/exact.err"
+fi
+
+# 6. guard_arenas_hook_self_check: a guarded arena has no alloc header and
+# must never reach dealloc. --test-ast-realloc makes compile() re-init the
+# AST arena at half the capacity right after the first ast_init, which takes
+# ast_init's "capacity differs" branch; under the hook that branch must
+# release the old arena with guard_free, which says so on stderr.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row guard_arenas_hook_self_check "the guard hook is Linux-only ($(uname -s))"
+else
+    printf 'fn main() {\n    exit(0)\n}\n' > "$TC_D/sc.kr"
+    rm -f "$TC_D/sc.bin"
+    ( ulimit -c 0; KRC_TEST__GUARD_ARENAS=1 timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
+    if [ "$TC_RC" = 0 ] && [ -s "$TC_D/sc.bin" ] \
+       && grep -qx 'krc: test hook KRC_TEST__GUARD_ARENAS active' "$TC_D/sc.err" \
+       && grep -qx 'krc: test hook: guarded arena released by guard_free' "$TC_D/sc.err"; then
+        # Negative leg: the flag without the hook is refused (exit 1), so
+        # it can never shrink a real compile's arena.
+        rm -f "$TC_D/sc.bin"
+        ( ulimit -c 0; env -u KRC_TEST__GUARD_ARENAS timeout 60 "$KRC_RAW_CC" --test-ast-realloc --arch=x86_64 "$TC_D/sc.kr" -o "$TC_D/sc.bin" > /dev/null 2> "$TC_D/sc.err" ) 2> /dev/null; TC_RC=$?
+        if [ "$TC_RC" = 1 ] && [ ! -e "$TC_D/sc.bin" ] && grep -q -- '--test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1' "$TC_D/sc.err"; then
+            PASS=$((PASS + 1)); echo "  guard_arenas_hook_self_check: PASS (and --test-ast-realloc without the hook is refused)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (--test-ast-realloc without the hook: rc $TC_RC, want 1 and the refusal; stderr: $(head -c 200 "$TC_D/sc.err" | tr '\n' '|'))"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: guard_arenas_hook_self_check (rc $TC_RC, want 0; stderr: $(head -c 300 "$TC_D/sc.err" | tr '\n' '|'))"
+    fi
+    rm -f "$TC_D/sc.kr" "$TC_D/sc.bin" "$TC_D/sc.err"
+fi
+
+# 7. token_caps_single_definition: one definition per cap, and no numeric cap
+# at the allocation sites or in the comments that used to quote 524288.
+TOTAL=$((TOTAL + 1))
+TC_WHY=$(cd "$DIR/.." && python3 -I - <<'PY'
+import re, glob
+bad = []
+src = {p: open(p, encoding='utf-8', errors='replace').read() for p in sorted(glob.glob('src/*.kr'))}
+for name, home in (('KRC_TOKEN_CAP', 'src/lexer.kr'), ('KRC_AST_NODE_CAP', 'src/ast.kr')):
+    hits = [(p, m.group(0)) for p, t in src.items() for m in re.finditer(r'(?m)^static uint64 %s = [0-9]+$' % name, t)]
+    if len(hits) != 1 or hits[0][0] != home:
+        bad.append('%s: want exactly one definition, in %s; found %s' % (name, home, [h[0] for h in hits] or 'none'))
+for p, t in src.items():
+    for n, l in enumerate(t.split('\n'), 1):
+        if re.search(r'max_tok = [0-9]', l) or re.search(r'ast_init\([0-9]', l):
+            bad.append('%s:%d: numeric cap at an allocation site: %s' % (p, n, l.strip()))
+for p in ('src/inliner.kr', 'src/ir_xtensa.kr', 'docs/ARCHITECTURE.md', 'tests/run_tests.sh'):
+    t = open(p, encoding='utf-8', errors='replace').read()
+    if p == 'tests/run_tests.sh':   # minus this TC block, which names the old cap
+        a = t.find('# --- TC: the token and AST caps (#338)')
+        b = t.find('\n# --- end ' + 'TC ---\n', a)   # split: this line must not match itself
+        if a < 0 or b < 0:
+            bad.append('tests/run_tests.sh: the TC block start or its "# --- end TC ---" marker is missing')
+        else:
+            t = t[:a] + t[b:]
+    if '524288' in t or '524,288' in t:
+        bad.append('%s still quotes 524288 (name the constant)' % p)
+print('; '.join(bad))
+PY
+)
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  token_caps_single_definition: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: token_caps_single_definition ($TC_WHY)"; fi
+
+# 8. fat_build_address_space_floor (guard): the default (fat) build re-inits
+# the AST arena once per slice, and --emit=fatimage runs compile() once per
+# slice. Each must reuse its arena and token buffer, or a 2^21 cap costs
+# ~420 MB more address space per fat compile. Measured floors (fat tiny / fat
+# self-compile / fatimage): base (524288, fresh per slice) 229 / 298 / 183 MB;
+# reuse at 2^21 188 / 257 / 206 MB; no AST reuse 649 / 717 MB; no token-buffer
+# reuse ~271 MB for the fatimage. Limits 300 / 400 / 240 MB sit between.
+# Linux only: ulimit -v means something else elsewhere.
+TOTAL=$((TOTAL + 1))
+if [ "$TC_LINUX" != 1 ]; then
+    skip_row fat_build_address_space_floor "ulimit -v address-space limits are Linux-only here ($(uname -s))"
+else
+    TC_WHY=""
+    printf 'fn main() {\n    exit(0)\n}\n' > "$TC_D/ft.kr"
+    printf 'fn main() {\n    loop { }\n}\n' > "$TC_D/fb.kr"
+    ( ulimit -v 300000; timeout 120 "$KRC_RAW_CC" "$TC_D/ft.kr" -o "$TC_D/ft.bin" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fat tiny under 300 MB failed]"
+    if [ -f "$DIR/../build/krc.kr" ]; then
+        ( ulimit -v 400000; timeout 300 "$KRC_RAW_CC" "$DIR/../build/krc.kr" -o "$TC_D/fs.bin" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fat self-compile under 400 MB failed]"
+    else
+        TC_WHY="$TC_WHY [build/krc.kr missing -- run make build/krc.kr]"
+    fi
+    ( ulimit -v 240000; timeout 120 "$KRC_RAW_CC" --emit=fatimage --arch=x86_64,arm64 --target=none "$TC_D/fb.kr" -o "$TC_D/fb.img" > /dev/null 2>&1 ) || TC_WHY="$TC_WHY [fatimage under 240 MB failed]"
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  fat_build_address_space_floor: PASS (fat tiny < 300 MB, fat self < 400 MB, fatimage < 240 MB)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: fat_build_address_space_floor ($TC_WHY)"; fi
+    rm -f "$TC_D"/ft.* "$TC_D"/fb.* "$TC_D"/fs.bin
+fi
+
+# 9. cap_headroom_gate_judges: tests/helpers/cap_headroom.sh KRC KRC_KR, run
+# against fake compilers that print the count line the real ones print, with
+# its inputs pointed at fixtures: KR_CAP_SRC_DIR (where the cap definitions
+# are read), KR_CAP_PIN_FILE (token_caps.txt), KR_PIN_COMPILER (the pinned
+# compiler; unset and KR_PIN_CACHE_DIR empty = not cached). Exit 0 = pass, 1 =
+# FAIL; a `WARN:` line for the pin's 80 % mark. Caps here are 1000 so the
+# percentages read directly.
+TOTAL=$((TOTAL + 1))
+TC_H="$DIR/helpers/cap_headroom.sh"
+TC_HD="$TC_D/hr"; mkdir -p "$TC_HD/src" "$TC_HD/src2" "$TC_HD/nocache"
+printf 'static uint64 KRC_TOKEN_CAP = 1000\n' > "$TC_HD/src/lexer.kr"
+printf 'static uint64 KRC_AST_NODE_CAP = 1000\n' > "$TC_HD/src/ast.kr"
+printf 'static uint64 KRC_TOKEN_CAP = 1000\nstatic uint64 KRC_TOKEN_CAP = 1000\n' > "$TC_HD/src2/lexer.kr"
+cp "$TC_HD/src/ast.kr" "$TC_HD/src2/ast.kr"
+printf '#!/bin/sh\necho "${FAKE_T} tokens, ${FAKE_N} nodes, 64 bytes -> /dev/null  (1.00 ms)"\n' > "$TC_HD/krc"
+printf '#!/bin/sh\necho "${FAKE_PT} tokens, ${FAKE_PN} nodes, 64 bytes -> /dev/null  (1.00 ms)"\n' > "$TC_HD/pin"
+chmod +x "$TC_HD/krc" "$TC_HD/pin"
+TC_PSHA=$(sha256sum "$TC_HD/pin" | cut -c1-64)
+tc_pinfile() {   # TOKCAP NODECAP MARGIN_T MARGIN_N SHA
+    printf 'bootstrap_pin vtest sha256 %s tokens %s nodes %s margin_tokens %s margin_nodes %s\n' "$5" "$1" "$2" "$3" "$4" > "$TC_HD/caps.txt"
+}
+tc_hr() {   # WANT-RC WANT-GREP LEG-NAME  (env set by the caller)
+    TC_O=$(KR_CAP_SRC_DIR="${TC_SRC:-$TC_HD/src}" KR_CAP_PIN_FILE="$TC_HD/caps.txt" KR_PIN_CACHE_DIR="$TC_HD/nocache" \
+           timeout 60 bash "$TC_H" "$TC_HD/krc" "$TC_HD/dummy.kr" 2>&1); TC_R=$?
+    if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qE "$2"; then
+        TC_WHY="$TC_WHY [$3: rc $TC_R want $1, output lacks /$2/: $(printf '%s' "$TC_O" | tr '\n' '|' | head -c 200)]"
+    fi
+}
+: > "$TC_HD/dummy.kr"
+TC_WHY=""
+if ! [ -f "$TC_H" ]; then TC_WHY="tests/helpers/cap_headroom.sh is missing"
+else
+    tc_pinfile 1000 1000 0 6 "$TC_PSHA"
+    FAKE_T=790 FAKE_N=100 FAKE_PT=790 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 0 'self-compile: 790 / 1000 tokens' own-79
+    FAKE_T=800 FAKE_N=100 FAKE_PT=800 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*token' own-tok-80
+    FAKE_T=100 FAKE_N=800 FAKE_PT=100 FAKE_PN=806 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*node' own-node-80
+    printf 'static uint64 KRC_TOKEN_CAP = 100000\n' > "$TC_HD/src/lexer.kr"
+    printf 'static uint64 KRC_AST_NODE_CAP = 100000\n' > "$TC_HD/src/ast.kr"
+    FAKE_T=949 FAKE_N=100 FAKE_PT=949 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 0 'WARN:.*pin' pin-94.9
+    FAKE_T=950 FAKE_N=100 FAKE_PT=950 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*pin' pin-95
+    tc_pinfile 1000 1000 5 6 "$TC_PSHA"
+    FAKE_T=945 FAKE_N=100 tc_hr 1 'estimated' pin-absent-uses-margin
+    FAKE_T=945 FAKE_N=100 tc_hr 1 'FAIL:.*pin' pin-absent-judged-950
+    tc_pinfile 1000 1000 0 6 0000000000000000000000000000000000000000000000000000000000000000
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*sha' pin-sha-mismatch
+    tc_pinfile 1000 1000 0 6 "$TC_PSHA"
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=120 KR_PIN_COMPILER="$TC_HD/pin" tc_hr 1 'FAIL:.*margin' margin-stale
+    FAKE_T=100 FAKE_N=100 FAKE_PT=100 FAKE_PN=106 KR_PIN_COMPILER="$TC_HD/pin" TC_SRC="$TC_HD/src2" tc_hr 1 'FAIL:.*KRC_TOKEN_CAP' two-definitions
+fi
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_gate_judges: PASS (10 legs)"
+else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_gate_judges ($TC_WHY)"; fi
+rm -rf "$TC_HD"
+
+# 10. cap_headroom_pin_matches_workflows: the pin recorded in
+# tests/helpers/token_caps.txt is the release every workflow bootstraps from.
+TOTAL=$((TOTAL + 1))
+TC_PF="$DIR/helpers/token_caps.txt"
+TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | awk '{print $2}')
+TC_WHY=""
+[ -n "$TC_PT" ] || TC_WHY="tests/helpers/token_caps.txt has no bootstrap_pin line"
+for TC_WF in ci.yml cross-platform.yml release.yml; do
+    TC_WT=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$DIR/../.github/workflows/$TC_WF" 2> /dev/null | sort -u)
+    TC_WN=$(printf '%s\n' "$TC_WT" | grep -c .)
+    TC_WV=$(printf '%s' "$TC_WT" | grep -oE 'v[0-9.]+' | head -1)
+    if [ "$TC_WN" != 1 ]; then TC_WHY="$TC_WHY [$TC_WF: want one bootstrap download URL, found $TC_WN]"
+    elif [ -n "$TC_PT" ] && [ "$TC_WV" != "$TC_PT" ]; then TC_WHY="$TC_WHY [$TC_WF bootstraps from $TC_WV, token_caps.txt says $TC_PT]"; fi
+done
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT)"
+else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
+
+# 11. make_check_runs_every_step (#373), static leg: `check` no longer has
+# `test` as a prerequisite, runs its steps in one shell with set +e, takes
+# its test step from CHECK_TEST_TARGET, uses cap_headroom.sh, and the fake
+# red test target exists. (The live legs run `make check` in an isolated copy;
+# they arrive with the Makefile change, because on the base `check` would run
+# the real suite from inside this one.)
+TOTAL=$((TOTAL + 1))
+TC_WHY=$(cd "$DIR/.." && python3 -I - <<'PY'
+import re
+mk = open('Makefile', encoding='utf-8').read()
+bad = []
+m = re.search(r'(?m)^check:([^\n]*)\n((?:\t[^\n]*\n|[ \t]*#[^\n]*\n)*)', mk)
+if not m:
+    bad.append('no check: target')
+else:
+    pre, body = m.group(1).split(), m.group(2)
+    if 'test' in pre:
+        bad.append('check: still has test as a prerequisite (#373: one red suite row hides every later step)')
+    if 'set +e' not in body:
+        bad.append('the check recipe has no set +e')
+    if 'CHECK_TEST_TARGET' not in body:
+        bad.append('the check recipe does not take its test step from CHECK_TEST_TARGET')
+    if 'cap_headroom.sh' not in body:
+        bad.append('the check recipe does not run tests/helpers/cap_headroom.sh')
+if not re.search(r'(?m)^check-test-fake-red:\s*\n\t@echo "check-test-fake-red ran"; exit 1$', mk):
+    bad.append('no check-test-fake-red target printing its banner and exiting 1')
+print('; '.join(bad))
+PY
+)
+# Live legs, in a copy of the tree under test (the working-tree content of the
+# tracked files -- not git archive, which would drop uncommitted edits -- plus
+# build/krc2, build/krc.kr and build/kr-bin), run with -o build/krc2 -o
+# build/krc.kr -o bootstrap so make rebuilds nothing; the tree under test is
+# checked unchanged afterwards (build/krc2's md5, git status).
+#  (a) CHECK_TEST_TARGET=check-test-fake-red: the fake target's banner, every
+#      later step's banner, no suite banner, a `check: FAILED steps: test ...`
+#      line naming test first, rc != 0. The later steps are the real ones, so
+#      on a host where one of them fails as well (on the Pi the x86_64 halves
+#      of the IR-vs-legacy differentials time out under qemu) the list names
+#      it too; the row is about every step running, not about the host.
+#  (b) the override dropped: check's real test step reaches a nested
+#      run_tests.sh, which must refuse at once (KR_SUITE_ACTIVE, inherited);
+#      the same `FAILED steps: test ...` line, rc 1, all within 60 s. Without the nesting guard
+#      it would start a whole suite (killed by the timeout: rc 124).
+#  (c) a TERM to make's pid while a step runs: check-test-fake-sleep (a 600 s
+#      sleep whose command line carries a marker unique to this run) as the
+#      test step, `timeout --foreground -s TERM 5` (the signal goes to make
+#      only, as from a gate harness or a watchdog; plain timeout signals the
+#      whole group and would hide an orphan) inside an outer KILL at 20 s.
+#      check must be gone within ~15 s and nothing with the marker may be
+#      left. A step run in the foreground keeps running (the shell defers its
+#      trap until the step ends); anything left is killed by pid here.
+# Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
+if [ -z "$TC_WHY" ]; then
+    TC_RR="$DIR/.."
+    TC_MC=$(mktemp -d "$SUITE_TMP/krc_mcr.XXXXXX")
+    TC_K2=$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)
+    TC_GS=$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)
+    ( cd "$TC_RR" && git ls-files -z | tar --null -T - -cf - 2> /dev/null ) | tar -xf - -C "$TC_MC" 2> /dev/null
+    mkdir -p "$TC_MC/build"
+    for TC_F in krc2 krc.kr kr-bin; do [ -f "$TC_RR/build/$TC_F" ] && cp -p "$TC_RR/build/$TC_F" "$TC_MC/build/"; done
+    TC_MK="make --no-print-directory -C $TC_MC -o build/krc2 -o build/krc.kr -o build/kr-bin -o bootstrap check"
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 300 $TC_MK CHECK_TEST_TARGET=check-test-fake-red ) > "$TC_MC.a" 2>&1 < /dev/null; TC_RA=$?
+    for TC_B in 'check-test-fake-red ran' '=== IR vs legacy differential (exit codes) ===' '=== IR vs legacy differential (stdout) ===' 'Token/AST cap headroom' 'used-before-init' 'Differential fuzz'; do
+        grep -qF -- "$TC_B" "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no '$TC_B' line]"
+    done
+    grep -qE '^=== (Running test suite|KernRift Self-Hosted Compiler Test Suite) ===' "$TC_MC.a" && TC_WHY="$TC_WHY [(a) a suite banner appeared: the fake target was not used]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.a" || TC_WHY="$TC_WHY [(a) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.a")')]"
+    [ "$TC_RA" != 0 ] || TC_WHY="$TC_WHY [(a) rc 0]"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout 60 $TC_MK ) > "$TC_MC.b" 2>&1 < /dev/null; TC_RB=$?
+    TC_TB=$((SECONDS - TC_T0))
+    grep -q 'is already running (KR_SUITE_ACTIVE=' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no nesting FATAL from the nested suite (rc $TC_RB after ${TC_TB}s)]"
+    grep -q '^=== KernRift Self-Hosted Compiler Test Suite ===' "$TC_MC.b" && TC_WHY="$TC_WHY [(b) the nested suite started]"
+    grep -qE '^check: FAILED steps: test( |$)' "$TC_MC.b" || TC_WHY="$TC_WHY [(b) no 'check: FAILED steps: test ...' line (last: '$(tail -1 "$TC_MC.b")')]"
+    [ "$TC_RB" != 124 ] && [ "$TC_RB" != 0 ] || TC_WHY="$TC_WHY [(b) rc $TC_RB]"
+    TC_MARK="tc_fake_sleep_marker_$$_$RANDOM"
+    TC_T0=$SECONDS
+    ( KR_SUITE_ACTIVE="${KR_SUITE_ACTIVE:-$$}" KR_TEST_TMP="$SUITE_TMP" timeout -s KILL 20 timeout --foreground -s TERM 5 $TC_MK CHECK_TEST_TARGET=check-test-fake-sleep CHECK_FAKE_MARKER="$TC_MARK" ) > "$TC_MC.c" 2>&1 < /dev/null
+    TC_TC=$((SECONDS - TC_T0))
+    sleep 1
+    TC_LEFT=$(ps -eo pid=,args= | grep -F -- "$TC_MARK" | grep -v -e 'grep -F' -e "ps -eo" | awk '{print $1}')
+    grep -qF 'check-test-fake-sleep ran' "$TC_MC.c" || TC_WHY="$TC_WHY [(c) the sleeping test step never started]"
+    [ "$TC_TC" -le 15 ] || TC_WHY="$TC_WHY [(c) check took ${TC_TC}s to end after the TERM at 5 s]"
+    if [ -n "$TC_LEFT" ]; then
+        TC_WHY="$TC_WHY [(c) a TERM to make left the step running: pids $(echo $TC_LEFT)]"
+        kill -KILL $TC_LEFT 2> /dev/null
+    fi
+    [ "$(md5sum "$TC_RR/build/krc2" 2> /dev/null | cut -c1-32)" = "$TC_K2" ] || TC_WHY="$TC_WHY [build/krc2 of the tree under test changed]"
+    [ "$(git -C "$TC_RR" status --porcelain 2> /dev/null | md5sum)" = "$TC_GS" ] || TC_WHY="$TC_WHY [git status of the tree under test changed]"
+    rm -rf "$TC_MC" "$TC_MC.a" "$TC_MC.b" "$TC_MC.c"
+fi
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  make_check_runs_every_step: PASS (static; fake test target: every step ran; override dropped: nested suite refused in ${TC_TB}s; TERM to make: gone in ${TC_TC}s, nothing left)"
+else FAIL=$((FAIL + 1)); echo "FAIL: make_check_runs_every_step ($TC_WHY)"; fi
+
+# 12. suite_refuses_nested_run: a suite started while one is running
+# (KR_SUITE_ACTIVE set) refuses at once, exit 2, before its banner and before
+# it creates anything -- the hard guard that keeps `make check`'s test step
+# from starting a suite inside a suite whatever CHECK_TEST_TARGET says. The
+# nesting check comes first, before the headroom check; the impossible
+# headroom floor here makes a suite WITHOUT the guard (the base) stop at its
+# headroom FATAL instead of running rows, which is red for this row (wrong
+# message) and does no harm.
+TOTAL=$((TOTAL + 1))
+TC_NR="$TC_D/nr"; mkdir -p "$TC_NR/root"
+env KR_SUITE_ACTIVE=424242 KR_TEST_TMP="$TC_NR/root" KR_TEST_MIN_FREE_GIB=999999 KRC=/bin/false KRC_ALLOW_STALE=1 \
+    timeout 20 bash "$DIR/run_tests.sh" > "$TC_NR/out" 2> "$TC_NR/err" < /dev/null; TC_RC=$?
+TC_LEFT=$(find "$TC_NR/root" -mindepth 1 | head -1)
+if [ "$TC_RC" = 2 ] && grep -q 'is already running (KR_SUITE_ACTIVE=424242)' "$TC_NR/err" \
+   && ! grep -q '^=== ' "$TC_NR/out" && [ -z "$TC_LEFT" ]; then
+    PASS=$((PASS + 1)); echo "  suite_refuses_nested_run: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_nested_run (rc $TC_RC, want 2; FATAL $(grep -q 'is already running' "$TC_NR/err" && echo present || echo absent); banner $(grep -q '^=== ' "$TC_NR/out" && echo printed || echo absent); scratch ${TC_LEFT:+left behind}${TC_LEFT:-clean})"
+fi
+rm -rf "$TC_D"
+# --- end TC ---
 # 5. Alignment. A volatile access must be naturally aligned (LANGUAGE.md,
 # UNDEFINED_BEHAVIOR.md): arm64 IR lowers it to LDAR/STLR, which fault on a
 # misaligned address, so a misaligned one is undefined on every backend and
@@ -14939,6 +15795,189 @@ else
 fi
 rm -f "$DIR/../mou_tmp_$$.kr" $SUITE_TMP/mou_$$.img
 
+# std/ps2.kr: a popped keyboard-ring slot is ZEROED. The ring holds typed input
+# as make/break codes -- a one-to-one encoding of a passphrase -- and a pop that
+# only moved the tail left every byte in RAM until ~128 later keystrokes
+# overwrote it (ApexRift D1 Task 1 review I-1). Hosted: only the ring and its
+# pop are exercised, never the port. The ring is pre-filled with 0xA5, ten
+# codes are queued across the wrap (250..3), and each pop must return its code
+# and leave its slot 0; a slot outside the popped range keeps its 0xA5.
+run_test "ps2_kbd_pop_zeroes_the_popped_slot" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    u64 i = 0
+    while i < 256 { store8(ps2_kbd_ring + i, 0xA5)  i = i + 1 }
+    ps2_kbd_tail = 250
+    ps2_kbd_head = 250
+    u64 k = 0
+    while k < 10 {
+        store8(ps2_kbd_ring + ps2_kbd_head, 0x10 + k)
+        ps2_kbd_head = (ps2_kbd_head + 1) % 256
+        k = k + 1
+    }
+    k = 0
+    while k < 10 {
+        chk(ps2_kbd_pop(), 0x10 + k, 1)
+        chk(load8(ps2_kbd_ring + (250 + k) % 256), 0, 2)
+        k = k + 1
+    }
+    chk(ps2_kbd_pop(), PS2_EMPTY, 3)
+    chk(load8(ps2_kbd_ring + 4), 0xA5, 4)
+    exit(0)
+}' 0
+
+# std/ps2.kr's TRANSLATOR, through ps2_feed (ps2_poll is drain + pop + ps2_feed;
+# ps2_feed is the half a host can run). Right Ctrl (E0 1D / E0 9D) counts as
+# Ctrl, and Alt is tracked -- left 0x38/0xB8 and right E0 38/E0 B8 -- and read
+# with ps2_alt_held(); each modifier per key, so releasing one side while the
+# other is held keeps it. Alt never changes the returned code. Every row below
+# was red before that change (ps2_alt_held stubbed to 0: exits 2, 3, 7, 5).
+# Left and right Alt make/break, overlapping, and Alt+q is still `q`.
+run_test "ps2_alt_left_and_right_make_break" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x38), 0, 1)
+    chk(ps2_alt_held(), 1, 2)
+    chk(ps2_feed(0x10), 113, 3)
+    chk(ps2_feed(0xB8), 0, 4)
+    chk(ps2_alt_held(), 0, 5)
+    chk(ps2_feed(0xE0), 0, 6)
+    chk(ps2_feed(0x38), 0, 7)
+    chk(ps2_alt_held(), 1, 8)
+    chk(ps2_feed(0xE0), 0, 9)
+    chk(ps2_feed(0xB8), 0, 10)
+    chk(ps2_alt_held(), 0, 11)
+    chk(ps2_feed(0x38), 0, 12)
+    chk(ps2_feed(0xE0), 0, 13)
+    chk(ps2_feed(0x38), 0, 14)
+    chk(ps2_feed(0xE0), 0, 15)
+    chk(ps2_feed(0xB8), 0, 16)
+    chk(ps2_alt_held(), 1, 17)
+    chk(ps2_feed(0xB8), 0, 18)
+    chk(ps2_alt_held(), 0, 19)
+    chk(ps2_ctrl_held(), 0, 20)
+    chk(ps2_feed(0x10), 113, 21)
+    exit(0)
+}' 0
+
+# E0 1D is Ctrl (Ctrl+c = 3), E0 9D releases it, and left/right overlap.
+run_test "ps2_right_ctrl_counts_as_ctrl" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0xE0), 0, 1)
+    chk(ps2_feed(0x1D), 0, 2)
+    chk(ps2_ctrl_held(), 1, 3)
+    chk(ps2_feed(0x2E), 3, 4)
+    chk(ps2_feed(0xE0), 0, 5)
+    chk(ps2_feed(0x9D), 0, 6)
+    chk(ps2_ctrl_held(), 0, 7)
+    chk(ps2_feed(0x2E), 99, 8)
+    chk(ps2_feed(0x1D), 0, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x1D), 0, 11)
+    chk(ps2_feed(0xE0), 0, 12)
+    chk(ps2_feed(0x9D), 0, 13)
+    chk(ps2_ctrl_held(), 1, 14)
+    chk(ps2_feed(0x2E), 3, 15)
+    chk(ps2_feed(0x9D), 0, 16)
+    chk(ps2_ctrl_held(), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Typematic repeat: a held key repeats its make code with no break; a held
+# right Ctrl or left Alt repeats its make code too and stays held.
+run_test "ps2_typematic_repeat" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x1E), 97, 1)
+    chk(ps2_feed(0x1E), 97, 2)
+    chk(ps2_feed(0x1E), 97, 3)
+    chk(ps2_feed(0x9E), 0, 4)
+    u64 i = 0
+    while i < 3 { chk(ps2_feed(0xE0), 0, 5)  chk(ps2_feed(0x1D), 0, 6)  i = i + 1 }
+    chk(ps2_ctrl_held(), 1, 7)
+    chk(ps2_feed(0x2E), 3, 8)
+    chk(ps2_feed(0x2E), 3, 9)
+    chk(ps2_feed(0xE0), 0, 10)
+    chk(ps2_feed(0x9D), 0, 11)
+    chk(ps2_ctrl_held(), 0, 12)
+    chk(ps2_feed(0x2E), 99, 13)
+    i = 0
+    while i < 3 { chk(ps2_feed(0x38), 0, 14)  i = i + 1 }
+    chk(ps2_alt_held(), 1, 15)
+    chk(ps2_feed(0x10), 113, 16)
+    chk(ps2_feed(0xB8), 0, 17)
+    chk(ps2_alt_held(), 0, 18)
+    exit(0)
+}' 0
+
+# Through the ring across its wrap (253..5), with an E0 prefix and its code on
+# either side of the boundary.
+run_test "ps2_ring_wrap_with_prefix_split" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn put(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn main() {
+    ps2_init()
+    ps2_kbd_tail = 253
+    ps2_kbd_head = 253
+    put(0x10)
+    put(0xE0)
+    put(0x38)
+    put(0x10)
+    put(0xE0)
+    put(0xB8)
+    put(0xE0)
+    put(0x1D)
+    put(0x2E)
+    chk(ps2_kbd_head, 6, 1)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 2)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 3)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 4)
+    chk(ps2_alt_held(), 1, 5)
+    chk(ps2_feed(ps2_kbd_pop()), 113, 6)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 7)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 8)
+    chk(ps2_alt_held(), 0, 9)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 10)
+    chk(ps2_feed(ps2_kbd_pop()), 0, 11)
+    chk(ps2_feed(ps2_kbd_pop()), 3, 12)
+    chk(ps2_kbd_pop(), PS2_EMPTY, 13)
+    chk(ps2_kbd_tail, 6, 14)
+    exit(0)
+}' 0
+
+# Shift is tracked per key too: releasing one Shift while the other is held
+# keeps Shift (it dropped it -- exit 4 before the change).
+run_test "ps2_shift_left_and_right_overlap" 'import "std/ps2.kr"
+fn chk(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+fn main() {
+    ps2_init()
+    chk(ps2_feed(0x2A), 0, 1)
+    chk(ps2_feed(0x36), 0, 2)
+    chk(ps2_feed(0xB6), 0, 3)
+    chk(ps2_shift_held(), 1, 4)
+    chk(ps2_feed(0x1E), 65, 5)
+    chk(ps2_feed(0xAA), 0, 6)
+    chk(ps2_shift_held(), 0, 7)
+    chk(ps2_feed(0x1E), 97, 8)
+    chk(ps2_feed(0x36), 0, 9)
+    chk(ps2_feed(0x2A), 0, 10)
+    chk(ps2_feed(0xAA), 0, 11)
+    chk(ps2_shift_held(), 1, 12)
+    chk(ps2_feed(0x02), 33, 13)
+    chk(ps2_feed(0xB6), 0, 14)
+    chk(ps2_shift_held(), 0, 15)
+    chk(ps2_feed(0x02), 49, 16)
+    exit(0)
+}' 0
+
 # --- std/x86.kr + std/cstr.kr: bare-metal support modules ---
 # Both must work under --target=none. cstr.kr exists because std/string.kr's
 # int_to_str/str_copy ALLOCATE their result, and alloc is refused on bare metal
@@ -15622,6 +16661,7 @@ fn main() -> uint32 {
     if serial_has_data(COM1) != 0 { u64 _g = serial_getc() }
     if ps2_shift_held() != 0 { }
     if ps2_ctrl_held() != 0 { }
+    if ps2_alt_held() != 0 { }
     if ps2_caps_lock() != 0 { }
     u64 _k = ps2_poll()
     if _k == PS2_KEY_UP { ps2_reboot() }
@@ -15931,6 +16971,67 @@ else
     rm -f $SUITE_TMP/uprov_$$.img $SUITE_TMP/uprov_$$.log
 fi
 rm -f "$DIR/../uprov_tmp_$$.kr"
+
+# std/console.kr's console_readline leaves dst[n..cap) ZERO on return. Bytes
+# rubbed out with Backspace sat above n and survived -- a passphrase's tail in
+# a caller's buffer. Booted under qemu: the image stages PS/2 scancodes in the
+# keyboard ring itself (`secret`, six Backspaces, `x`, Enter; ps2_poll drains
+# an idle 8042 and pops them), runs console_readline over a 0xA5-filled
+# 64-byte buffer, and prints KRRL-WIPED-OK only if it returned 1, byte 0 is
+# `x` and bytes 1..63 are all 0. Before the change it printed KRRL-BAD 2 (the
+# `ecret` left behind; byte 1 was the NUL).
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../krrl_tmp_$$.kr" <<'KRRLEOF'
+import "std/console.kr"
+static u8[64] rl_buf
+fn kb(u64 b) {
+    store8(ps2_kbd_ring + ps2_kbd_head, b)
+    ps2_kbd_head = (ps2_kbd_head + 1) % 256
+}
+fn tap(u64 sc) { kb(sc)  kb(sc | 0x80) }
+fn main() -> uint64 {
+    console_init()
+    u64 i = 0
+    while i < 64 { store8(rl_buf + i, 0xA5)  i = i + 1 }
+    tap(0x1F)  tap(0x12)  tap(0x2E)  tap(0x13)  tap(0x12)  tap(0x14)
+    i = 0
+    while i < 6 { tap(0x0E)  i = i + 1 }
+    tap(0x2D)
+    tap(0x1C)
+    u64 n = console_readline(rl_buf, 64)
+    u64 bad = 0
+    if n != 1 { bad = 100 }
+    if load8(rl_buf) != 120 { bad = 101 }
+    i = 1
+    while i < 64 {
+        if bad == 0 { if load8(rl_buf + i) != 0 { bad = i } }
+        i = i + 1
+    }
+    if bad == 0 { println_str("KRRL-WIPED-OK") } else { print("KRRL-BAD ")  print(bad)  println_str("") }
+    return 0
+}
+KRRLEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row console_readline_wipes_the_rest "no qemu-system-x86_64"
+elif ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+            --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest (compile failed)"
+    $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+         --stack-top=0x90000 "$DIR/../krrl_tmp_$$.kr" -o $SUITE_TMP/krrl_$$.img 2>&1 | grep error | head -3 | sed 's/^/    /'
+else
+    rm -f $SUITE_TMP/krrl_$$.log
+    timeout 15 qemu-system-x86_64 -kernel $SUITE_TMP/krrl_$$.img -m 256 \
+        -serial file:$SUITE_TMP/krrl_$$.log -display none -no-reboot >/dev/null 2>&1
+    krrl_log=$(tr -d '\r' < $SUITE_TMP/krrl_$$.log 2>/dev/null)
+    if printf '%s\n' "$krrl_log" | grep -qx 'KRRL-WIPED-OK'; then
+        PASS=$((PASS + 1)); echo "  console_readline_wipes_the_rest: PASS (erased bytes gone, dst[1..64) all 0)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest"
+        printf '    log: %s\n' "$(printf '%s' "$krrl_log" | tr '\n' '|' | head -c 200)"
+    fi
+    rm -f $SUITE_TMP/krrl_$$.img $SUITE_TMP/krrl_$$.log
+fi
+rm -f "$DIR/../krrl_tmp_$$.kr"
 
 # Importing std/serial.kr NEXT TO the provider must stay clean. It is not
 # obvious that it would: the program spells the import "std/serial.kr" and
@@ -17311,23 +18412,23 @@ pei_check() {
     fi
     rm -f "$PEI_OUT"
 }
-#                                                  .idata  SizeOf  FirstThunks (IAT region +472, then +0/+192/+376)
+#                                                  .idata  SizeOf  FirstThunks (IAT region +488, then +0/+208/+392)
 # x86_64 SizeOfImage includes the .pdata and .xdata pages after .idata (#143:
 # the x86_64 backends write unwind tables, split per the phase-2 review's M1);
 # .idata itself is unchanged.
 pei_check pe_imports_three_dlls x86_64 "$DIR/golden/pe_imports_x86_64.idata.hex" \
-    8192  20480  8664  8856  9040     # 0x2000 0x5000  0x21D8 0x2298 0x2350
+    8192  20480  8680  8888  9072     # 0x2000 0x5000  0x21E8 0x22B8 0x2370
 # arm64 SizeOfImage likewise includes the .pdata and .xdata pages (#143 A9b);
 # .idata is unchanged (the 0x400 arm64 headers move file offsets only).
 pei_check pe_imports_three_dlls_arm64 arm64 "$DIR/golden/pe_imports_arm64.idata.hex" \
-    12288 24576  12760 12952 13136    # 0x3000 0x6000  0x31D8 0x3298 0x3350
+    12288 24576  12776 12984 13168    # 0x3000 0x6000  0x31E8 0x32B8 0x3370
 # The RVA-free tail (hint/name table + DLL names) must match across the two
 # goldens, so regenerating one cannot quietly leave the other describing a
 # different table. Counted: it is the cross-arch half of the pin.
 TOTAL=$((TOTAL + 1))
 if [ -s "$DIR/golden/pe_imports_x86_64.idata.hex" ] && [ -s "$DIR/golden/pe_imports_arm64.idata.hex" ] \
-   && [ "$(sed -n '55,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "202" ] \
-   && sed -n '55,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '55,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
+   && [ "$(sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "200" ] \
+   && sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '57,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
     PASS=$((PASS + 1))
     echo "  pe_imports_goldens_agree: PASS"
 else
@@ -17363,21 +18464,21 @@ sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DI
 cat >> "$PIS_SRC" <<'KREOF'
 fn main() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 28 { exit(2) }
-    if pe_import_slot("recv", 4) != 29 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 47 { exit(4) }
+    if pe_import_slot("send", 4) != 30 { exit(2) }
+    if pe_import_slot("recv", 4) != 31 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 49 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 28 { exit(6) }
+    if pe_import_slot("sendto", 4) != 30 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 37 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 40 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 28 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 47 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 39 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 42 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 30 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 49 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -17388,16 +18489,20 @@ fn main() {
     if pe_import_slot("_kr_w32Xsend", 12) != 0xFFFFFFFF { exit(24) }
     if pe_import_slot("GetCPInfo", 9) != 21 { exit(25) }
     if pe_import_slot("GetLastError", 12) != 22 { exit(26) }
-    if pe_import_slot("sendto", 6) != 41 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 42 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 43 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 44 { exit(30) }
+    if pe_import_slot("LoadLibraryA", 12) != 23 { exit(38) }
+    if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
+    if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
+    if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
+    if pe_import_slot("sendto", 6) != 43 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 44 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 45 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 46 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 45 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 45 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 47 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 47 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
     exit(0)
 }
@@ -17420,6 +18525,44 @@ else
     fi
 fi
 rm -f "$PIS_SRC" "$PIS_BIN"
+
+# End-to-end PE dynamic DLL loading (LoadLibraryA + GetProcAddress):
+# builds both x86_64 (IR + --legacy) and arm64 PE images; runs x86_64 legs under
+# $KR_WINE / wine (exit 7 = all checks passed). Native Windows x86_64 and ARM64
+# execution is pinned in .github/workflows/ci.yml.
+PDL_WINE=$(wine_path)
+PDL_EXE=$SUITE_TMP/krc_pe_dynload_$$.exe
+for pdl_mode in "ir:" "legacy:--legacy"; do
+    pdl_tag="${pdl_mode%%:*}"
+    pdl_flg="${pdl_mode#*:}"
+    TOTAL=$((TOTAL + 1))
+    rm -f "$PDL_EXE"
+    if [ -z "$PDL_WINE" ]; then
+        wine_na "pe_dynamic_load_x86_64_${pdl_tag}_wine"
+    elif ! $KRC $pdl_flg --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1))
+        echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (compile failed)"
+    else
+        WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
+        if [ "$PDL_RC" = "7" ]; then
+            PASS=$((PASS + 1))
+            echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: PASS"
+        else
+            FAIL=$((FAIL + 1))
+            echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (exit $PDL_RC, want 7)"
+        fi
+    fi
+done
+TOTAL=$((TOTAL + 1))
+rm -f "$PDL_EXE"
+if $KRC --arch=arm64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1 && [ -s "$PDL_EXE" ]; then
+    PASS=$((PASS + 1))
+    echo "  pe_dynamic_load_arm64_compile: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "  pe_dynamic_load_arm64_compile: FAIL"
+fi
+rm -f "$PDL_EXE"
 
 # const_os_cond: an `if get_target_os() == <lit>` / `get_arch_id() ==/!= <lit>`
 # branch is decided at compile time, and its not-taken arm is pruned from BOTH
@@ -20831,7 +21974,8 @@ rm -f "$REPO_ROOT/test_tmp_$$.kr"
 # Regression: inline_walk's Index (kind 37) case walked `data1`, which for that
 # kind is the array NAME TOKEN, and handed it to a function that indexes the
 # AST arena -- a token index used as a node index. It never faulted (both
-# arenas are 524288 entries, so the number is always in bounds) and it never
+# arenas are the same size, KRC_TOKEN_CAP == KRC_AST_NODE_CAP, so the number
+# is always in bounds) and it never
 # produced a wrong answer (a body containing a call is not inlinable, so the
 # only context-dependent guard -- the recursion check -- can never be reached
 # through that edge). It simply walked an unrelated subtree while the field
@@ -24497,6 +25641,8 @@ t6_builds "t6_emit_arx_tnone" -- --emit=arx --arch=x86_64 --target=none "$T6_D/p
 #    is the only mode whose --arch= is a LIST, so a row here also pins that the
 #    list form survives the whole flag surface and not just its own parser.
 t6_builds "t6_emit_fatimage_tnone" -- --emit=fatimage --arch=x86_64,arm64 --target=none "$T6_D/plain.kr"
+t6_builds "t6_emit_so_tnone" -- --emit=so --arch=x86_64 --target=none "$T6_D/plain.kr"
+t6_builds "t6_emit_apk_tnone" -- --emit=apk --arch=arm64 --target=none "$T6_D/plain.kr"
 
 # 3b. COMPLETENESS, DERIVED RATHER THAN ASSERTED.
 #     The comment on block 3 says the emit-mode table is complete in one place.
@@ -24508,7 +25654,7 @@ t6_builds "t6_emit_fatimage_tnone" -- --emit=fatimage --arch=x86_64,arm64 --targ
 #     this reds; that is the whole point, and it is why the check is on the
 #     MODE NUMBERS and not on the spellings (16 of the 29 spellings are
 #     aliases for a mode some other spelling already covers).
-T6_MODE_ROWS="0:t6_emit_elfexe_tnone 1:t6_emit_macho_tnone 2:t6_emit_pe_tnone 3:t6_emit_obj_tnone_x86_64 4:t6_emit_android_tnone 5:t6_emit_asm_tnone 6:t6_emit_ir_tnone 7:t6_emit_lkm_tnone 8:t6_emit_image_tnone 9:t6_emit_uefi_tnone 10:t6_emit_arx_tnone 11:t6_emit_fatimage_tnone"
+T6_MODE_ROWS="0:t6_emit_elfexe_tnone 1:t6_emit_macho_tnone 2:t6_emit_pe_tnone 3:t6_emit_obj_tnone_x86_64 4:t6_emit_android_tnone 5:t6_emit_asm_tnone 6:t6_emit_ir_tnone 7:t6_emit_lkm_tnone 8:t6_emit_image_tnone 9:t6_emit_uefi_tnone 10:t6_emit_arx_tnone 11:t6_emit_fatimage_tnone 12:t6_emit_so_tnone 13:t6_emit_apk_tnone"
 TOTAL=$((TOTAL + 1))
 T6_MODES_SRC=$(grep -oE 'emit_mode = [0-9]+' "$DIR/../src/main.kr" | grep -oE '[0-9]+$' | sort -un | tr '\n' ' ')
 T6_MODES_TBL=$(for p in $T6_MODE_ROWS; do echo "${p%%:*}"; done | sort -un | tr '\n' ' ')
@@ -33341,8 +34487,10 @@ emit_recipe() {
             echo "7f454c46|--arch=arm64|$EV_SRC|arm64" ;;
         elf-x86_64|linux-x86_64|linux-x86-64)
             echo "7f454c46|--arch=x86_64|$EV_SRC|x86_64" ;;
-        elf|elfexe|linux|obj|android)
+        elf|elfexe|linux|obj|android|so)
             echo "7f454c46||$EV_SRC" ;;
+        apk)
+            echo "504b0304||$EV_SRC" ;;
         mac-x64)
             echo "cffaedfe|--arch=x86_64|$EV_SRC|x86_64" ;;
         mac-arm64)

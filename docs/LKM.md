@@ -322,6 +322,27 @@ exposing `init_module`, `cleanup_module` and `__this_module`, and the
 `.rela` sections tying it all together. It is a normal object file:
 `readelf`, `objdump` and `modinfo` all work on it.
 
+### Indirect-branch tracking (IBT)
+
+A kernel built with `CONFIG_X86_KERNEL_IBT` on a CPU that enforces IBT
+faults (`#CP`) when an indirect branch lands on anything but `endbr64`,
+and the kernel reaches every module entry point indirectly:
+`do_one_initcall` for `init_module`, the VFS for the `file_operations`
+handlers, the PCI core for probe and remove. So every function in a
+`.ko`, since 2.11.1 (#370), starts with `endbr64` (`f3 0f 1e fa`), and
+its symbol points at it:
+
+- every function you write, `@naked` ones included (`endbr64` touches
+  no register, flag or stack, so a naked body's contract is unchanged);
+- the `init_module` and `cleanup_module` the compiler generates in
+  misc-device and PCI-driver mode (25 bytes each before the PCI and
+  teardown-hook additions; the relocations inside them count from after
+  the `endbr64`).
+
+Only `--emit=lkm` output gets it: executables, `.o` files and the other
+containers are unchanged. The bytes and relocations are checked by the
+test suite; the suite does not load modules.
+
 ---
 
 ## Limitations & caveats

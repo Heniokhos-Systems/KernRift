@@ -26,7 +26,8 @@ const u64 PS2_STATUS_AUX         = 0x20     // the byte came from the mouse
 // Set-1 scancodes worth naming. Break codes are the make code | 0x80.
 const u64 PS2_SC_LSHIFT   = 0x2A
 const u64 PS2_SC_RSHIFT   = 0x36
-const u64 PS2_SC_CTRL     = 0x1D
+const u64 PS2_SC_CTRL     = 0x1D      // left Ctrl; E0 1D is right Ctrl
+const u64 PS2_SC_ALT      = 0x38      // left Alt; E0 38 is right Alt (AltGr)
 const u64 PS2_SC_CAPSLOCK = 0x3A
 const u64 PS2_SC_EXTENDED = 0xE0
 
@@ -54,8 +55,18 @@ const u64 PS2_KEY_PGDN  = 0x108
 static u8[256] ps2_map
 static u8[256] ps2_map_shift
 
+// Shift, Ctrl and Alt are tracked PER KEY, left and right, so letting go of one
+// while the other is held does not drop the modifier. ps2_shift_down and
+// ps2_ctrl_down are kept as the OR of their two keys, the values
+// ps2_shift_held and ps2_ctrl_held have always returned.
 static u64 ps2_shift_down = 0
+static u64 ps2_lshift_down = 0
+static u64 ps2_rshift_down = 0
 static u64 ps2_ctrl_down  = 0
+static u64 ps2_lctrl_down = 0
+static u64 ps2_rctrl_down = 0
+static u64 ps2_lalt_down  = 0
+static u64 ps2_ralt_down  = 0
 static u64 ps2_caps_on    = 0
 static u64 ps2_extended   = 0
 static u64 ps2_ready      = 0
@@ -125,9 +136,15 @@ fn ps2_drain() {
     }
 }
 
+// A POPPED SLOT IS ZEROED. The keyboard ring holds typed input as make/break
+// codes -- a one-to-one encoding of what was typed, a passphrase included --
+// and a pop that only moved the tail left every byte in RAM until about 128
+// later keystrokes overwrote it. The mouse ring below is not typed input and
+// keeps the plain pop.
 fn ps2_kbd_pop() -> u64 {
     if ps2_kbd_tail == ps2_kbd_head { return PS2_EMPTY }
     u64 b = load8(ps2_kbd_ring + ps2_kbd_tail)
+    store8(ps2_kbd_ring + ps2_kbd_tail, 0)
     ps2_kbd_tail = (ps2_kbd_tail + 1) % 256
     return b
 }
@@ -238,7 +255,13 @@ fn ps2_init() {
     ps2_set(0x35, 47, 63)        // / ?
     ps2_set(0x01, 27, 27)        // escape
     ps2_shift_down = 0
+    ps2_lshift_down = 0
+    ps2_rshift_down = 0
     ps2_ctrl_down  = 0
+    ps2_lctrl_down = 0
+    ps2_rctrl_down = 0
+    ps2_lalt_down  = 0
+    ps2_ralt_down  = 0
     ps2_caps_on    = 0
     ps2_extended   = 0
     ps2_ready      = 1
@@ -248,6 +271,13 @@ fn ps2_init() {
 
 fn ps2_shift_held() -> u64 { return ps2_shift_down }
 fn ps2_ctrl_held() -> u64  { return ps2_ctrl_down }
+// Either Alt (left, or right/AltGr). Alt never changes the code ps2_poll
+// returns: a caller that wants Alt+key reads this beside it.
+fn ps2_alt_held() -> u64 {
+    if ps2_lalt_down != 0 { return 1 }
+    if ps2_ralt_down != 0 { return 1 }
+    return 0
+}
 fn ps2_caps_lock() -> u64  { return ps2_caps_on }
 
 // --- polling ----------------------------------------------------------------
@@ -274,20 +304,36 @@ fn ps2_poll() -> u64 {
     ps2_drain()
     u64 sc = ps2_kbd_pop()
     if sc == PS2_EMPTY { return 0 }
+    return ps2_feed(sc)
+}
 
+// ONE SET-1 BYTE THROUGH THE TRANSLATOR, with ps2_poll's return contract. Split
+// out of ps2_poll so the translation -- the modifier state above all -- can be
+// tested on a host, where ps2_drain's port reads are not allowed; ps2_poll is
+// exactly drain, pop, ps2_feed. Call ps2_init first.
+fn ps2_feed(u64 sc) -> u64 {
     if sc == PS2_SC_EXTENDED { ps2_extended = 1  return 0 }
     if ps2_extended != 0 {
         ps2_extended = 0
+        // Right Ctrl and right Alt (AltGr) are the left keys' codes behind the
+        // E0 prefix; until these four lines they fell through to the release
+        // test or to ps2_extended_key and were lost.
+        if sc == PS2_SC_CTRL { ps2_rctrl_down = 1  ps2_ctrl_down = 1  return 0 }
+        if sc == 0x9D { ps2_rctrl_down = 0  ps2_ctrl_down = ps2_lctrl_down  return 0 }
+        if sc == PS2_SC_ALT { ps2_ralt_down = 1  return 0 }
+        if sc == 0xB8 { ps2_ralt_down = 0  return 0 }
         if sc >= 0x80 { return 0 }               // extended release
         return ps2_extended_key(sc)
     }
 
-    if sc == PS2_SC_LSHIFT { ps2_shift_down = 1  return 0 }
-    if sc == PS2_SC_RSHIFT { ps2_shift_down = 1  return 0 }
-    if sc == 0xAA { ps2_shift_down = 0  return 0 }      // LSHIFT release
-    if sc == 0xB6 { ps2_shift_down = 0  return 0 }      // RSHIFT release
-    if sc == PS2_SC_CTRL { ps2_ctrl_down = 1  return 0 }
-    if sc == 0x9D { ps2_ctrl_down = 0  return 0 }       // CTRL release
+    if sc == PS2_SC_LSHIFT { ps2_lshift_down = 1  ps2_shift_down = 1  return 0 }
+    if sc == PS2_SC_RSHIFT { ps2_rshift_down = 1  ps2_shift_down = 1  return 0 }
+    if sc == 0xAA { ps2_lshift_down = 0  ps2_shift_down = ps2_rshift_down  return 0 }   // LSHIFT release
+    if sc == 0xB6 { ps2_rshift_down = 0  ps2_shift_down = ps2_lshift_down  return 0 }   // RSHIFT release
+    if sc == PS2_SC_CTRL { ps2_lctrl_down = 1  ps2_ctrl_down = 1  return 0 }
+    if sc == 0x9D { ps2_lctrl_down = 0  ps2_ctrl_down = ps2_rctrl_down  return 0 }   // left CTRL release
+    if sc == PS2_SC_ALT { ps2_lalt_down = 1  return 0 }
+    if sc == 0xB8 { ps2_lalt_down = 0  return 0 }       // left ALT release
     if sc == PS2_SC_CAPSLOCK {
         if ps2_caps_on != 0 { ps2_caps_on = 0 } else { ps2_caps_on = 1 }
         return 0

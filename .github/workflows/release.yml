@@ -23,7 +23,7 @@ jobs:
           curl --fail --location --silent --show-error \
                --retry 8 --retry-delay 5 --retry-all-errors --connect-timeout 15 \
                -o build/krc-bootstrap \
-               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.9.0/krc-linux-x86_64
+               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
           SIZE=$(wc -c < build/krc-bootstrap)
           MAGIC=$(head -c 4 build/krc-bootstrap | xxd -p)
           if [ "$MAGIC" != "7f454c46" ] || [ "$SIZE" -lt 1048576 ]; then

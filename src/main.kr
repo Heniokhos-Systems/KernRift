@@ -15,6 +15,11 @@ import "format_pe.kr"
 import "format_arx.kr"
 import "format_archive.kr"
 import "format_android.kr"
+import "format_elf_so.kr"
+import "format_axml.kr"
+import "format_dex.kr"
+import "apk_p256.kr"
+import "format_apk.kr"
 import "bcj.kr"
 import "analysis.kr"
 import "type_check.kr"
@@ -4569,6 +4574,172 @@ fn pe_finalize_a64(uint64 header_size, uint64 text_start, uint64 text_size) {
     pe_check_header_room(pe_num_sections(), header_size)
 }
 
+// The lexer's token buffer, KRC_TOKEN_CAP + 1 slots of 16 bytes (lexer.kr).
+// The lexer stops at KRC_TOKEN_CAP; the one spare slot is where the xtensa
+// backend parks its synthetic __xt_pcbase token, at index
+// lexer_token_count() (ir_xtensa.kr) -- with exactly KRC_TOKEN_CAP tokens
+// that write used to land one slot past the buffer. Allocated once and
+// reused: --emit=fatimage runs compile() once per slice, and the buffer is
+// rewritten from slot 0 by every lexer_run.
+static uint64 krc_tok_buf = 0
+fn krc_token_buffer() -> uint64 {
+    if krc_tok_buf == 0 { krc_tok_buf = krc_arena_alloc((KRC_TOKEN_CAP + 1) * 16) }
+    return krc_tok_buf
+}
+
+// Test hook KRC_TEST__GUARD_ARENAS=1 (Linux only; internal, test-only, like
+// the --test-* flags). The token buffer and the AST arena are then mapped by
+// guard_alloc instead of alloc: the bytes asked for end exactly where a
+// PROT_NONE page begins, so a write one byte past either faults (exit 139)
+// instead of landing silently in a neighbouring mapping. That is how
+// xtensa_pcbase_token_at_exact_cap proves the synthetic token stays inside the
+// buffer. Read once at start from /proc/self/environ; the only accepted value
+// is 1. Elsewhere there is no /proc/self/environ and the hook stays off.
+static uint64 krc_guard_arenas = 0
+static uint64 krc_guard_banner = 0
+static uint64 krc_test_ast_realloc = 0
+
+fn guard_hook_init() {
+    if get_target_os() != 0 { return }
+    uint64 v = proc_environ_value("KRC_TEST__GUARD_ARENAS=", 23)
+    if v == 0 { return }
+    if str_eq_full(v, "1") == 0 {
+        uint64 gm = "krc: KRC_TEST__GUARD_ARENAS accepts only 1 (it is a test hook)\n"
+        write(2, gm, str_len(gm))
+        fatal_exit()
+    }
+    krc_guard_arenas = 1
+}
+
+// The value of one NAME= entry of /proc/self/environ (a fresh copy), or 0.
+fn proc_environ_value(uint64 prefix, uint64 plen) -> uint64 {
+    uint64 fd = file_open("/proc/self/environ", 0)
+    if fd >= 0xFFFFFFFF { return 0 }
+    uint64 cap = 4096
+    uint64 buf = cg_alloc(cap + 1)
+    uint64 total = 0
+    uint64 reading = 1
+    while reading != 0 {
+        if total == cap {
+            buf = grow_buf(buf, total, cap * 2 + 1)
+            cap = cap * 2
+        }
+        uint64 n = file_read(fd, buf + total, cap - total)
+        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
+    }
+    file_close(fd)
+    uint64 endp = buf + total
+    uint8 ez = 0
+    unsafe { *(endp as uint8) = ez }
+    uint64 pos = 0
+    while pos < total {
+        uint64 e = buf + pos
+        uint64 elen = str_len(e)
+        uint64 same = 0
+        if elen >= plen {
+            same = 1
+            uint64 k = 0
+            while k < plen && same != 0 {
+                if load8(e + k) != load8(prefix + k) { same = 0 }
+                k = k + 1
+            }
+        }
+        if same != 0 {
+            uint64 vcopy = cg_alloc(elen - plen + 1)
+            memcpy(vcopy, e + plen, elen - plen + 1)
+            return vcopy
+        }
+        pos = pos + elen + 1
+    }
+    return 0
+}
+
+// Linux syscall numbers: op 0 mmap, 1 mprotect, 2 munmap.
+fn guard_nr(uint64 op) -> uint64 {
+    uint64 a = get_arch_id()
+    if a == 1 || a == 3 || a == 5 || a == 8 { return 9 + op }
+    if op == 0 { return 222 }
+    if op == 1 { return 226 }
+    return 215
+}
+
+fn guard_round(uint64 len) -> uint64 {
+    return (len + 4095) & ~4095
+}
+
+// The literal `get_target_os() != 2` around the raw syscalls keeps them out
+// of every Windows slice (the compiler refuses a reachable syscall_raw there;
+// see stk_guard_init). The hook is only ever on under Linux (guard_hook_init).
+fn guard_alloc(uint64 len) -> uint64 {
+    uint64 r = guard_round(len)
+    uint64 m = 0
+    uint64 pr = 1
+    if get_target_os() != 2 {
+        m = syscall_raw(guard_nr(0), 0, r + 4096, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
+        if m <= 0xFFFFFFFFFFFFF000 && m != 0 {
+            pr = syscall_raw(guard_nr(1), m + r, 4096, 0, 0, 0, 0)
+        }
+    }
+    if m > 0xFFFFFFFFFFFFF000 || m == 0 {
+        uint64 om = "krc: test hook KRC_TEST__GUARD_ARENAS: mmap failed\n"
+        write(2, om, str_len(om))
+        fatal_exit()
+    }
+    // Without the guard page the witness would pass vacuously: an
+    // out-of-bounds write would land in the extra page and nothing would
+    // fault.
+    if pr != 0 {
+        uint64 pm = "krc: test hook KRC_TEST__GUARD_ARENAS: mprotect of the guard page failed\n"
+        write(2, pm, str_len(pm))
+        fatal_exit()
+    }
+    if krc_guard_banner == 0 {
+        krc_guard_banner = 1
+        uint64 bm = "krc: test hook KRC_TEST__GUARD_ARENAS active\n"
+        write(2, bm, str_len(bm))
+    }
+    return m + r - len
+}
+
+// Release a guard_alloc mapping. A guarded arena has no alloc header, so it
+// must never reach dealloc (ast_init).
+fn guard_free(uint64 p, uint64 len) {
+    uint64 r = guard_round(len)
+    if get_target_os() != 2 {
+        syscall_raw(guard_nr(2), p - (r - len), r + 4096, 0, 0, 0, 0)
+    }
+    uint64 fm = "krc: test hook: guarded arena released by guard_free\n"
+    write(2, fm, str_len(fm))
+}
+
+// The token buffer's and the AST arena's allocation and release, through the
+// guard hook when it is on.
+fn krc_arena_alloc(uint64 len) -> uint64 {
+    if krc_guard_arenas != 0 { return guard_alloc(len) }
+    return cg_alloc(len)
+}
+
+fn krc_arena_free(uint64 p, uint64 len) {
+    if krc_guard_arenas != 0 {
+        guard_free(p, len)
+        return
+    }
+    dealloc(p)
+}
+
+// The containers whose finalizer lays the statics out in a writable region of
+// their own and re-resolves every static reference there: PE arm64
+// (pe_finalize_a64's .data), Mach-O arm64 (__DATA) and Android on both arches
+// (the PF_W PT_LOAD). For these the generic emission after .text would only be
+// a second, dead copy of the static block inside the read-only text (#356), so
+// compile() and the matching fat slices skip it. Everything else uses the
+// generic block (or, for .o/LKM, a separate section) as before.
+fn static_data_separate(uint64 emit_mode, uint64 arch) -> uint64 {
+    if emit_mode == 4 || emit_mode == 12 || emit_mode == 13 { return 1 }  // Android PIE, ELF .so & APK
+    if arch == 1 && (emit_mode == 1 || emit_mode == 2) { return 1 }   // Mach-O / PE arm64
+    return 0
+}
+
 fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode) {
     uint64 t_start = time_ns()
     set_target_arch(arch)
@@ -4588,12 +4759,12 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     uint64 source = import_buf
     uint64 size = import_buf_len
 
-    uint64 max_tok = 524288
-    uint64 my_tokens = cg_alloc(max_tok * 16)
-    lexer_init(source, size, my_tokens, max_tok)
+    uint64 my_tokens = krc_token_buffer()
+    lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
     uint64 tcount = lexer_run()
 
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
+    if krc_test_ast_realloc != 0 { ast_init(KRC_AST_NODE_CAP / 2) }
     codegen_init(4194304, source, my_tokens)
     parser_init(my_tokens, tcount)
     asm_seen_reset()
@@ -4851,6 +5022,18 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // code goes at offset 0. LKM gets additional sections wrapped
         // after the .text + .data blob (.modinfo, struct module, etc).
         header_size = 0
+    } else if emit_mode == 12 || emit_mode == 13 {
+        // ELF64 shared library (.so, ET_DYN) or Android APK (wraps libmain.so)
+        set_a64_zero_base(1)
+        if arch == 0 {
+            emit_elf_so_header(0x3E)
+        } else if arch == 1 {
+            emit_elf_so_header(0xB7)
+        } else {
+            write(2, "error: --emit=so supports x86_64 and arm64 only\n", 48)
+            fatal_exit()
+        }
+        header_size = 1024
     } else if emit_mode == 4 {
         // Android PIE ELF (ARM64 or x86_64)
         if arch == 0 {
@@ -4868,7 +5051,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7779) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7786) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5028,7 +5211,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7779), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7786), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5303,19 +5486,29 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen (skip for --emit=obj and --emit=lkm; both
                     // need legacy codegen for extern relocations)
-                    fn_register(fn_name, out_len)
-                    // Record a DWARF line-table entry at the function's
-                    // entry address so GDB can correlate `break <name>`
-                    // with the first source line.
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_x86_function(wchild)
+                    if (emit_mode == 12 || emit_mode == 13) && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(0, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        // Record a DWARF line-table entry at the function's
+                        // entry address so GDB can correlate `break <name>`
+                        // with the first source line.
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_x86_function(wchild)
+                    }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    fn_register(fn_name, out_len)
-                    line_table_record_fn_entry(fn_name)
-                    ir_init()
-                    ir_emit_arm64_function(wchild)
+                    if (emit_mode == 12 || emit_mode == 13 || emit_mode == 1) && (ast_data4(wchild) & 8) != 0 {
+                        so_emit_extern_stub(1, fn_name)
+                    } else {
+                        fn_register(fn_name, out_len)
+                        if (ast_data4(wchild) & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_emit_arm64_function(wchild)
+                    }
                 } else if arch == 2 {
                     // RISC-V RV32IMC — IR-only backend, no legacy codegen
                     // path exists, so this branch is unconditional on
@@ -5325,7 +5518,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:15780 / codegen_aarch64.kr:6876).
+                    // early-return, codegen.kr:15785 / codegen_aarch64.kr:6876).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -6027,7 +6220,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2) {
         codegen_set_vzero_ok(1)
     }
-    emit_static_data()
+    // The finalizer emits the statics itself for these containers (#356).
+    uint64 sds = static_data_separate(emit_mode, arch)
+    if sds == 0 { emit_static_data() }
     codegen_set_vzero_ok(0)
     // For LKM output (emit_mode 7), DON'T bake static-var displacements
     // here — static vars live in a separate .data section that loads at
@@ -6042,7 +6237,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // LKM output (#294), so the displacements are left 0 here.
     uint64 elf_obj_data = 0
     if emit_mode == 3 && (arch == 0 || arch == 1) && target_os != 1 { elf_obj_data = 1 }   // ELF and COFF (#149)
-    if emit_mode != 7 && elf_obj_data == 0 {
+    if emit_mode != 7 && elf_obj_data == 0 && sds == 0 {
         if arch == 0 {
             resolve_static_fixups(data_start)
         } else if arch == 1 {
@@ -6253,7 +6448,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if img_stub_set != 0 {
             entry_off = img_stub_off
         }
-    } else if rv_raw == 0 {
+    } else if rv_raw == 0 && emit_mode != 12 && emit_mode != 13 {
         entry_off = find_main_offset()
         if entry_off == 0xFFFFFFFF {
             write(2, "error: no 'main' function found\n", 32)
@@ -6894,7 +7089,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(220, (m_textsz >> 32) & 0xFFFFFFFF)
             while (codegen_output_len() & 7) != 0 { emit_byte(0) }
             uint64 m_dfoff = codegen_output_len()
-            emit_static_data()
+            emit_static_data(); emit_macho_got_a64(m_dfoff)
             uint64 m_draw = codegen_output_len() - m_dfoff
             uint64 m_dal = (m_draw + 16383) & ~16383
             if m_dal == 0 { m_dal = 16384 }
@@ -6909,22 +7104,22 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             patch_u32(300, (total_aligned >> 32) & 0xFFFFFFFF)
             patch_u32(304, m_dal & 0xFFFFFFFF)
             patch_u32(308, (m_dal >> 32) & 0xFFFFFFFF)
-            // __LINKEDIT: call helper to emit chained fixups + symtab + strtab
+            // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+            // Note: emit_macho_codesig_a64 patches __LINKEDIT (352..380) and LC_CODE_SIGNATURE
+            // (688..692) BEFORE computing 4 KiB SHA-256 page hashes over [0..sig_off), because
+            // XNU cs_validate hashes the entire Mach-O header and load commands up to sig_off.
+            // Keep sig_off + sig_size == EOF (no trailing padding after LC_CODE_SIGNATURE).
+            //
+            // (Line-neutral block preserving IR_REFERENCE.md citation offsets below.)
+            //
+            //
+            //
+            //
+            //
             uint64 m_lva = m_dva + m_dal
             uint64 m_lfoff = m_dfoff + m_dal
             emit_macho_linkedit_a64(m_lfoff, main_off_macho)
-            uint64 m_lraw = codegen_output_len() - m_lfoff
-            uint64 m_lsz = (m_lraw + 16383) & ~16383
-            if m_lsz == 0 { m_lsz = 16384 }
-            while codegen_output_len() < m_lfoff + m_lsz { emit_byte(0) }
-            patch_u32(352, m_lva & 0xFFFFFFFF)
-            patch_u32(356, (m_lva >> 32) & 0xFFFFFFFF)
-            patch_u32(360, m_lsz & 0xFFFFFFFF)
-            patch_u32(364, (m_lsz >> 32) & 0xFFFFFFFF)
-            patch_u32(368, m_lfoff & 0xFFFFFFFF)
-            patch_u32(372, (m_lfoff >> 32) & 0xFFFFFFFF)
-            patch_u32(376, m_lraw & 0xFFFFFFFF)
-            patch_u32(380, (m_lraw >> 32) & 0xFFFFFFFF)
+            emit_macho_codesig_a64(m_lfoff, m_lva, total_aligned)
         }
     } else if emit_mode == 2 {
         // PE: entry point, sections, imports -- one writer per arch, shared
@@ -6939,6 +7134,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // arch==2 unreachable (PE header site already refused).
             riscv32_nyi("PE image emission")
         }
+    } else if emit_mode == 12 {
+        // ELF64 shared library (.so, ET_DYN) finalize
+        finalize_elf_so(arch, target_os, output_path)
+        set_a64_zero_base(0)
+    } else if emit_mode == 13 {
+        // Android APK (.apk) finalize: libmain.so + binary AXML + zipalign + v2 sign
+        finalize_apk(arch, target_os, output_path)
+        set_a64_zero_base(0)
     } else if emit_mode == 4 {
         // Android PIE ELF: separate RX code + RW data segments
         uint64 android_entry = entry_off
@@ -7506,9 +7709,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     uint64 source = import_buf
     uint64 size = import_buf_len
 
-    uint64 max_tok = 524288
-    uint64 my_tokens = cg_alloc(max_tok * 16)
-    lexer_init(source, size, my_tokens, max_tok)
+    uint64 my_tokens = krc_token_buffer()
+    lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
     uint64 tcount = lexer_run()
 
     // Save token count for reuse
@@ -7547,7 +7749,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     target_os = 0
     set_target_arch(0)
     fat_pass_reset(0)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     codegen_init(4194304, source, my_tokens)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
@@ -7743,7 +7945,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(0)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root2 = parse_module()
@@ -7831,7 +8033,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     if uw_test_no_unwind == 0 && fat_slice_wanted(2, 0) != 0 { uw_emit_tables = 1 }
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root3 = parse_module()
@@ -7909,7 +8111,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     if uw_test_no_unwind == 0 && fat_slice_wanted(2, 1) != 0 { uw_emit_tables = 1 }
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root4 = parse_module()
@@ -7949,9 +8151,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fnaddr_fixups_a64()
         uw_fn_end(codegen_output_len())     // #143 A12: end of code (Mi1)
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start4 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start4)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start4 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start4)
@@ -7983,7 +8184,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(1)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root5 = parse_module()
@@ -8061,7 +8262,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(1)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root6 = parse_module()
@@ -8100,9 +8301,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fixups_a64()
         resolve_fnaddr_fixups_a64()
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start6 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start6)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start6 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start6)
@@ -8137,23 +8337,23 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         patch_u32(300, (total_aligned6 >> 32) & 0xFFFFFFFF)
         patch_u32(304, dal6 & 0xFFFFFFFF)
         patch_u32(308, (dal6 >> 32) & 0xFFFFFFFF)
-        // __LINKEDIT: chained fixups + symtab + strtab via helper
+        // __LINKEDIT: chained fixups + symtab + strtab + Apple Silicon ad-hoc LC_CODE_SIGNATURE
+        // (Same cs_validate ordering as single-target Mach-O above; line-neutral for citations.)
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
+        //
         uint64 lva6 = dva6 + dal6
         uint64 lfoff6 = dfoff6 + dal6
         uint64 main_off6 = find_main_offset()
         emit_macho_linkedit_a64(lfoff6, main_off6)
-        uint64 lraw6 = codegen_output_len() - lfoff6
-        uint64 lsize6 = (lraw6 + 16383) & ~16383
-        if lsize6 == 0 { lsize6 = 16384 }
-        while codegen_output_len() < lfoff6 + lsize6 { emit_byte(0) }
-        patch_u32(352, lva6 & 0xFFFFFFFF)
-        patch_u32(356, (lva6 >> 32) & 0xFFFFFFFF)
-        patch_u32(360, lsize6 & 0xFFFFFFFF)
-        patch_u32(364, (lsize6 >> 32) & 0xFFFFFFFF)
-        patch_u32(368, lfoff6 & 0xFFFFFFFF)
-        patch_u32(372, (lfoff6 >> 32) & 0xFFFFFFFF)
-        patch_u32(376, lraw6 & 0xFFFFFFFF)
-        patch_u32(380, (lraw6 >> 32) & 0xFFFFFFFF)
+        emit_macho_codesig_a64(lfoff6, lva6, total_aligned6)
 
         macho_a64_len = codegen_output_len()
         macho_a64_buf = cg_alloc(macho_a64_len)
@@ -8174,7 +8374,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(3)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root8 = parse_module()
@@ -8213,9 +8413,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         resolve_fixups()
         resolve_fnaddr_fixups()
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start8 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups(data_start8)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start8 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups(str_start8)
@@ -8271,7 +8470,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     fat_pass_reset(3)
 
     restore_src_and_tokens(source, size, src_snapshot, my_tokens, tok_bytes, tok_snapshot)
-    ast_init(524288)
+    ast_init(KRC_AST_NODE_CAP)
     parser_init(my_tokens, saved_tcount)
     asm_seen_reset()
     uint64 root7 = parse_module()
@@ -8313,9 +8512,8 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         // data LDR (imm12 scaled by 8) can encode any slot offset exactly.
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
         while (codegen_output_len() & 7) != 0 { emit_byte(0) }
-        uint64 data_start7 = codegen_output_len()
-        emit_static_data()
-        resolve_static_fixups_a64(data_start7)
+        // The statics are emitted once, by this slice's finalizer, in its
+        // writable region (#356; static_data_separate in compile()).
         uint64 str_start7 = codegen_output_len()
         emit_string_data()
         resolve_string_fixups_a64(str_start7)
@@ -10495,6 +10693,7 @@ fn main() {
     // Out of stack is a clean error on Linux and Android (stk_guard_init).
     uint8[8] stk_probe
     stk_guard_init(stk_probe)
+    guard_hook_init()
     // Windows: parse raw GetCommandLineA result into argc/argv. DEAD on the IR
     // backend since spec C7 -- the emitted Windows `main` prologue parses the
     // command line itself (UCRT rules) and cli_argc is never the 0xFFFFFFFF
@@ -10701,6 +10900,10 @@ fn main() {
                     // refused outside --emit=image with a message that says
                     // hosted containers manage the stack through their loader.
                     emit_mode = 10
+                } else if str_eq_full(emit_str, "so") != 0 {
+                    emit_mode = 12
+                } else if str_eq_full(emit_str, "apk") != 0 {
+                    emit_mode = 13
                 } else if str_eq_full(emit_str, "arxmod") != 0 {
                     // ARX MODULE: the same container as `arx`, plus header flag
                     // bit 2 and a MODINFO table. NOT a separate emit_mode --
@@ -10731,7 +10934,7 @@ fn main() {
                     // must appear here and every name here must be an arm --
                     // because this is exactly the enumeration a new emit mode
                     // falsifies, and --emit=uefi did falsify it.
-                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod\n"
+                    uint64 evl = "valid: elfexe, elf, elf-arm64, elf-x86_64, linux, linux-x86_64, linux-arm64, linux-x86-64, macho, mac, macos, mac-x64, mac-arm64, darwin, windows, windows-x64, windows-arm64, win, win-x64, win-arm64, pe, obj, android, asm, ir, lkm, image, uefi, fatimage, arx, arxmod, so, apk\n"
                     write(2, evl, str_len(evl))
                     fatal_exit()
                 }
@@ -10961,6 +11164,44 @@ fn main() {
                     target_os = 4
                     freestanding = 1
                 }
+            } else if str_starts_with(arg, "--apk-pkg=", 10) != 0 {
+                apk_set_pkg(arg + 10)
+            } else if str_starts_with(arg, "--apk-label=", 12) != 0 {
+                apk_set_label(arg + 12)
+            } else if str_starts_with(arg, "--apk-version-name=", 19) != 0 {
+                apk_set_version_name(arg + 19)
+            } else if str_starts_with(arg, "--apk-version-code=", 19) != 0 {
+                uint64 vc = 0
+                uint64 vci = 19
+                while load8(arg + vci) >= 48 && load8(arg + vci) <= 57 {
+                    vc = vc * 10 + (load8(arg + vci) - 48)
+                    vci = vci + 1
+                }
+                if vc > 0 { apk_set_version_code(vc) }
+            } else if str_starts_with(arg, "--apk-key=", 10) != 0 {
+                apk_set_key_path(arg + 10)
+            } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
+                apk_set_icon_path(arg + 11)
+            } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
+                apk_add_asset(arg + 12)
+            } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
+                apk_add_permission(arg + 11)
+            } else if str_eq_full(arg, "--apk-fat") != 0 {
+                apk_set_fat(1)
+            } else if str_eq_full(arg, "--apk-v1") != 0 {
+                apk_set_v1(1)
+            } else if str_eq_full(arg, "--apk-media-service") != 0 {
+                apk_set_media_service(1)
+            } else if str_eq_full(arg, "--minimal-imports") != 0 {
+                pe_set_minimal_imports(1)
+            } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
+                uint64 ms = 0
+                uint64 msi = 14
+                while load8(arg + msi) >= 48 && load8(arg + msi) <= 57 {
+                    ms = ms * 10 + (load8(arg + msi) - 48)
+                    msi = msi + 1
+                }
+                if ms > 0 { apk_set_min_sdk(ms) }
             } else if str_starts_with(arg, "-h=", 3) != 0 {
                 // -h is matched with str_eq_full below (bare spelling
                 // only), so without this arm `-h=1` fell through to the
@@ -11150,6 +11391,20 @@ fn main() {
                 // Internal, undocumented in --help, test-only (#143 option C):
                 // check ir_x86_win_op_sp_neutral case by case and exit.
                 ir_x86_win_sp_neutral_selftest()
+            } else if str_eq_full(arg, "--test-ast-realloc") != 0 {
+                // Internal, undocumented in --help, test-only (#338): after
+                // compile()'s first ast_init, re-init the arena at half the
+                // capacity, which takes ast_init's "capacity differs" branch.
+                // Under KRC_TEST__GUARD_ARENAS that branch must release the
+                // guarded arena with guard_free (guard_arenas_hook_self_check).
+                // Refused without the hook: it exists only to exercise that
+                // branch, and a half-size arena is no use to anything else.
+                if krc_guard_arenas == 0 {
+                    uint64 tam = "krc: --test-ast-realloc is a test flag and needs KRC_TEST__GUARD_ARENAS=1\n"
+                    write(2, tam, str_len(tam))
+                    fatal_exit()
+                }
+                krc_test_ast_realloc = 1
             } else if str_eq_full(arg, "--test-out-audit") != 0 {
                 // Internal, undocumented in --help, test-only (#143 option C,
                 // A19d): in every Windows legacy function the pre-scan judged
@@ -12516,11 +12771,10 @@ fn main() {
         import_process(input_path)
         uint64 source = import_buf
         uint64 size = import_buf_len
-        uint64 max_tok = 524288
-        uint64 my_tokens = cg_alloc(max_tok * 16)
-        lexer_init(source, size, my_tokens, max_tok)
+        uint64 my_tokens = krc_token_buffer()
+        lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
         uint64 tcount = lexer_run()
-        ast_init(524288)
+        ast_init(KRC_AST_NODE_CAP)
         codegen_init(1048576, source, my_tokens)
         parser_init(my_tokens, tcount)
         asm_seen_reset()
@@ -12591,11 +12845,10 @@ fn main() {
         import_process(input_path)
         uint64 source = import_buf
         uint64 size = import_buf_len
-        uint64 max_tok = 524288
-        uint64 my_tokens = cg_alloc(max_tok * 16)
-        lexer_init(source, size, my_tokens, max_tok)
+        uint64 my_tokens = krc_token_buffer()
+        lexer_init(source, size, my_tokens, KRC_TOKEN_CAP)
         uint64 tcount = lexer_run()
-        ast_init(524288)
+        ast_init(KRC_AST_NODE_CAP)
         codegen_init(1048576, source, my_tokens)
         parser_init(my_tokens, tcount)
         asm_seen_reset()
@@ -12637,20 +12890,33 @@ fn main() {
     if cli_is_fat != 0 {
         compile_fat(input_path, output_path)
     } else if emit_mode == 11 {
-        // --emit=fatimage never reaches compile() as itself. It drives
-        // compile() once per slice, with emit_mode 8 and 9, and composes what
-        // those passes produced -- so the finalize chain inside compile() has
-        // no arm for 11 and must never grow one. This is the fork that keeps
-        // that true; without it mode 11 would fall into compile() unnamed,
-        // reach the end of a chain that has no terminal `else`, get no entry
-        // patch and no size patch, and write a file at exit 0. That is the
-        // failure the --emit=uefi finalize arm was written before it had
-        // anything to patch in order to prevent.
         compile_fatimage(input_path, output_path)
+    } else if emit_mode == 13 && apk_is_fat() != 0 {
+        compile_fat_apk(input_path, output_path)
     } else {
         compile(input_path, output_path, arch, emit_mode)
     }
     exit(0)
+}
+
+fn compile_fat_apk(uint64 input_path, uint64 output_path) {
+    target_os = 3
+    // Pass 1: arm64-v8a libmain.so
+    fat_capture = 1
+    compile(input_path, "libmain.so", 1, 12)
+    uint64 so_arm64  = fat_cap_buf
+    uint64 len_arm64 = fat_cap_len
+
+    // Pass 2: x86_64 libmain.so
+    fat_capture = 1
+    compile(input_path, "libmain.so", 0, 12)
+    uint64 so_x64  = fat_cap_buf
+    uint64 len_x64 = fat_cap_len
+    fat_capture = 0
+
+    // Compose universal dual-ABI APK (arm64-v8a + x86_64, both 16 KiB aligned, v2 signed)
+    apk_pack_and_sign(so_arm64, len_arm64, so_x64, len_x64)
+    codegen_write_output(output_path)
 }
 
 // A1 (#281): register 31 in a transfer or data field is xzr, not sp.

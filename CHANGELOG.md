@@ -286,6 +286,38 @@ from a function declared `-> u64`, `f(s)` into a `u64` parameter (also of a meth
 crashed) instead of its address, which is what the default backend does. `examples/linked_list.kr --legacy`
 crashed for this reason.
 
+**Programs past 524 288 tokens build; the caps are 2^21 and overflowing one is a located error
+(#338).** One compilation unit (a file with all its imports) could hold 524 288 tokens and as many
+AST nodes, and the compiler itself was at 79% of that. Both caps are now 2 097 152, defined once
+(`KRC_TOKEN_CAP`, `src/lexer.kr`; `KRC_AST_NODE_CAP`, `src/ast.kr`). Going past either used to print
+`error: too many tokens (lexer buffer full)` or `error: AST node arena exhausted` with no location.
+It is now `file:line:col: error: too many tokens: ...` at the first token that does not fit, in the
+imported file it is in, or `too many AST nodes: ...` at the parser's token. The cost is address
+space, not memory: the arenas are mapped once and reused. A fat build used to map a fresh AST arena
+per slice, never freed, and `--emit=fatimage` a fresh token buffer per slice. A fat build now needs
+*less* address space than before (measured `ulimit -v` floors: a small program 229 -> 188 MB, the
+self-compile 298 -> 257 MB). A single-arch compile needs ~72 MiB more (113 -> 188 MB), and RSS is
+unchanged.
+
+**The xtensa backend wrote one token slot past the token buffer at exactly the cap.**
+`--arch=xtensa --freestanding` parks a synthetic `__xt_pcbase` token at index
+`lexer_token_count()`. With a source of exactly the cap that index was one slot past the buffer, a
+silent 16-byte write into a neighbouring mapping. The buffer now has one spare slot.
+
+**Statics are emitted once in arm64 PE, arm64 Mach-O and Android output (#356).** These containers'
+finalizers lay the statics out in their writable region (PE `.data`, Mach-O `__DATA`, Android's
+`PF_W` `PT_LOAD`) and point every reference there, but the generic block after the code was emitted
+too and stayed behind as a dead copy inside the read-only text. It is no longer emitted for them,
+single-arch or in the win-arm64, mac-arm64, android-x64 and android-arm64 fat slices: each code
+region is shorter by the static block. Every other output is byte-identical.
+
+**Every `--emit=lkm` function starts with `endbr64` (#370).** A kernel built with
+`CONFIG_X86_KERNEL_IBT` on a CPU that enforces it raises `#CP` when an indirect branch lands on
+anything else, and the kernel reaches every module entry indirectly (`init_module`, the
+`file_operations` handlers, PCI probe/remove). User functions (`@naked` included) and the generated
+misc-device/PCI `init_module`/`cleanup_module` now begin with `f3 0f 1e fa`; the relocations inside
+the generated bodies moved with it. Non-LKM output is unchanged. See docs/LKM.md.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -360,6 +392,13 @@ Inline asm (#214, #215, #218, #219), the same policy:
 - **Windows arm64 `--legacy`: a by-value struct argument that overflows the argument registers is an error
   (#293, #295)** — in a `call_ptr` or a direct call; the outgoing argument area was sized for fewer stack
   arguments. Located at the call. Migration: pass a pointer, or fewer arguments before the struct.
+- **A static initialiser the compiler would drop or misread is an error (#383)**, located at the
+  token after `=`: an array or struct initialiser (`static u64[4] a = [1, 2]`, `= 5`; the static was
+  zero-filled), an integer literal into a float static (`static f64 x = 5` read back the integer's
+  bits as IEEE-754), a float literal into an integer static (`static u64 n = 7.0` stored the IEEE-754
+  bits), and any other non-constant form (`&name`, a `[..]`/`{..}` list on a scalar). One form that
+  worked is refused with them: `static f64 z = 0` (0's bits happen to be 0.0's). Migration: write
+  `0.0`; set arrays and structs at startup. Real array and struct initialisers are #383b.
 
 These are emergency correctness breakage under ABI_POLICY.md: an ignored or misread constraint
 register is a silent miscompile. No surveyed program used `clobbers()`, named the stack pointer
@@ -420,6 +459,41 @@ ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground change
 building.
 
 ### Tests / infrastructure
+
+**`make check` runs every step and fails at the end (#373).** `test` was a prerequisite, so one red
+suite row (a known red included) silently skipped the IR-vs-legacy differentials, the cap headroom
+gate, the used-before-init invariant and the fuzz run. `check` now runs them all and fails naming the
+steps that failed. Each step runs in its own process group: a TERM, INT or HUP to `make check` (a
+timeout, a gate harness, a watchdog) stops the running step instead of leaving it, possibly a whole
+suite, running after `check` is gone.
+
+**The differential harnesses run each foreign leg under qemu, and count what they skip (#379).**
+`tests/diff_ir_legacy.sh` and `diff_ir_legacy_stdout.sh` ran the x86_64 legs directly on every
+host. On an arm64 host the kernel refused them, the shell's fallback printed a syntax error and
+exited 2, and the stdout harness labelled that `<TIMEOUT/2>` although nothing timed out. Each
+foreign leg now runs under qemu-user when it is installed. A leg with no way to run is a SKIP,
+decided from the runner and never from an exit code or the program's output; each harness prints
+how many legs and how many whole cases it skipped, and with `REQUIRE_FULL_RUN=1` any skip fails the
+run. Every leg is bounded by a timeout, a leg that hangs is reported as `TIMEOUT` and always
+diverges, and the stdout harness labels a nonzero exit `<RC n>`.
+
+**LANGUAGE.md's reserved-word list is pinned to the lexer (#357).** §3 now also states the
+built-in-name rule: a function may not be named after a built-in (unless `@builtin_override`
+marks it deliberate), a variable may, and words that only mean something after `@` or inside `asm`
+are not reserved. A row compares §3's reserved-word block with every `match_keyword` call in
+`src/lexer.kr`, so a keyword added in any call shape and not documented (or documented and not
+real) fails the suite.
+
+**The cap headroom gate judges both caps and the bootstrap pin (#338).**
+`tests/helpers/cap_headroom.sh` fails at 80% of the token or the node cap; before, only tokens were
+gated, against a second copy of the number. CI and `release.yml` bootstrap from the v2.9.0 release,
+whose own caps stay 524 288, so the gate also fails at 95% (warns at 80%) of those.
+`tests/helpers/token_caps.txt` records the pin, its sha256 and the measured margin between its
+counts and the current compiler's.
+
+**A suite never starts inside a suite.** `tests/run_tests.sh` refuses at once (exit 2) when
+`KR_SUITE_ACTIVE` is set, and sets it for everything it runs.
+
 
 **The suite runs cleanly on an arm64 host and on hosts with an address that has no broadcast
 (#211, #212, #213).** One helper (`arch_runner` in `tests/run_tests.sh`) now decides how a row

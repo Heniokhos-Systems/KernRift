@@ -1,0 +1,33 @@
+// S1 #370 fixture: a misc-device LKM with a @module_exit teardown hook (so
+// cleanup_module carries the hook call), an @naked function, and a static that
+// is loaded, stored and taken by address (lea), so .rela.text holds PC32
+// relocations after 8b, 89 and 8d. Built with --emit=lkm only; never loaded.
+@module_license("GPL")
+@module_name("s1_lkm_naked_hook")
+@module_register_misc_device("s1_lkm_naked_hook")
+
+extern fn _printk(uint64 fmt) -> int32
+extern fn misc_register(uint64 dev) -> int32
+extern fn misc_deregister(uint64 dev) -> int32
+
+static uint64 s1_hits = 0
+static uint64[4] s1_buf
+
+@naked
+fn s1_naked_bump() {
+    s1_hits = s1_hits + 1
+}
+
+@lkm_ioctl_handler
+fn s1_ioctl(uint64 file, uint64 cmd, uint64 arg) -> int64 {
+    s1_hits = s1_hits + cmd
+    uint64 p = s1_buf
+    store64(p, s1_hits)
+    s1_naked_bump()
+    return 0
+}
+
+@module_exit
+fn s1_teardown() {
+    _printk("s1_lkm_naked_hook: teardown\n")
+}

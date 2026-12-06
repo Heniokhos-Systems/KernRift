@@ -14,11 +14,11 @@ DIST_DIR = dist
 
 SRCS = src/lexer.kr src/ast.kr src/parser.kr src/codegen.kr \
        src/codegen_aarch64.kr src/ir.kr src/ir_aarch64.kr src/ir_riscv.kr src/codegen_riscv.kr src/ir_xtensa.kr src/codegen_xtensa.kr src/format_macho.kr src/format_pe_unwind.kr src/format_pe.kr src/format_arx.kr \
-       src/format_archive.kr src/format_android.kr src/bcj.kr src/analysis.kr src/type_check.kr src/inliner.kr src/living.kr \
+       src/format_archive.kr src/format_android.kr src/format_elf_so.kr src/format_axml.kr src/format_dex.kr src/apk_p256.kr src/format_apk.kr src/bcj.kr src/analysis.kr src/type_check.kr src/inliner.kr src/living.kr \
        std/sha256.kr src/format_espimage.kr \
        src/runtime.kr src/formatter.kr src/x86_len_tables.kr src/main.kr
 
-.PHONY: all build kr-runner test gate install dist clean bootstrap check pe-gate
+.PHONY: all build kr-runner test gate install dist clean bootstrap check check-test-fake-red check-test-fake-sleep pe-gate apk-gate
 
 all: build kr-runner
 
@@ -162,36 +162,71 @@ pe-gate: build/krc2 build/kr-bin
 	@REQUIRE_FULL_RUN=1 $(MAKE) --no-print-directory test > $(PE_GATE_LOG) 2>&1; tail -1 $(PE_GATE_LOG)
 	@bash tests/helpers/require_rows.sh $(PE_GATE_LOG) tests/pe_unwind_rows.lst tests/pe_unwind_known_reds.lst
 
+apk-gate: build/krc2
+	@bash tests/test_so_apk.sh ./build/krc2
+
 # Merge and release gate: the suite with REQUIRE_FULL_RUN=1, so a row that
 # could not run (no wine, no qemu, ...) is a FAIL naming what is missing,
 # not a SKIP. `make test` stays usable on a partial toolchain.
 gate:
 	@REQUIRE_FULL_RUN=1 $(MAKE) --no-print-directory test
 
-# The pre-PR check: bootstrap fixed point + suite + both IR-vs-legacy
-# differential harnesses (x86_64 + arm64 via qemu). Any failure aborts (each
-# step exits non-zero on failure); wire this into CI, not just `make test`.
+# The pre-PR check: bootstrap fixed point, the suite, both IR-vs-legacy
+# differential harnesses (x86_64 + arm64 via qemu), the token/AST cap
+# headroom gate, the used-before-init invariant and the differential fuzz.
 # It runs the suite as `make test` does, so a row that cannot run is a SKIP;
 # for merge and release gating use `make gate`, which makes every skip a FAIL.
-check: build/krc2 bootstrap test
-	@echo "=== IR vs legacy differential (exit codes) ==="
-	@KRC=./build/krc2 bash tests/diff_ir_legacy.sh
-	@echo "=== IR vs legacy differential (stdout) ==="
-	@KRC=./build/krc2 bash tests/diff_ir_legacy_stdout.sh
-	@echo "=== Token/AST cap headroom (fail >80%) ==="
-	@toks=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -oE '^[0-9]+ tokens' | grep -oE '^[0-9]+'); \
-	 cap=524288; pct=$$(( toks * 100 / cap )); \
-	 echo "self-compile: $$toks / $$cap tokens ($$pct%)"; \
-	 if [ "$$pct" -ge 80 ]; then echo "FAIL: token cap >80% — raise max_tok"; exit 1; fi
-	@echo "=== Self-host warning invariant (no spurious used-before-init) ==="
-	@uninit=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization" || true); \
-	 echo "used-before-init warnings on self-compile: $$uninit"; \
-	 if [ "$$uninit" -ne 0 ]; then echo "FAIL: spurious used-before-init warnings — a working compiler never reads an uninitialized local"; exit 1; fi
-	@echo "=== Differential fuzz (deterministic seed, 20 programs + regressions) ==="
-	@if command -v python3 >/dev/null 2>&1; then \
-		KRC=./build/krc2 FUZZ_COUNT=20 bash tests/fuzz/run.sh; \
-	else echo "  (skipped: python3 not found)"; fi
-	@echo "=== check: all gates passed ==="
+#
+# EVERY step runs, and check fails at the end naming the steps that failed
+# (#373): `test` used to be a prerequisite, so one red suite row (a known red
+# included) silently skipped every gate after it. One shell for the whole
+# sequence, set +e, each step's status read right after it. `bootstrap` stays
+# a prerequisite: without a fixed point the later steps mean nothing.
+#
+# Each step runs through st(): in the background, in a session of its own
+# (setsid, where available, as `test` runs the suite), and waited for. A
+# TERM, INT or HUP -- from a terminal, a timeout, a gate harness or a watchdog
+# signalling make's pid (make passes it on to this shell) -- interrupts the
+# wait at once, and the trap signals the running step's whole process group
+# before exiting. A step run in the foreground would instead keep running
+# after check is gone, because the shell defers its trap until the foreground
+# command ends: with the suite as that step, an orphaned suite holding the
+# box's only slot. (`kill -TERM -PGID`, not `kill -TERM -- -PGID`: dash, the
+# /bin/sh make uses here, has no `--` in its kill.)
+#
+# CHECK_TEST_TARGET is an internal hook for the suite's
+# make_check_runs_every_step row, which runs check with the check-test-fake-*
+# targets below instead of the suite (a suite must not start another suite;
+# tests/run_tests.sh also refuses that on its own, KR_SUITE_ACTIVE).
+CHECK_TEST_TARGET ?= test
+check: build/krc2 bootstrap
+	@set +e; failed=; pid=; S=; command -v setsid > /dev/null 2>&1 && S=setsid; \
+	 stop() { [ -z "$$pid" ] || kill -TERM -$$pid 2> /dev/null || kill -TERM $$pid 2> /dev/null; exit $$1; }; \
+	 trap 'stop 130' INT; trap 'stop 143' TERM; trap 'stop 129' HUP; \
+	 st() { n=$$1; shift; $$S "$$@" & pid=$$!; wait $$pid; rc=$$?; pid=; [ $$rc -eq 0 ] || failed="$$failed $$n"; }; \
+	 st test $(MAKE) --no-print-directory $(CHECK_TEST_TARGET); \
+	 echo "=== IR vs legacy differential (exit codes) ==="; \
+	 st diff_ir_legacy env KRC=./build/krc2 bash tests/diff_ir_legacy.sh; \
+	 echo "=== IR vs legacy differential (stdout) ==="; \
+	 st diff_ir_legacy_stdout env KRC=./build/krc2 bash tests/diff_ir_legacy_stdout.sh; \
+	 echo "=== Token/AST cap headroom (fail at 80% of a cap, 95% of the bootstrap pin's) ==="; \
+	 st cap_headroom bash tests/helpers/cap_headroom.sh ./build/krc2 build/krc.kr; \
+	 echo "=== Self-host warning invariant (no spurious used-before-init) ==="; \
+	 st used_before_init sh -c 'n=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization"); echo "used-before-init warnings on self-compile: $$n"; [ "$$n" -eq 0 ] || { echo "FAIL: spurious used-before-init warnings -- a working compiler never reads an uninitialized local"; exit 1; }'; \
+	 echo "=== Differential fuzz (deterministic seed, 20 programs + regressions) ==="; \
+	 if command -v python3 > /dev/null 2>&1; then \
+	     st fuzz env KRC=./build/krc2 FUZZ_COUNT=20 bash tests/fuzz/run.sh; \
+	 else echo "  (skipped: python3 not found)"; fi; \
+	 if [ -n "$$failed" ]; then echo "check: FAILED steps:$$failed"; exit 1; fi; \
+	 echo "=== check: all gates passed ==="
+
+# Internal (make_check_runs_every_step): stand-ins for `test` in check. The
+# sleeping one carries CHECK_FAKE_MARKER on its command line, so the row can
+# see whether a TERM to make left it running.
+check-test-fake-red:
+	@echo "check-test-fake-red ran"; exit 1
+check-test-fake-sleep:
+	@echo "check-test-fake-sleep ran"; sh -c 'sleep 600; :' "$(CHECK_FAKE_MARKER)"
 
 # Verify bootstrap convergence
 # One recipe line (#264): a private mktemp -d directory under the test

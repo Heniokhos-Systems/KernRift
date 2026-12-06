@@ -1,0 +1,916 @@
+// KernRift self-hosted compiler — Android APK (.apk) container + Signature Scheme v2
+//
+// Emits a complete, installable, v2-signed Android APK with zero Java/Gradle/NDK/aapt2/apksigner/openssl:
+//   - AndroidManifest.xml (binary AXML via format_axml.kr; custom pkg, label, version, perms, icon)
+//   - Optional resources.arsc + res/drawable/icon.png (--apk-icon=...)
+//   - lib/arm64-v8a/libmain.so and/or lib/x86_64/libmain.so (STORE, 16 KiB zip-aligned; supports dual-ABI fat APKs)
+//   - APK Signature Scheme v2 ("APK Sig Block 42", ID 0x7109871a, 1 MiB chunked SHA-256 + ECDSA P-256)
+//   - Pure-KernRift RFC 5280 self-signed X.509v3 DER certificate built from default debug key or --apk-key=
+
+// ---- CLI Configuration Globals ----
+
+static uint64 apk_cfg_pkg      = 0
+static uint64 apk_cfg_label    = 0
+static uint64 apk_cfg_ver_code = 1
+static uint64 apk_cfg_ver_name = 0
+static uint64 apk_cfg_key_path = 0
+static uint64 apk_cfg_icon_path = 0
+static uint64 apk_cfg_fat      = 0
+static uint64 apk_cfg_v1       = 0
+static uint64 apk_cfg_min_sdk  = 24
+static uint64 apk_cfg_media_svc = 0
+static uint64 apk_cfg_perms    = 0
+static uint64 apk_cfg_perm_cnt = 0
+static uint64 apk_cfg_asset_src = 0
+static uint64 apk_cfg_asset_dst = 0
+static uint64 apk_cfg_asset_cnt = 0
+
+@export
+fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
+
+@export
+fn apk_set_label(uint64 s) { apk_cfg_label = s }
+
+@export
+fn apk_set_version_code(uint64 v) { apk_cfg_ver_code = v }
+
+@export
+fn apk_set_version_name(uint64 s) { apk_cfg_ver_name = s }
+
+@export
+fn apk_set_key_path(uint64 s) { apk_cfg_key_path = s }
+
+@export
+fn apk_set_icon_path(uint64 s) { apk_cfg_icon_path = s }
+
+@export
+fn apk_set_fat(uint64 v) { apk_cfg_fat = v }
+
+@export
+fn apk_set_v1(uint64 v) { apk_cfg_v1 = v }
+
+@export
+fn apk_set_min_sdk(uint64 v) { apk_cfg_min_sdk = v }
+
+@export
+fn apk_set_media_service(uint64 v) { apk_cfg_media_svc = v }
+
+@export
+fn apk_is_fat() -> uint64 { return apk_cfg_fat }
+
+@export
+fn apk_add_asset(uint64 spec) {
+    if apk_cfg_asset_src == 0 {
+        apk_cfg_asset_src = cg_alloc_or_die(16 * 8, "apk asset src")
+        apk_cfg_asset_dst = cg_alloc_or_die(16 * 8, "apk asset dst")
+    }
+    if apk_cfg_asset_cnt >= 16 { return }
+    uint64 colon = 0
+    uint64 found = 0
+    while load8(spec + colon) != 0 {
+        if load8(spec + colon) == 58 { found = 1; break }
+        colon = colon + 1
+    }
+    if found == 0 || colon == 0 || load8(spec + colon + 1) == 0 {
+        write(2, "error: --apk-asset requires <host_path>:<apk_path>\n", 51)
+        fatal_exit()
+    }
+    uint64 src = cg_alloc_or_die(colon + 1, "apk asset src str")
+    uint64 i = 0
+    while i < colon { store8(src + i, load8(spec + i)); i = i + 1 }
+    store8(src + colon, 0)
+    store64(apk_cfg_asset_src + apk_cfg_asset_cnt * 8, src)
+    store64(apk_cfg_asset_dst + apk_cfg_asset_cnt * 8, spec + colon + 1)
+    apk_cfg_asset_cnt = apk_cfg_asset_cnt + 1
+}
+
+@export
+fn apk_add_permission(uint64 s) {
+    if apk_cfg_perms == 0 {
+        apk_cfg_perms = cg_alloc_or_die(16 * 8, "apk perms")
+    }
+    if apk_cfg_perm_cnt >= 16 { return }
+
+    // If `s` has no '.', auto-prefix "android.permission."
+    uint64 has_dot = 0
+    uint64 slen = str_len(s)
+    uint64 i = 0
+    while i < slen {
+        if load8(s + i) == 46 { has_dot = 1 }
+        i = i + 1
+    }
+    uint64 final_s = s
+    if has_dot == 0 {
+        uint64 pref = "android.permission."
+        uint64 plen = 19
+        final_s = cg_alloc_or_die(plen + slen + 1, "apk perm str")
+        i = 0
+        while i < plen { store8(final_s + i, load8(pref + i)); i = i + 1 }
+        i = 0
+        while i < slen { store8(final_s + plen + i, load8(s + i)); i = i + 1 }
+        store8(final_s + plen + slen, 0)
+    }
+    store64(apk_cfg_perms + apk_cfg_perm_cnt * 8, final_s)
+    apk_cfg_perm_cnt = apk_cfg_perm_cnt + 1
+}
+
+// ---- Default KernRift Debug P-256 Private Key (32 bytes) ----
+
+fn apk_debug_priv32() -> uint64 {
+    return "\x06\x61\x48\x54\x90\xa1\xb8\xbf\x1b\x21\xe3\x06\xdf\xd8\x60\x5e\x7a\xec\x79\x87\xff\xb4\x79\x19\xc0\x55\x93\xe3\xbd\xce\x04\xd7"
+}
+
+fn apk_hex_nibble(uint64 c) -> uint64 {
+    if c >= 48 && c <= 57  { return c - 48 }
+    if c >= 65 && c <= 70  { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return 0xFF
+}
+
+// Load 32-byte P-256 private key from file (accepts raw 32-byte binary OR 64-hex-char ASCII).
+fn apk_load_priv_key(uint64 path, uint64 out32) {
+    uint64 fd = file_open(path, 0)
+    if fd >= 0xFFFFFFFF {
+        write(2, "error: --apk-key: cannot open key file: ", 40)
+        write(2, path, str_len(path))
+        write(2, "\n", 1)
+        fatal_exit()
+    }
+    uint64 sz = file_size(fd)
+    if sz < 32 || sz > 256 {
+        file_close(fd)
+        write(2, "error: --apk-key: expected 32-byte raw or 64-hex-char P-256 private key\n", 72)
+        fatal_exit()
+    }
+    u8[260] raw
+    uint64 got = file_read(fd, raw, sz)
+    file_close(fd)
+    if got < 32 {
+        write(2, "error: --apk-key: short read\n", 29)
+        fatal_exit()
+    }
+    if got == 32 {
+        uint64 i = 0
+        while i < 32 { store8(out32 + i, load8(raw + i)); i = i + 1 }
+        return
+    }
+    // Parse 64 hex chars (skip leading whitespace/0x)
+    uint64 pos = 0
+    while pos < got && (load8(raw + pos) == 32 || load8(raw + pos) == 10 || load8(raw + pos) == 13 || load8(raw + pos) == 9) {
+        pos = pos + 1
+    }
+    if pos + 2 <= got && load8(raw + pos) == 48 && (load8(raw + pos + 1) == 120 || load8(raw + pos + 1) == 88) {
+        pos = pos + 2
+    }
+    if pos + 64 > got {
+        write(2, "error: --apk-key: hex key shorter than 64 hex chars\n", 52)
+        fatal_exit()
+    }
+    uint64 b = 0
+    while b < 32 {
+        uint64 hi = apk_hex_nibble(load8(raw + pos + b * 2))
+        uint64 lo = apk_hex_nibble(load8(raw + pos + b * 2 + 1))
+        if hi == 0xFF || lo == 0xFF {
+            write(2, "error: --apk-key: invalid hex character in key file\n", 52)
+            fatal_exit()
+        }
+        store8(out32 + b, (hi << 4) | lo)
+        b = b + 1
+    }
+}
+
+fn apk_read_file_all(uint64 path, uint64 out_len_buf) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if fd >= 0xFFFFFFFF {
+        write(2, "error: --apk-icon: cannot open file: ", 37)
+        write(2, path, str_len(path))
+        write(2, "\n", 1)
+        fatal_exit()
+    }
+    uint64 sz = file_size(fd)
+    if sz == 0 || sz > 16777216 {
+        file_close(fd)
+        write(2, "error: --apk-icon: invalid file size\n", 37)
+        fatal_exit()
+    }
+    uint64 buf = cg_alloc_or_die(sz, "apk icon file")
+    uint64 got = file_read(fd, buf, sz)
+    file_close(fd)
+    store64(out_len_buf, got)
+    return buf
+}
+
+// ---- IEEE 802.3 CRC-32 (ZIP standard) ----
+
+static uint64 apk_crc_tbl = 0
+
+fn apk_crc32(uint64 data, uint64 len) -> uint64 {
+    if apk_crc_tbl == 0 {
+        apk_crc_tbl = cg_alloc_or_die(1024, "apk crc32 table")
+        uint64 n = 0
+        while n < 256 {
+            uint64 c = n
+            uint64 k = 0
+            while k < 8 {
+                if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320 }
+                else { c = c >> 1 }
+                k = k + 1
+            }
+            store32(apk_crc_tbl + n * 4, c)
+            n = n + 1
+        }
+    }
+    uint64 crc = 0xFFFFFFFF
+    uint64 i = 0
+    while i < len {
+        uint64 idx = (crc ^ load8(data + i)) & 0xFF
+        crc = (crc >> 8) ^ load32(apk_crc_tbl + idx * 4)
+        i = i + 1
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+// ---- Byte buffer helpers ----
+
+fn apk_buf_u16(uint64 buf, uint64 off, uint64 v) -> uint64 {
+    store8(buf + off,     v & 0xFF)
+    store8(buf + off + 1, (v >> 8) & 0xFF)
+    return off + 2
+}
+
+fn apk_buf_u32(uint64 buf, uint64 off, uint64 v) -> uint64 {
+    store8(buf + off,     v & 0xFF)
+    store8(buf + off + 1, (v >> 8) & 0xFF)
+    store8(buf + off + 2, (v >> 16) & 0xFF)
+    store8(buf + off + 3, (v >> 24) & 0xFF)
+    return off + 4
+}
+
+fn apk_buf_u64(uint64 buf, uint64 off, uint64 v) -> uint64 {
+    off = apk_buf_u32(buf, off, v & 0xFFFFFFFF)
+    off = apk_buf_u32(buf, off, (v >> 32) & 0xFFFFFFFF)
+    return off
+}
+
+fn apk_buf_bytes(uint64 buf, uint64 off, uint64 src, uint64 len) -> uint64 {
+    if len > 0 { memcpy(buf + off, src, len) }
+    return off + len
+}
+
+fn apk_buf_zeros(uint64 buf, uint64 off, uint64 len) -> uint64 {
+    uint64 i = 0
+    while i < len {
+        store8(buf + off + i, 0)
+        i = i + 1
+    }
+    return off + len
+}
+
+// ---- APK Signature Scheme v2: 1 MiB chunked SHA-256 Merkle digest ----
+
+fn apk_chunk_count(uint64 len) -> uint64 {
+    if len == 0 { return 1 }
+    return (len + 1048575) / 1048576
+}
+
+fn apk_hash_section_chunks(uint64 data, uint64 len, uint64 chunk_digests, uint64 cidx) -> uint64 {
+    u8[112] ctx
+    u8[5] hdr
+    uint64 pos = 0
+    uint64 first = 1
+    while pos < len || first != 0 {
+        first = 0
+        uint64 clen = len - pos
+        if clen > 1048576 { clen = 1048576 }
+        store8(hdr,     0xA5)
+        store8(hdr + 1, clen & 0xFF)
+        store8(hdr + 2, (clen >> 8) & 0xFF)
+        store8(hdr + 3, (clen >> 16) & 0xFF)
+        store8(hdr + 4, (clen >> 24) & 0xFF)
+
+        sha256_init(ctx)
+        sha256_update(ctx, hdr, 5)
+        if clen > 0 { sha256_update(ctx, data + pos, clen) }
+
+        sha256_final(ctx, chunk_digests + cidx * 32)
+        cidx = cidx + 1
+        pos = pos + clen
+    }
+    return cidx
+}
+
+// ---- Pure-KernRift RFC 1951 Fixed-Huffman LZ77 DEFLATE Encoder (method=8) ----
+
+fn apk_rev_bits(uint64 val, uint64 n) -> uint64 {
+    uint64 r = 0
+    uint64 i = 0
+    while i < n {
+        r = (r << 1) | (val & 1)
+        val = val >> 1
+        i = i + 1
+    }
+    return r
+}
+
+// Bit-writer state in st[0]=out_buf, st[1]=out_pos, st[2]=bit_acc, st[3]=bit_cnt, st[4]=out_cap
+fn apk_bw_put(uint64 st, uint64 bits, uint64 n) {
+    uint64 acc = load64(st + 16) | (bits << load64(st + 24))
+    uint64 cnt = load64(st + 24) + n
+    uint64 buf = load64(st + 0)
+    uint64 pos = load64(st + 8)
+    uint64 cap = load64(st + 32)
+    while cnt >= 8 {
+        if pos < cap { store8(buf + pos, acc & 255); pos = pos + 1 }
+        acc = acc >> 8
+        cnt = cnt - 8
+    }
+    store64(st + 8, pos)
+    store64(st + 16, acc)
+    store64(st + 24, cnt)
+}
+
+fn apk_bw_litlen(uint64 st, uint64 sym) {
+    if sym <= 143 { apk_bw_put(st, apk_rev_bits(48 + sym, 8), 8) }
+    else if sym <= 255 { apk_bw_put(st, apk_rev_bits(400 + (sym - 144), 9), 9) }
+    else if sym <= 279 { apk_bw_put(st, apk_rev_bits(sym - 256, 7), 7) }
+    else { apk_bw_put(st, apk_rev_bits(192 + (sym - 280), 8), 8) }
+}
+
+fn apk_deflate_fixed(uint64 src, uint64 slen, uint64 out_len_box) -> uint64 {
+    uint64 cap = slen + slen / 4 + 64
+    uint64 out = cg_alloc_or_die(cap, "apk deflate out")
+    uint64 htab = cg_alloc_or_die(4096 * 4, "apk deflate hash")
+    uint64 hi = 0
+    while hi < 4096 { store32(htab + hi * 4, 0xFFFFFFFF); hi = hi + 1 }
+
+    u64[5] st
+    store64(st + 0, out); store64(st + 8, 0); store64(st + 16, 0); store64(st + 24, 0); store64(st + 32, cap)
+
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    apk_bw_put(st, 3, 3)
+
+    // Length & distance base tables
+    u64[29] lbase
+    store64(lbase + 0*8, 3);    store64(lbase + 1*8, 4);    store64(lbase + 2*8, 5);    store64(lbase + 3*8, 6)
+    store64(lbase + 4*8, 7);    store64(lbase + 5*8, 8);    store64(lbase + 6*8, 9);    store64(lbase + 7*8, 10)
+    store64(lbase + 8*8, 11);   store64(lbase + 9*8, 13);   store64(lbase + 10*8, 15);  store64(lbase + 11*8, 17)
+    store64(lbase + 12*8, 19);  store64(lbase + 13*8, 23);  store64(lbase + 14*8, 27);  store64(lbase + 15*8, 31)
+    store64(lbase + 16*8, 35);  store64(lbase + 17*8, 43);  store64(lbase + 18*8, 51);  store64(lbase + 19*8, 59)
+    store64(lbase + 20*8, 67);  store64(lbase + 21*8, 83);  store64(lbase + 22*8, 99);  store64(lbase + 23*8, 115)
+    store64(lbase + 24*8, 131); store64(lbase + 25*8, 163); store64(lbase + 26*8, 195); store64(lbase + 27*8, 227)
+    store64(lbase + 28*8, 258)
+
+    u64[30] dbase
+    store64(dbase + 0*8, 1);     store64(dbase + 1*8, 2);     store64(dbase + 2*8, 3);     store64(dbase + 3*8, 4)
+    store64(dbase + 4*8, 5);     store64(dbase + 5*8, 7);     store64(dbase + 6*8, 9);     store64(dbase + 7*8, 13)
+    store64(dbase + 8*8, 17);    store64(dbase + 9*8, 25);    store64(dbase + 10*8, 33);   store64(dbase + 11*8, 49)
+    store64(dbase + 12*8, 65);   store64(dbase + 13*8, 97);   store64(dbase + 14*8, 129);  store64(dbase + 15*8, 193)
+    store64(dbase + 16*8, 257);  store64(dbase + 17*8, 385);  store64(dbase + 18*8, 513);  store64(dbase + 19*8, 769)
+    store64(dbase + 20*8, 1025); store64(dbase + 21*8, 1537); store64(dbase + 22*8, 2049); store64(dbase + 23*8, 3073)
+    store64(dbase + 24*8, 4097); store64(dbase + 25*8, 6145); store64(dbase + 26*8, 8193); store64(dbase + 27*8, 12289)
+    store64(dbase + 28*8, 16385);store64(dbase + 29*8, 24577)
+
+    uint64 p = 0
+    while p < slen {
+        uint64 mlen = 0
+        uint64 mdist = 0
+        if p + 3 <= slen {
+            uint64 h = ((load8(src + p) << 10) ^ (load8(src + p + 1) << 5) ^ load8(src + p + 2)) & 4095
+            uint64 prev = load32(htab + h * 4)
+            store32(htab + h * 4, p & 0xFFFFFFFF)
+            if prev != 0xFFFFFFFF && prev < p && (p - prev) <= 32768 {
+                uint64 maxl = slen - p
+                if maxl > 258 { maxl = 258 }
+                uint64 k = 0
+                while k < maxl && load8(src + prev + k) == load8(src + p + k) { k = k + 1 }
+                if k >= 3 { mlen = k; mdist = p - prev }
+            }
+        }
+        if mlen >= 3 {
+            // Find length code 0..28
+            uint64 lc = 28
+            if mlen < 258 {
+                lc = 0
+                while lc < 27 && load64(lbase + (lc + 1) * 8) <= mlen { lc = lc + 1 }
+            }
+            apk_bw_litlen(st, 257 + lc)
+            uint64 lex = 0
+            if lc >= 8 && lc < 28 { lex = (lc - 4) / 4 }
+            if lex > 0 { apk_bw_put(st, mlen - load64(lbase + lc * 8), lex) }
+
+            // Find distance code 0..29
+            uint64 dc = 0
+            while dc < 29 && load64(dbase + (dc + 1) * 8) <= mdist { dc = dc + 1 }
+            apk_bw_put(st, apk_rev_bits(dc, 5), 5)
+            uint64 dex = 0
+            if dc >= 4 { dex = (dc - 2) / 2 }
+            if dex > 0 { apk_bw_put(st, mdist - load64(dbase + dc * 8), dex) }
+
+            // Insert intermediate positions into hash table for better ratio
+            uint64 adv = 1
+            while adv < mlen && p + adv + 3 <= slen {
+                uint64 hp = p + adv
+                uint64 hh = ((load8(src + hp) << 10) ^ (load8(src + hp + 1) << 5) ^ load8(src + hp + 2)) & 4095
+                store32(htab + hh * 4, hp & 0xFFFFFFFF)
+                adv = adv + 1
+            }
+            p = p + mlen
+        } else {
+            apk_bw_litlen(st, load8(src + p))
+            p = p + 1
+        }
+    }
+
+    // End-of-block symbol 256 (7 zero bits) + flush trailing byte
+    apk_bw_litlen(st, 256)
+    if load64(st + 24) > 0 { apk_bw_put(st, 0, 8 - load64(st + 24)) }
+    store64(out_len_box, load64(st + 8))
+    return out
+}
+
+// ---- ZIP entry emitters (STORE=0 or DEFLATE=8, aligned data offset) ----
+
+fn apk_emit_lfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
+                uint64 cdata, uint64 clen, uint64 ulen, uint64 method, uint64 crc, uint64 align) -> uint64 {
+    uint64 base = off + 30 + name_len
+    uint64 rem  = base % align
+    uint64 pad  = 0
+    if rem != 0 { pad = align - rem }
+
+    off = apk_buf_u32(buf, off, 0x04034b50)
+    off = apk_buf_u16(buf, off, 20)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, method)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, 0x5421)
+    off = apk_buf_u32(buf, off, crc)
+    off = apk_buf_u32(buf, off, clen)
+    off = apk_buf_u32(buf, off, ulen)
+    off = apk_buf_u16(buf, off, name_len)
+    off = apk_buf_u16(buf, off, pad)
+    off = apk_buf_bytes(buf, off, name, name_len)
+    off = apk_buf_zeros(buf, off, pad)
+    off = apk_buf_bytes(buf, off, cdata, clen)
+    return off
+}
+
+fn apk_emit_cdfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
+                 uint64 clen, uint64 ulen, uint64 method, uint64 crc, uint64 lfh_off) -> uint64 {
+    off = apk_buf_u32(buf, off, 0x02014b50)
+    off = apk_buf_u16(buf, off, 20)
+    off = apk_buf_u16(buf, off, 20)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, method)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, 0x5421)
+    off = apk_buf_u32(buf, off, crc)
+    off = apk_buf_u32(buf, off, clen)
+    off = apk_buf_u32(buf, off, ulen)
+    off = apk_buf_u16(buf, off, name_len)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u16(buf, off, 0)
+    off = apk_buf_u32(buf, off, 0)
+    off = apk_buf_u32(buf, off, lfh_off)
+    off = apk_buf_bytes(buf, off, name, name_len)
+    return off
+}
+
+// ---- Base64 encoder for 32-byte SHA-256 digests (always 44 ASCII chars) ----
+
+fn apk_b64_32(uint64 in32, uint64 out44) {
+    uint64 tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    uint64 i = 0
+    uint64 o = 0
+    while i < 30 {
+        uint64 b0 = load8(in32 + i)
+        uint64 b1 = load8(in32 + i + 1)
+        uint64 b2 = load8(in32 + i + 2)
+        store8(out44 + o,     load8(tbl + (b0 >> 2)))
+        store8(out44 + o + 1, load8(tbl + (((b0 & 3) << 4) | (b1 >> 4))))
+        store8(out44 + o + 2, load8(tbl + (((b1 & 15) << 2) | (b2 >> 6))))
+        store8(out44 + o + 3, load8(tbl + (b2 & 63)))
+        i = i + 3
+        o = o + 4
+    }
+    // Final 2 bytes (30, 31) -> 3 chars + '='
+    uint64 l0 = load8(in32 + 30)
+    uint64 l1 = load8(in32 + 31)
+    store8(out44 + 40, load8(tbl + (l0 >> 2)))
+    store8(out44 + 41, load8(tbl + (((l0 & 3) << 4) | (l1 >> 4))))
+    store8(out44 + 42, load8(tbl + ((l1 & 15) << 2)))
+    store8(out44 + 43, 61) // '='
+}
+
+// Core APK packer & v2 (plus optional v1 JAR) signer.
+// Packs AndroidManifest.xml, optional resources.arsc + icon, 1 or 2 native .so slices,
+// and (when --apk-v1 or --apk-min-sdk < 24) META-INF/{MANIFEST.MF,CERT.SF,CERT.EC}.
+@export
+fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 len_x64) {
+    uint64 pkg = apk_cfg_pkg
+    if pkg == 0 { pkg = "org.heniokhos.app" }
+    uint64 label = apk_cfg_label
+    if label == 0 { label = "KernRiftApp" }
+    uint64 vname = apk_cfg_ver_name
+    if vname == 0 { vname = "1.0" }
+    uint64 vcode = apk_cfg_ver_code
+    if vcode == 0 { vcode = 1 }
+    uint64 min_sdk = apk_cfg_min_sdk
+    if min_sdk == 0 { min_sdk = 24 }
+    uint64 do_v1 = apk_cfg_v1
+    if min_sdk < 24 { do_v1 = 1 }
+
+    // Load private key & synthesize self-signed DER X.509v3 certificate + SPKI up front
+    u8[32] priv32
+    if apk_cfg_key_path != 0 {
+        apk_load_priv_key(apk_cfg_key_path, priv32)
+    } else {
+        uint64 dk = apk_debug_priv32()
+        uint64 ki = 0
+        while ki < 32 { store8(priv32 + ki, load8(dk + ki)); ki = ki + 1 }
+    }
+    u8[91] spki_der
+    u8[640] cert_der
+    uint64 cert_len = apk_build_x509_cert(priv32, label, spki_der, cert_der)
+    if cert_len == 0 {
+        write(2, "error: apk x509 cert generation failed\n", 39)
+        fatal_exit()
+    }
+    uint64 spki_len = 91
+
+    // Optional icon + resources.arsc
+    uint64 has_icon = 0
+    uint64 icon_buf = 0
+    uint64 icon_len = 0
+    uint64 arsc_ptr = 0
+    uint64 arsc_sz  = 0
+    if apk_cfg_icon_path != 0 {
+        u64[1] ilen_box
+        icon_buf = apk_read_file_all(apk_cfg_icon_path, ilen_box)
+        icon_len = load64(ilen_box)
+        arsc_ptr = axml_build_arsc(pkg)
+        arsc_sz  = axml_get_arsc_len()
+        has_icon = 1
+    }
+
+    // Auto-add required permissions when --apk-media-service is enabled
+    if apk_cfg_media_svc != 0 {
+        apk_add_permission("FOREGROUND_SERVICE")
+        apk_add_permission("FOREGROUND_SERVICE_MEDIA_PLAYBACK")
+        apk_add_permission("POST_NOTIFICATIONS")
+        apk_add_permission("WAKE_LOCK")
+    }
+
+    // Build binary AndroidManifest.xml
+    uint64 axml_buf = axml_build_manifest(pkg, label, "main", vcode, vname, min_sdk,
+                                          apk_cfg_perms, apk_cfg_perm_cnt, has_icon,
+                                          apk_cfg_media_svc)
+    uint64 axml_len = axml_get_len()
+
+    // Collect up to 32 ZIP entries (up to 5 base + 16 assets + 3 META-INF v1 entries)
+    u64[32] e_name
+    u64[32] e_nlen
+    u64[32] e_data
+    u64[32] e_dlen
+    u64[32] e_cdata
+    u64[32] e_clen
+    u64[32] e_meth
+    u64[32] e_crc
+    u64[32] e_align
+    u64[32] e_lfh
+    uint64 n_ent = 0
+    uint64 extra_asset_bytes = 0
+    uint64 zi = 0
+    while zi < 32 { store64(e_meth + zi * 8, 0); store64(e_cdata + zi * 8, 0); store64(e_clen + zi * 8, 0); zi = zi + 1 }
+
+    // Entry: AndroidManifest.xml
+    store64(e_name  + n_ent * 8, "AndroidManifest.xml")
+    store64(e_nlen  + n_ent * 8, 19)
+    store64(e_data  + n_ent * 8, axml_buf)
+    store64(e_dlen  + n_ent * 8, axml_len)
+    store64(e_crc   + n_ent * 8, apk_crc32(axml_buf, axml_len))
+    store64(e_align + n_ent * 8, 4)
+    n_ent = n_ent + 1
+
+    if apk_cfg_media_svc != 0 {
+        u64[1] dex_len_box
+        uint64 dex_buf = dex_build_media_service(dex_len_box)
+        uint64 dex_len = load64(dex_len_box)
+        store64(e_name  + n_ent * 8, "classes.dex")
+        store64(e_nlen  + n_ent * 8, 11)
+        store64(e_data  + n_ent * 8, dex_buf)
+        store64(e_dlen  + n_ent * 8, dex_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(dex_buf, dex_len))
+        store64(e_align + n_ent * 8, 4)
+        extra_asset_bytes = extra_asset_bytes + dex_len + 256
+        n_ent = n_ent + 1
+    }
+
+    if has_icon != 0 {
+        store64(e_name  + n_ent * 8, "resources.arsc")
+        store64(e_nlen  + n_ent * 8, 14)
+        store64(e_data  + n_ent * 8, arsc_ptr)
+        store64(e_dlen  + n_ent * 8, arsc_sz)
+        store64(e_crc   + n_ent * 8, apk_crc32(arsc_ptr, arsc_sz))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+
+        store64(e_name  + n_ent * 8, "res/drawable/icon.png")
+        store64(e_nlen  + n_ent * 8, 21)
+        store64(e_data  + n_ent * 8, icon_buf)
+        store64(e_dlen  + n_ent * 8, icon_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(icon_buf, icon_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+    }
+
+    if len_arm64 > 0 {
+        store64(e_name  + n_ent * 8, "lib/arm64-v8a/libmain.so")
+        store64(e_nlen  + n_ent * 8, 24)
+        store64(e_data  + n_ent * 8, so_arm64)
+        store64(e_dlen  + n_ent * 8, len_arm64)
+        store64(e_crc   + n_ent * 8, apk_crc32(so_arm64, len_arm64))
+        store64(e_align + n_ent * 8, 16384)
+        n_ent = n_ent + 1
+    }
+
+    if len_x64 > 0 {
+        store64(e_name  + n_ent * 8, "lib/x86_64/libmain.so")
+        store64(e_nlen  + n_ent * 8, 21)
+        store64(e_data  + n_ent * 8, so_x64)
+        store64(e_dlen  + n_ent * 8, len_x64)
+        store64(e_crc   + n_ent * 8, apk_crc32(so_x64, len_x64))
+        store64(e_align + n_ent * 8, 16384)
+        n_ent = n_ent + 1
+    }
+
+    // Optional --apk-asset=<host_path>:<apk_path> entries (DEFLATE-compressed when smaller)
+    uint64 ai = 0
+    while ai < apk_cfg_asset_cnt {
+        uint64 asrc = load64(apk_cfg_asset_src + ai * 8)
+        uint64 adst = load64(apk_cfg_asset_dst + ai * 8)
+        u64[1] alen_box
+        uint64 abuf = apk_read_file_all(asrc, alen_box)
+        uint64 alen = load64(alen_box)
+        store64(e_name  + n_ent * 8, adst)
+        store64(e_nlen  + n_ent * 8, str_len(adst))
+        store64(e_data  + n_ent * 8, abuf)
+        store64(e_dlen  + n_ent * 8, alen)
+        store64(e_crc   + n_ent * 8, apk_crc32(abuf, alen))
+        store64(e_align + n_ent * 8, 4)
+        u64[1] clen_box
+        uint64 cbuf = apk_deflate_fixed(abuf, alen, clen_box)
+        uint64 clen = load64(clen_box)
+        if clen > 0 && clen < alen {
+            store64(e_cdata + n_ent * 8, cbuf)
+            store64(e_clen  + n_ent * 8, clen)
+            store64(e_meth  + n_ent * 8, 8)
+            extra_asset_bytes = extra_asset_bytes + clen + 512
+        } else {
+            extra_asset_bytes = extra_asset_bytes + alen + 512
+        }
+        n_ent = n_ent + 1
+        ai = ai + 1
+    }
+
+    // Optional APK Signature Scheme v1 (JAR signing: META-INF/MANIFEST.MF, CERT.SF, CERT.EC)
+    if do_v1 != 0 {
+        uint64 n_payload = n_ent
+        uint64 mf_buf = cg_alloc_or_die(8192, "apk MANIFEST.MF")
+        uint64 sf_buf = cg_alloc_or_die(8192, "apk CERT.SF")
+        uint64 mp = 0
+        mp = apk_buf_bytes(mf_buf, mp, "Manifest-Version: 1.0\r\nCreated-By: KernRift\r\n\r\n", 47)
+
+        // Track each MANIFEST.MF section [start, len] for CERT.SF
+        u64[28] sec_start
+        u64[28] sec_len
+        u8[32] fh
+        u8[44] fb64
+        uint64 fi = 0
+        while fi < n_payload {
+            uint64 s0 = mp
+            uint64 nm = load64(e_name + fi * 8)
+            uint64 nl = load64(e_nlen + fi * 8)
+            sha256_hash(load64(e_data + fi * 8), load64(e_dlen + fi * 8), fh)
+            apk_b64_32(fh, fb64)
+            mp = apk_buf_bytes(mf_buf, mp, "Name: ", 6)
+            mp = apk_buf_bytes(mf_buf, mp, nm, nl)
+            mp = apk_buf_bytes(mf_buf, mp, "\r\nSHA-256-Digest: ", 18)
+            mp = apk_buf_bytes(mf_buf, mp, fb64, 44)
+            mp = apk_buf_bytes(mf_buf, mp, "\r\n\r\n", 4)
+            store64(sec_start + fi * 8, s0)
+            store64(sec_len   + fi * 8, mp - s0)
+            fi = fi + 1
+        }
+        uint64 mf_len = mp
+
+        // Build CERT.SF
+        sha256_hash(mf_buf, mf_len, fh)
+        apk_b64_32(fh, fb64)
+        uint64 sfp = 0
+        sfp = apk_buf_bytes(sf_buf, sfp, "Signature-Version: 1.0\r\nCreated-By: KernRift\r\nSHA-256-Digest-Manifest: ", 71)
+        sfp = apk_buf_bytes(sf_buf, sfp, fb64, 44)
+        sfp = apk_buf_bytes(sf_buf, sfp, "\r\nX-Android-APK-Signed: 2\r\n\r\n", 29)
+        fi = 0
+        while fi < n_payload {
+            uint64 nm = load64(e_name + fi * 8)
+            uint64 nl = load64(e_nlen + fi * 8)
+            sha256_hash(mf_buf + load64(sec_start + fi * 8), load64(sec_len + fi * 8), fh)
+            apk_b64_32(fh, fb64)
+            sfp = apk_buf_bytes(sf_buf, sfp, "Name: ", 6)
+            sfp = apk_buf_bytes(sf_buf, sfp, nm, nl)
+            sfp = apk_buf_bytes(sf_buf, sfp, "\r\nSHA-256-Digest: ", 18)
+            sfp = apk_buf_bytes(sf_buf, sfp, fb64, 44)
+            sfp = apk_buf_bytes(sf_buf, sfp, "\r\n\r\n", 4)
+            fi = fi + 1
+        }
+        uint64 sf_len = sfp
+
+        // Build META-INF/CERT.EC (PKCS#7 CMS SignedData)
+        uint64 p7_buf = cg_alloc_or_die(2048, "apk CERT.EC")
+        uint64 p7_len = apk_build_pkcs7_ec(priv32, label, spki_der, cert_der, cert_len, sf_buf, sf_len, p7_buf)
+        if p7_len == 0 {
+            write(2, "error: apk v1 PKCS#7 signing failed\n", 36)
+            fatal_exit()
+        }
+
+        store64(e_name  + n_ent * 8, "META-INF/MANIFEST.MF")
+        store64(e_nlen  + n_ent * 8, 20)
+        store64(e_data  + n_ent * 8, mf_buf)
+        store64(e_dlen  + n_ent * 8, mf_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(mf_buf, mf_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+
+        store64(e_name  + n_ent * 8, "META-INF/CERT.SF")
+        store64(e_nlen  + n_ent * 8, 16)
+        store64(e_data  + n_ent * 8, sf_buf)
+        store64(e_dlen  + n_ent * 8, sf_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(sf_buf, sf_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+
+        store64(e_name  + n_ent * 8, "META-INF/CERT.EC")
+        store64(e_nlen  + n_ent * 8, 16)
+        store64(e_data  + n_ent * 8, p7_buf)
+        store64(e_dlen  + n_ent * 8, p7_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(p7_buf, p7_len))
+        store64(e_align + n_ent * 8, 4)
+        n_ent = n_ent + 1
+    }
+
+    // Build Section 1 (LFH + data)
+    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + extra_asset_bytes + 65536
+    uint64 sec1 = cg_alloc_or_die(sec1_cap, "apk zip sec1")
+    uint64 pos = 0
+    uint64 ei = 0
+    while ei < n_ent {
+        store64(e_lfh + ei * 8, pos)
+        uint64 cd = load64(e_data + ei * 8)
+        uint64 cl = load64(e_dlen + ei * 8)
+        uint64 md = load64(e_meth + ei * 8)
+        if md == 8 { cd = load64(e_cdata + ei * 8); cl = load64(e_clen + ei * 8) }
+        pos = apk_emit_lfh(sec1, pos,
+                           load64(e_name + ei * 8), load64(e_nlen + ei * 8),
+                           cd, cl, load64(e_dlen + ei * 8), md,
+                           load64(e_crc + ei * 8),  load64(e_align + ei * 8))
+        ei = ei + 1
+    }
+    uint64 sec1_len = pos
+
+    // Build Section 3 (Central Directory)
+    uint64 sec3 = cg_alloc_or_die(8192, "apk zip cd")
+    uint64 cd_pos = 0
+    ei = 0
+    while ei < n_ent {
+        uint64 cl = load64(e_dlen + ei * 8)
+        uint64 md = load64(e_meth + ei * 8)
+        if md == 8 { cl = load64(e_clen + ei * 8) }
+        cd_pos = apk_emit_cdfh(sec3, cd_pos,
+                               load64(e_name + ei * 8), load64(e_nlen + ei * 8),
+                               cl, load64(e_dlen + ei * 8), md,
+                               load64(e_crc + ei * 8), load64(e_lfh + ei * 8))
+        ei = ei + 1
+    }
+    uint64 sec3_len = cd_pos
+
+    // Build Section 4 (EOCD, cd_offset initially = sec1_len for v2 digesting)
+    u8[22] eocd
+    uint64 ep = 0
+    ep = apk_buf_u32(eocd, ep, 0x06054b50)
+    ep = apk_buf_u16(eocd, ep, 0)
+    ep = apk_buf_u16(eocd, ep, 0)
+    ep = apk_buf_u16(eocd, ep, n_ent)
+    ep = apk_buf_u16(eocd, ep, n_ent)
+    ep = apk_buf_u32(eocd, ep, sec3_len)
+    ep = apk_buf_u32(eocd, ep, sec1_len)
+    ep = apk_buf_u16(eocd, ep, 0)
+
+    // Compute APK Signature Scheme v2 1 MiB chunked SHA-256 Merkle digest
+    uint64 total_chunks = apk_chunk_count(sec1_len) + apk_chunk_count(sec3_len) + apk_chunk_count(22)
+    uint64 chunk_digests = cg_alloc_or_die(total_chunks * 32, "apk v2 chunk digests")
+    uint64 chunk_idx = 0
+    chunk_idx = apk_hash_section_chunks(sec1, sec1_len, chunk_digests, chunk_idx)
+    chunk_idx = apk_hash_section_chunks(sec3, sec3_len, chunk_digests, chunk_idx)
+    chunk_idx = apk_hash_section_chunks(eocd, 22,       chunk_digests, chunk_idx)
+
+    u8[112] top_ctx
+    u8[5] top_hdr
+    store8(top_hdr,     0x5A)
+    store8(top_hdr + 1, total_chunks & 0xFF)
+    store8(top_hdr + 2, (total_chunks >> 8) & 0xFF)
+    store8(top_hdr + 3, (total_chunks >> 16) & 0xFF)
+    store8(top_hdr + 4, (total_chunks >> 24) & 0xFF)
+    u8[32] top_digest
+    sha256_init(top_ctx)
+    sha256_update(top_ctx, top_hdr, 5)
+    sha256_update(top_ctx, chunk_digests, total_chunks * 32)
+    sha256_final(top_ctx, top_digest)
+
+    // Build signed_data (uses priv32, spki_der, cert_der built above)
+    uint64 sd_buf = cg_alloc_or_die(2048, "apk v2 signed_data")
+    uint64 sp = 0
+    sp = apk_buf_u32(sd_buf, sp, 44)
+    sp = apk_buf_u32(sd_buf, sp, 40)
+    sp = apk_buf_u32(sd_buf, sp, 0x0201)
+    sp = apk_buf_u32(sd_buf, sp, 32)
+    sp = apk_buf_bytes(sd_buf, sp, top_digest, 32)
+    sp = apk_buf_u32(sd_buf, sp, 4 + cert_len)
+    sp = apk_buf_u32(sd_buf, sp, cert_len)
+    sp = apk_buf_bytes(sd_buf, sp, cert_der, cert_len)
+    sp = apk_buf_u32(sd_buf, sp, 0)
+    uint64 sd_len = sp
+
+    // Sign SHA-256(signed_data)
+    u8[32] sd_hash
+    sha256_hash(sd_buf, sd_len, sd_hash)
+    u8[80] sig_der
+    uint64 sig_len = apk_p256_ecdsa_sign(priv32, sd_hash, sig_der)
+
+    // Build signer
+    uint64 sig_item_len = 4 + 4 + sig_len
+    uint64 sigs_seq_len = 4 + sig_item_len
+    uint64 signer_buf = cg_alloc_or_die(4096, "apk v2 signer")
+    uint64 sg = 0
+    sg = apk_buf_u32(signer_buf, sg, sd_len)
+    sg = apk_buf_bytes(signer_buf, sg, sd_buf, sd_len)
+    sg = apk_buf_u32(signer_buf, sg, sigs_seq_len)
+    sg = apk_buf_u32(signer_buf, sg, sig_item_len)
+    sg = apk_buf_u32(signer_buf, sg, 0x0201)
+    sg = apk_buf_u32(signer_buf, sg, sig_len)
+    sg = apk_buf_bytes(signer_buf, sg, sig_der, sig_len)
+    sg = apk_buf_u32(signer_buf, sg, spki_len)
+    sg = apk_buf_bytes(signer_buf, sg, spki_der, spki_len)
+    uint64 signer_len = sg
+
+    // Build APK Signing Block
+    uint64 v2_val_len = 4 + 4 + signer_len
+    uint64 pair_total = 8 + 4 + v2_val_len
+    uint64 size_of_block = pair_total + 24
+    uint64 sig_block_total = 8 + size_of_block
+
+    uint64 sig_block = cg_alloc_or_die(sig_block_total + 16, "apk sig block")
+    uint64 sb = 0
+    sb = apk_buf_u64(sig_block, sb, size_of_block)
+    sb = apk_buf_u64(sig_block, sb, 4 + v2_val_len)
+    sb = apk_buf_u32(sig_block, sb, 0x7109871a)
+    sb = apk_buf_u32(sig_block, sb, 4 + signer_len)
+    sb = apk_buf_u32(sig_block, sb, signer_len)
+    sb = apk_buf_bytes(sig_block, sb, signer_buf, signer_len)
+    sb = apk_buf_u64(sig_block, sb, size_of_block)
+    sb = apk_buf_bytes(sig_block, sb, "APK Sig Block 42", 16)
+
+    // Patch EOCD cd_offset past APK Signing Block
+    apk_buf_u32(eocd, 16, sec1_len + sig_block_total)
+
+    // Write final APK into out_buf in 4 bulk memcpy calls (zero per-byte emit_byte overhead)
+    uint64 final_len = sec1_len + sig_block_total + sec3_len + 22
+    if final_len > out_cap {
+        uint64 new_buf = cg_alloc_or_die(final_len + 4096, "apk out_buf")
+        dealloc(out_buf)
+        out_buf = new_buf
+        out_cap = final_len + 4096
+    }
+    out_vzero = 0
+    memcpy(out_buf, sec1, sec1_len)
+    memcpy(out_buf + sec1_len, sig_block, sig_block_total)
+    memcpy(out_buf + sec1_len + sig_block_total, sec3, sec3_len)
+    memcpy(out_buf + sec1_len + sig_block_total + sec3_len, eocd, 22)
+    out_len = final_len
+}
+
+// Single-ABI --emit=apk finalize
+@export
+fn finalize_apk(uint64 arch, uint64 target_os, uint64 output_path) {
+    finalize_elf_so(arch, 3, "libmain.so")
+    uint64 so_len = codegen_output_len()
+    uint64 so_buf = cg_alloc_or_die(so_len, "apk libmain.so copy")
+    memcpy(so_buf, out_buf, so_len)
+
+    if arch == 0 {
+        apk_pack_and_sign(0, 0, so_buf, so_len)
+    } else {
+        apk_pack_and_sign(so_buf, so_len, 0, 0)
+    }
+}
