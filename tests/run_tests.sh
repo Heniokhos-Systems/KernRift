@@ -42112,6 +42112,57 @@ if grep -qF '`mov <reg>, [<reg>]` and `mov [<reg>], <reg>`' <<< "$K10_S14" && ! 
 else echo "FAIL: lang_doc_x86_mem_operand_forms (section 14 does not list the two memory forms with the rsp caveat, or still says there is no memory operand)"; FAIL=$((FAIL + 1)); fi
 rm -rf $A1_D
 
+# --- FT-L1: std/ctx.kr, the execution-context core of the threads library
+# (ctx_make / ctx_switch / ctx_tramp). tests/threads/ctx_switch.kr checks, on
+# Linux x86_64 and arm64 (IR: the library is IR-only, --legacy is not in its
+# matrix): ctx_make's frame word by word (x86_64 72 bytes, arm64 160, below a
+# 16-aligned top, ctx_tramp as the return address); a ctx_make frame starting
+# fn(arg), a ctx_switch ping-pong with f64 state live on both sides, and fn's
+# result reaching on_exit; and a ctx_switch round trip keeping every
+# callee-saved register -- x86_64 rbx rbp r12-r15, arm64 x19-x29 and d8-d15 --
+# set in one asm block and overwritten by the other context. Exit 42 = all
+# pass; 2-3 frame, 4-7 ping-pong, 10+i register i lost (x86_64: rbx rbp r12
+# r13 r14 r15; arm64: x19..x29 then d8..d15), 30 round count. Red before
+# std/ctx.kr exists (the import does not resolve).
+TC_D=$SUITE_TMP/ft_ctx; rm -rf $TC_D; mkdir -p $TC_D
+for TC_A in x86_64 arm64; do
+    TC_R=threads_ctx_switch_$TC_A
+    TOTAL=$((TOTAL + 1))
+    or_runner $TC_A "$TC_R" || continue
+    rm -f $TC_D/cs
+    TC_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TC_A --target=linux "$DIR/threads/ctx_switch.kr" -o $TC_D/cs 2>&1)
+    if [ ! -f $TC_D/cs ]; then
+        echo "FAIL: $TC_R (does not compile: $(printf '%s\n' "$TC_E" | grep -m1 -i error | cut -c1-160))"; FAIL=$((FAIL + 1)); continue
+    fi
+    chmod +x $TC_D/cs
+    TC_RC=$( ( ulimit -c 0; timeout -k 2 30 $OR_R $TC_D/cs < /dev/null > /dev/null 2>&1; echo $? ) 2>/dev/null )
+    case $TC_RC in
+        42) PASS=$((PASS + 1)); echo "  $TC_R: PASS (frame layout, start/ping-pong/on_exit, every callee-saved register kept)" ;;
+        2|3) echo "FAIL: $TC_R (exit $TC_RC: ctx_make's frame is not the documented layout)"; FAIL=$((FAIL + 1)) ;;
+        4|5|6|7) echo "FAIL: $TC_R (exit $TC_RC: the ping-pong lost state or on_exit did not get fn's result)"; FAIL=$((FAIL + 1)) ;;
+        1[0-9]|2[0-8]) echo "FAIL: $TC_R (exit $TC_RC: callee-saved register $((TC_RC - 10)) not kept across ctx_switch -- see the row comment for the order)"; FAIL=$((FAIL + 1)) ;;
+        *) echo "FAIL: $TC_R (exit $TC_RC, want 42)"; FAIL=$((FAIL + 1)) ;;
+    esac
+done
+rm -rf $TC_D
+# threads_spin_relax_encoding_<arch>: std/relax.kr's spin_relax is this
+# architecture's spin-loop hint -- x86_64 `pause` (F3 90), arm64 `yield`
+# (D503203F, K2) -- in the --emit=asm listing of a program that calls it, and
+# the body holds nothing else. Red before std/relax.kr exists.
+TC_D=$SUITE_TMP/ft_relax; rm -rf $TC_D; mkdir -p $TC_D
+printf 'import "%s"\nfn main() {\n    spin_relax()\n    exit(0)\n}\n' "$DIR/../std/relax.kr" > $TC_D/r.kr
+for TC_A in x86_64 arm64; do
+    TC_R=threads_spin_relax_encoding_$TC_A; TOTAL=$((TOTAL + 1))
+    TC_H=pause; [ $TC_A = arm64 ] && TC_H=yield
+    TC_L=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TC_A --target=linux --emit=asm $TC_D/r.kr -o $TC_D/r.s 2>&1)
+    TC_B=$(awk '/^spin_relax:/{f=1; next} f && /^[A-Za-z_][A-Za-z0-9_]*:$/{exit} f' $TC_D/r.s 2>/dev/null)
+    TC_N=$(printf '%s\n' "$TC_B" | grep -cw "$TC_H")
+    TC_O=$(printf '%s\n' "$TC_B" | grep -vw "$TC_H" | grep -cwE 'pause|yield|nop|wfe|sev')
+    if [ "$TC_N" = 1 ] && [ "$TC_O" = 0 ]; then PASS=$((PASS + 1)); echo "  $TC_R: PASS (one $TC_H, no other hint)"
+    else echo "FAIL: $TC_R (spin_relax's listing has $TC_N x $TC_H and $TC_O other hints; want 1 and 0: $(printf '%s\n' "$TC_L" | grep -m1 -i error | cut -c1-120))"; FAIL=$((FAIL + 1)); fi
+done
+rm -rf $TC_D
+
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
 # SAME compile as the image, so it equals the image byte for byte -- also for

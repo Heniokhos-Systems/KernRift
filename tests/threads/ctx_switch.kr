@@ -1,0 +1,236 @@
+// FT-L1 row threads_ctx_switch_<arch>: std/ctx.kr on Linux x86_64/arm64.
+//   1. ctx_make's frame: its address and every word of it (note: x86_64 72
+//      bytes, arm64 160, below a 16-aligned top);
+//   2. a ctx_make frame starts fn(arg), ctx_switch ping-pongs with f64 state
+//      live on both sides, and fn's return value reaches on_exit;
+//   3. a ctx_switch round trip keeps every callee-saved register: x86_64 rbx
+//      rbp r12-r15, arm64 x19-x29 and d8-d15 (set in one asm block, a worker
+//      overwrites them all, read back after it switches back).
+// Exit 42 = all pass; 2-9 = part 1/2 check; 10+i = register i lost; 30 = rounds.
+import "../../std/ctx.kr"
+
+static u64[8] slots
+static u64[24] got
+static u64 rounds = 0
+static u64[4] sp_tab
+static u64 n = 0
+
+fn check_frame() {
+    u64 stk = alloc(4096)
+    u64 f = ctx_make(stk, 4000, 0x1111, 0x2222, 0x3333)
+    u64 top = (stk + 4000) & 0xFFFFFFFFFFFFFFF0
+    u64 tr = fn_addr("ctx_tramp")
+    if get_arch_id() == 1 {
+        if f != top - 72 || ctx_frame_bytes() != 72 { exit(2) }
+        if load64(f) != 0 || load64(f + 8) != 0x3333 || load64(f + 16) != 0x1111 { exit(3) }
+        if load64(f + 24) != 0x2222 || load64(f + 32) != 0 || load64(f + 40) != 0 { exit(3) }
+        if load64(f + 48) != tr || load64(f + 56) != 0 || load64(f + 64) != 0 { exit(3) }
+    }
+    if get_arch_id() == 2 {
+        if f != top - 160 || ctx_frame_bytes() != 160 { exit(2) }
+        if load64(f) != 0x2222 || load64(f + 8) != 0x1111 || load64(f + 16) != 0x3333 { exit(3) }
+        if load64(f + 88) != tr { exit(3) }
+        u64 o = 24
+        while o < 160 {
+            if o != 88 && load64(f + o) != 0 { exit(3) }
+            o = o + 8
+        }
+    }
+}
+
+fn pp_worker(u64 arg) -> u64 {
+    f64 x = 1.5
+    u64 i = 0
+    while i < 5 {
+        n = n + arg
+        x = x * 2.0
+        ctx_switch(sp_tab + 8, load64(sp_tab))
+        i = i + 1
+    }
+    if x != 48.0 { return 7 }
+    return 77
+}
+
+fn pp_done(u64 rc) {
+    store64(sp_tab + 16, rc)
+    ctx_switch(sp_tab + 8, load64(sp_tab))
+}
+
+fn check_pingpong() {
+    u64 stk = alloc(65536)
+    store64(sp_tab + 8, ctx_make(stk, 65536, fn_addr("pp_worker"), 10, fn_addr("pp_done")))
+    f64 keep = 2.25
+    u64 live = 12345
+    u64 i = 0
+    while i < 6 {
+        keep = keep + 1.0
+        ctx_switch(sp_tab, load64(sp_tab + 8))
+        i = i + 1
+    }
+    if load64(sp_tab + 16) != 77 { exit(4) }
+    if n != 50 { exit(5) }
+    if live != 12345 { exit(6) }
+    if keep != 8.25 { exit(7) }
+}
+
+fn clobber() {
+    if get_arch_id() == 1 {
+        u64 j = 0xDEAD
+        asm {
+            "mov rbx, rax";
+            "mov rbp, rax";
+            "mov r12, rax";
+            "mov r13, rax";
+            "mov r14, rax";
+            "mov r15, rax"
+        } in(j -> rax) clobbers(rbx, rbp, r12, r13, r14, r15)
+    }
+    if get_arch_id() == 2 {
+        u64 j = 0xDEAD
+        asm {
+            "mov x19, x9";
+            "mov x20, x9";
+            "mov x21, x9";
+            "mov x22, x9";
+            "mov x23, x9";
+            "mov x24, x9";
+            "mov x25, x9";
+            "mov x26, x9";
+            "mov x27, x9";
+            "mov x28, x9";
+            "mov x29, x9";
+            "0x9E670128";              // fmov d8, x9
+            "0x9E670129";              // fmov d9, x9
+            "0x9E67012A";              // fmov d10, x9
+            "0x9E67012B";              // fmov d11, x9
+            "0x9E67012C";              // fmov d12, x9
+            "0x9E67012D";              // fmov d13, x9
+            "0x9E67012E";              // fmov d14, x9
+            "0x9E67012F"              // fmov d15, x9
+        } in(j -> x9) clobbers(x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29)
+    }
+}
+
+fn worker(u64 arg) -> u64 {
+    loop {
+        rounds = rounds + 1
+        clobber()
+        ctx_switch(slots + 8, load64(slots))
+    }
+}
+
+fn never(u64 rc) { exit(99) }
+
+fn check_regs() {
+    u64 stk = alloc(65536)
+    store64(slots + 8, ctx_make(stk, 65536, fn_addr("worker"), 0, fn_addr("never")))
+    u64 sw = fn_addr("ctx_switch")
+    u64 s0 = slots
+    u64 sp1 = load64(slots + 8)
+    u64 r = 0
+    while r < 3 {
+        sp1 = load64(slots + 8)
+        if get_arch_id() == 1 {
+            u64 v1 = 0x1111 + r
+            u64 v2 = 0x2222 + r
+            u64 v3 = 0x3333 + r
+            u64 v4 = 0x4444 + r
+            u64 v5 = 0x5555 + r
+            u64 v6 = 0x6666 + r
+            asm {
+                "call rax"
+            } in(sw -> rax, s0 -> rdi, sp1 -> rsi, v1 -> rbx, v2 -> rbp, v3 -> r12, v4 -> r13, v5 -> r14, v6 -> r15)
+              out(rbx -> v1, rbp -> v2, r12 -> v3, r13 -> v4, r14 -> v5, r15 -> v6)
+              clobbers(rcx, rdx, r8, r9, r10, r11)
+            store64(got, v1)
+            store64(got + 8, v2)
+            store64(got + 16, v3)
+            store64(got + 24, v4)
+            store64(got + 32, v5)
+            store64(got + 40, v6)
+            u64 i = 0
+            while i < 6 {
+                if load64(got + i * 8) != 0x1111 * (i + 1) + r { exit(10 + i) }
+                i = i + 1
+            }
+        }
+        if get_arch_id() == 2 {
+            u64 b = 0x100 + r * 0x1000
+            u64 g = got
+            asm {
+                "add x19, x10, #0";
+                "add x20, x10, #1";
+                "add x21, x10, #2";
+                "add x22, x10, #3";
+                "add x23, x10, #4";
+                "add x24, x10, #5";
+                "add x25, x10, #6";
+                "add x26, x10, #7";
+                "add x27, x10, #8";
+                "add x28, x10, #9";
+                "add x29, x10, #10";
+                "add x12, x10, #11";
+                "0x9E670188";          // fmov d8, x12
+                "add x12, x10, #12";
+                "0x9E670189";          // fmov d9, x12
+                "add x12, x10, #13";
+                "0x9E67018A";          // fmov d10, x12
+                "add x12, x10, #14";
+                "0x9E67018B";          // fmov d11, x12
+                "add x12, x10, #15";
+                "0x9E67018C";          // fmov d12, x12
+                "add x12, x10, #16";
+                "0x9E67018D";          // fmov d13, x12
+                "add x12, x10, #17";
+                "0x9E67018E";          // fmov d14, x12
+                "add x12, x10, #18";
+                "0x9E67018F";          // fmov d15, x12
+                "stp x10, x11, [sp, #-16]!";
+                "blr x9";
+                "ldp x10, x11, [sp], #16";
+                "str x19, [x11, #0]";
+                "str x20, [x11, #8]";
+                "str x21, [x11, #16]";
+                "str x22, [x11, #24]";
+                "str x23, [x11, #32]";
+                "str x24, [x11, #40]";
+                "str x25, [x11, #48]";
+                "str x26, [x11, #56]";
+                "str x27, [x11, #64]";
+                "str x28, [x11, #72]";
+                "str x29, [x11, #80]";
+                "0x9E66010C";          // fmov x12, d8
+                "str x12, [x11, #88]";
+                "0x9E66012C";          // fmov x12, d9
+                "str x12, [x11, #96]";
+                "0x9E66014C";          // fmov x12, d10
+                "str x12, [x11, #104]";
+                "0x9E66016C";          // fmov x12, d11
+                "str x12, [x11, #112]";
+                "0x9E66018C";          // fmov x12, d12
+                "str x12, [x11, #120]";
+                "0x9E6601AC";          // fmov x12, d13
+                "str x12, [x11, #128]";
+                "0x9E6601CC";          // fmov x12, d14
+                "str x12, [x11, #136]";
+                "0x9E6601EC";          // fmov x12, d15
+                "str x12, [x11, #144]"
+            } in(sw -> x9, s0 -> x0, sp1 -> x1, b -> x10, g -> x11)
+              clobbers(x2, x3, x4, x5, x6, x7, x8, x12, x13, x14, x15, x16, x17, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30)
+            u64 i = 0
+            while i < 19 {
+                if load64(got + i * 8) != b + i { exit(10 + i) }
+                i = i + 1
+            }
+        }
+        r = r + 1
+    }
+    if rounds != 3 { exit(30) }
+}
+
+fn main() {
+    check_frame()
+    check_pingpong()
+    check_regs()
+    exit(42)
+}
