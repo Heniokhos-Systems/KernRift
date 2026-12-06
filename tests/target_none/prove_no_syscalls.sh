@@ -366,6 +366,11 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   listed is probe_x86_64_pe (measured with main f1b71711's own compiler: it,
 #   and nothing else, differed unlisted -- the other PE / windows rows were
 #   listed by earlier changes).
+# cc095279 (main): every arm64 Mach-O executable carries an ad-hoc
+#   LC_CODE_SIGNATURE (CS_SuperBlob + SHA-256 CodeDirectory); against this pin
+#   the only row that was not already listed is probe_arm64_macho (measured
+#   with main 6440165a's own compiler: it, and nothing else, differed unlisted;
+#   krc_arm64_macho was listed by an earlier change).
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -458,7 +463,8 @@ fat_probe
 probe_arm64_android_ir
 probe_arm64_pe
 probe_x86_64_android_ir
-probe_x86_64_pe"
+probe_x86_64_pe
+probe_arm64_macho"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 
