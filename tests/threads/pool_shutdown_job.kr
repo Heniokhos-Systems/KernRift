@@ -13,7 +13,7 @@
 // shutdown begins, and the spec's behaviour -- shutdown drains them, every
 // submitted job runs -- must hold (the row's no-wait mutant loses them).
 // Exit 42 = pass; 5 = a submitted job never ran; 6 = a worker ran after
-// shutdown returned; 3 = setup.
+// shutdown returned; 7 = hook on, but a job had started before shutdown; 3 = setup.
 import "../../std/thread.kr"
 import "../../std/relax.kr"
 import "../../std/args.kr"
@@ -61,6 +61,11 @@ fn main() {
         while atomic_load(started) < 3 { spin_relax() }
     }
     thread_pool_submit(3, fn_addr("spin_job"), 3, 0, 0)
+    // Hook on: CHECK (not assume) that no job has started when shutdown is
+    // called -- every submitted job is still queued.
+    if gate != 0 {
+        if atomic_load(started) != 0 { exit(7) }
+    }
     atomic_store(entering, 1)
     thread_pool_shutdown()
     u64 seen = atomic_load(after)

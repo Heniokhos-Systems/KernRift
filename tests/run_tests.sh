@@ -42319,7 +42319,7 @@ THPY
         if th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sj; then
             TH_RC=$(th_exec $TH_A $TH_D/sj 20 $TH_GA)
             if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every submitted job ran; shutdown returned (pickup hook $TH_G)"
-            else th_fail $TH_R "exit $TH_RC, want 42 (5 = a submitted job never ran, 124 = shutdown hung)"; fi
+            else th_fail $TH_R "exit $TH_RC, want 42 (5 = a submitted job never ran, 7 = hook on but a job had started, 124 = shutdown hung)"; fi
         else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
     done
     TH_NOWAIT_A='            if c == 1 {\n                thr_park(st, 1)\n            } else if c == 3 || c == 4 {'
@@ -42349,6 +42349,37 @@ THPY
             case $TH_RC in 124|137) th_pass $TH_R "store-2 worker + no-wait shutdown: shutdown hung (timed out), pickup hook off" ;;
                 *) th_fail $TH_R "exit $TH_RC instead of a hang -- the row does not reach the overwrite path" ;; esac
         else th_fail $TH_R "mutant does not compile"; fi
+    fi
+done
+
+# ---- checkpoint (c) Minors 1 and 3: the library under a user allocator ----
+# tests/threads/alloc_override.kr: an overriding alloc/dealloc keeps one freed
+# large block and reuses it; a freed provider stack must come back with its
+# guard page writable again -- after thr_join, and on thr_spawn's clone-failure
+# path (forced with RLIMIT_NPROC soft 0). tests/threads/pool_alloc_fail.kr: a
+# failed slot-array allocation leaves tp_n = 0, gives back what was taken, and
+# jobs run inline (no write through an array at address 0).
+for TH_A in x86_64 arm64; do
+    for TH_V in join clone_fail; do
+        TH_R=threads_stack_free_to_override_allocator_${TH_V}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if th_build $TH_A "$DIR/threads/alloc_override.kr" $TH_D/ao; then
+            TH_M=join; [ $TH_V = clone_fail ] && TH_M=fail
+            TH_RC=$(th_exec $TH_A $TH_D/ao 30 $TH_M)
+            case $TH_RC in
+                42) th_pass $TH_R "the reused stack block was writable end to end" ;;
+                139) th_fail $TH_R "SIGSEGV writing the reused block: its guard page was still PROT_NONE when the library freed it" ;;
+                *) th_fail $TH_R "exit $TH_RC, want 42 (2 spawn/join, 3 block not reused, 4 clone did not fail)" ;;
+            esac
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    TH_R=threads_pool_init_alloc_failure_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_build $TH_A "$DIR/threads/pool_alloc_fail.kr" $TH_D/pf; then
+            TH_RC=$(th_exec $TH_A $TH_D/pf 30)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "4th slot-array alloc fails: tp_n 0, arrays given back, jobs inline"
+            else th_fail $TH_R "exit $TH_RC, want 42 (1 tp_n != 0, 2 jobs not inline, 3 arrays not freed, 139 a write near 0, 124 hung)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
     fi
 done
 

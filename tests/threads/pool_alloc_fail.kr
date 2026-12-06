@@ -1,0 +1,57 @@
+// FT-L1 row threads_pool_init_alloc_failure_<arch> (checkpoint (c) Minor 3).
+// The program overrides alloc so that the 4th allocation of a pool slot array
+// (TP_MAX * 8 = 256 bytes) fails. thread_pool_init must give back the arrays
+// it did get, start no worker and leave tp_n = 0; a submit then runs its job
+// inline on the caller (the wid >= tp_n fallback) -- never through an array at
+// address 0. Exit 42 = pass; 1 tp_n != 0; 2 a job did not run inline; 3 the
+// arrays taken were not all freed; 139 = a write near address 0.
+import "../../std/thread.kr"
+
+static u64 n256 = 0
+static u64 live256 = 0
+static u64[8] ran
+
+fn sys(u64 x86, u64 a64, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6) -> u64 {
+    if get_arch_id() == 2 { return syscall_raw(a64, a1, a2, a3, a4, a5, a6) }
+    return syscall_raw(x86, a1, a2, a3, a4, a5, a6)
+}
+
+@builtin_override
+fn alloc(u64 n) -> u64 {
+    if n == 256 {
+        n256 = n256 + 1
+        if n256 == 4 { return 0 }
+        live256 = live256 + 1
+    }
+    u64 sz = (n + 16 + 4095) & 0xFFFFFFFFFFFFF000
+    u64 m = sys(9, 222, 0, sz, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
+    store64(m, sz)
+    store64(m + 8, n)
+    return m + 16
+}
+
+@builtin_override
+fn dealloc(u64 p) {
+    if load64(p - 8) == 256 { live256 = live256 - 1 }
+    sys(11, 215, p - 16, load64(p - 16), 0, 0, 0, 0)
+}
+
+fn job(u64 w, u64 me, u64 c) {
+    if thr_self() == me { atomic_add(ran, 1) }
+}
+
+fn main() {
+    thread_pool_init(4)
+    if tp_n != 0 { exit(1) }
+    if live256 != 0 { exit(3) }
+    u64 me = thr_self()
+    u64 w = 0
+    while w < 4 {
+        thread_pool_submit(w, fn_addr("job"), w, me, 0)
+        w = w + 1
+    }
+    thread_pool_wait()
+    thread_pool_shutdown()
+    if atomic_load(ran) != 4 { exit(2) }
+    exit(42)
+}
