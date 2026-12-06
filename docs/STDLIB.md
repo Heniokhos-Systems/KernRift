@@ -1,8 +1,8 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **61 modules, 862 functions**. This
+The standard library lives in `std/*.kr` — **61 modules, 864 functions**. This
 document covers the **19 general-purpose modules** in the index below (307 of
-those functions). The other **42 modules (555 functions) are not documented
+those functions). The other **42 modules (557 functions) are not documented
 here** — read their source directly. They fall into six groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
@@ -24,7 +24,7 @@ here** — read their source directly. They fall into six groups:
   `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`), `fiber` (cooperative
   fibers), `thread` (`thr_*` on Linux/Android and bare-metal fibers, the
   thread.mlr-compatible pool) and `sync` (spin, mutex, condvar, semaphore,
-  barrier, once); the API is in each file's header (5 modules, 89 functions);
+  barrier, once); the API is in each file's header (5 modules, 91 functions);
 - `apexrift` (18 functions).
 
 **Three of those modules define no functions at all** — `gmc_constants`,

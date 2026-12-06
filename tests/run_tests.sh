@@ -42359,8 +42359,14 @@ done
 # path (forced with RLIMIT_NPROC soft 0). tests/threads/pool_alloc_fail.kr: a
 # failed slot-array allocation leaves tp_n = 0, gives back what was taken, and
 # jobs run inline (no write through an array at address 0).
+# The clone_fail leg is PLATFORM-GATED to the host's own arch (counted there,
+# not a row elsewhere): under qemu-user, a guest clone that fails because of
+# RLIMIT_NPROC leaves qemu itself unable to exit (its host thread creation
+# fails too; measured: a defunct multi-threaded qemu-aarch64 after the guest's
+# thr_spawn had returned 0). G-ARM checks the arm64 name in the Pi's log.
 for TH_A in x86_64 arm64; do
     for TH_V in join clone_fail; do
+        [ $TH_V = clone_fail ] && [ $TH_A != "$RUN_ARCH" ] && continue
         TH_R=threads_stack_free_to_override_allocator_${TH_V}_$TH_A; TOTAL=$((TOTAL + 1))
         or_runner $TH_A "$TH_R" || continue
         if th_build $TH_A "$DIR/threads/alloc_override.kr" $TH_D/ao; then

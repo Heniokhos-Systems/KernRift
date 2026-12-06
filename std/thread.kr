@@ -46,8 +46,10 @@
 // STACKS. stack == 0: the provider allocates stack_bytes (TP_STACK_SIZE when
 // stack_bytes is 0) plus two pages, and makes the first page boundary at or
 // above the allocation a PROT_NONE guard page; the stack is the part above it.
-// thr_join frees it. A caller-provided stack is never freed, and is free to
-// reuse once thr_join has returned.
+// thr_join frees it, after making the guard page readable and writable again
+// (so a user's @builtin_override allocator may reuse the block). A
+// caller-provided stack is never freed, and is free to reuse once thr_join has
+// returned.
 //
 // IDENTITY. x86_64: arch_prctl(ARCH_SET_GS) points gs at the TCB, whose +0 is
 // itself, so thr_self is `mov rax, gs:[0]`. arm64: if TPIDR_EL0 reads 0 at
@@ -65,6 +67,8 @@
 //     growable -- it returns at once when tp_n >= n. thread_pool_init(0) is
 //     valid. A worker that cannot be started stops the init there: tp_n is the
 //     number that did start, possibly 0, and the pool still works (inline).
+//     If a slot array cannot be allocated, the ones taken are freed and tp_n
+//     stays 0 (every job runs inline).
 //   * thread_pool_submit(wid, fn, a0, a1, a2): worker wid runs fn(a0, a1, a2).
 //     wid >= tp_n runs it inline, on the caller, at once.
 //   * thread_pool_wait(): returns when every submitted job has finished.
@@ -428,6 +432,16 @@ fn _kr_thr_exit_now(u64 rc) {
     loop { _kr_thr_sys(60, 93, rc, 0, 0, 0, 0, 0) }
 }
 
+// Give a provider stack back: its guard page (the first page boundary at or
+// above the allocation) is made readable and writable again first, so an
+// allocator that reuses the block -- a user's @builtin_override alloc may --
+// never hands out memory with a PROT_NONE page inside it.
+fn _kr_thr_stack_free(u64 sa) {
+    u64 guard = (sa + 4095) & 0xFFFFFFFFFFFFF000
+    _kr_thr_sys(10, 226, guard, 4096, 3, 0, 0, 0)
+    _kr_thr_dealloc(sa)
+}
+
 fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
     u64 blk = _kr_thr_alloc(192)
     if blk == 0 { return 0 }
@@ -468,7 +482,7 @@ fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
     u64 r = call_ptr(fn_addr("_kr_thr_clone"), 0x350F00, frame, h + 8)
     if r > 0x7FFFFFFFFFFFFFFF || r == 0 {
         // clone failed (-errno): give back what was taken, in reverse order.
-        if load64(h + 40) != 0 { _kr_thr_dealloc(load64(h + 40)) }
+        if load64(h + 40) != 0 { _kr_thr_stack_free(load64(h + 40)) }
         _kr_thr_spawn_undo(h, blk)
         return 0
     }
@@ -491,7 +505,7 @@ fn _kr_thr_join_l(u64 h) -> u64 {
     }
     u64 rc = atomic_load(h + 32)
     u64 sa = load64(h + 40)
-    if sa != 0 { _kr_thr_dealloc(sa) }
+    if sa != 0 { _kr_thr_stack_free(sa) }
     _kr_thr_dealloc(load64(h + 56))
     return rc
 }
@@ -659,6 +673,12 @@ fn thread_pool_init(u64 n) {
         _kr_tp_a1 = _kr_thr_alloc(TP_MAX * 8)
         _kr_tp_a2 = _kr_thr_alloc(TP_MAX * 8)
         _kr_tp_state = _kr_thr_alloc(TP_MAX * 8)
+        if _kr_tp_h == 0 || _kr_tp_fn == 0 || _kr_tp_a0 == 0 || _kr_tp_a1 == 0 || _kr_tp_a2 == 0 || _kr_tp_state == 0 {
+            // An allocation failed: give back what was taken and stay at
+            // tp_n = 0, so every submit runs inline (wid >= tp_n).
+            _kr_tp_free_arrays()
+            return
+        }
     }
     u64 worker = fn_addr("_kr_tp_worker")
     u64 i = tp_n
@@ -727,19 +747,23 @@ fn thread_pool_shutdown() {
         thr_join(load64(_kr_tp_h + i * 8))
         i = i + 1
     }
-    if _kr_tp_state != 0 {
-        _kr_thr_dealloc(_kr_tp_h)
-        _kr_thr_dealloc(_kr_tp_fn)
-        _kr_thr_dealloc(_kr_tp_a0)
-        _kr_thr_dealloc(_kr_tp_a1)
-        _kr_thr_dealloc(_kr_tp_a2)
-        _kr_thr_dealloc(_kr_tp_state)
-    }
+    _kr_tp_free_arrays()
+    tp_n = 0
+}
+
+// Free whichever slot arrays exist and reset every pointer to 0, so a later
+// thread_pool_init allocates afresh.
+fn _kr_tp_free_arrays() {
+    if _kr_tp_h != 0 { _kr_thr_dealloc(_kr_tp_h) }
+    if _kr_tp_fn != 0 { _kr_thr_dealloc(_kr_tp_fn) }
+    if _kr_tp_a0 != 0 { _kr_thr_dealloc(_kr_tp_a0) }
+    if _kr_tp_a1 != 0 { _kr_thr_dealloc(_kr_tp_a1) }
+    if _kr_tp_a2 != 0 { _kr_thr_dealloc(_kr_tp_a2) }
+    if _kr_tp_state != 0 { _kr_thr_dealloc(_kr_tp_state) }
     _kr_tp_h = 0
     _kr_tp_fn = 0
     _kr_tp_a0 = 0
     _kr_tp_a1 = 0
     _kr_tp_a2 = 0
     _kr_tp_state = 0
-    tp_n = 0
 }
