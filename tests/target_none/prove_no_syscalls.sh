@@ -362,6 +362,14 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   that go are replaced by the same zero padding (PE and Android record the
 #   code size in a header, so their rows of the same sources do move). (S1 #370
 #   moves only --emit=lkm output, which gate 1 does not build.)
+# main 4e31bfe5 (pe: LoadLibraryA + GetProcAddress in the kernel32 IAT) and
+#   main cc095279 (arm64 Mach-O: ad-hoc LC_CODE_SIGNATURE) moved two more rows
+#   that main did not list: probe_x86_64_pe and probe_arm64_macho (the last two
+#   lines below; krc_x86_64_pe and krc_arm64_macho were listed already).
+#   Measured at FT-L1, building each compiler from its tree: the probe_io.kr
+#   outputs are identical at 4e31bfe5^ and 10dbec29 and change at 4e31bfe5 (PE)
+#   and cc095279 (Mach-O); main 6440165a and this branch produce identical
+#   bytes for both, so nothing on this branch moves them. Exit status 0 -> 0.
 G1_MOVED="probe_x86_64_android_asm
 probe_x86_64_linux_asm
 probe_x86_64_macos_asm
@@ -460,7 +468,9 @@ xt_freestanding_bmarr
 fat_probe
 probe_arm64_android_ir
 probe_arm64_pe
-probe_x86_64_android_ir"
+probe_x86_64_android_ir
+probe_x86_64_pe
+probe_arm64_macho"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 
