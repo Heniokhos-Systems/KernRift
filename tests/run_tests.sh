@@ -42554,6 +42554,86 @@ THPY
 done
 if [ -z "$TH_BAD" ]; then th_pass $TH_R "x86_64 and arm64 --target=none images of every library entry point: no SYSCALL/SYSENTER/SVC/ECALL/SIMCALL bytes"
 else th_fail $TH_R "$TH_BAD"; fi
+# ---- #439 step 1: the core-type query (tests/threads/topo.kr). Fixture trees are
+# written here; their CPU counts match no host (14 CPUs, ids 0-5 and 64-71), so a
+# read that escaped to the host's /sys could not produce them.
+TH_TS_ONLINE=/devices/system/cpu/online
+th_topo_fix_intel() { mkdir -p "$1/devices/system/cpu" "$1/devices/cpu_core" "$1/devices/cpu_atom"; printf '0-5,64-71\n' > "$1/devices/system/cpu/online"; printf '0-5\n' > "$1/devices/cpu_core/cpus"; printf '64-71\n' > "$1/devices/cpu_atom/cpus"; }
+# th_topo_root BASE LEN -> a directory path of exactly LEN bytes under BASE
+th_topo_root() { python3 - "$1" "$2" <<'THPY'
+import os, sys
+base, want = sys.argv[1], int(sys.argv[2])
+p = base
+while len(p) < want:
+    room = want - len(p) - 1
+    p = os.path.join(p, 'd' * min(200, room)) if room > 0 else p + 'x'
+print(p if len(p) == want else '')
+THPY
+}
+TH_TF=$TH_D/topo_fix; rm -rf $TH_TF; mkdir -p $TH_TF; th_topo_fix_intel $TH_TF/intel
+TH_TOPO_INTEL="hybrid= 1  n= 14  perf= 6 eff= 8  uniform= 0 unknown= 0  canary= 0"
+for TH_A in x86_64 arm64; do
+    TH_TOK=0; or_runner $TH_A "threads_topo_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/topo.kr" $TH_D/topo_$TH_A && TH_TOK=1
+    for TH_V in parser map fill; do
+        case $TH_V in parser) TH_R=threads_cpu_list_parser_$TH_A ;; map) TH_R=threads_cpu_core_type_map_$TH_A ;; fill) TH_R=threads_topo_fill_cpuid_unit_$TH_A ;; esac
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_RC=$(th_exec $TH_A $TH_D/topo_$TH_A 30 $TH_V)
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every case of tests/threads/topo.kr $TH_V"
+        else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/topo.kr)"; fi
+    done
+    [ $TH_A = x86_64 ] || continue
+    TH_R=threads_hybrid_query_uniform_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            TH_RC=$(th_exec x86_64 $TH_D/topo_x86_64 30 uniform)
+            case $TH_RC in
+                42) th_pass $TH_R "$(head -1 $TH_D/topo_x86_64.out): every online CPU UNIFORM, thr_hybrid 0, counts = thr_cpu_count" ;;
+                90) th_fail $TH_R "the host's own oracle says hybrid (sysfs cpu_core/cpu_atom or CPUID 7.EDX[15]) -- the uniform expectation does not hold here" ;;
+                *) th_fail $TH_R "exit $TH_RC, want 42" ;;
+            esac
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_intel_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/intel > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out)
+            if [ "$TH_GOT" = "$TH_TOPO_INTEL" ]; then th_pass $TH_R "$TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_TOPO_INTEL'"; fi
+        fi
+    fi
+    TH_R=threads_core_mask_short_buffer_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            TH_RC=$(th_exec x86_64 $TH_D/topo_x86_64 30 shortmask $TH_TF/intel)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "8 bytes: full count, CPUs 64+ dropped; 16 bytes: bits 64-71; 0/12 bytes: untouched"
+            else th_fail $TH_R "exit $TH_RC, want 42"; fi
+        fi
+    fi
+    # Boundary pair: 511 usable bytes; the x86 reads' suffixes are 26
+    # (/devices/system/cpu/online) and 22 (cpu_core/cpus, cpu_atom/cpus).
+    TH_R=threads_sysfs_root_overlong_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        TH_S=$(( 511 - ${#TH_TS_ONLINE} ))
+        TH_RA=$(th_topo_root $TH_TF/b $TH_S); TH_RB=$(th_topo_root $TH_TF/c $((TH_S + 1)))
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        elif [ -z "$TH_RA" ] || [ -z "$TH_RB" ]; then th_fail $TH_R "could not build roots of $TH_S / $((TH_S + 1)) bytes"
+        else
+            mkdir -p "$TH_RA" "$TH_RB"; th_topo_fix_intel "$TH_RA"; th_topo_fix_intel "$TH_RB"
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture "$TH_RA" > /dev/null; TH_GA=$(head -1 $TH_D/topo_x86_64.out)
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture "$TH_RB" > /dev/null; TH_GB=$(head -1 $TH_D/topo_x86_64.out)
+            TH_WB="hybrid= 0  n= 0  perf= 0 eff= 0  uniform= 0 unknown= 0  canary= 0"
+            if [ "$TH_GA" = "$TH_TOPO_INTEL" ] && [ "$TH_GB" = "$TH_WB" ]; then th_pass $TH_R "root $TH_S bytes: every read fits ($TH_GA); $((TH_S + 1)): the online read no longer fits -> empty online set; canary intact"
+            else th_fail $TH_R "root $TH_S: '$TH_GA' (want '$TH_TOPO_INTEL'); root $((TH_S + 1)): '$TH_GB' (want '$TH_WB')"; fi
+        fi
+    fi
+done
+
 rm -rf $TH_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
