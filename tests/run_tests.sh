@@ -37165,6 +37165,121 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: x86_cache_mnemonics (clflush/sfence do not match their bytes)"
 fi
 
+# R7a: the privileged cache/trap instructions and the general clflush operand.
+# ApexRift needs wbinvd and ud2 in inline asm and its asm-contract checker
+# forbids raw hex, so each is asserted against the exact bytes the CPU decodes
+# (SDM; cross-checked with llvm-mc), as a raw-hex twin that must be identical.
+TOTAL=$((TOTAL + 1))
+R7_D=$(mktemp -d)
+R7_F="--arch=x86_64 --freestanding --target=none --asm-strict --emit=image"
+R7_F="$R7_F --load-addr=0x400000 --stack-top=0x3F0000"
+r7_ok=0; r7_n=0; r7_seen=""
+r7_pair() {
+    r7_n=$((r7_n + 1))
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$1" > "$R7_D/a$r7_n.kr"
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$2" > "$R7_D/b$r7_n.kr"
+    $KRC $R7_F "$R7_D/a$r7_n.kr" -o "$R7_D/a$r7_n.bin" >/dev/null 2>&1
+    $KRC $R7_F "$R7_D/b$r7_n.kr" -o "$R7_D/b$r7_n.bin" >/dev/null 2>&1
+    if [ -f "$R7_D/a$r7_n.bin" ] && cmp -s "$R7_D/a$r7_n.bin" "$R7_D/b$r7_n.bin"; then
+        r7_ok=$((r7_ok + 1))
+    else
+        r7_seen="$r7_seen [$1]"
+    fi
+}
+r7_pair "wbinvd" "0x0F 0x09"
+r7_pair "invd" "0x0F 0x08"
+r7_pair "ud2" "0x0F 0x0B"
+r7_pair "clflush [rax]" "0x0F 0xAE 0x38"
+r7_pair "clflush [rcx]" "0x0F 0xAE 0x39"
+r7_pair "clflush [rdx]" "0x0F 0xAE 0x3A"
+r7_pair "clflush [rbx]" "0x0F 0xAE 0x3B"
+r7_pair "clflush [rsi]" "0x0F 0xAE 0x3E"
+r7_pair "clflush [rdi]" "0x0F 0xAE 0x3F"
+r7_pair "clflush [rax+8]" "0x0F 0xAE 0x78 0x08"
+r7_pair "clflush [rax+0x100]" "0x0F 0xAE 0xB8 0x00 0x01 0x00 0x00"
+r7_pair "clflush [r8]" "0x41 0x0F 0xAE 0x38"
+r7_pair "clflush [r13]" "0x41 0x0F 0xAE 0x7D 0x00"
+r7_pair "clflush [rsp]" "0x0F 0xAE 0x3C 0x24"
+r7_pair "clflush [rbp]" "0x0F 0xAE 0x7D 0x00"
+r7_pair "clflush [r12+16]" "0x41 0x0F 0xAE 0x7C 0x24 0x10"
+r7_pair "clflush [r15+0x7F]" "0x41 0x0F 0xAE 0x7F 0x7F"
+r7_pair "clflush [rdi+0x80]" "0x0F 0xAE 0xBF 0x80 0x00 0x00 0x00"
+# the three new mnemonics must differ from each other (not all wired to one encoding)
+r7_differ=0
+[ -f "$R7_D/a1.bin" ] && [ -f "$R7_D/a2.bin" ] && [ -f "$R7_D/a3.bin" ] && r7_differ=1
+cmp -s "$R7_D/a1.bin" "$R7_D/a2.bin" && r7_differ=0
+cmp -s "$R7_D/a2.bin" "$R7_D/a3.bin" && r7_differ=0
+cmp -s "$R7_D/a1.bin" "$R7_D/a3.bin" && r7_differ=0
+if [ "$r7_ok" = "$r7_n" ] && [ "$r7_differ" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_mnemonics: PASS ($r7_n forms == their raw bytes; wbinvd/invd/ud2 differ)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_mnemonics ($r7_ok of $r7_n match;$r7_seen; differ=$r7_differ)"
+fi
+# Refused, not mis-encoded: a clflush operand shape this assembler does not model.
+TOTAL=$((TOTAL + 1))
+r7_bad=0
+r7_check() {   # $1 source, $2 text the refusal must contain
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$1" > "$R7_D/bad.kr"
+    rm -f "$R7_D/bad.bin"
+    $KRC $R7_F "$R7_D/bad.kr" -o "$R7_D/bad.bin" > "$R7_D/bad.out" 2>&1
+    r7_rc=$?
+    # a refusal is exit 1 WITH the located text; a crash (139 etc.) or a build must not pass
+    if [ "$r7_rc" != "1" ] || [ -f "$R7_D/bad.bin" ] || ! grep -q "$2" "$R7_D/bad.out"; then
+        r7_bad=$((r7_bad + 1)); r7_seen2="$r7_seen2 [$1 rc=$r7_rc]"
+    fi
+}
+r7_seen2=""
+r7_check "clflush [rax+rbx]" "not supported by the inline assembler"
+r7_check "clflush [rax-8]" "not supported by the inline assembler"
+r7_check "clflush rax" "not supported by the inline assembler"
+r7_check "clflush [rax + 8]" "not supported by the inline assembler"
+r7_check "clflush [eax]" "not supported by the inline assembler"
+r7_check "clflush [rax+0x80000000]" "signed 32-bit value"
+r7_check "wbinvd rax" "unrecognized asm instruction"
+r7_check "ud2 1" "unrecognized asm instruction"
+if [ "$r7_bad" = "0" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_refusals: PASS (8 unmodelled forms refused: exit 1, no output file, the located reason in the text)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_refusals ($r7_bad of 8 not refused with their text:$r7_seen2)"
+fi
+# An arm64 build refuses each one, and says it is x86 assembly.
+TOTAL=$((TOTAL + 1))
+r7_rej=0; r7_hint=0
+for r7_i in wbinvd invd ud2 sfence lfence mfence "clflush [rax]"; do
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$r7_i" > "$R7_D/arm.kr"
+    if ! $KRC --arch=arm64 --freestanding --target=none --emit=image --load-addr=0x400000 --stack-top=0x3F0000 "$R7_D/arm.kr" -o "$R7_D/arm.bin" > "$R7_D/arm.out" 2>&1; then
+        r7_rej=$((r7_rej + 1))
+        grep -q 'LOOKS LIKE x86_64 ASSEMBLY' "$R7_D/arm.out" && r7_hint=$((r7_hint + 1))
+    fi
+done
+if [ "$r7_rej" = "7" ] && [ "$r7_hint" = "7" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_arm64_refuses: PASS (7 of 7 refused with the architecture hint)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_arm64_refuses (refused $r7_rej of 7, hinted $r7_hint of 7)"
+fi
+rm -rf "$R7_D"
+
+# std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
+# small -- KernRift gives every expression its own frame slot and never reuses one, so the single
+# 94-call function had a 14432-byte frame, too big for a 16 KiB interrupt stack. The split must not
+# change the table: the 1536 bytes are pinned by sha256 (taken from the pre-split function), and
+# the part size by a structural count.
+TOTAL=$((TOTAL + 1))
+FT_P="$DIR/../test_font_$$.kr"
+printf 'import "std/font.kr"\nfn main() -> uint64 {\n    u64 d = font_init()\n    write(1, d, 1536)\n    return 0\n}\n' > "$FT_P"
+if $KRC $KRC_FLAGS "$FT_P" -o "$SUITE_TMP/ft_$$" >/dev/null 2>&1; then
+    ft_sha=$("$SUITE_TMP/ft_$$" 2>/dev/null | sha256sum | cut -d' ' -f1)
+else
+    ft_sha="build-failed"
+fi
+rm -f "$FT_P" "$SUITE_TMP/ft_$$"
+ft_max=$(awk '/^fn /{if(n>m)m=n; n=0} /^[ \t]*font_set_glyph\(/{n++} END{if(n>m)m=n; print m+0}' "$DIR/../std/font.kr")
+if [ "$ft_sha" = "b637daff63d79316c9a66d13a3661be3901cad5753a2042c26aa9e955dedf67a" ] && [ "$ft_max" -le 12 ] && [ "$ft_max" -gt 0 ]; then
+    PASS=$((PASS + 1)); echo "  font_init_split_table_unchanged: PASS (1536-byte table sha256 matches the pre-split one; at most $ft_max glyph calls per function)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: font_init_split_table_unchanged (sha256 $ft_sha, max glyph calls per function $ft_max)"
+fi
+
 # SYSRET, THE RETURN HALF OF THE SYSCALL FAST PATH. `syscall`, `swapgs`,
 # `wrmsr` and `rdmsr` were all assembled and `sysret` was not -- while
 # parser.kr's asm-return list already NAMED it, so the compiler diagnosed an

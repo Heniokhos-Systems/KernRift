@@ -4,6 +4,21 @@ All notable changes to `kernriftc` are documented in this file.
 
 ## v2.11.1 (unreleased)
 
+### Added
+
+**x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
+(`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
+`clflush [reg+disp]` (`0F AE /7`) takes any 64-bit base register and a 0..0x7FFFFFFF displacement
+(it accepted only `[rax]`..`[rdi]` minus rsp/rbp before). Unmodelled operand shapes are refused.
+An arm64 build rejects them with the x86_64-assembly hint. Three new suite rows.
+
+**`std/font.kr`: `font_init` split into eight parts to bound its stack frame.** KernRift gives every
+expression its own frame slot and never reuses one, so the single function with 94 `font_set_glyph`
+calls of 17 arguments reserved a 14432-byte frame on every call -- too much for a 16 KiB interrupt stack
+(ApexRift's UI services run it on IST1). Each part now has at most twelve glyphs; statements and order are
+unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new row
+`font_init_split_table_unchanged`, 5093 tests).
+
 ### Fixed — correctness
 
 **`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
