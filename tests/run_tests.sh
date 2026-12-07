@@ -42593,7 +42593,7 @@ for TH_A in x86_64 arm64; do
         else
             TH_RC=$(th_exec x86_64 $TH_D/topo_x86_64 30 uniform)
             case $TH_RC in
-                42) th_pass $TH_R "$(head -1 $TH_D/topo_x86_64.out): every online CPU UNIFORM, thr_hybrid 0, counts = thr_cpu_count" ;;
+                42) th_pass $TH_R "$(head -1 $TH_D/topo_x86_64.out): every online CPU UNIFORM, thr_hybrid 0, counts = the sysfs online count" ;;
                 90) th_fail $TH_R "the host's own oracle says hybrid (sysfs cpu_core/cpu_atom or CPUID 7.EDX[15]) -- the uniform expectation does not hold here" ;;
                 *) th_fail $TH_R "exit $TH_RC, want 42" ;;
             esac

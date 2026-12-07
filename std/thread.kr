@@ -16,8 +16,8 @@
 //
 //   thr_hybrid() -> u64       // 1: the CPUID hybrid flag is set, or both PERF and EFF CPUs exist
 //   thr_core_type(cpu) -> u64 // THR_CORE_UNKNOWN 0 / PERF 1 / EFF 2 / UNIFORM 3 (one core type)
-//   thr_core_count(kind) -> u64     // CPUs of that kind; kind 0 = ALL online CPUs (so the
-//                                   // UNKNOWN ones are counted through thr_core_type)
+//   thr_core_count(kind) -> u64     // online CPUs of that kind; THR_CORE_ALL (all ones) = every
+//                                   // online CPU; an unrecognised kind counts 0
 //   thr_core_mask(kind, mask, bytes) -> u64 // fills the bits that fit (bit i = CPU i),
 //                                   // drops CPUs beyond the buffer, returns the full count
 //   thr_core_type_here() -> u64     // the running CPU's CPUID type (x86); meaningful only
@@ -116,7 +116,13 @@
 // no hybrid flag -> every online CPU UNIFORM; the hybrid flag but no OS data ->
 // the CPU that ran the detection gets its leaf-0x1A type and every other CPU is
 // UNKNOWN (P/E counts then cover only that CPU; thr_hybrid is 1). The detection
-// never moves the caller to another CPU. It runs once, on first use.
+// never moves the caller to another CPU. It runs once, on first use. The online
+// set is /sys/devices/system/cpu/online; only if that is unreadable (e.g.
+// Android SELinux) is it the affinity mask of the thread that ran the detection.
+// Only both PMU lists together count: one without the other is no data. The
+// first query needs about 2 KB of stack (a 1024-byte list buffer, the 512-byte
+// path buffer and its 64-byte canary); a list file that fills the 1024 bytes is
+// treated as unreadable.
 //
 // BARE METAL: thr_bare_config records the region for the SMP providers. Every
 // smp_mode other than 0 is unavailable in this build: it records
@@ -660,6 +666,7 @@ const u64 THR_CORE_UNKNOWN = 0
 const u64 THR_CORE_PERF = 1
 const u64 THR_CORE_EFF = 2
 const u64 THR_CORE_UNIFORM = 3
+const u64 THR_CORE_ALL = 0xFFFFFFFFFFFFFFFF   // "every online CPU" for thr_core_count / thr_core_mask
 const u64 THR_EPERM = 1
 const u64 THR_EINVAL = 22
 const u64 THR_ENOSYS = 38
@@ -812,6 +819,8 @@ fn _kr_thr_file_read_l(u64 path, u64 out, u64 cap) -> u64 {
     }
     file_close(fd)
     store8(out + n, 0)
+    // A file that fills the buffer may have been cut short: treat it as unreadable.
+    if n + 1 >= cap { return 0 }
     return n
 }
 
@@ -864,16 +873,20 @@ fn _kr_thr_getcpu() -> u64 {
     return c[0] & 0xFFFFFFFF
 }
 
-// The online set: the fixture's devices/system/cpu/online in fixture mode (an
-// unreadable file = EMPTY), else sched_getaffinity on provider L, else CPUs
-// 0 .. thr_cpu_count()-1.
+// The online set: devices/system/cpu/online (sysfs, or the fixture's in fixture
+// mode -- there an unreadable file means EMPTY). On the real path an unreadable
+// file (e.g. Android SELinux) falls back to sched_getaffinity, which is the INIT
+// THREAD's mask, then to CPUs 0 .. thr_cpu_count()-1.
 fn _kr_thr_topo_online_fill() {
     u64 m = _kr_thr_topo_online
     memset(m, 0, 128)
+    u8[1024] t
+    u64 n = _kr_thr_sysfs_read("/devices/system/cpu/online", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    if n != 0 {
+        if _kr_thr_cpulist_parse(t, n, m, 16) != 0 { return }
+    }
     if _kr_thr_test_sysfs_root != 0 {
-        u8[4096] t
-        u64 n = _kr_thr_sysfs_read("/devices/system/cpu/online", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
-        if n != 0 { _kr_thr_cpulist_parse(t, n, m, 16) }
+        memset(m, 0, 128)
         return
     }
     if _kr_thr_provider_l() != 0 {
@@ -890,15 +903,16 @@ fn _kr_thr_topo_online_fill() {
 }
 
 // x86 hybrid PMU lists (sysfs); 1 if at least one list was read.
+// Both lists are needed: one list without the other is treated as no data.
 fn _kr_thr_topo_x86_sysfs() -> u64 {
-    u8[4096] t
+    u8[1024] t
     u64[16] pm
     u64[16] em
-    u64 np = _kr_thr_sysfs_read("/devices/cpu_core/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
-    if np != 0 { _kr_thr_cpulist_parse(t, np, pm, 16) } else { memset(pm, 0, 128) }
-    u64 ne = _kr_thr_sysfs_read("/devices/cpu_atom/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
-    if ne != 0 { _kr_thr_cpulist_parse(t, ne, em, 16) } else { memset(em, 0, 128) }
-    if np == 0 && ne == 0 { return 0 }
+    u64 np = _kr_thr_sysfs_read("/devices/cpu_core/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    if np != 0 { np = _kr_thr_cpulist_parse(t, np, pm, 16) }
+    u64 ne = _kr_thr_sysfs_read("/devices/cpu_atom/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    if ne != 0 { ne = _kr_thr_cpulist_parse(t, ne, em, 16) }
+    if np == 0 || ne == 0 { return 0 }
     u64 i = 0
     while i < 1024 {
         u64 ty = THR_CORE_UNKNOWN
@@ -951,9 +965,6 @@ fn _kr_thr_topo_init() {
     while atomic_load(st) != 2 { spin_relax() }
 }
 
-// TEST-ONLY: forget the table so the next query re-detects (rows switch fixtures).
-fn _kr_thr_topo_reset() { atomic_store(_kr_thr_topo_state, 0) }
-
 fn thr_core_type(u64 cpu) -> u64 {
     _kr_thr_topo_init()
     if cpu >= 1024 { return THR_CORE_UNKNOWN }
@@ -961,13 +972,20 @@ fn thr_core_type(u64 cpu) -> u64 {
     return load8(_kr_thr_topo_type + cpu)
 }
 
+fn _kr_thr_kind_ok(u64 kind) -> u64 {
+    if kind == THR_CORE_ALL { return 1 }
+    if kind <= THR_CORE_UNIFORM { return 1 }
+    return 0
+}
+
 fn thr_core_count(u64 kind) -> u64 {
     _kr_thr_topo_init()
+    if _kr_thr_kind_ok(kind) == 0 { return 0 }
     u64 n = 0
     u64 i = 0
     while i < 1024 {
         if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
-            if kind == 0 || load8(_kr_thr_topo_type + i) == kind { n = n + 1 }
+            if kind == THR_CORE_ALL || load8(_kr_thr_topo_type + i) == kind { n = n + 1 }
         }
         i = i + 1
     }
@@ -984,11 +1002,12 @@ fn thr_hybrid() -> u64 {
 fn thr_core_mask(u64 kind, u64 mask, u64 mask_bytes) -> u64 {
     u64 n = thr_core_count(kind)
     if mask_bytes == 0 || (mask_bytes % 8) != 0 { return n }
+    if _kr_thr_kind_ok(kind) == 0 { return 0 }
     memset(mask, 0, mask_bytes)
     u64 i = 0
     while i < 1024 && i < mask_bytes * 8 {
         if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
-            if kind == 0 || load8(_kr_thr_topo_type + i) == kind {
+            if kind == THR_CORE_ALL || load8(_kr_thr_topo_type + i) == kind {
                 store64(mask + (i / 64) * 8, load64(mask + (i / 64) * 8) | (1 << (i % 64)))
             }
         }
