@@ -3771,8 +3771,9 @@ with a hint (use `--emit=obj` and link with the system linker; on ARM64, drop
 **What an object file holds.** `static` variables live in a writable data
 section of the object — `.data` in ELF and COFF, `__DATA,__data` in Mach-O —
 reached through relocations, so a linked program can read and write them.
-Zero-initialised statics are stored as zero bytes there too (there is no
-`.bss`). Every `@export` function is an external symbol in all three formats;
+Zero-initialised statics go to the zero-fill section instead — `.bss` in ELF
+and COFF, `__DATA,__bss` in Mach-O — which takes no bytes in the object file
+(#401). Every `@export` function is an external symbol in all three formats;
 the others are local (riscv32 objects export every function). String literals
 stay in the code section.
 
@@ -4100,11 +4101,12 @@ compiles (the `--legacy` backend does not prune such arms and refuses it).
 
 A relocatable object file (`.o` on Linux/macOS, `.obj` on Windows) produced
 by `--emit=obj` contains the minimum set of sections the platform linker
-needs. No `.rodata` and no `.bss`: string literals are placed at the end of
-`.text` and referenced PC-relatively; `static` variables (zero-initialised ones
-included, as zero bytes) live in a writable data section and are reached through
-relocations (v2.11.1: they used to sit in `.text`, so a write faulted, #294 #149
-#301).
+needs. No `.rodata`: string literals are placed at the end of `.text` and
+referenced PC-relatively. `static` variables live in a writable data section
+(`.data`; Mach-O `__DATA,__data`) and are reached through relocations (v2.11.1:
+they used to sit in `.text`, so a write faulted, #294 #149 #301); zero-initialised
+ones go to the zero-fill section (`.bss`; Mach-O `__DATA,__bss`), with no file
+bytes (#401). An object with no zero static has no zero-fill section.
 
 ### Linux x86_64 / arm64 (ELF)
 
