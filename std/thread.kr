@@ -26,6 +26,15 @@
 //   thr_core_type_here() -> u64     // the running CPU's CPUID type (x86); meaningful only
 //                                   // when the caller is pinned to ONE CPU
 //
+//   thr_set_affinity(h, mask, bytes) -> u64 // h 0 = the caller, else a LIVE handle (neither
+//                                   // joined nor exiting: a reused tid would pin another
+//                                   // thread); mask 8..128 bytes, a multiple of 8, nonempty;
+//                                   // bit i = CPU i. 0, or THR_EINVAL / THR_EPERM / THR_ENOSYS
+//   thr_get_affinity(h, mask, bytes) -> u64 // 0 (bytes past what the kernel filled are
+//                                   // zeroed), or THR_E*
+//   thr_current_cpu() -> u64        // the CPU the caller runs on now (a hint); all ones if unknown
+//   THR_E* use Linux errno numbers on every provider.
+//
 //   static u64 tp_n, TP_MAX = 32, TP_STACK_SIZE = 0x200000
 //   thread_pool_init(n)  thread_pool_submit(wid, fn_ptr, a0, a1, a2)
 //   thread_pool_wait()   thread_pool_shutdown()
@@ -1142,6 +1151,64 @@ fn thr_core_type_here() -> u64 {
     if _kr_thr_cpuid(0, 0, 0) < 0x1A { return THR_CORE_UNKNOWN }
     if ((_kr_thr_cpuid(7, 0, 3) >> 15) & 1) == 0 { return THR_CORE_UNKNOWN }
     return _kr_thr_cpuid_core_type(_kr_thr_cpuid(0x1A, 0, 0))
+}
+
+// ---------------------------------------------- affinity (#439 step 3)
+
+// A LIVE handle's tid (the low 32 bits the kernel writes; 0 once it exited).
+fn _kr_thr_live_tid(u64 h) -> u64 {
+    return atomic_load(h + 8) & 0xFFFFFFFF
+}
+
+// A mask is 8..128 bytes, a multiple of 8, with at least one bit set.
+fn _kr_thr_mask_ok(u64 mask, u64 bytes) -> u64 {
+    if bytes < 8 || bytes > 128 || (bytes % 8) != 0 { return 0 }
+    u64 i = 0
+    while i < bytes {
+        if load64(mask + i) != 0 { return 1 }
+        i = i + 8
+    }
+    return 0
+}
+
+// The tid for a handle argument: 0 (the caller) for h = 0; the live tid, or
+// 0xFFFF..FF when the thread has already exited.
+fn _kr_thr_aff_tid(u64 h) -> u64 {
+    if h == 0 { return 0 }
+    u64 t = _kr_thr_live_tid(h)
+    if t == 0 { return 0xFFFFFFFFFFFFFFFF }
+    return t
+}
+
+// Pin thread h (0 = the caller; else a LIVE handle -- neither joined nor exiting,
+// or a reused tid could pin another thread) to mask. 0, or THR_E* (Linux errno).
+fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
+    if _kr_thr_provider_l() == 0 { return THR_ENOSYS }
+    if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return THR_EINVAL }
+    u64 t = _kr_thr_aff_tid(h)
+    if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
+    u64 r = _kr_thr_sys(203, 122, t, mask_bytes, mask, 0, 0, 0)
+    if r == 0 { return 0 }
+    return 0 - r
+}
+
+// Thread h's affinity into mask (8..128 bytes, a multiple of 8); the bytes past
+// what the kernel filled are zeroed. 0, or THR_E*.
+fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
+    if _kr_thr_provider_l() == 0 { return THR_ENOSYS }
+    if mask_bytes < 8 || mask_bytes > 128 || (mask_bytes % 8) != 0 { return THR_EINVAL }
+    u64 t = _kr_thr_aff_tid(h)
+    if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
+    u64 r = _kr_thr_sys(204, 123, t, mask_bytes, mask, 0, 0, 0)
+    if r > 0x7FFFFFFFFFFFFFFF { return 0 - r }
+    if r < mask_bytes { memset(mask + r, 0, mask_bytes - r) }
+    return 0
+}
+
+// The CPU the caller runs on now (a hint); 0xFFFF..FF if unknown.
+fn thr_current_cpu() -> u64 {
+    if _kr_thr_provider_l() != 0 { return _kr_thr_getcpu() }
+    return 0xFFFFFFFFFFFFFFFF
 }
 
 // -------------------------------------------------------------- the pool
