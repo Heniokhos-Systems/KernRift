@@ -1428,11 +1428,11 @@ asm("0xD503201F")        // nop (ARM64)
 ### Supported instructions
 
 **x86_64**: `nop`, `ret`, `hlt`, `int3`, `iretq`, `cli`, `sti`, `cpuid`,
-`rdmsr`, `wrmsr`, `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax`,
-`swapgs`, control-register moves (`mov cr0, rax`, etc.), port I/O
+`rdmsr`, `wrmsr`, `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax`, `swapgs`, `ud2`,
+`wbinvd`, `invd`, `sfence`/`lfence`/`mfence`, `clflush [reg]` / `clflush [reg+d]` (any 64-bit base,
+d 0..0x7FFFFFFF), control-register moves (`mov cr0, rax`, etc.), port I/O
 (`in al, dx`, `out dx, al`, wide variants), register-to-register `mov`,
-`push`/`pop` of a register, and **`call <reg>` / `jmp <reg>`** (indirect,
-`FF /2` and `FF /4`).
+`push`/`pop` of a register, and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`).
 
 Every form is matched exactly: `mov cr3, rax junk` or `invlpg [rax]; nop` is
 an error, not the first instruction. A `gs:` displacement (`mov rax, gs:[d]`,

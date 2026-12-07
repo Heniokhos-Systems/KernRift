@@ -302,6 +302,15 @@ problems, both measured against the pinned `krc2`.
 
 ### R7a — the x86 textual assembler knows no cache-maintenance instruction
 
+**DONE (branch x86-cache-mnemonics).** Measured against current main, the premise
+below was already partly stale: `sfence`, `lfence`, `mfence` and `clflush [rax|rcx|rdx|rbx|rsi|rdi]`
+were assembled. Added: `wbinvd` (0F 09), `invd` (0F 08), `ud2` (0F 0B), and a general
+`clflush [reg]` / `clflush [reg+disp]` (0F AE /7; every 64-bit base incl. r8-r15, rsp/r12 SIB,
+rbp/r13 forced disp8, disp8 or disp32 chosen by size). Index/scale, negative
+displacements and 32-bit bases are refused. An `--arch=arm64` build refuses every one with the
+"LOOKS LIKE x86_64 ASSEMBLY" hint. Still open: `clflushopt`, `clwb` (not requested), and R7b.
+The text below is the original report, kept for history.
+
 ```
 $ cat t.kr
 fn p(uint64 a) { asm { "clflush [rax]" } in(a -> rax) }
