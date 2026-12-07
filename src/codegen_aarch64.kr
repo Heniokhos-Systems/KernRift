@@ -2011,7 +2011,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000000 | 3)  // b.lo +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("array bounds check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("array bounds check (--debug)") }
                 uint64 bc_off_a = out_len - bc_br_a
                 patch_u32(bc_br_a, 0x54000000 | (a64_check_b19(bc_off_a) << 5) | 3)
             }
@@ -2152,7 +2152,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000007)  // b.vc +0 (placeholder, cond=7=VC)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("+ overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("+ overflow check (--debug)") }
                 uint64 bvc_add_off = out_len - bvc_add
                 patch_u32(bvc_add, 0x54000007 | (a64_check_b19(bvc_add_off) << 5))
             } else {
@@ -2168,7 +2168,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000007)  // b.vc +0 (placeholder, cond=7=VC)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("- overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("- overflow check (--debug)") }
                 uint64 bvc_sub_off = out_len - bvc_sub
                 patch_u32(bvc_sub, 0x54000007 | (a64_check_b19(bvc_sub_off) << 5))
             } else {
@@ -2187,7 +2187,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB4000000 | 10)  // cbz x10, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("* overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("* overflow check (--debug)") }
                 uint64 cbz_mul_off = out_len - cbz_mul
                 patch_u32(cbz_mul, 0xB4000000 | (a64_check_b19(cbz_mul_off) << 5) | 10)
             } else {
@@ -2207,7 +2207,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 9)  // cbnz x9, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("/ divide-by-zero check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("/ divide-by-zero check (--debug)") }
                 uint64 cbnz_div_off = out_len - cbnz_div
                 patch_u32(cbnz_div, 0xB5000000 | (a64_check_b19(cbnz_div_off) << 5) | 9)
             }
@@ -2224,7 +2224,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 9)  // cbnz x9, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("% divide-by-zero check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("% divide-by-zero check (--debug)") }
                 uint64 cbnz_mod_off = out_len - cbnz_mod
                 patch_u32(cbnz_mod, 0xB5000000 | (a64_check_b19(cbnz_mod_off) << 5) | 9)
             }
@@ -2682,7 +2682,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64_win_call_iat(0)
             } else {
                 // x0 already has exit code
-                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }
+                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }
                 emit_a64_svc("exit")
             }
             return
@@ -4235,7 +4235,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load8 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load8 null check (--debug)") }
                 uint64 cbnz_l8_off = out_len - cbnz_l8
                 patch_u32(cbnz_l8, 0xB5000000 | (a64_check_b19(cbnz_l8_off) << 5) | 0)
             }
@@ -4252,7 +4252,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load16 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load16 null check (--debug)") }
                 uint64 cbnz_l16_off = out_len - cbnz_l16
                 patch_u32(cbnz_l16, 0xB5000000 | (a64_check_b19(cbnz_l16_off) << 5) | 0)
             }
@@ -4269,7 +4269,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load32 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load32 null check (--debug)") }
                 uint64 cbnz_l32_off = out_len - cbnz_l32
                 patch_u32(cbnz_l32, 0xB5000000 | (a64_check_b19(cbnz_l32_off) << 5) | 0)
             }
@@ -4286,7 +4286,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load64 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load64 null check (--debug)") }
                 uint64 cbnz_l64_off = out_len - cbnz_l64
                 patch_u32(cbnz_l64, 0xB5000000 | (a64_check_b19(cbnz_l64_off) << 5) | 0)
             }
@@ -4312,7 +4312,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store8 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store8 null check (--debug)") }
                 uint64 cbnz_s8_off = out_len - cbnz_s8
                 patch_u32(cbnz_s8, 0xB5000000 | (a64_check_b19(cbnz_s8_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store8)
@@ -4337,7 +4337,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store16 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store16 null check (--debug)") }
                 uint64 cbnz_s16_off = out_len - cbnz_s16
                 patch_u32(cbnz_s16, 0xB5000000 | (a64_check_b19(cbnz_s16_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store16)
@@ -4362,7 +4362,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store32 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store32 null check (--debug)") }
                 uint64 cbnz_s32_off = out_len - cbnz_s32
                 patch_u32(cbnz_s32, 0xB5000000 | (a64_check_b19(cbnz_s32_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store32)
@@ -4387,7 +4387,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store64 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store64 null check (--debug)") }
                 uint64 cbnz_s64_off = out_len - cbnz_s64
                 patch_u32(cbnz_s64, 0xB5000000 | (a64_check_b19(cbnz_s64_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store64)
@@ -6472,7 +6472,7 @@ fn gen_stmt_a64(uint64 node) {
                     emit_a64(0x54000000 | 3)  // b.lo +0 (placeholder)
                     emit_a64_mov_imm(0, 1)
                     if target_os == 2 { emit_a64_win_call_iat(0) }
-                    else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("array bounds check (--debug)") }
+                    else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("array bounds check (--debug)") }
                     uint64 bca_off_a = out_len - bca_br_a
                     patch_u32(bca_br_a, 0x54000000 | (a64_check_b19(bca_off_a) << 5) | 3)
                 }
@@ -7433,7 +7433,7 @@ fn gen_function_a64(uint64 fn_node) {
         if target_os == 2 {
             emit_a64_win_call_iat(0)
         } else {
-            if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }
+            if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }
             emit_a64_svc("main() epilogue auto-exit")
         }
     }
@@ -7960,3 +7960,9 @@ fn a64_leg_cs_unwind() {
         r = r + 1
     }
 }
+
+// The process exit on Linux / Android arm64: exit_group (94), which ends every thread of the process (#440). 93
+// (`exit`) ends only the calling thread -- the process then lives on while another thread runs. Every exit(), main()
+// epilogue and --debug trap of both arm64 backends uses this; syscall_raw never maps its number (std/thread.kr's
+// thread exit passes 93 on purpose).
+const u64 A64_LINUX_EXIT_GROUP = 94

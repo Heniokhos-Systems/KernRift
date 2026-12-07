@@ -7917,6 +7917,8 @@ for OR2_K in $OR2_CASES; do
             or_runner $OR2_ARCH "$OR2_ROW" || continue
             OR2_UD="0x0F 0x0B"
             OR2_W=u64
+            # the raw thread-only exit (60 / 93), NOT exit_group, on purpose: strict seccomp allows read, write,
+            # exit and sigreturn only, so exit_group would be killed (137) like the clock_gettime it tests (#440)
             OR2_TIME='syscall_raw(157, 22, 1, 0, 0, 0, 0)\n    time_ns()\n    syscall_raw(60, 50, 0, 0, 0, 0, 0)'
             OR2_WANT_A=$OR2_WANT
             case $OR2_ARCH in
@@ -12541,7 +12543,7 @@ sb_prog() {
     # sb_prog BODY -- BODY uses @S (my slot), @L (the other's) and z / zp
     SB_BODY_A=$(printf '%s' "$1" | sed -e 's/@S/xa + i * 8/g' -e 's/@L/ya + i * 8/g')
     SB_BODY_B=$(printf '%s' "$1" | sed -e 's/@S/ya + i * 8/g' -e 's/@L/xa + i * 8/g')
-    printf 'fn main() {\n    u64 n = %s\n    u64 one = 1\n    u64 zero = 0\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 zp = ca + 512\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(60, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        u64 a = load64(ra + i * 8)\n        u64 b = load64(rb + i * 8)\n        if a == 0 && b == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' "$SB_N" "$SB_BODY_B" "$SB_BODY_A"
+    printf 'fn main() {\n    u64 n = %s\n    u64 one = 1\n    u64 zero = 0\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 zp = ca + 512\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(231, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        u64 a = load64(ra + i * 8)\n        u64 b = load64(rb + i * 8)\n        if a == 0 && b == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' "$SB_N" "$SB_BODY_B" "$SB_BODY_A"
 }
 sb_body() {
     SB_P='            unsafe { *(@S as u64) = one }'
@@ -12646,8 +12648,8 @@ for VR_K in cse poll; do
             printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while vload64(m + 128) == 0 { }\n        u64 k = 0\n        while k < 1000000 { k = k + 1 }\n        vstore64(m, 7)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    vstore64(m + 128, 1)\n    u64 go = 1\n    while go == 1 {\n%s\n        if v == 7 { go = 0 }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    exit(3)\n}\n' "$VR_R" > "$VX_T/v.kr"
         fi
         for VR_A in x86_64 arm64; do
-            if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/60/; s/@WAIT/61/'
-            else VR_SC='s/@MMAP/222/; s/@FORK/220, 17/; s/@EXIT/93/; s/@WAIT/260/'; fi
+            if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/231/; s/@WAIT/61/'
+            else VR_SC='s/@MMAP/222/; s/@FORK/220, 17/; s/@EXIT/94/; s/@WAIT/260/'; fi
             sed "$VR_SC" "$VX_T/v.kr" > "$VX_T/u.kr"
             vx_rows_on $VR_A "volatile_read_vs_concurrent_writer $VR_K $VR_F" 3
         done
