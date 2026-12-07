@@ -184,6 +184,42 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
 
+  brew-test:
+    # Installs the formula update-packaging is about to publish, on a real macOS Homebrew, and runs its
+    # `test do` block (krc compiles a program that imports std/, `krc --version` and `kr --version` -- the
+    # kr.sh wrapper finding kr-bin beside it). update-packaging needs this job, so a formula that does not
+    # install never reaches main, the tap or the AUR. Current Homebrew refuses to install a formula from a
+    # bare path, so it goes through a throwaway local tap.
+    name: Homebrew install + test of the generated formula
+    needs: build-release
+    runs-on: macos-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Generate the formula from the published release
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          bash scripts/update-packaging.sh "$VERSION"
+      - name: brew install + brew test
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git kernrift-ci/local
+          TAP="$(brew --repository)/Library/Taps/kernrift-ci/homebrew-local"
+          cp packaging/homebrew/kernrift.rb "$TAP/Formula/kernrift.rb"
+          brew install --formula kernrift-ci/local/kernrift
+          brew test kernrift-ci/local/kernrift
+          BIN="$(brew --prefix)/bin"
+          ls -l "$BIN/krc" "$BIN/kr" "$BIN/kr-bin"
+          for b in krc kr kr-bin; do
+            [ -x "$BIN/$b" ] || { echo "FAIL: $BIN/$b is not executable"; exit 1; }
+          done
+          head -1 "$BIN/kr" | grep -q bash || { echo "FAIL: bin/kr is not the kr.sh wrapper"; exit 1; }
+
   update-packaging:
     # AUR, Homebrew and Scoop manifests are hand-maintained files in this repo,
     # and every one of them pins both a version and the SHA256 of the published
@@ -195,7 +231,8 @@ jobs:
     # the manifests from the release's own SHA256SUMS, and commits the result
     # to main.
     name: Update packaging manifests
-    needs: build-release
+    # brew-test must pass first: the steps below commit the manifests and publish the formula and PKGBUILD.
+    needs: [build-release, brew-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,6 +264,7 @@ jobs:
             printf "\turl = %s\n" "$url"
             for a in "${arch[@]}"; do printf "\tarch = %s\n" "$a"; done
             for l in "${license[@]}"; do printf "\tlicense = %s\n" "$l"; done
+            for d in "${depends[@]}"; do printf "\tdepends = %s\n" "$d"; done
             for pr in "${provides[@]}"; do printf "\tprovides = %s\n" "$pr"; done
             for o in "${options[@]}"; do printf "\toptions = %s\n" "$o"; done
             for x in "${source_x86_64[@]}"; do printf "\tsource_x86_64 = %s\n" "$x"; done

@@ -518,6 +518,35 @@ Mach-O (Rosetta on Apple Silicon); the old fat output had a mac-arm64 slice — 
 ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground changes or stops
 building.
 
+### Packaging and installation
+
+**One install layout in every POSIX package (#395).** The `.deb`, the AUR package and the Homebrew formula now
+install what `make install` does: `kr` is the wrapper `packaging/kr.sh` and the runner is `kr-bin` beside it. They
+used to install the runner itself as `kr`, without the wrapper. Each depends on bash (the wrapper is a bash
+script). The `.deb` also has `Provides: krc, kr`, so `apt install krc` installs it. The manifests come from the
+same generator as before (`scripts/update-packaging.sh`), which now emits the layout. Scoop and winget still
+install `kr.exe`: the wrapper is a POSIX script.
+
+**The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
+script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
+(Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
+`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS`, the `Packages` index lists every `.deb` with its real
+Size and SHA256, and `Release` matches `Packages`. It builds and signs in a staging directory, verifies both
+signatures with `gpgv`, and only then renames the files into place: a failure leaves the published metadata as it
+was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
+builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
+refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
+with fewer than 30 stdlib modules -- both packages or neither.
+
+**The release installs and tests the Homebrew formula on macOS.** A release job installs the generated formula
+through a local tap and runs `brew test` (`krc` builds a program that imports `std/`; `krc --version`; `kr
+--version` through the wrapper). The manifests are committed and published only after it passes.
+
+Sixteen rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+good fixture and on one fixture per refusal; a failed signing run leaving the live metadata byte-identical; no
+option or environment variable that skips a check; no key material under `packaging/`; and the generator's
+manifests (run offline) installing the wrapper.
+
 ### Tests / infrastructure
 
 **`make` uses the host architecture (#394).** `build/krc2`, `build-import`, `test`, `check`'s

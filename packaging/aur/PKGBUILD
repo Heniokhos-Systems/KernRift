@@ -6,7 +6,7 @@ pkgdesc="Self-hosted systems language compiler for kernel and bare-metal develop
 arch=('x86_64' 'aarch64')
 url="https://kernrift.org"
 license=('Apache-2.0')
-depends=()
+depends=('bash')   # usr/bin/kr is packaging/kr.sh, a bash script
 provides=('krc' 'kr')
 # Prebuilt binaries in KernRift's own fat-binary format: nothing to strip, and
 # no separate debug package makes sense.
@@ -22,7 +22,8 @@ _std=(alloc apexrift args color console cstr fb fixedpoint fmt font fw_cfg fw_cf
 
 source_x86_64=(
     "krc::${_base}/krc-linux-x86_64"
-    "kr::${_base}/kr-linux-x86_64"
+    "kr-bin::${_base}/kr-linux-x86_64"
+    "kr.sh::${_raw}/packaging/kr.sh"
     "alloc.kr::${_raw}/std/alloc.kr"
     "apexrift.kr::${_raw}/std/apexrift.kr"
     "args.kr::${_raw}/std/args.kr"
@@ -83,7 +84,8 @@ source_x86_64=(
 
 source_aarch64=(
     "krc::${_base}/krc-linux-arm64"
-    "kr::${_base}/kr-linux-arm64"
+    "kr-bin::${_base}/kr-linux-arm64"
+    "kr.sh::${_raw}/packaging/kr.sh"
     "alloc.kr::${_raw}/std/alloc.kr"
     "apexrift.kr::${_raw}/std/apexrift.kr"
     "args.kr::${_raw}/std/args.kr"
@@ -144,7 +146,8 @@ source_aarch64=(
 
 sha256sums_x86_64=(
     'c745db1d65264f8b71345e209909a8187807d8121485f53e565668fe2156b676'  # krc
-    'c22cb18d95782b7c9f053438189879d20d697689d41b332af112d85a22f25bea'  # kr
+    'c22cb18d95782b7c9f053438189879d20d697689d41b332af112d85a22f25bea'  # kr-bin
+    'c8108dfeddd04b9c4d9f36545c03614217c0a74cb13551ef85477be0afc5e314'  # kr.sh
     '4312b9434db1f461a27690b817a20d1a55c5afe38749269f9c86b67f2a1b7c62'  # alloc
     'ba2bf3011aa2fee53e4acd636fbabb21bd2f56e3c4b7b1a8730c23e17c6d4114'  # apexrift
     'c7289c463957d815ac6fdef97e4cc3f0b698b9bde052189fd403faf17da02c86'  # args
@@ -205,7 +208,8 @@ sha256sums_x86_64=(
 
 sha256sums_aarch64=(
     '455f4f04fefd023368135038bf871684d4f74bf8c97430e26335f4bd34c87d6e'  # krc
-    'be44a6ff5c5f2cda44f0b8112936673e7a889e37838bea7041592f0558e24961'  # kr
+    'be44a6ff5c5f2cda44f0b8112936673e7a889e37838bea7041592f0558e24961'  # kr-bin
+    'c8108dfeddd04b9c4d9f36545c03614217c0a74cb13551ef85477be0afc5e314'  # kr.sh
     '4312b9434db1f461a27690b817a20d1a55c5afe38749269f9c86b67f2a1b7c62'  # alloc
     'ba2bf3011aa2fee53e4acd636fbabb21bd2f56e3c4b7b1a8730c23e17c6d4114'  # apexrift
     'c7289c463957d815ac6fdef97e4cc3f0b698b9bde052189fd403faf17da02c86'  # args
@@ -266,7 +270,10 @@ sha256sums_aarch64=(
 
 package() {
     install -Dm755 "$srcdir/krc" "$pkgdir/usr/bin/krc"
-    install -Dm755 "$srcdir/kr"  "$pkgdir/usr/bin/kr"
+    # The `make install` layout, as every POSIX channel: kr-bin is the runner, kr is packaging/kr.sh
+    # (the wrapper that runs kr-bin and handles the Termux exec fallback).
+    install -Dm755 "$srcdir/kr-bin" "$pkgdir/usr/bin/kr-bin"
+    install -Dm755 "$srcdir/kr.sh"  "$pkgdir/usr/bin/kr"
 
     # Standard library. krc searches /usr/share/kernrift/ (an OS prefix path
     # it already looks in), so no wrapper or KR_STDLIB is needed.

@@ -32724,6 +32724,7 @@ else
         printf "\turl = %s\n" "$url"
         for a in "${arch[@]}"; do printf "\tarch = %s\n" "$a"; done
         for l in "${license[@]}"; do printf "\tlicense = %s\n" "$l"; done
+        for d in "${depends[@]}"; do printf "\tdepends = %s\n" "$d"; done
         for pr in "${provides[@]}"; do printf "\tprovides = %s\n" "$pr"; done
         for o in "${options[@]}"; do printf "\toptions = %s\n" "$o"; done
         for x in "${source_x86_64[@]}"; do printf "\tsource_x86_64 = %s\n" "$x"; done
@@ -32741,6 +32742,356 @@ else
         diff <(printf '%s\n' "$SRCINFO_GEN") "$SRCINFO_FILE" | head -6
     fi
 fi
+
+# --- packaging (#395): the .deb build, the apt repo check, the wrapper layout in every POSIX channel ---
+# build-deb.sh --local runs on a stub dist/: the host-arch slot holds the compiler binary (it must report the version) and
+# a distinct stand-in for kr-bin; the other arch's slot holds 64-byte ELF headers with that arch's e_machine
+# (the build reads only e_machine there). update-apt-repo.sh --check-only then runs on fixture repos made
+# from those packages: a good one and one per refusal, each read-only and with a gpg / curl on PATH that
+# record a call and fail. No row signs, downloads or writes outside SUITE_TMP.
+# One function, so its working names stay local and no suite global is clobbered; the counters are global.
+pkr_rows() {
+local a b d f k l n o p r t u v w x kv leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
+PKR="$SUITE_TMP/pkgrows"; mkdir -p "$PKR"
+PKR_ROOT="$(cd "$DIR/.." && pwd)"
+PKR_DEB="$PKR_ROOT/packaging/deb/build-deb.sh"; PKR_APT="$PKR_ROOT/packaging/deb/update-apt-repo.sh"
+PKR_WHY=""
+for t in dpkg-deb dpkg; do command -v "$t" > /dev/null 2>&1 || PKR_WHY="${PKR_WHY:-no $t on this host}"; done
+case "$(uname -m)" in
+    x86_64) PKR_HX=x86_64; PKR_OX=arm64; PKR_OM='\267' ;;
+    aarch64|arm64) PKR_HX=arm64; PKR_OX=x86_64; PKR_OM='\076' ;;
+    *) PKR_WHY="${PKR_WHY:-host $(uname -m) is neither x86_64 nor aarch64}" ;;
+esac
+# the compiler binary itself: under `make test` $KRC is the build/krc-test wrapper script, not an ELF
+PKR_K="${KRC_RAW:-$KRC}"
+PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+# PATH shims: gpg / gpgv / curl that record the call and fail (check-only must need none of them)
+mkdir -p "$PKR/shim"
+for t in gpg gpgv curl; do printf '#!/bin/sh\ntouch "%s/called.%s"\nexit 1\n' "$PKR" "$t" > "$PKR/shim/$t"; chmod +x "$PKR/shim/$t"; done
+pkr_called() { ls "$PKR"/called.* 2> /dev/null | sed 's|.*/called\.||' | tr '\n' ' '; }
+pkr_stub() {   # <e_machine as a printf octal escape> <tag>: a 64-byte ELF64 header, then the tag
+    { printf '\177ELF\002\001\001'; head -c 11 /dev/zero; printf "$1\000"; head -c 44 /dev/zero; printf '%s' "$2"; }
+}
+PKR_D="$PKR/dist"; PKR_BRC=1; PKR_BCALLED=""
+if [ -z "$PKR_WHY" ]; then
+    mkdir -p "$PKR_D" "$PKR/out"
+    cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
+    { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
+    pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
+    chmod +x "$PKR_D"/*
+    if [ "$(head -c 4 "$PKR_K" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
+        # never a fallback to some build/ compiler: the rows fail, saying why
+        echo "no bare compiler binary: KRC_RAW is unset and \$KRC ($PKR_K) is not an ELF" > "$PKR/build.err"
+        : > "$PKR/build.out"
+    else
+    (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
+    PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
+    fi
+fi
+PKR_L_amd64="$PKR/out/kernrift_${PKR_VER}_amd64_local.deb"; PKR_L_arm64="$PKR/out/kernrift_${PKR_VER}_arm64_local.deb"
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_control_provides "$PKR_WHY"
+else
+    pkr_bad=""
+    [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"
+    [ -n "$pkr_bad" ] || [ -z "$PKR_BCALLED" ] || pkr_bad="build-deb.sh --local called: $PKR_BCALLED(a local build downloads nothing)"
+    for a in amd64 arm64; do
+        [ -n "$pkr_bad" ] && break
+        f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
+        [ -f "$f" ] || { pkr_bad="no $(basename "$f")"; break; }
+        for kv in "Package=kernrift" "Version=$PKR_VER" "Architecture=$a" "Provides=krc, kr" "Depends=bash" "X-KernRift-Build=local"; do
+            got=$(dpkg-deb -f "$f" "${kv%%=*}")
+            [ "$got" = "${kv#*=}" ] || { pkr_bad="$a: ${kv%%=*} is '$got', want '${kv#*=}'"; break; }
+        done
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  deb_control_provides: PASS (both --local packages: Provides krc, kr; Depends bash; X-KernRift-Build local)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_control_provides ($pkr_bad)"; fi
+fi
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_layout_kr_wrapper "$PKR_WHY"
+else
+    pkr_bad=""; pkr_nstd=$(ls "$PKR_ROOT"/std/*.kr | wc -l)
+    for p in amd64:x86_64 arm64:arm64; do
+        a=${p%%:*}; x="$PKR/x_$a"; f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
+        rm -rf "$x"; dpkg-deb -x "$f" "$x" 2> /dev/null || { pkr_bad="$a: cannot extract $(basename "$f")"; break; }
+        cmp -s "$x/usr/bin/kr" "$PKR_ROOT/packaging/kr.sh" || { pkr_bad="$a: usr/bin/kr is not packaging/kr.sh"; break; }
+        cmp -s "$x/usr/bin/kr-bin" "$PKR_D/kr-linux-${p#*:}" || { pkr_bad="$a: usr/bin/kr-bin is not kr-linux-${p#*:}"; break; }
+        cmp -s "$x/usr/bin/krc" "$PKR_D/krc-linux-${p#*:}" || { pkr_bad="$a: usr/bin/krc is not krc-linux-${p#*:}"; break; }
+        for b in krc kr-bin kr; do [ -x "$x/usr/bin/$b" ] || pkr_bad="$a: usr/bin/$b is not executable"; done
+        n=$(ls "$x/usr/share/kernrift/std/"*.kr 2> /dev/null | wc -l)
+        [ "$n" = "$pkr_nstd" ] || pkr_bad="${pkr_bad:-$a: $n std modules, the tree has $pkr_nstd}"
+        for d in LICENSE NOTICE; do [ -f "$x/usr/share/doc/kernrift/$d" ] || pkr_bad="${pkr_bad:-$a: no usr/share/doc/kernrift/$d}"; done
+        [ -z "$pkr_bad" ] || break
+    done
+    # the host package's wrapper runs the kr-bin beside it (here the stand-in, the compiler: it prints the version)
+    if [ -z "$pkr_bad" ]; then
+        hx="$PKR/x_amd64"; [ "$PKR_HX" = arm64 ] && hx="$PKR/x_arm64"
+        out=$(timeout -k 5 30 "$hx/usr/bin/kr" --version 2>&1)
+        printf '%s' "$out" | grep -q "$PKR_VER" || pkr_bad="the host package's usr/bin/kr --version did not run kr-bin: '$out'"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  deb_layout_kr_wrapper: PASS (both arches: kr = kr.sh, kr-bin = the runner, krc; $pkr_nstd std modules; the wrapper runs kr-bin)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_layout_kr_wrapper ($pkr_bad)"; fi
+fi
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_arch_check_refuses "$PKR_WHY"
+else
+    # an x86-64 binary (e_machine 62) in the arm64 slot: refused, and no package of either arch written
+    mkdir -p "$PKR/dist2" "$PKR/out2"; cp "$PKR_D"/* "$PKR/dist2/"
+    cp "$PKR_D/krc-linux-x86_64" "$PKR/dist2/krc-linux-arm64"
+    (cd "$PKR/out2" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR/dist2" "$PKR_VER") > /dev/null 2> "$PKR/build2.err"; rc=$?
+    left=$(ls "$PKR/out2" | tr '\n' ' ')
+    if [ "$rc" != 0 ] && grep -q "arm64: usr/bin/krc is not an ELF for arm64 (e_machine 62, want 183)" "$PKR/build2.err" && [ -z "$left" ]; then
+        PASS=$((PASS + 1)); echo "  deb_arch_check_refuses: PASS (x86-64 krc in the arm64 slot refused; no package written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_arch_check_refuses (rc=$rc; left: '$left'; $(head -1 "$PKR/build2.err"))"; fi
+fi
+
+# ---- the apt repo check ----
+pkr_reldeb() {   # <local .deb> <out .deb> [Version]: the package without its local marker (what a release builds)
+    local u="$PKR/unpack"; rm -rf "$u"
+    dpkg-deb -R "$1" "$u" && sed -i '/^X-KernRift-Build:/d' "$u/DEBIAN/control" \
+        && { [ -z "${3:-}" ] || sed -i "s/^Version: .*/Version: $3/" "$u/DEBIAN/control"; } \
+        && dpkg-deb --build --root-owner-group "$u" "$2" > /dev/null
+    local rc=$?; rm -rf "$u"; return $rc
+}
+pkr_index() {   # <repo>: Packages, Packages.gz, Release over every debs/*.deb (no dpkg-scanpackages needed)
+    ( cd "$1" && for f in debs/*.deb; do
+          dpkg-deb -f "$f" Package Version Architecture
+          printf 'Filename: %s\nSize: %s\nSHA256: %s\n\n' "$f" "$(stat -c %s "$f")" "$(sha256sum < "$f" | cut -d' ' -f1)"
+      done > Packages && gzip -9cn Packages > Packages.gz \
+      && for alg in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum SHA512:sha512sum; do
+             echo "${alg%%:*}:"
+             for f in Packages Packages.gz; do printf ' %s %16d %s\n' "$(${alg#*:} < $f | cut -d' ' -f1)" "$(stat -c %s $f)" "$f"; done
+         done > Release )
+}
+pkr_snap() {   # every path, its size, mtime and content (not its mode: pkr_check toggles that)
+    (cd "$1" && find . -printf '%p %s %T@\n' | LC_ALL=C sort; find . -type f | LC_ALL=C sort | xargs sha256sum) 2>&1 | sha256sum
+}
+pkr_check() {   # <repo> [SUMS] [rw]: --check-only, the repo read-only (unless rw), the shims on PATH -> PKR_RC, PKR_OUT
+    rm -f "$PKR"/called.*
+    [ "${3:-}" = rw ] || chmod -R a-w "$1"
+    PKR_OUT=$(PATH="$PKR/shim:$PATH" timeout -k 5 120 bash "$PKR_APT" --check-only --sums="${2:-$PKR/SUMS}" "$1" 2>&1); PKR_RC=$?
+    chmod -R u+w "$1"
+}
+PKR_G="$PKR/repo_good"; PKR_FWHY="$PKR_WHY"
+if [ -z "$PKR_FWHY" ]; then
+    mkdir -p "$PKR_G/debs"
+    { pkr_reldeb "$PKR_L_amd64" "$PKR_G/debs/kernrift_${PKR_VER}_amd64.deb" \
+      && pkr_reldeb "$PKR_L_arm64" "$PKR_G/debs/kernrift_${PKR_VER}_arm64.deb" && pkr_index "$PKR_G"; } \
+        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages"
+    (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
+fi
+pkr_fixture() {   # <name>: a copy of the good repo
+    rm -rf "$PKR/repo_$1"; cp -a "$PKR_G" "$PKR/repo_$1"
+}
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row apt_repo_check_passes_good_readonly "$PKR_WHY"
+elif [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_check_passes_good_readonly ($PKR_FWHY)"
+else
+    # read-only (the verdict needs no write access), then a writable copy (and still writes nothing)
+    pkr_bad=""
+    for leg in ro rw; do
+        r="$PKR_G"; [ $leg = rw ] && { pkr_fixture good_rw; r="$PKR/repo_good_rw"; }
+        s0=$(pkr_snap "$r"); pkr_check "$r" "$PKR/SUMS" $leg; s1=$(pkr_snap "$r"); called=$(pkr_called)
+        if [ "$PKR_RC" != 0 ] || ! printf '%s' "$PKR_OUT" | grep -q "check-only: OK (nothing written)" \
+           || ! printf '%s' "$PKR_OUT" | grep -q "binaries match the release's SHA256SUMS" || [ "$s0" != "$s1" ] || [ -n "$called" ]; then
+            pkr_bad="$leg: rc=$PKR_RC; called: '$called'; changed: $([ "$s0" = "$s1" ] && echo no || echo YES); $(printf '%s' "$PKR_OUT" | tail -1)"; break
+        fi
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_check_passes_good_readonly: PASS (read-only and writable fixture: no gpg / curl called, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_check_passes_good_readonly ($pkr_bad)"; fi
+fi
+
+# one fixture per refusal: <row> <defect command, run in the fixture> <the refusal it must print>
+pkr_refusal() {
+    local row="$1" mk="$2" want="$3" sums="${4:-$PKR/SUMS}" r="$PKR/repo_$1" called
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PKR_WHY" ]; then skip_row "$row" "$PKR_WHY"; return; fi
+    if [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $row ($PKR_FWHY)"; return; fi
+    pkr_fixture "$row"
+    (cd "$r" && eval "$mk") > /dev/null 2>&1 || { FAIL=$((FAIL + 1)); echo "FAIL: $row (FIXTURE: could not make the defect)"; return; }
+    pkr_check "$r" "$sums"; called=$(pkr_called)
+    if [ "$PKR_RC" = 1 ] && printf '%s' "$PKR_OUT" | grep -qF -- "$want" && [ -z "$called" ]; then
+        PASS=$((PASS + 1)); echo "  $row: PASS (refused: $want)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (rc=$PKR_RC, want 1 and '$want'; called: '$called'; got: $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1))"; fi
+}
+pkr_refusal apt_repo_check_refuses_missing_file \
+    'printf "Package: kernrift\nVersion: 0.0.1\nArchitecture: amd64\nFilename: debs/kernrift_0.0.1_amd64.deb\nSize: 1\nSHA256: %064d\n\n" 0 >> Packages' \
+    "lists debs/kernrift_0.0.1_amd64.deb, which does not exist"
+pkr_refusal apt_repo_check_refuses_size_mismatch \
+    'awk '"'"'/^Size:/ && !d {print "Size: " $2 + 1; d = 1; next} {print}'"'"' Packages > P && mv P Packages' \
+    "debs/kernrift_${PKR_VER}_amd64.deb Size "
+pkr_refusal apt_repo_check_refuses_sha_mismatch \
+    'awk '"'"'/^SHA256:/ && !d {printf "SHA256: %064d\n", 0; d = 1; next} {print}'"'"' Packages > P && mv P Packages' \
+    "SHA256 differs from the file"
+pkr_refusal apt_repo_check_refuses_missing_arch \
+    'rm debs/kernrift_'"$PKR_VER"'_arm64.deb && pkr_index .' \
+    "the newest version $PKR_VER has no arm64 package"
+pkr_refusal apt_repo_check_refuses_duplicate \
+    'cp debs/kernrift_'"$PKR_VER"'_amd64.deb debs/kernrift_'"$PKR_VER"'_zcopy.deb && pkr_index .' \
+    "duplicate (Package, Version, Architecture) = (kernrift, $PKR_VER, amd64)"
+pkr_refusal apt_repo_check_refuses_name_mismatch \
+    'pkr_reldeb "$PKR_L_amd64" debs/kernrift_0.0.8_amd64.deb 0.0.9 && pkr_index .' \
+    "its control says kernrift_0.0.9_amd64 -- the file name and the control disagree"
+pkr_refusal apt_repo_refuses_local_build \
+    'cp "$PKR_L_amd64" debs/ && pkr_index .' \
+    "kernrift_${PKR_VER}_amd64_local.deb: a local build (X-KernRift-Build: local)"
+[ -f "$PKR/SUMS" ] && awk 'NR == 1 {$1 = substr($1, 1, 63) (substr($1, 64) == "0" ? "1" : "0")} {print $1 "  " $2}' "$PKR/SUMS" > "$PKR/SUMS.bad"
+pkr_refusal apt_repo_check_refuses_sums_mismatch 'true' \
+    "usr/bin/krc is not the released krc-linux-x86_64" "$PKR/SUMS.bad"
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row apt_repo_failure_leaves_live_metadata "$PKR_WHY"
+elif [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_failure_leaves_live_metadata ($PKR_FWHY)"
+else
+    # Two SIGNING runs that fail, on a writable repo with live signed metadata: (a) a bad .deb (refused before
+    # anything is built); (b) a good repo whose signing fails after the staging directory is built (shims: curl
+    # supplies the fixture SHA256SUMS, gpg has the key but cannot sign). Both: exit 1, every live metadata file
+    # byte-identical, no .staging.* left.
+    mkdir -p "$PKR/shim_fail"
+    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && cp "%s" "$2"; shift; done\n' "$PKR/SUMS" > "$PKR/shim_fail/curl"
+    printf '#!/bin/sh\ncase "$*" in *--list-secret-keys*) exit 0 ;; esac\necho "gpg shim: cannot sign" >&2; exit 1\n' > "$PKR/shim_fail/gpg"
+    chmod +x "$PKR/shim_fail/curl" "$PKR/shim_fail/gpg"
+    pkr_bad=""
+    for leg in bad_deb sign_fails; do
+        r="$PKR/repo_live_$leg"; pkr_fixture "live_$leg"
+        for f in Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc; do printf 'live %s\n' "$f" > "$r/$f"; done
+        [ $leg = bad_deb ] && { cp "$PKR_L_amd64" "$r/debs/"; pkr_index "$r"; }
+        m0=$(cd "$r" && sha256sum Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+        out=$(PATH="$PKR/shim_fail:$PATH" timeout -k 5 120 bash "$PKR_APT" --key=PKRTESTKEY "$r" 2>&1); rc=$?
+        m1=$(cd "$r" && sha256sum Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+        st=$(ls -a "$r" | grep '^\.staging' | tr '\n' ' ')
+        case $leg in
+            bad_deb) want="a local build" ;;
+            sign_fails) want="gpg could not sign Release"
+                        command -v dpkg-scanpackages > /dev/null 2>&1 || want="dpkg-scanpackages (dpkg-dev) is required" ;;
+        esac
+        if [ "$rc" != 1 ] || ! printf '%s' "$out" | grep -qF "$want" || [ "$m0" != "$m1" ] || [ -n "$st" ]; then
+            pkr_bad="$leg: rc=$rc (want 1, '$want'); metadata $([ "$m0" = "$m1" ] && echo same || echo CHANGED); staging left: '$st'; $(printf '%s' "$out" | tail -1)"; break
+        fi
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_failure_leaves_live_metadata: PASS (bad .deb, and a signing failure after staging: live metadata byte-identical, staging removed)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_failure_leaves_live_metadata ($pkr_bad)"; fi
+fi
+
+TOTAL=$((TOTAL + 1))
+# The option parser accepts exactly --check-only, --key=, --sums= (and rejects any other -option); the only
+# environment variable read is KERNRIFT_APT_KEY (every other upper-case variable is assigned in the script);
+# --sums= without --check-only, and an unknown option, are refused before anything runs. No dpkg needed.
+pkr_bad=""
+labels=$(awk '/^for a in "\$@"; do$/ {on = 1; next} on && /^done$/ {exit} on' "$PKR_APT" | grep -oE '^ +[^ ]+\)' | tr -d ' ' | tr '\n' ' ')
+[ "$labels" = "--check-only) --key=*) --sums=*) -*) *) " ] || pkr_bad="option labels are '$labels'"
+refs=$(grep -v '^ *#' "$PKR_APT" | grep -oE '\$\{?[A-Z_][A-Z0-9_]*' | tr -d '${' | sort -u)
+for v in $refs; do
+    [ "$v" = KERNRIFT_APT_KEY ] && continue
+    grep -v '^ *#' "$PKR_APT" | grep -qE "(^|[ ;(])$v=" || pkr_bad="${pkr_bad:-reads \$$v, which the script never assigns (an environment switch?)}"
+done
+r="$PKR/noswitch"; mkdir -p "$r/debs"
+out=$(timeout -k 5 30 bash "$PKR_APT" --key=X --sums=/dev/null "$r" 2>&1); rc=$?
+{ [ "$rc" = 2 ] && printf '%s' "$out" | grep -qF -- "--sums= is accepted only with --check-only"; } || pkr_bad="${pkr_bad:-'--key=X --sums=FILE' (no --check-only): rc=$rc, $out}"
+for o in --force --skip-check --no-sums --check-only=0; do
+    out=$(timeout -k 5 30 bash "$PKR_APT" --check-only "$o" "$r" 2>&1); rc=$?
+    { [ "$rc" = 2 ] && printf '%s' "$out" | grep -qF "unknown option '$o'"; } || pkr_bad="${pkr_bad:-'$o': rc=$rc, $out}"
+done
+if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_has_no_skip_switch: PASS (options: --check-only --key= --sums=; env: KERNRIFT_APT_KEY only; --sums without --check-only refused)"
+else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_has_no_skip_switch ($pkr_bad)"; fi
+
+TOTAL=$((TOTAL + 1))
+# No key material and no private path under packaging/: no PRIVATE KEY block, no secret keyring, no key ID or
+# home / .gnupg path in the scripts; a tracked public keyring, if any, holds exactly the repo key.
+PKR_FPR=8D9ECA0E5D57A461F915B1D27EFA44E68B10EA02
+pkr_bad=""
+hit=$(grep -rlE -- '-----BEGIN [A-Z ]*PRIVATE KEY' "$PKR_ROOT/packaging" 2> /dev/null | tr '\n' ' ')
+[ -z "$hit" ] || pkr_bad="a PRIVATE KEY block in: $hit"
+hit=$(find "$PKR_ROOT/packaging" \( -name 'secring*' -o -name '*.sec' -o -name 'private-keys-v1.d' -o -name 'trustdb.gpg' \) 2> /dev/null | tr '\n' ' ')
+[ -z "$hit" ] || pkr_bad="${pkr_bad:-secret keyring material: $hit}"
+hit=$(grep -nE '\b[0-9A-Fa-f]{16}([0-9A-Fa-f]{24})?\b|/home/|\.gnupg' "$PKR_DEB" "$PKR_APT" | grep -v ':[0-9]*: *#' | head -2)
+[ -z "$hit" ] || pkr_bad="${pkr_bad:-a key ID or private path in a script: $hit}"
+for k in $(find "$PKR_ROOT/packaging" \( -name '*.gpg' -o -name '*.asc' \) 2> /dev/null); do
+    if ! command -v gpg > /dev/null 2>&1; then pkr_bad="${pkr_bad:-$k is tracked and no gpg here to verify it holds only the repo key}"; break; fi
+    fprs=$(gpg --batch --show-keys --with-colons "$k" 2> /dev/null | awk -F: '/^fpr/ {print $10}' | tr '\n' ' ')
+    [ "$fprs" = "$PKR_FPR " ] || pkr_bad="${pkr_bad:-$k holds '$fprs', want only $PKR_FPR}"
+done
+if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  packaging_has_no_private_key: PASS (no private key, secret keyring, key ID or private path under packaging/)"
+else FAIL=$((FAIL + 1)); echo "FAIL: packaging_has_no_private_key ($pkr_bad)"; fi
+
+TOTAL=$((TOTAL + 1))
+# The generator (scripts/update-packaging.sh, what release.yml runs) emits the wrapper layout for AUR and
+# Homebrew: run OFFLINE (SUMS_FILE, curl shimmed) on a scratch copy at version 9.9.9, then run the generated
+# PKGBUILD's package() on stub sources and inspect the formula and .SRCINFO.
+if ! command -v python3 > /dev/null 2>&1; then skip_row packaging_manifests_install_wrapper "no python3 (the generator needs it)"
+else
+    W="$PKR/manifests"; rm -rf "$W"; mkdir -p "$W/scripts" "$W/packaging" "$W/bucket"
+    cp "$PKR_ROOT/scripts/update-packaging.sh" "$W/scripts/"; cp -r "$PKR_ROOT/packaging/aur" "$PKR_ROOT/packaging/homebrew" "$W/packaging/"
+    cp "$PKR_ROOT/packaging/kr.sh" "$W/packaging/"; cp "$PKR_ROOT/bucket/kernrift.json" "$W/bucket/"; cp -r "$PKR_ROOT/std" "$W/"
+    for n in krc-linux-x86_64 krc-linux-arm64 kr-linux-x86_64 kr-linux-arm64 krc-macos-x86_64 krc-macos-arm64 \
+             kr-macos-x86_64 kr-macos-arm64 krc-windows-x86_64.zip krc-windows-arm64.zip LICENSE; do
+        printf '%s  %s\n' "$(printf 'fixture %s' "$n" | sha256sum | cut -d' ' -f1)" "$n"
+    done > "$W/SUMS"
+    rm -f "$PKR"/called.*
+    out=$(cd "$W" && PATH="$PKR/shim:$PATH" SUMS_FILE="$W/SUMS" timeout -k 5 60 bash scripts/update-packaging.sh 9.9.9 2>&1); rc=$?
+    pkr_bad=""; called=$(pkr_called); krsh=$(sha256sum < "$PKR_ROOT/packaging/kr.sh" | cut -d' ' -f1)
+    [ "$rc" = 0 ] && [ -z "$called" ] || pkr_bad="the offline generator: rc=$rc, called '$called': $(printf '%s' "$out" | tail -1)"
+    if [ -z "$pkr_bad" ]; then
+        mkdir -p "$W/src" "$W/pkg"
+        pkr_bad=$(cd "$W" && bash -c '
+            set -u; source packaging/aur/PKGBUILD
+            want_krbin_x="'"$(awk '$2 == "kr-linux-x86_64" {print $1}' "$W/SUMS")"'"; want_krbin_a="'"$(awk '$2 == "kr-linux-arm64" {print $1}' "$W/SUMS")"'"
+            case " ${depends[*]} " in *" bash "*) ;; *) echo "depends lacks bash: ${depends[*]}"; exit ;; esac
+            for arch in x86_64 aarch64; do
+                eval "src=(\"\${source_$arch[@]}\"); sum=(\"\${sha256sums_$arch[@]}\")"
+                [ ${#src[@]} = ${#sum[@]} ] || { echo "$arch: ${#src[@]} sources, ${#sum[@]} sums"; exit; }
+                aa=$arch; [ $arch = aarch64 ] && aa=arm64
+                ok_bin=""; ok_sh=""
+                for i in "${!src[@]}"; do
+                    case "${src[$i]}" in
+                        kr::*) echo "$arch: still installs the runner as kr: ${src[$i]}"; exit ;;
+                        "kr-bin::https://github.com/Heniokhos-Systems/KernRift/releases/download/v9.9.9/kr-linux-$aa")
+                            w=$want_krbin_x; [ $aa = arm64 ] && w=$want_krbin_a
+                            [ "${sum[$i]}" = "$w" ] && ok_bin=1 ;;
+                        "kr.sh::https://raw.githubusercontent.com/Heniokhos-Systems/KernRift/v9.9.9/packaging/kr.sh")
+                            [ "${sum[$i]}" = "'"$krsh"'" ] && ok_sh=1 ;;
+                    esac
+                done
+                [ -n "$ok_bin" ] || { echo "$arch: no kr-bin source with the SHA256SUMS hash"; exit; }
+                [ -n "$ok_sh" ] || { echo "$arch: no kr.sh source with the tree'"'"'s kr.sh hash"; exit; }
+                for s in "${src[@]}"; do n=${s%%::*}; [ -f "src/$n" ] || printf "%s" "$n" > "src/$n"; done
+            done
+            cp packaging/kr.sh src/kr.sh
+            srcdir="$PWD/src"; pkgdir="$PWD/pkg"; package > /dev/null 2>&1 || { echo "package() failed"; exit; }
+            cmp -s pkg/usr/bin/kr packaging/kr.sh || { echo "package(): usr/bin/kr is not kr.sh"; exit; }
+            [ "$(cat pkg/usr/bin/kr-bin 2> /dev/null)" = kr-bin ] || { echo "package(): usr/bin/kr-bin is not the kr-bin source"; exit; }
+            [ "$(cat pkg/usr/bin/krc 2> /dev/null)" = krc ] || { echo "package(): usr/bin/krc is not the krc source"; exit; }
+            for b in krc kr-bin kr; do [ -x pkg/usr/bin/$b ] || { echo "package(): usr/bin/$b not executable"; exit; }; done
+            # the hash rows are labelled with what they hash: a "# kr" label on the runner would mislead a reader
+            for l in kr-bin kr.sh; do [ "$(grep -c "'"'"'  # $l\$" packaging/aur/PKGBUILD)" = 2 ] || { echo "PKGBUILD: not two hash rows labelled # $l"; exit; }; done
+            ! grep -q "'"'"'  # kr\$" packaging/aur/PKGBUILD || { echo "PKGBUILD: a hash row labelled # kr"; exit; }
+        ' 2>&1)
+    fi
+    if [ -z "$pkr_bad" ]; then
+        rb="$W/packaging/homebrew/kernrift.rb"
+        [ "$(grep -c 'resource "kr-bin" do' "$rb")" = 4 ] || pkr_bad="formula: $(grep -c 'resource "kr-bin" do' "$rb") kr-bin resources, want 4"
+        ! grep -q 'resource "kr" do' "$rb" || pkr_bad="${pkr_bad:-formula: still a resource \"kr\" (the runner installed as kr)}"
+        grep -A2 'resource "kr_sh" do' "$rb" | tr -d '\n' | grep -qF 'url "#{RAW}/packaging/kr.sh"    sha256 "'"$krsh"'"' \
+            || pkr_bad="${pkr_bad:-formula: no kr_sh resource at #{RAW}/packaging/kr.sh with the tree's hash}"
+        grep -qF 'resource("kr-bin").stage { bin.install Dir["*"].first => "kr-bin" }' "$rb" || pkr_bad="${pkr_bad:-formula: kr-bin is not installed as kr-bin}"
+        grep -qF 'resource("kr_sh").stage { bin.install Dir["*"].first => "kr" }' "$rb" || pkr_bad="${pkr_bad:-formula: kr.sh is not installed as kr}"
+        grep -qE 'chmod 0755, \[.*bin/"kr-bin".*bin/"kr"\]' "$rb" || pkr_bad="${pkr_bad:-formula: no chmod 0755 of kr-bin and kr}"
+        grep -qF 'assert_match "9.9.9", shell_output("#{bin}/kr --version")' "$rb" || pkr_bad="${pkr_bad:-formula: the test does not run kr --version}"
+        si="$W/packaging/aur/.SRCINFO"
+        grep -qx $'\tdepends = bash' "$si" || pkr_bad="${pkr_bad:-.SRCINFO: no depends = bash}"
+        [ "$(grep -c '= kr.sh::https://raw.githubusercontent.com/Heniokhos-Systems/KernRift/v9.9.9/packaging/kr.sh' "$si")" = 2 ] \
+            || pkr_bad="${pkr_bad:-.SRCINFO: kr.sh is not in both source arrays}"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  packaging_manifests_install_wrapper: PASS (generated offline: PKGBUILD package() installs kr = kr.sh + kr-bin; formula kr_sh + kr-bin, chmod, kr --version test; .SRCINFO)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: packaging_manifests_install_wrapper ($pkr_bad)"; fi
+fi
+chmod -R u+w "$PKR" 2> /dev/null
+}
+pkr_rows
 
 # The built runner binary, when present, must agree too. Built by `make kr-runner`.
 TOTAL=$((TOTAL + 1))
