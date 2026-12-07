@@ -92,21 +92,29 @@ fn bad() {
 }
 
 fn tail() {
-    memset(got, 0xFF, 128)
-    eq(thr_get_affinity(0, got, 128), 0, 30)
-    u64 cpus = 0
+    // The reference: the raw syscall into a ZEROED buffer (independent of the
+    // library), and the highest CPU in it.
+    u64[16] ref
+    memset(ref, 0, 128)
+    if get_arch_id() == 1 { syscall_raw(204, 0, 128, ref, 0, 0, 0) }
+    if get_arch_id() == 2 { syscall_raw(123, 0, 128, ref, 0, 0, 0) }
     u64 last = 0
     u64 c = 0
     while c < 1024 {
-        if ((load64(got + (c / 64) * 8) >> (c % 64)) & 1) != 0 {
-            cpus = cpus + 1
-            last = c
-        }
+        if ((load64(ref + (c / 64) * 8) >> (c % 64)) & 1) != 0 { last = c }
+        c = c + 1
+    }
+    memset(got, 0xFF, 128)
+    eq(thr_get_affinity(0, got, 128), 0, 30)
+    u64 cpus = 0
+    c = 0
+    while c < 1024 {
+        if ((load64(got + (c / 64) * 8) >> (c % 64)) & 1) != 0 { cpus = cpus + 1 }
         c = c + 1
     }
     if cpus < 1 { exit(31) }
-    // Every byte past the highest CPU's word must be 0 (the kernel fills at most
-    // its cpumask size, a multiple of 8 bytes covering every possible CPU).
+    // Every byte past the reference's highest CPU word must be 0 (the 0xFF
+    // prefill shows any byte the library did not clear).
     u64 b = (last / 64 + 1) * 8
     while b < 128 {
         if load8(got + b) != 0 { exit(32) }

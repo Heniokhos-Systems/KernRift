@@ -31,9 +31,17 @@
 //                                   // thread); mask 8..128 bytes, a multiple of 8, nonempty;
 //                                   // bit i = CPU i. 0, or THR_EINVAL / THR_EPERM / THR_ENOSYS
 //   thr_get_affinity(h, mask, bytes) -> u64 // 0 (bytes past what the kernel filled are
-//                                   // zeroed), or THR_E*
+//                                   // zeroed), or THR_E*. The buffer must cover every
+//                                   // POSSIBLE CPU of the machine (the kernel's nr_cpu_ids),
+//                                   // or the kernel refuses with EINVAL: 128 bytes always
+//                                   // works; a smaller one can fail on a machine whose
+//                                   // possible CPUs are e.g. 0-127.
+//   thr_set_affinity may be narrowed silently by the kernel to the CPUs the
+//   thread's cpuset allows; thr_get_affinity reports what was really applied.
 //   thr_current_cpu() -> u64        // the CPU the caller runs on now (a hint); all ones if unknown
-//   THR_E* use Linux errno numbers on every provider.
+//   THR_E* use Linux errno numbers on every provider, and the affinity calls
+//   return only these three: a kernel ESRCH (the thread exited meanwhile),
+//   EFAULT or any other error is reported as THR_EINVAL.
 //
 //   static u64 tp_n, TP_MAX = 32, TP_STACK_SIZE = 0x200000
 //   thread_pool_init(n)  thread_pool_submit(wid, fn_ptr, a0, a1, a2)
@@ -1160,6 +1168,15 @@ fn _kr_thr_live_tid(u64 h) -> u64 {
     return atomic_load(h + 8) & 0xFFFFFFFF
 }
 
+// A kernel errno (positive) -> the THR_E* the API promises (pure): EINVAL,
+// EPERM and ENOSYS are kept; ESRCH (the thread exited between the tid check and
+// the call), EFAULT and anything else become THR_EINVAL.
+fn _kr_thr_errno_map(u64 e) -> u64 {
+    if e == THR_EPERM { return THR_EPERM }
+    if e == THR_ENOSYS { return THR_ENOSYS }
+    return THR_EINVAL
+}
+
 // A mask is 8..128 bytes, a multiple of 8, with at least one bit set.
 fn _kr_thr_mask_ok(u64 mask, u64 bytes) -> u64 {
     if bytes < 8 || bytes > 128 || (bytes % 8) != 0 { return 0 }
@@ -1189,7 +1206,7 @@ fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
     if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
     u64 r = _kr_thr_sys(203, 122, t, mask_bytes, mask, 0, 0, 0)
     if r == 0 { return 0 }
-    return 0 - r
+    return _kr_thr_errno_map(0 - r)
 }
 
 // Thread h's affinity into mask (8..128 bytes, a multiple of 8); the bytes past
@@ -1200,7 +1217,7 @@ fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
     u64 t = _kr_thr_aff_tid(h)
     if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
     u64 r = _kr_thr_sys(204, 123, t, mask_bytes, mask, 0, 0, 0)
-    if r > 0x7FFFFFFFFFFFFFFF { return 0 - r }
+    if r > 0x7FFFFFFFFFFFFFFF { return _kr_thr_errno_map(0 - r) }
     if r < mask_bytes { memset(mask + r, 0, mask_bytes - r) }
     return 0
 }
