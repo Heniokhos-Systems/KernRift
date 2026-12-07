@@ -42795,13 +42795,45 @@ for TH_A in x86_64 arm64; do
 done
 TH_R=threads_hybrid_fallback_builds; TOTAL=$((TOTAL + 1))
 TH_BAD=""
+# Each build must exit 0, report no error, and produce the right format: the
+# fat container (KRBOFAT, all 8 slices, read back by tests/helpers/krbo_slices.py),
+# Mach-O 64 (0xFEEDFACF) with the arch's cputype, PE (MZ, PE\0\0) with the
+# arch's machine type.
 for TH_B in "fat" "x86_64 macos" "arm64 macos" "x86_64 windows" "arm64 windows"; do
-    rm -f $TH_D/hfb
+    rm -rf $TH_D/hfb $TH_D/hfbs
     if [ "$TH_B" = fat ]; then TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1)
     else TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=${TH_B% *} --target=${TH_B#* } "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1); fi
-    if [ ! -s $TH_D/hfb ] || printf '%s\n' "$TH_E" | grep -qi 'error'; then TH_BAD="$TH_BAD $TH_B: $(printf '%s\n' "$TH_E" | grep -m1 -i 'error' | cut -c1-120);"; fi
+    TH_RC=$?
+    if [ $TH_RC != 0 ] || [ ! -s $TH_D/hfb ] || printf '%s\n' "$TH_E" | grep -qi 'error'; then
+        TH_BAD="$TH_BAD $TH_B: rc $TH_RC $(printf '%s\n' "$TH_E" | grep -m1 -i 'error' | cut -c1-120);"; continue
+    fi
+    TH_F=$(python3 -I - "$TH_B" $TH_D/hfb "$DIR/helpers/krbo_slices.py" $TH_D/hfbs <<'THPY'
+import struct, subprocess, sys
+kind, path, helper, outdir = sys.argv[1:5]
+# any crash in this checker must print (an empty stdout is the PASS)
+sys.excepthook = lambda t, v, tb: print('format checker failed: %s: %s' % (t.__name__, v))
+d = open(path, 'rb').read()
+if kind == 'fat':
+    if d[:8] != b'KRBOFAT\0': print('not a KRBOFAT container'); sys.exit()
+    r = subprocess.run([sys.executable, '-I', helper, path, outdir], capture_output=True, text=True)
+    names = sorted(l.split()[0] for l in r.stdout.splitlines() if l.strip())
+    want = sorted(['linux-x64', 'linux-arm64', 'win-x64', 'win-arm64', 'mac-x64', 'mac-arm64', 'android-arm64', 'android-x64'])
+    if r.returncode != 0 or names != want: print('slices %s (rc %d)' % (' '.join(names), r.returncode))
+elif kind.endswith('macos'):
+    cpu = {'x86_64': 0x01000007, 'arm64': 0x0100000C}[kind.split()[0]]
+    if len(d) < 8 or struct.unpack_from('<II', d, 0) != (0xFEEDFACF, cpu): print('not Mach-O 64 for %s' % kind)
+else:
+    mach = {'x86_64': 0x8664, 'arm64': 0xAA64}[kind.split()[0]]
+    ok = len(d) > 0x40 and d[:2] == b'MZ'
+    if ok:
+        o = struct.unpack_from('<I', d, 0x3C)[0]
+        ok = d[o:o + 4] == b'PE\0\0' and struct.unpack_from('<H', d, o + 4)[0] == mach
+    if not ok: print('not PE with machine 0x%X' % mach)
+THPY
+)
+    [ -n "$TH_F" ] && TH_BAD="$TH_BAD $TH_B: $TH_F;"
 done
-if [ -z "$TH_BAD" ]; then th_pass $TH_R "a program using the whole #439 API builds fat and for --target=macos / --target=windows (x86_64, arm64) without errors"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "a program using the whole #439 API builds (rc 0, no error): fat KRBOFAT with all 8 slices, Mach-O 64 x86_64/arm64, PE x64/ARM64"
 else th_fail $TH_R "$TH_BAD"; fi
 
 rm -rf $TH_D

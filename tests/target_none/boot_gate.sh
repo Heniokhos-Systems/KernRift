@@ -4076,7 +4076,8 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
 #        CPUID type 1/2 with hyb=1), affinity {0} -> 0 and {1} -> 22 (EINVAL),
 #        thr_get_affinity = {0}, thr_current_cpu 0, thr_spawn_on {0} -> a fiber
 #        that ran (7) and {1} -> 0, every query on a fiber given 4 KiB of
-#        stack above a 4 KiB pattern that must survive (stack=ok) -- checked
+#        stack above a 12 KiB pattern (larger than the deepest library chain,
+#        ~4.7 KB) that must survive (stack=ok) -- checked
 #        as L_threads_core_{x86,a64}; boot/threads_fp_fiber_
 #        {x86,a64}.kr (f64 recurrences across fiber switches; arm64 also
 #        d8-d15 set around a switch while the other fiber overwrites them)
@@ -4137,12 +4138,16 @@ L12PY
             # and the 4 KiB query-fiber stack)
             line=$(l12_line "$WORK/thf_$a.ser" CORE)
             case "$a:$line" in
-                "x86:CORE type=3 hyb=0 "*|"x86:CORE type=1 hyb=1 "*|"x86:CORE type=2 hyb=1 "*|"a64:CORE type=3 hyb=0 "*) want_t=1 ;;
+                # x86 type=0 hyb=1: the hybrid flag is visible but leaf 0x1A is
+                # zero or out of range (e.g. KVM -cpu host). The hybrid-B0
+                # branch (type 1/2/0 with hyb=1) is NOT exercised on this box:
+                # TCG's default CPU has no hybrid flag, so it prints type=3 hyb=0.
+                "x86:CORE type=3 hyb=0 "*|"x86:CORE type=1 hyb=1 "*|"x86:CORE type=2 hyb=1 "*|"x86:CORE type=0 hyb=1 "*|"a64:CORE type=3 hyb=0 "*) want_t=1 ;;
                 *) want_t=0 ;;
             esac
             if [ $want_t = 1 ] && printf '%s\n' "$line" | grep -qE ' aff0=0 aff1=22 get=1 cur=0 spawn0=[1-9][0-9]* ran=7 spawn1=0 stack=ok$'; then
                 ok "L_threads_core_$a" "$line"
-            else bad "L_threads_core_$a" "want 'CORE type=3 hyb=0 (x86 also 1/2 with hyb=1) aff0=0 aff1=22 get=1 cur=0 spawn0=<nonzero> ran=7 spawn1=0 stack=ok', got '${line:-no CORE line}'"; fi
+            else bad "L_threads_core_$a" "want 'CORE type=3 hyb=0 (x86 also 1/2/0 with hyb=1) aff0=0 aff1=22 get=1 cur=0 spawn0=<nonzero> ran=7 spawn1=0 stack=ok', got '${line:-no CORE line}'"; fi
         else bad "L_threads_fibers_$a" "threads_fibers_$a.kr did not compile"; fi
         if [ $ok_pub = 0 ]; then bad "L_threads_fibers_control_unpublished_self_$a" "the per-CPU publish lines were not found exactly once -- the control never ran"
         else
