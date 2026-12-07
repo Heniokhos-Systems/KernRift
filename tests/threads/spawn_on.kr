@@ -4,7 +4,8 @@
 //   basic   threads_spawn_on_<arch>: a single-CPU mask; the thread's FIRST act
 //           reports thr_current_cpu() and thr_get_affinity(0); DURING-RUN it
 //           signals main and blocks -- main sees thr_affinity_status(h) = 0, never
-//           PENDING; still 0 after release (read before thr_join, which frees h). The invalid masks (empty; 0, 7, 136 bytes)
+//           PENDING; still 0 after release (read before thr_join, which frees h);
+//           after join `live` is back (handle, stack and mask copy freed). The invalid masks (empty; 0, 7, 136 bytes)
 //           each return 0 with the function never run and `live` unchanged.
 //   shared  threads_spawn_on_shared_buffer_<arch>: ONE mask buffer, rewritten for
 //           each spawn and zero-filled right after it; N = min(4, CPUs) threads to
@@ -19,7 +20,7 @@
 import "../../std/thread.kr"
 import "../../std/args.kr"
 
-static u64 live = 0
+static u64[8] live            // +0: blocks outstanding (an array: atomics take an address)
 static u64 fail_big = 0
 static u64[16] m
 static u64[16] orig
@@ -51,7 +52,14 @@ fn dealloc(u64 p) {
     atomic_sub(live, 1)
 }
 
-fn eq(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+// exit_group itself: the exit() builtin lowers to exit (93), not exit_group
+// (94), on Linux arm64 -- it ends only the calling thread, so a failing check
+// with a child still blocked would hang instead of reporting its code.
+fn die(u64 code) {
+    sys(231, 94, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
 
 fn one(u64 buf, u64 c) {
     memset(buf, 0, 128)
@@ -104,16 +112,18 @@ fn never(u64 x) -> u64 {
 
 fn basic() {
     u64[4] l
-    if cpus(l, 1) == 0 { exit(10) }
+    if cpus(l, 1) == 0 { die(10) }
     u64 c = load64(l)
     one(m, c)
+    u64 live0 = atomic_load(live)
     u64 h = thr_spawn_on(fn_addr("basic_body"), 0, 0, 0, m, 128)
-    if h == 0 { exit(11) }
+    if h == 0 { die(11) }
     while atomic_load(sync) == 0 { thr_yield() }
     eq(thr_affinity_status(h), 0, 12)
     atomic_store(sync + 8, 1)
     eq(thr_affinity_status(h), 0, 22)   // released, not yet joined (join frees h)
     eq(thr_join(h), 77, 13)
+    eq(atomic_load(live), live0, 23)    // thr_join freed the handle, the stack AND the copy
     eq(load64(rep), c + 1, 14)
     eq(load64(rep + 8), 1, 15)
     u64 before = atomic_load(live)
@@ -127,25 +137,25 @@ fn basic() {
     eq(thr_spawn_on(fn_addr("never"), 0, 0, 0, big, 128), 0, 19)
     eq(atomic_load(ran), 0, 20)
     eq(atomic_load(live), before, 21)
-    exit(42)
+    die(42)
 }
 
 fn shared_body(u64 slot) -> u64 {
     u64 r = rep + slot * 24
-    store64(r, thr_current_cpu() + 1)
+    atomic_store(r, thr_current_cpu() + 1)
     return slot
 }
 
 fn shared() {
     u64[4] l
     u64 n = cpus(l, 4)
-    if n < 2 { exit(30) }
+    if n < 2 { die(30) }
     u64[4] hs
     u64 i = 0
     while i < n {
         one(m, load64(l + i * 8))
         hs[i] = thr_spawn_on(fn_addr("shared_body"), i, 0, 0, m, 128)
-        if hs[i] == 0 { exit(31) }
+        if hs[i] == 0 { die(31) }
         // the caller reuses its buffer at once: rewrite it, then zero it
         one(m, load64(l + ((i + 1) % n) * 8))
         memset(m, 0, 128)
@@ -153,7 +163,10 @@ fn shared() {
     }
     i = 0
     while i < n {
-        eq(thr_affinity_status(hs[i]), 0, 33)   // before join: join frees the handle
+        // final once the user function has run (it reports first); read it
+        // before join, which frees the handle
+        while atomic_load(rep + i * 24) == 0 { thr_yield() }
+        eq(thr_affinity_status(hs[i]), 0, 33)
         eq(thr_join(hs[i]), i, 32)
         i = i + 1
     }
@@ -162,7 +175,7 @@ fn shared() {
         eq(load64(rep + i * 24), load64(l + i * 8) + 1, 34)
         i = i + 1
     }
-    exit(42)
+    die(42)
 }
 
 fn status_body(u64 x) -> u64 {
@@ -179,7 +192,7 @@ fn status_leg(u64 hook, u64 want, u64 base) {
     atomic_store(sync + 8, 0)
     _kr_thr_test_spawn_on_refuse = hook
     u64 h = thr_spawn_on(fn_addr("status_body"), 0, 0, 0, m, 128)
-    if h == 0 { exit(base) }
+    if h == 0 { die(base) }
     while atomic_load(sync) == 0 { thr_yield() }
     eq(thr_affinity_status(h), want, base + 1)
     atomic_store(sync + 8, 1)
@@ -189,32 +202,32 @@ fn status_leg(u64 hook, u64 want, u64 base) {
 
 fn status() {
     u64[4] l
-    if cpus(l, 1) == 0 { exit(40) }
+    if cpus(l, 1) == 0 { die(40) }
     one(m, load64(l))
-    status_leg(1, THR_EINVAL, 41)
-    status_leg(0, 0, 45)
-    exit(42)
+    status_leg(1, THR_EINVAL, 60)
+    status_leg(0, 0, 65)
+    die(42)
 }
 
 fn failfree() {
     u64[4] l
-    if cpus(l, 1) == 0 { exit(50) }
+    if cpus(l, 1) == 0 { die(50) }
     one(m, load64(l))
     u64 before = atomic_load(live)
     fail_big = 1
     eq(thr_spawn_on(fn_addr("never"), 0, 0, 0, m, 128), 0, 51)
     eq(atomic_load(ran), 0, 52)
     eq(atomic_load(live), before, 53)
-    exit(42)
+    die(42)
 }
 
 fn main() {
-    if sys_argc() < 2 { exit(2) }
+    if sys_argc() < 2 { die(2) }
     u64 a = sys_arg(1)
     u64 c = load8(a)
     if c == 98 { basic() }
     if c == 115 && load8(a + 1) == 104 { shared() }
     if c == 115 && load8(a + 1) == 116 { status() }
     if c == 102 { failfree() }
-    exit(3)
+    die(3)
 }

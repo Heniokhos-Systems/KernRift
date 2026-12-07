@@ -42760,11 +42760,12 @@ done
 # the keep-the-caller's-pointer mutant's measured lucky-run rate (100
 # separate-process rounds, Clopper-Pearson 99.9% upper bound p_u,
 # K = ceil(ln 1e-6 / ln p_u)), so that mutant fails at least one round with
-# probability >= 1 - 1e-6.
-TH_SO_K=6
+# probability >= 1 - 1e-6. Measured 2026-12-07: lucky 3/100 on x86_64 (native)
+# and 3/100 on arm64 (qemu-user) -> p_u = 0.1242 -> K = 7.
+TH_SO_K=7
 for TH_A in x86_64 arm64; do
     TH_AOK=0; or_runner $TH_A "threads_spawn_on_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/spawn_on.kr" $TH_D/so_$TH_A && TH_AOK=1
-    for TH_V in "basic|spawn_on|single-CPU mask: the thread's first act saw exactly that CPU and mask; status 0 during the run (never PENDING); 0 / 7 / 136 bytes and an empty mask -> 0, nothing ran, nothing allocated" \
+    for TH_V in "basic|spawn_on|single-CPU mask: the thread's first act saw exactly that CPU and mask; status 0 during the run (never PENDING); join freed the copy; 0 / 7 / 136 bytes and an empty mask -> 0, nothing ran, nothing allocated" \
                 "shared|spawn_on_shared_buffer|one mask buffer rewritten and zero-filled after each spawn: every thread landed on its own CPU, status 0 ($TH_SO_K separate processes)" \
                 "status|spawn_on_status|refuse hook on: THR_EINVAL during the run (never PENDING) and after release; off: 0; the rc came back" \
                 "failfree|spawn_on_copy_freed_on_failure|the stack allocation fails after the mask copy was taken -> 0, nothing ran, the allocation balance restored"; do

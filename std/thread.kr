@@ -39,6 +39,18 @@
 //   thr_set_affinity may be narrowed silently by the kernel to the CPUs the
 //   thread's cpuset allows; thr_get_affinity reports what was really applied.
 //   thr_current_cpu() -> u64        // the CPU the caller runs on now (a hint); all ones if unknown
+//   thr_spawn_on(fn_ptr, arg, stack, stack_bytes, mask, mask_bytes) -> h // thr_spawn, and
+//                                   // the new thread applies mask to itself before its
+//                                   // user function. The mask is checked first like
+//                                   // thr_set_affinity's (else 0: nothing allocated or
+//                                   // started) and COPIED into the handle (+72 pointer,
+//                                   // +80 size; thr_join frees it), so the caller may reuse
+//                                   // its buffer at once. 0 = not started.
+//   thr_affinity_status(h) -> u64   // +88: THR_AFF_PENDING (all ones) until the thread is
+//                                   // about to run its user function, then final: 0, or the
+//                                   // THR_E* the kernel gave (e.g. only offline CPUs: the
+//                                   // thread runs unpinned). 0 for a thr_spawn handle. Read
+//                                   // it before thr_join, which frees the handle.
 //   THR_E* use Linux errno numbers on every provider, and the affinity calls
 //   return only these three: a kernel ESRCH (the thread exited meanwhile),
 //   EFAULT or any other error is reported as THR_EINVAL.
@@ -67,7 +79,8 @@
 //   +0 self  +8 tid (u64 slot; the kernel writes the low 32 bits at clone and
 //   zeroes them, then futex-wakes, when the thread has left its stack)
 //   +16 fn  +24 arg  +32 rc  +40 stack_alloc (0: the caller's stack)
-//   +48 stack_bytes  +56 block_alloc  +64 arm64 mode-B slot  +72..127 reserved
+//   +48 stack_bytes  +56 block_alloc  +64 arm64 mode-B slot  +72 thr_spawn_on's
+//   mask copy (0: none)  +80 its size  +88 affinity status  +96..127 reserved
 // thr_join waits on the tid word with a SHARED futex wait (op 0): the kernel's
 // CLONE_CHILD_CLEARTID wake is shared, and a private waiter is never woken by
 // it. Every other wait in this library is private (op 128 / wake 129).
@@ -123,6 +136,10 @@
 //   _kr_thr_test_mprotect_fail is TEST-ONLY (0, the default, is off): when it
 //   is nonzero, re-protecting a provider stack's guard page before freeing it
 //   fails (EINVAL), so a test can show that the stack is then leaked.
+//   _kr_thr_test_spawn_on_refuse is TEST-ONLY (0, the default, is off): when it
+//   is nonzero, a thread started by thr_spawn_on hands the kernel an EMPTY mask
+//   instead of its copy (status THR_EINVAL, the thread runs unpinned); the
+//   caller's validation in thr_spawn_on is unaffected.
 //   _kr_thr_test_sysfs_root is TEST-ONLY (0, the default, is off): the address of
 //   a NUL-terminated directory read instead of /sys for every core-type read, the
 //   online set included (devices/system/cpu/online; unreadable = no CPUs); in that
@@ -175,6 +192,7 @@ static u64 _kr_tp_state = 0          // 0 idle, 1 job, 2 done, 3 stop requested,
 static u64 _kr_tp_test_pickup_gate = 0
 static u64 _kr_thr_test_tid_dirty = 0   // TEST-ONLY (see the header); 0 = off
 static u64 _kr_thr_test_mprotect_fail = 0   // TEST-ONLY (see the header); 0 = off
+static u64 _kr_thr_test_spawn_on_refuse = 0   // TEST-ONLY (see the header); 0 = off
 
 static u64 _kr_thr_inited = 0
 static u64 _kr_thr_mode_b = 0        // arm64: 1 when TPIDR_EL0 belonged to someone else at thr_init
@@ -475,6 +493,7 @@ fn _kr_thr_entry(u64 h) -> u64 {
         atomic_store(_kr_thr_tid_tab + load64(h + 64) * 16, _kr_thr_gettid())
     }
     _kr_thr_set_self(h)
+    if load64(h + 72) != 0 { _kr_thr_apply_copy(h) }
     u64 rc = call_ptr(load64(h + 16), load64(h + 24))
     atomic_store(h + 32, rc)
     return rc
@@ -507,7 +526,9 @@ fn _kr_thr_stack_free(u64 sa) {
     _kr_thr_dealloc(sa)
 }
 
-fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
+// mc / mb: thr_spawn_on's mask copy and its size (0, 0 for thr_spawn). On
+// failure nothing is kept -- except the copy, which the caller frees.
+fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mc, u64 mb) -> u64 {
     u64 blk = _kr_thr_alloc(192)
     if blk == 0 { return 0 }
     u64 h = (blk + 63) & 0xFFFFFFFFFFFFFFC0
@@ -516,6 +537,11 @@ fn _kr_thr_spawn_l(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
     store64(h + 16, fn_ptr)
     store64(h + 24, arg)
     store64(h + 56, blk)
+    if mc != 0 {
+        store64(h + 72, mc)
+        store64(h + 80, mb)
+        store64(h + 88, THR_AFF_PENDING)   // before the clone: never read as final early
+    }
     // Test hook: leave the tid slot's upper half dirty, as a reused block
     // would, before the zeroing store below.
     if _kr_thr_test_tid_dirty != 0 { store64(h + 8, 0xFFFFFFFF00000000) }
@@ -571,6 +597,8 @@ fn _kr_thr_join_l(u64 h) -> u64 {
     u64 rc = atomic_load(h + 32)
     u64 sa = load64(h + 40)
     if sa != 0 { _kr_thr_stack_free(sa) }
+    u64 mc = load64(h + 72)
+    if mc != 0 { _kr_thr_dealloc(mc) }   // thr_spawn_on's mask copy
     _kr_thr_dealloc(load64(h + 56))
     return rc
 }
@@ -619,7 +647,7 @@ fn _kr_thr_park_b0(u64 addr, u64 expected) {
 
 fn thr_spawn(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
     thr_init()
-    if _kr_thr_provider_l() != 0 { return _kr_thr_spawn_l(fn_ptr, arg, stack, stack_bytes) }
+    if _kr_thr_provider_l() != 0 { return _kr_thr_spawn_l(fn_ptr, arg, stack, stack_bytes, 0, 0) }
     if _kr_thr_provider_b0() != 0 { return _kr_thr_spawn_b0(fn_ptr, arg, stack, stack_bytes) }
     return 0
 }
@@ -699,6 +727,7 @@ const u64 THR_CORE_ALL = 0xFFFFFFFFFFFFFFFF   // "every online CPU" for thr_core
 const u64 THR_EPERM = 1
 const u64 THR_EINVAL = 22
 const u64 THR_ENOSYS = 38
+const u64 THR_AFF_PENDING = 0xFFFFFFFFFFFFFFFF   // thr_affinity_status before the thread starts
 
 static u8[1024] _kr_thr_topo_type        // one THR_CORE_* per logical CPU
 static u64[16] _kr_thr_topo_online       // 1024-bit online set
@@ -1226,6 +1255,53 @@ fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
 fn thr_current_cpu() -> u64 {
     if _kr_thr_provider_l() != 0 { return _kr_thr_getcpu() }
     return 0xFFFFFFFFFFFFFFFF
+}
+
+// ------------------------------------------ thr_spawn_on (#439 step 4)
+
+// In the new thread, before its user function: apply the handle's own mask copy
+// (+72, +80) to itself and publish the outcome at +88 (0 or THR_E*). The refuse
+// hook (TEST-ONLY) hands the kernel an empty mask instead.
+fn _kr_thr_apply_copy(u64 h) {
+    u64 mc = load64(h + 72)
+    u64[16] empty
+    if _kr_thr_test_spawn_on_refuse != 0 {
+        memset(empty, 0, 128)
+        mc = empty
+    }
+    u64 r = _kr_thr_sys(203, 122, 0, load64(h + 80), mc, 0, 0, 0)
+    u64 st = 0
+    if r != 0 { st = _kr_thr_errno_map(0 - r) }
+    atomic_store(h + 88, st)
+}
+
+// thr_spawn with a CPU mask the new thread applies to itself before its user
+// function runs. The mask is validated first (8..128 bytes, a multiple of 8,
+// nonempty; else 0 is returned and nothing is allocated or started) and COPIED,
+// so the caller may reuse or free its buffer as soon as this returns. 0 = not
+// started (the copy is freed). The outcome: thr_affinity_status(h).
+fn thr_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 mask_bytes) -> u64 {
+    thr_init()
+    if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return 0 }
+    if _kr_thr_provider_l() != 0 {
+        u64 mc = _kr_thr_alloc(mask_bytes)
+        if mc == 0 { return 0 }
+        memcpy(mc, mask, mask_bytes)
+        u64 h = _kr_thr_spawn_l(fn_ptr, arg, stack, stack_bytes, mc, mask_bytes)
+        if h == 0 { _kr_thr_dealloc(mc) }
+        return h
+    }
+    return 0
+}
+
+// thr_spawn_on's outcome for a not-yet-joined handle: THR_AFF_PENDING until the
+// thread is about to enter its user function, then final -- 0 (pinned) or THR_E*
+// (the kernel refused the mask; the thread runs unpinned). A thr_spawn handle
+// reads 0. Read it BEFORE thr_join: thr_join frees the handle.
+fn thr_affinity_status(u64 h) -> u64 {
+    if h == 0 { return THR_EINVAL }
+    if _kr_thr_provider_l() != 0 { return atomic_load(h + 88) }
+    return THR_ENOSYS
 }
 
 // -------------------------------------------------------------- the pool
