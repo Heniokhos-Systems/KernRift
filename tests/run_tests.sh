@@ -42755,6 +42755,33 @@ for TH_A in x86_64 arm64; do
     done
 done
 
+# ---- #439 step 4: thr_spawn_on (tests/threads/spawn_on.kr). The shared-buffer
+# row runs TH_SO_K separate processes and needs every one to pass: K comes from
+# the keep-the-caller's-pointer mutant's measured lucky-run rate (100
+# separate-process rounds, Clopper-Pearson 99.9% upper bound p_u,
+# K = ceil(ln 1e-6 / ln p_u)), so that mutant fails at least one round with
+# probability >= 1 - 1e-6.
+TH_SO_K=6
+for TH_A in x86_64 arm64; do
+    TH_AOK=0; or_runner $TH_A "threads_spawn_on_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/spawn_on.kr" $TH_D/so_$TH_A && TH_AOK=1
+    for TH_V in "basic|spawn_on|single-CPU mask: the thread's first act saw exactly that CPU and mask; status 0 during the run (never PENDING); 0 / 7 / 136 bytes and an empty mask -> 0, nothing ran, nothing allocated" \
+                "shared|spawn_on_shared_buffer|one mask buffer rewritten and zero-filled after each spawn: every thread landed on its own CPU, status 0 ($TH_SO_K separate processes)" \
+                "status|spawn_on_status|refuse hook on: THR_EINVAL during the run (never PENDING) and after release; off: 0; the rc came back" \
+                "failfree|spawn_on_copy_freed_on_failure|the stack allocation fails after the mask copy was taken -> 0, nothing ran, the allocation balance restored"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_N=${TH_X%%|*}; TH_P=${TH_X#*|}
+        TH_R=threads_${TH_N}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_AOK = 0 ]; then th_fail $TH_R "tests/threads/spawn_on.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_ROUNDS=1; [ $TH_M = shared ] && TH_ROUNDS=$TH_SO_K
+        TH_I=0; TH_RC=42
+        while [ $TH_I -lt $TH_ROUNDS ] && [ "$TH_RC" = 42 ]; do
+            TH_RC=$(th_exec $TH_A $TH_D/so_$TH_A 60 $TH_M); TH_I=$((TH_I + 1))
+        done
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_P"
+        else th_fail $TH_R "round $TH_I: exit $TH_RC, want 42 (the failing check is numbered in tests/threads/spawn_on.kr)"; fi
+    done
+done
+
 rm -rf $TH_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
