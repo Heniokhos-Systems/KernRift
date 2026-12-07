@@ -1,0 +1,39 @@
+// #440 rows, arm64 helper (the row concatenates it with one of the programs in this directory).
+// spawn_blocker: one extra thread of this process (clone with CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM =
+// 0x50F00, its own static stack) that never returns to KernRift code: it loops on a futex wait on a zero word, so it
+// stays alive, blocked, until the process ends. A thread-only exit of main leaves it running (the bug, #440).
+// spawn_late_exit42: the same clone, but the child sleeps 200 ms (nanosleep) and then ends the PROCESS itself with
+// exit_group(42) -- the row's witness that main's own syscall_raw exit ended only main's thread.
+// THR_EXIT is Linux's thread-only exit on this arch (what std/thread.kr's thread exit passes to syscall_raw).
+static u64[512] _blk_stk
+static u64[512] _late_stk
+const u64 THR_EXIT = 93
+
+fn spawn_blocker() {
+    u64 top = _blk_stk + 4096
+    asm {
+        "0xD281E000"; "0xF2A000A0";                 // movz x0, #0x0F00; movk x0, #5, lsl #16 -> 0x50F00
+        "0xD2800002"; "0xD2800003"; "0xD2800004";   // x2 = x3 = x4 = 0 (x1 = the stack top, from `in`)
+        "0xD2801B88"; "0xD4000001";                 // movz x8, #220 (clone); svc #0
+        "0xB5000100";                               // cbnz x0, +8 words (the parent goes on)
+        "0xD10043E0";                               // child: sub x0, sp, #16 (a zero word of its stack)
+        "0xD2801001"; "0xD2800002"; "0xD2800003";   // x1 = 128 (FUTEX_WAIT_PRIVATE), x2 = 0, x3 = 0 (no timeout)
+        "0xD2800C48"; "0xD4000001";                 // movz x8, #98 (futex); svc #0
+        "0x17FFFFFA"                                // b back to the futex setup
+    } in(top -> x1) clobbers(x0, x2, x3, x4, x8)
+}
+
+fn spawn_late_exit42() {
+    u64 top = _late_stk + 4096
+    asm {
+        "0xD281E000"; "0xF2A000A0";                 // x0 = 0x50F00
+        "0xD2800002"; "0xD2800003"; "0xD2800004";
+        "0xD2801B88"; "0xD4000001";                 // clone
+        "0xB50001A0";                               // cbnz x0, +13 words
+        "0xD10083E0"; "0xF900001F";                 // child: x0 = sp - 32; str xzr, [x0] (tv_sec 0)
+        "0xD2984009"; "0xF2A17D69"; "0xF9000409";   // x9 = 200000000; str x9, [x0, #8] (tv_nsec)
+        "0xD2800001"; "0xD2800CA8"; "0xD4000001";   // x1 = 0; movz x8, #101 (nanosleep); svc #0
+        "0xD2800540"; "0xD2800BC8"; "0xD4000001";   // x0 = 42; movz x8, #94 (exit_group); svc #0
+        "0x14000000"                                // b . (never reached)
+    } in(top -> x1) clobbers(x0, x2, x3, x4, x8, x9)
+}

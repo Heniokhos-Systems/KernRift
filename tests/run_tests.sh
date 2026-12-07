@@ -41889,6 +41889,70 @@ A1PY
 fi
 rm -rf $A1_D
 
+# --- #440: exit() ends the process (exit_group) ----------------------------
+# On Linux/Android, exit(), a return from main and a --debug trap must end the
+# whole PROCESS (exit_group), not only the calling thread (exit). Each program
+# in tests/exitgroup/ is concatenated after its arch's helper (blk_<arch>.kr),
+# which starts one more thread of the process with a raw clone; that thread
+# blocks on a futex for ever. A thread-only exit then leaves the process
+# running: the 10 s timeout (124) is the bug. x86_64 rows are controls (x86_64
+# always used exit_group). The passthrough rows pin that syscall_raw is never
+# remapped: its thread-only exit ends only main's thread, and the helper's
+# second thread then ends the process with 42 (a remap would give 5). The scan
+# rows count the exit words of one --debug program reaching every exit site:
+# no `movz x8, #93` / `li a7, 93` may remain, and exactly the listed number of
+# `movz x8, #94` / `li a7, 94`, each followed by its svc / ecall.
+EG_D=$SUITE_TMP/exitgroup; rm -rf $EG_D; mkdir -p $EG_D
+eg_build() {   # eg_build ARCH BE PROG [FLAGS] -> $EG_D/eg (0 when built)
+    local be=""; [ "$2" = legacy ] && be=--legacy
+    cat "$DIR/exitgroup/blk_$1.kr" "$DIR/exitgroup/$3.kr" > $EG_D/eg.kr
+    rm -f $EG_D/eg
+    EG_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 --target=linux $be $4 $EG_D/eg.kr -o $EG_D/eg 2>&1)
+    [ -f $EG_D/eg ] && chmod +x $EG_D/eg
+}
+for EG_V in "exit_code|exit_code||7|exit(7)" "main_return|main_return||9|return 9 from main" \
+            "debug_trap|debug_trap|--debug|1|a --debug bounds trap" "syscall_raw_passthrough|raw_passthrough||42|syscall_raw(thread exit) ends only main's thread"; do
+    IFS='|' read -r EG_N EG_P EG_F EG_W EG_WHAT <<< "$EG_V"
+    for EG_AB in "arm64 ir" "arm64 legacy" "riscv32 ir" "x86_64 ir" "x86_64 legacy"; do
+        read -r EG_A EG_B <<< "$EG_AB"
+        [ $EG_A = riscv32 ] && [ $EG_N = debug_trap ] && continue     # riscv32 has no --debug traps
+        EG_R=exit_group_${EG_N}_${EG_A}_${EG_B}; TOTAL=$((TOTAL + 1))
+        or_runner $EG_A "$EG_R" || continue
+        EG_PP=$EG_P; [ $EG_A = riscv32 ] && [ $EG_P = main_return ] && EG_PP=main_return_rv32
+        if ! eg_build $EG_A $EG_B $EG_PP "$EG_F"; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (does not build: $(printf '%s\n' "$EG_BERR" | grep -m1 -i error | cut -c1-140))"; continue; fi
+        EG_RC=$( (ulimit -c 0; timeout -k 2 10 $OR_R $EG_D/eg < /dev/null > /dev/null 2>&1; echo $?) )
+        if [ "$EG_RC" = "$EG_W" ]; then PASS=$((PASS + 1)); echo "  $EG_R: PASS ($EG_WHAT with a blocked thread alive -> status $EG_RC)"
+        elif [ "$EG_RC" = 124 ] || [ "$EG_RC" = 137 ]; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R ($EG_WHAT: the process outlived its main thread (timeout $EG_RC), want status $EG_W at once)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $EG_R ($EG_WHAT: status $EG_RC, want $EG_W)"; fi
+    done
+done
+for EG_V in "arm64 ir linux 8" "arm64 legacy linux 24" "arm64 ir android 8" "arm64 legacy android 24" "riscv32 ir linux 2"; do
+    read -r EG_A EG_B EG_T EG_N <<< "$EG_V"
+    EG_R=exit_group_sites_scan_${EG_A}_${EG_T}_${EG_B}; TOTAL=$((TOTAL + 1))
+    EG_P=scan; [ $EG_A = riscv32 ] && EG_P=scan_rv32
+    EG_BE=""; [ $EG_B = legacy ] && EG_BE=--legacy
+    EG_FL=--debug; [ $EG_A = riscv32 ] && EG_FL=""
+    rm -f $EG_D/sc
+    EG_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$EG_A --target=$EG_T $EG_BE $EG_FL "$DIR/exitgroup/$EG_P.kr" -o $EG_D/sc 2>&1)
+    if [ ! -s $EG_D/sc ]; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (does not build: $(printf '%s\n' "$EG_BERR" | grep -m1 -i error | cut -c1-140))"; continue; fi
+    EG_O=$(python3 - "$EG_A" $EG_D/sc <<'EGPY'
+import struct, sys
+arch, d = sys.argv[1], open(sys.argv[2], 'rb').read()
+old, new, trap = (0xD2800BA8, 0xD2800BC8, 0xD4000001) if arch == 'arm64' else (0x05D00893, 0x05E00893, 0x00000073)
+g = 4 if arch == 'arm64' else 2          # riscv32 is RV32IMC: 4-byte instructions on a 2-byte grain
+at = lambda o: struct.unpack_from('<I', d, o)[0]
+offs = range(0, len(d) - 3, g)
+nn = [o for o in offs if at(o) == new]
+nt = [o for o in nn if o + 8 <= len(d) and at(o + 4) == trap]
+print('%d %d %d' % (sum(1 for o in offs if at(o) == old), len(nn), len(nt)))
+EGPY
+)
+    read -r EG_OLD EG_NEW EG_NT <<< "$EG_O"
+    if [ "$EG_OLD" = 0 ] && [ "$EG_NEW" = "$EG_N" ] && [ "$EG_NT" = "$EG_N" ]; then PASS=$((PASS + 1)); echo "  $EG_R: PASS (--target=$EG_T: 0 thread-only exits, exactly $EG_N exit_group words, each followed by its trap)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (--target=$EG_T: $EG_OLD thread-only exit words (want 0), $EG_NEW exit_group words (want $EG_N), $EG_NT of them followed by the trap)"; fi
+done
+rm -rf $EG_D
+
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
 # SAME compile as the image, so it equals the image byte for byte -- also for
