@@ -3817,7 +3817,7 @@ fn main() {
 
 ## 25. Binary formats
 
-All twelve `--emit=` modes, and the two formats that are reached by other flags:
+All fourteen `--emit=` modes, and the two formats that are reached by other flags:
 
 | Format | Produced by | Use |
 |---|---|---|
@@ -3829,6 +3829,8 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
+| ELF shared library | `--emit=so` | A dynamic `.so` (x86_64 or arm64, Linux or Android) exporting every `@export` fn; see below |
+| Android APK | `--emit=apk` | A signed, installable Android package; see below |
 | Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
 | IR dump | `--emit=ir` | Text on **stdout**; no file is written |
@@ -3836,6 +3838,34 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | UEFI application | `--emit=uefi` | PE32+ image firmware loads and enters — needs `--target=none` |
 | Fat boot image | `--emit=fatimage` | ONE file, several boot paths (x86_64 multiboot + UEFI, arm64 `Image`) — needs `--target=none` and `--arch=x86_64,arm64` |
 | ESP32 flash image | `--arch=xtensa --freestanding --target=esp32` | Not an `--emit=` mode: the machine target selects it |
+
+### `--emit=so` and `--emit=apk`
+
+`--emit=so` writes a dynamic ELF shared library (`ET_DYN`). Every `@export` function is a dynamic symbol; each
+`extern fn` it calls is bound by the dynamic linker through a GOT slot (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT`)
+and an indirect stub. `DT_NEEDED` names libc; on Android only the libraries the code references (libdl,
+libandroid, liblog).
+
+`--emit=apk` writes a complete, signed, installable Android APK: a binary AXML manifest, the program as
+`lib/<abi>/libmain.so`, a 16 KiB-aligned ZIP and an APK signature scheme v2 block (ECDSA P-256 over a self-signed
+X.509v3 certificate). Its options:
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--apk-pkg=<name>` | The package name | `org.heniokhos.app` |
+| `--apk-label=<text>` | The app label (also the certificate's subject) | `KernRiftApp` |
+| `--apk-version-name=<text>` | `versionName` | `1.0` |
+| `--apk-version-code=<n>` | `versionCode` (decimal) | `1` |
+| `--apk-min-sdk=<n>` | `minSdkVersion`; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
+| `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
+| `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | a built-in debug key |
+| `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
+| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, up to 16 | none |
+| `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, up to 16 | none |
+| `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
+| `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
+
+`std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.
 
 ### `--emit=arxmod` and its three flags
 

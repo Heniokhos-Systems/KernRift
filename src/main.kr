@@ -11154,6 +11154,34 @@ fn main() {
                 write(1, "                              e.g. linux-x64,macos-arm64,win-x64\n", 65)
                 uint64 exe_help = "  --emit=elfexe|macho|pe|android        single-target executable; must match --target= (and --arch= for win-arm64 etc.)\n"
                 write(1, exe_help, str_len(exe_help))
+                uint64 h_apk0 = "  --emit=so                 dynamic ELF shared library (.so): @export fns are dynamic symbols, extern fns bound through the GOT\n"
+                write(1, h_apk0, str_len(h_apk0))
+                uint64 h_apk1 = "  --emit=apk                signed installable Android APK (AXML manifest, lib/<abi>/libmain.so, 16 KiB-aligned zip, v2 ECDSA P-256 signature)\n"
+                write(1, h_apk1, str_len(h_apk1))
+                uint64 h_apk2 = "    --apk-pkg=<name>          package name (default org.heniokhos.app)\n"
+                write(1, h_apk2, str_len(h_apk2))
+                uint64 h_apk3 = "    --apk-label=<text>        app label, also the certificate subject (default KernRiftApp)\n"
+                write(1, h_apk3, str_len(h_apk3))
+                uint64 h_apk4 = "    --apk-version-name=<text> versionName (default 1.0)\n"
+                write(1, h_apk4, str_len(h_apk4))
+                uint64 h_apk5 = "    --apk-version-code=<n>    versionCode (default 1)\n"
+                write(1, h_apk5, str_len(h_apk5))
+                uint64 h_apk6 = "    --apk-min-sdk=<n>         minSdkVersion (default 24; below 24 also signs v1)\n"
+                write(1, h_apk6, str_len(h_apk6))
+                uint64 h_apk7 = "    --apk-v1                  also sign with the v1 (JAR / PKCS#7) scheme\n"
+                write(1, h_apk7, str_len(h_apk7))
+                uint64 h_apk8 = "    --apk-key=<file>          P-256 private key, 32 raw bytes or 64 hex chars (default: a built-in debug key)\n"
+                write(1, h_apk8, str_len(h_apk8))
+                uint64 h_apk9 = "    --apk-icon=<png>          app icon (res/drawable/icon.png + resources.arsc)\n"
+                write(1, h_apk9, str_len(h_apk9))
+                uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable (no '.' -> android.permission.<name>)\n"
+                write(1, h_apk10, str_len(h_apk10))
+                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable (DEFLATE when smaller)\n"
+                write(1, h_apk11, str_len(h_apk11))
+                uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
+                write(1, h_apk12, str_len(h_apk12))
+                uint64 h_apk13 = "    --apk-media-service       add a classes.dex with a foreground mediaPlayback service\n"
+                write(1, h_apk13, str_len(h_apk13))
                 write(1, "  --emit=obj                relocatable .o (.obj on Windows)\n", 61)
                 write(1, "  --emit=lkm                Linux loadable kernel module (.ko)\n", 63)
                 write(1, "  --emit=asm                annotated assembly listing\n", 55)
