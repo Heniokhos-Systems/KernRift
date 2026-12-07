@@ -114,7 +114,11 @@
 //   holds the address of a word, each worker waits, before every load of its
 //   state word, until that word is nonzero and then 50 ms more.
 //
-// CORE TYPES (Linux/Android): x86 reads the hybrid PMU lists
+// CORE TYPES (Linux/Android): arm64 reads cpu<N>/cpu_capacity (one value
+// -> UNIFORM; otherwise the minimum -> EFF, every value above it -> PERF); with
+// no capacity files, regs/identification/midr_el1 (one implementer + part
+// number everywhere -> UNIFORM, else UNKNOWN); neither -> UNKNOWN.
+// x86 reads the hybrid PMU lists
 // /sys/devices/cpu_core/cpus (PERF) and cpu_atom/cpus (EFF); without them, CPUID:
 // no hybrid flag -> every online CPU UNIFORM; the hybrid flag but no OS data ->
 // the CPU that ran the detection gets its leaf-0x1A type and every other CPU is
@@ -956,6 +960,110 @@ fn _kr_thr_topo_x86() {
     _kr_thr_topo_flag = _kr_thr_fill_cpuid_types(_kr_thr_topo_type, _kr_thr_topo_online, flag, eax, cpu)
 }
 
+// ---- arm64 (#439 step 2): cpu_capacity, then MIDR ----
+static u64[1024] _kr_thr_topo_vals       // per-CPU values for the run-once init only
+
+fn _kr_thr_parse_dec(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    while load8(p + i) >= 48 && load8(p + i) <= 57 && i < 20 {
+        v = v * 10 + (load8(p + i) - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn _kr_thr_parse_hex(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    if load8(p) == 48 && (load8(p + 1) == 120 || load8(p + 1) == 88) { i = 2 }
+    loop {
+        u64 c = load8(p + i)
+        if c >= 48 && c <= 57 { v = v * 16 + (c - 48) }
+        else if c >= 97 && c <= 102 { v = v * 16 + (c - 87) }
+        else if c >= 65 && c <= 70 { v = v * 16 + (c - 55) }
+        else { break }
+        i = i + 1
+        if i > 18 { break }
+    }
+    return v
+}
+
+// The shared classification rule (pure; arm64 cpu_capacity, Windows
+// EfficiencyClass): over the online CPUs' values, one distinct value -> every
+// one UNIFORM; otherwise the minimum -> EFF and every value above it -> PERF.
+fn _kr_thr_classify_levels(u64 table, u64 online, u64 vals) {
+    u64 have = 0
+    u64 first = 0
+    u64 mn = 0
+    u64 same = 1
+    u64 i = 0
+    while i < 1024 {
+        if _kr_thr_bit(online, i) != 0 {
+            u64 v = load64(vals + i * 8)
+            if have == 0 {
+                first = v
+                mn = v
+                have = 1
+            } else {
+                if v != first { same = 0 }
+                if v < mn { mn = v }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 1024 {
+        if _kr_thr_bit(online, i) != 0 {
+            u64 t = THR_CORE_PERF
+            if same != 0 { t = THR_CORE_UNIFORM }
+            else if load64(vals + i * 8) == mn { t = THR_CORE_EFF }
+            store8(table + i, t)
+        }
+        i = i + 1
+    }
+}
+
+fn _kr_thr_topo_a64() {
+    u8[64] b
+    u64 vals = _kr_thr_topo_vals
+    u64 on = _kr_thr_topo_online
+    u64 ok = 1
+    u64 any = 0
+    u64 i = 0
+    while i < 1024 && ok != 0 {
+        if _kr_thr_bit(on, i) != 0 {
+            any = 1
+            if _kr_thr_sysfs_read("/devices/system/cpu/cpu", i, "/cpu_capacity", b, 64) == 0 { ok = 0 }
+            else { store64(vals + i * 8, _kr_thr_parse_dec(b)) }
+        }
+        i = i + 1
+    }
+    if any == 0 { return }
+    if ok != 0 {
+        _kr_thr_classify_levels(_kr_thr_topo_type, on, vals)
+        return
+    }
+    // No capacity data: MIDR -- one implementer + part number everywhere -> UNIFORM.
+    u64 first = 0xFFFFFFFFFFFFFFFF
+    i = 0
+    while i < 1024 {
+        if _kr_thr_bit(on, i) != 0 {
+            if _kr_thr_sysfs_read("/devices/system/cpu/cpu", i, "/regs/identification/midr_el1", b, 64) == 0 { return }
+            u64 h = _kr_thr_parse_hex(b)
+            u64 key = ((h >> 24) & 0xFF) * 0x10000 + ((h >> 4) & 0xFFF)
+            if first == 0xFFFFFFFFFFFFFFFF { first = key }
+            else if key != first { return }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 1024 {
+        if _kr_thr_bit(on, i) != 0 { store8(_kr_thr_topo_type + i, THR_CORE_UNIFORM) }
+        i = i + 1
+    }
+}
+
 fn _kr_thr_topo_init() {
     u64 st = _kr_thr_topo_state
     if atomic_load(st) == 2 { return }
@@ -965,6 +1073,8 @@ fn _kr_thr_topo_init() {
         _kr_thr_topo_online_fill()
         if get_arch_id() == 1 { _kr_thr_topo_x86() }
         if get_arch_id() == 8 { _kr_thr_topo_x86() }
+        if get_arch_id() == 2 { _kr_thr_topo_a64() }
+        if get_arch_id() == 7 { _kr_thr_topo_a64() }
         atomic_store(st, 2)
         return
     }
