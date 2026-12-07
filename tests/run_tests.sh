@@ -42588,6 +42588,18 @@ th_topo_fix_cap $TH_TF/threetier "1024 800 800 800 800 800 300 300 300 300 300 3
 TH_A72=0x00000000410fd083; TH_A53=0x00000000410fd034
 th_topo_fix_midr $TH_TF/midr_equal "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
 th_topo_fix_midr $TH_TF/midr_mixed "$TH_A72 $TH_A72 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53"
+# Variant/revision are ignored: same implementer + part number, r0p3 and r1p2 -> UNIFORM.
+th_topo_fix_midr $TH_TF/midr_varrev "$TH_A72 0x00000000411fd082 $TH_A72 0x00000000411fd082 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+# Any online CPU without a readable cpu_capacity -> MIDR decides for ALL (capacity
+# on CPUs 0-3 only, two different values there).
+th_topo_fix_midr $TH_TF/capmixed "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+th_topo_fix_midr $TH_TF/capmixed_midrmixed "$TH_A72 $TH_A72 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53"
+for TH_I in 0 1 2 3; do TH_C=1024; [ $TH_I -ge 2 ] && TH_C=446; echo $TH_C > $TH_TF/capmixed/devices/system/cpu/cpu$TH_I/cpu_capacity; echo $TH_C > $TH_TF/capmixed_midrmixed/devices/system/cpu/cpu$TH_I/cpu_capacity; done
+# A capacity file with no digits is UNREADABLE (not capacity 0): every CPU has one,
+# CPU 4's is garbage -> the MIDR path (equal MIDRs) -> UNIFORM.
+th_topo_fix_midr $TH_TF/capgarbage "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+for TH_I in 0 1 2 3 4 5 6 7 8; do echo 1024 > $TH_TF/capgarbage/devices/system/cpu/cpu$TH_I/cpu_capacity; done
+printf 'x\n' > $TH_TF/capgarbage/devices/system/cpu/cpu4/cpu_capacity
 TH_TOPO_INTEL="hybrid= 1  n= 14  perf= 6 eff= 8  uniform= 0 unknown= 0  canary= 0"
 for TH_A in x86_64 arm64; do
     TH_TOK=0; or_runner $TH_A "threads_topo_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/topo.kr" $TH_D/topo_$TH_A && TH_TOK=1
@@ -42619,7 +42631,11 @@ for TH_A in x86_64 arm64; do
                     "threetier|hybrid= 1  n= 12  perf= 6 eff= 6  uniform= 0 unknown= 0  canary= 0" \
                     "midr_equal|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
                     "midr_mixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 0 unknown= 9  canary= 0" \
-                    "intel|hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0"; do
+                    "intel|hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0" \
+                    "midr_varrev|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "capmixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "capmixed_midrmixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 0 unknown= 9  canary= 0" \
+                    "capgarbage|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0"; do
             TH_FN=${TH_V%%|*}; TH_WANT=${TH_V#*|}
             TH_R=threads_hybrid_sysfs_fixture_${TH_FN}_arm64; [ $TH_FN = intel ] && TH_R=threads_hybrid_sysfs_fixture_intel_ignored_arm64
             TOTAL=$((TOTAL + 1))
