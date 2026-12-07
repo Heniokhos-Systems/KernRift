@@ -115,9 +115,11 @@
 //   state word, until that word is nonzero and then 50 ms more.
 //
 // CORE TYPES (Linux/Android): arm64 reads cpu<N>/cpu_capacity (one value
-// -> UNIFORM; otherwise the minimum -> EFF, every value above it -> PERF); with
-// no capacity files, regs/identification/midr_el1 (one implementer + part
-// number everywhere -> UNIFORM, else UNKNOWN); neither -> UNKNOWN.
+// -> UNIFORM; otherwise the minimum -> EFF, every value above it -> PERF). If ANY
+// online CPU has no readable cpu_capacity (missing, or no leading digit), MIDR
+// decides for ALL: regs/identification/midr_el1, one implementer + part number
+// everywhere (variant and revision ignored) -> UNIFORM, else UNKNOWN; no MIDR
+// either -> UNKNOWN.
 // x86 reads the hybrid PMU lists
 // /sys/devices/cpu_core/cpus (PERF) and cpu_atom/cpus (EFF); without them, CPUID:
 // no hybrid flag -> every online CPU UNIFORM; the hybrid flag but no OS data ->
@@ -1034,7 +1036,9 @@ fn _kr_thr_topo_a64() {
     while i < 1024 && ok != 0 {
         if _kr_thr_bit(on, i) != 0 {
             any = 1
+            // A file without a leading digit (empty, "\n", garbage) is unreadable, not capacity 0.
             if _kr_thr_sysfs_read("/devices/system/cpu/cpu", i, "/cpu_capacity", b, 64) == 0 { ok = 0 }
+            else if load8(b) < 48 || load8(b) > 57 { ok = 0 }
             else { store64(vals + i * 8, _kr_thr_parse_dec(b)) }
         }
         i = i + 1
