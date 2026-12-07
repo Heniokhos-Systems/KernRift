@@ -647,6 +647,10 @@ fn emit_a64_blr(uint64 rn) {
 
 // Record an IAT fixup: patch_off = output offset of MOVZ instruction, slot = IAT slot index
 fn a64_win_fixup_add(uint64 patch_off, uint64 slot) {
+    // #424: record the slot for --minimal-imports, as x86_64's win_fixup_add does
+    // (codegen.kr) -- without it an arm64 image dropped the ws2_32 / bcrypt
+    // import descriptors of slots it calls through.
+    pe_note_iat_slot(slot)
     if a64_win_iat_fixup_count >= 4096 {
         cap_overflow("too many Windows import fixups", 4096, 0)
         fatal_exit()

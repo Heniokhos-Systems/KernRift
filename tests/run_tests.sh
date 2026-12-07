@@ -19955,6 +19955,81 @@ else
 fi
 rm -rf "$WSR_DIR"
 
+# #424: --minimal-imports keeps an optional DLL's import descriptor exactly when the image uses one of its IAT
+# slots (format_pe.kr pe_note_iat_slot: ws2_32 = slots 26..47, bcrypt = slot 49), on BOTH arches. The arm64
+# fixup recorder (codegen_aarch64.kr) never recorded a slot, so an arm64 image dropped ws2_32 / bcrypt while calling through their
+# (then unbound) slots. mi_dlls decodes the image's import descriptors (data directory 1, 20-byte entries up to
+# the null one, each Name) with od only, so the rows run on every host.
+MI_DIR=$SUITE_TMP/krc_mi_$$; rm -rf "$MI_DIR"; mkdir -p "$MI_DIR"
+mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separated
+    local f="$1" idt d nm o out=""
+    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
+    for ((d = idt; ; d += 20)); do
+        nm=$(pe_u "$f" $((d + 12)) 4)
+        { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
+        o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
+        out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)"
+    done
+    echo "${out# }"
+}
+for MI_R in "ws2_32_kept mi_ws2|kernel32.dll ws2_32.dll" "unused_dropped mi_none|kernel32.dll" "bcrypt_kept mi_bcrypt|kernel32.dll bcrypt.dll"; do
+    MI_W=${MI_R#*|}; set -- ${MI_R%%|*}
+    for MI_A in x86_64 arm64; do
+        for MI_M in "" --legacy; do
+            MI_N=min_imports_$1_$MI_A${MI_M:+_legacy}
+            TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+            if ! krc_raw --arch=$MI_A --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+                FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+            fi
+            MI_G=$(mi_dlls "$MI_DIR/o.exe")
+            if [ "$MI_G" = "$MI_W" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS ($MI_G)"
+            else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (imports '$MI_G', want '$MI_W')"; fi
+        done
+    done
+done
+# The flags describe the image being written: a fat build compiles win-x64 and win-arm64 in one process, and
+# pe_reset_import_use (emit_pe_headers_x64 / _a64) clears them per image. mi_fat.kr calls WSAStartup only in the
+# Windows x86_64 arm (get_arch_id() == 3), mi_fat_mirror.kr only in the arm64 one (== 4): whichever order
+# compile_fat builds the slices in, one of the two builds the non-using slice second -- where a missing reset leaks.
+# IR prunes the dead arm, so the non-using slice keeps only kernel32; --legacy keeps it (#430) and its routed call
+# still goes through the IAT, so both legacy slices keep ws2_32. The row prints the .krbo's slice order.
+for MI_R in "fat_reset mi_fat|kernel32.dll ws2_32.dll|kernel32.dll" "fat_reset_mirror mi_fat_mirror|kernel32.dll|kernel32.dll ws2_32.dll"; do
+    set -- ${MI_R%%|*}; MI_W=${MI_R#*|}; MI_WX=${MI_W%%|*}; MI_WA=${MI_W#*|}
+    for MI_K in ir legacy; do
+        MI_N=min_imports_$1_$MI_K; MI_M=""
+        [ $MI_K = legacy ] && { MI_M=--legacy; MI_WX="kernel32.dll ws2_32.dll"; MI_WA="kernel32.dll ws2_32.dll"; }
+        TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.krbo" "$MI_DIR/x.exe" "$MI_DIR/a.exe"
+        if ! command -v python3 > /dev/null 2>&1; then skip_row "$MI_N" "the slices need python3 (krbo_slice.py)"; continue; fi
+        if ! krc_raw --targets=win-x64,win-arm64 --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/o.krbo" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.krbo" ] \
+           || ! python3 "$DIR/helpers/krbo_slice.py" "$MI_DIR/o.krbo" 3 "$MI_DIR/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$MI_DIR/o.krbo" 4 "$MI_DIR/a.exe"; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build / slices: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_O=$(python3 -I "$DIR/helpers/krbo_slices.py" "$MI_DIR/o.krbo" "$MI_DIR/sl" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+        MI_GX=$(mi_dlls "$MI_DIR/x.exe"); MI_GA=$(mi_dlls "$MI_DIR/a.exe")
+        if [ "$MI_GX" = "$MI_WX" ] && [ "$MI_GA" = "$MI_WA" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (slice order ${MI_O% }; win-x64 '$MI_GX', win-arm64 '$MI_GA')"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (slice order ${MI_O% }; win-x64 '$MI_GX' want '$MI_WX'; win-arm64 '$MI_GA' want '$MI_WA')"; fi
+    done
+done
+# The minimal images RUN: WSAStartup succeeds and BCryptGenRandom fills 16 bytes (each exits 7) -- natively under
+# G-WIN, else Wine. The arm64 images run on CI's windows-11-arm (ci.yml).
+MI_WINE=$(wine_path)
+for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
+    set -- $MI_R
+    for MI_M in "" --legacy; do
+        MI_N=min_imports_$1_runs_x86_64${MI_M:+_legacy}_wine
+        TOTAL=$((TOTAL + 1))
+        if [ -z "$MI_WINE" ]; then wine_na "$MI_N"; continue; fi
+        rm -rf "$MI_DIR/w"; mkdir -p "$MI_DIR/w"
+        if ! krc_raw --arch=x86_64 --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_RC=$( ( cd "$MI_DIR/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+        if [ "$MI_RC" = 7 ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (exit 7)"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (exit $MI_RC, want 7)"; fi
+    done
+done
+rm -rf "$MI_DIR"
+
 echo ""
 echo "--- extern fn (libc linking) ---"
 # These tests link against the HOST gcc's libc. On cross-compile runs
@@ -20057,6 +20132,123 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_extir_$$.kr $SUITE_TMP/krc_extir_bin_$$ $SUITE_TMP/krc_extir_err_$$
+
+# #423: a macOS executable binds externs only on arm64 with the IR backend -- a GOT stub per extern
+# (`adrp x16; ldr x16; br x16`) whose slot is a DYLD_CHAINED_PTR_64_BIND to libSystem (ordinal 1). x86_64 (IR and
+# --legacy) and arm64 --legacy bind nothing, so a called extern nothing defines must be refused there, as before
+# 044c8292 skipped the check for every macOS executable (codegen.kr macho_binds_externs, shared with main.kr's
+# stub decision). arm64 IR binds EVERY name: a name libSystem lacks fails at LAUNCH ("Symbol not found"), which
+# CI's macos-26 job checks; here the images are decoded (macho_imports: LC_DYLD_CHAINED_FIXUPS' imports).
+mo_u() { od -An -tu"$3" -j "$2" -N"$3" "$1" | tr -d ' \n'; }
+macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CHAINED_FIXUPS, or "nofixups"
+    local f="$1" n off i c cs d io so ic k w
+    n=$(mo_u "$f" 16 4); off=32
+    for ((i = 0; i < n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        if [ "$c" = $((0x80000034)) ]; then
+            d=$(mo_u "$f" $((off + 8)) 4); io=$(mo_u "$f" $((d + 8)) 4); so=$(mo_u "$f" $((d + 12)) 4); ic=$(mo_u "$f" $((d + 16)) 4)
+            local out="$ic"
+            for ((k = 0; k < ic; k++)); do
+                w=$(mo_u "$f" $((d + io + k * 4)) 4)
+                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$((d + so + (w >> 9))) count=64 2>/dev/null | tr '\0' '\n' | head -1)"
+            done
+            echo "$out"; return
+        fi
+        off=$((off + cs))
+    done
+    echo "nofixups"
+}
+mo_text() {   # <macho> -> "<file offset> <size>" of the code: __TEXT,__text (arm64 executables), else (x86_64
+             # executables have no sections: LC_UNIXTHREAD) the entry rip to the end of the __TEXT segment
+    local f="$1" n off i c cs k ns so tvm=0 tfo=0 tfs=0 rip=""
+    n=$(mo_u "$f" 16 4); off=32
+    for ((i = 0; i < n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        if [ "$c" = $((0x19)) ]; then
+            if [ "$(dd if="$f" bs=1 skip=$((off + 8)) count=16 2>/dev/null | tr -d '\0')" = "__TEXT" ]; then
+                tvm=$(mo_u "$f" $((off + 24)) 8); tfo=$(mo_u "$f" $((off + 40)) 8); tfs=$(mo_u "$f" $((off + 48)) 8)
+            fi
+            ns=$(mo_u "$f" $((off + 64)) 4)
+            for ((k = 0; k < ns; k++)); do
+                so=$((off + 72 + k * 80))
+                if [ "$(dd if="$f" bs=1 skip=$so count=16 2>/dev/null | tr -d '\0')" = "__text" ]; then
+                    echo "$(mo_u "$f" $((so + 48)) 4) $(mo_u "$f" $((so + 40)) 8)"; return
+                fi
+            done
+        elif [ "$c" = 5 ] && [ "$(mo_u "$f" $((off + 8)) 4)" = 4 ]; then
+            rip=$(mo_u "$f" $((off + 16 + 16 * 8)) 8)     # x86_THREAD_STATE64: rip is the 17th register
+        fi
+        off=$((off + cs))
+    done
+    if [ -n "$rip" ] && [ "$tfs" -gt 0 ]; then local s=$((rip - tvm + tfo)); echo "$s $((tfo + tfs - s))"; fi
+}
+MX_DIR=$SUITE_TMP/krc_mx_$$; rm -rf "$MX_DIR"; mkdir -p "$MX_DIR"
+MX_TXT="is never defined and this emit mode produces"
+MX_HX="macOS x86_64 executables bind no imports; use --emit=obj and link with the system linker."
+MX_HA="macOS arm64 binds externs from libSystem with the IR backend only; drop --legacy."
+for MX_R in "x86_64_ir|--arch=x86_64|$MX_HX" "x86_64_legacy|--arch=x86_64 --legacy|$MX_HX" "arm64_legacy|--arch=arm64 --legacy|$MX_HA"; do
+    IFS='|' read -r MX_K MX_F MX_H <<< "$MX_R"; MX_N=macho_extern_unresolved_refused_$MX_K
+    TOTAL=$((TOTAL + 1)); rm -f "$MX_DIR/o"
+    if krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_bad.kr" -o "$MX_DIR/o" > /dev/null 2> "$MX_DIR/err"; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (built, rc 0: nothing binds nosuchfn_kr423 in this executable)"
+    elif [ -e "$MX_DIR/o" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (refused but left an output file)"
+    elif ! grep -qF "extern fn 'nosuchfn_kr423' $MX_TXT" "$MX_DIR/err" || ! grep -qF "  $MX_H" "$MX_DIR/err"; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (refusal text or hint missing: $(tr '\n' '|' < "$MX_DIR/err" | cut -c1-200))"
+    else
+        PASS=$((PASS + 1)); echo "  $MX_N: PASS (refused with the hint, no output)"
+    fi
+done
+# arm64 IR binds: puts + fflush import _puts and _fflush; the unknown name imports _nosuchfn_kr423 (dyld decides, at launch).
+TOTAL=$((TOTAL + 1)); MX_WHY=""
+for MX_P in "macho_ext_good|2 1:_puts 1:_fflush" "macho_ext_bad|1 1:_nosuchfn_kr423"; do
+    rm -f "$MX_DIR/o"
+    if ! krc_raw --arch=arm64 --target=macos "$DIR/fixtures/${MX_P%%|*}.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        MX_WHY="$MX_WHY [${MX_P%%|*}: build: $(grep -m1 error "$MX_DIR/err" | cut -c1-100)]"; continue
+    fi
+    MX_G=$(macho_imports "$MX_DIR/o"); [ "$MX_G" = "${MX_P#*|}" ] || MX_WHY="$MX_WHY [${MX_P%%|*}: imports '$MX_G', want '${MX_P#*|}']"
+done
+if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_bound_arm64: PASS (_puts + _fflush / _nosuchfn_kr423: libSystem imports, ordinal 1)"
+else FAIL=$((FAIL + 1)); echo "  macho_extern_bound_arm64: FAIL ($MX_WHY)"; fi
+# An extern that is never called is never live: it builds everywhere and is imported nowhere (an imported dead
+# extern would make a correct arm64 program fail at launch).
+TOTAL=$((TOTAL + 1)); MX_WHY=""
+for MX_F in "--arch=x86_64" "--arch=x86_64 --legacy" "--arch=arm64 --legacy" "--arch=arm64"; do
+    rm -f "$MX_DIR/o"
+    if ! krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_uncalled.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        MX_WHY="$MX_WHY [$MX_F: build: $(grep -m1 error "$MX_DIR/err" | cut -c1-100)]"; continue
+    fi
+    if [ "$MX_F" = "--arch=arm64" ]; then MX_G=$(macho_imports "$MX_DIR/o"); [ "$MX_G" = 0 ] || MX_WHY="$MX_WHY [arm64 IR: imports '$MX_G', want 0]"; fi
+done
+if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_uncalled_builds: PASS (x86_64 IR / legacy, arm64 legacy / IR; arm64 IR imports nothing)"
+else FAIL=$((FAIL + 1)); echo "  macho_extern_uncalled_builds: FAIL ($MX_WHY)"; fi
+# F1: an extern called only in a dead compile-time OS arm is never refused, on any backend (refuse_unresolved_externs
+# asks dce_is_live, which prunes the arm everywhere). IR drops the arm from the image; --legacy keeps it (#430): a
+# never-taken unresolved call (one E8 00000000 on x86_64, one BL to itself on arm64 -- counted in __text), with no
+# relocation, import or bind. arm64 IR imports nothing.
+for MX_R in "x86_64_ir|--arch=x86_64|e8|0" "x86_64_legacy|--arch=x86_64 --legacy|e8|1" "arm64_legacy|--arch=arm64 --legacy|bl|1" "arm64_ir|--arch=arm64|bl|0"; do
+    IFS='|' read -r MX_K MX_F MX_C MX_W <<< "$MX_R"; MX_N=macho_extern_in_dead_target_arm_$MX_K
+    TOTAL=$((TOTAL + 1)); rm -f "$MX_DIR/o"
+    if ! krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_deadarm.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (build: $(grep -m1 error "$MX_DIR/err" | cut -c1-120))"; continue
+    fi
+    # counted in the code only (mo_text: __text, or x86_64's entry..__TEXT end): no header / load-command bytes
+    read -r MX_TO MX_TS <<< "$(mo_text "$MX_DIR/o")"
+    if [ -z "$MX_TS" ]; then MX_G="no __text"
+    elif [ $MX_C = e8 ]; then MX_G=$(od -An -v -tx1 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | tr -s ' \n' ' ' | grep -o 'e8 00 00 00 00' | wc -l)
+    else MX_G=$(od -An -v -tx4 -w4 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | grep -c '^ *94000000$'); fi
+    MX_I=""; [ $MX_K = arm64_ir ] && MX_I=$(macho_imports "$MX_DIR/o")
+    if [ "$MX_G" = "$MX_W" ] && { [ $MX_K != arm64_ir ] || [ "$MX_I" = 0 ]; }; then PASS=$((PASS + 1)); echo "  $MX_N: PASS (built; dead unresolved calls: $MX_G${MX_I:+; imports $MX_I})"
+    else FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (dead unresolved calls $MX_G, want $MX_W${MX_I:+; imports '$MX_I', want 0})"; fi
+done
+# One predicate decides both "this macOS executable binds externs" uses: the refusal's skip and main.kr's arm64 IR
+# stub emission both call macho_binds_externs(), and neither old open-coded test remains.
+TOTAL=$((TOTAL + 1))
+MX_A=$(grep -c 'macho_binds_externs() != 0' "$DIR/../src/codegen.kr"); MX_B=$(grep -c 'macho_binds_externs() != 0' "$DIR/../src/main.kr")
+MX_C=$(grep -cE 'cg_emit_mode == 1 && target_os == 1\)|emit_mode == 13 \|\| emit_mode == 1\) && \(ast_data4' "$DIR/../src/codegen.kr" "$DIR/../src/main.kr" | awk -F: '{s += $2} END {print s}')
+if [ "$MX_A" -ge 1 ] && [ "$MX_B" -ge 1 ] && [ "$MX_C" = 0 ]; then PASS=$((PASS + 1)); echo "  macho_binds_externs_single_predicate: PASS (codegen.kr $MX_A, main.kr $MX_B uses; no open-coded test left)"
+else FAIL=$((FAIL + 1)); echo "  macho_binds_externs_single_predicate: FAIL (uses codegen.kr $MX_A, main.kr $MX_B (want >= 1 each); open-coded tests left: $MX_C)"; fi
+rm -rf "$MX_DIR"
 
 TOTAL=$((TOTAL + 1))
 cat > $SUITE_TMP/krc_extref_$$.kr <<'KREOF'
