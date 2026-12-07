@@ -268,6 +268,13 @@ Zero statics now go to a zero-fill section (`.bss`, COFF `.bss`, Mach-O `__DATA,
 bytes, and their relocations name it. An object with no zero static is byte-identical; executables,
 `.ko` and bare images are unchanged.
 
+**`--minimal-imports` kept ws2_32 / bcrypt out of ARM64 PE images that use them (#424).** The flag drops the
+ws2_32 and bcrypt import descriptors of an image that calls none of their imports, but only the x86_64 backends
+recorded which import slots an image calls: an ARM64 image built with it lost both DLLs even when it called
+`WSAStartup` or `BCryptGenRandom`, and the loader left those slots unbound (a call through one jumped to 0). Both
+arches now record them, and the record is cleared per image, so the two Windows slices of a fat build each list
+what that slice calls.
+
 ### Language change
 
 **`>>` is arithmetic iff its left operand is signed (#406).** A signed shift count no longer makes `>>`
@@ -292,6 +299,17 @@ precedence table and the four common traps worked out with values.
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
+- **A macOS executable calling an undefined `extern fn` is refused again, except on ARM64 with the IR
+  backend (#423)** — since the macOS ARM64 libSystem binding (unreleased), the "extern fn ... is never
+  defined" check was skipped for every macOS executable, so macOS x86_64 (both backends) and ARM64
+  `--legacy` built such a program (exit 0) whose extern call went nowhere: `--legacy` left a
+  zero-displacement call, x86_64 IR called whatever function followed. Only ARM64 with the IR backend
+  binds externs -- each from libSystem, at load time -- so only there is the check skipped; the others
+  refuse it again, with a hint (`--emit=obj`, or drop `--legacy`). On ARM64 IR every name is accepted: a
+  name libSystem does not export builds, and dyld refuses to launch the program ("Symbol not found"), not
+  the compiler (LANGUAGE.md §24). An extern called only in a dead `get_target_os()` / `get_arch_id()` arm
+  is still never refused; LANGUAGE.md §6 now says that `--legacy` keeps that arm as code that never runs
+  (#430).
 - **Assigning to a `const` is an error (#206)** — `C = v`, `C OP= v`, `*(p as T) -> C` and asm
   `out(r -> C)`. It used to write the constant's storage, so runtime reads changed while folded
   uses (e.g. `static u64 s = C + 1`) kept the old value. Migration: declare it `static`.

@@ -1,0 +1,11 @@
+// #424 per-image reset, the MIRROR of mi_fat.kr: WSAStartup only in the Windows arm64 arm (get_arch_id() == 4).
+// The win-arm64 slice keeps ws2_32.dll; the win-x64 slice (IR) must not. Whichever order compile_fat builds the two
+// slices in, one of the pair builds the non-using slice second -- the order a missing reset leaks in.
+extern fn WSAStartup(uint64 ver, uint64 wsadata) -> int32
+fn main() {
+    u8[512] wd
+    if get_arch_id() == 4 {
+        if WSAStartup(514, wd) != 0 { exit(1) }
+    }
+    exit(7)
+}

@@ -1,0 +1,5 @@
+// #424 --minimal-imports: a program using neither WinSock nor BCryptGenRandom keeps only kernel32.dll.
+fn main() {
+    println("none")
+    exit(7)
+}

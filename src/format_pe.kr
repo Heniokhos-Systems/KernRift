@@ -67,6 +67,13 @@ static uint64 pe_used_ws2_32     = 0
 static uint64 pe_used_bcrypt     = 0
 
 fn pe_set_minimal_imports(uint64 v) { pe_minimal_imports = v }
+// #424: the flags describe the image being written. emit_pe_headers_x64 / _a64
+// (once per PE image, before its codegen) clear them -- a fat build compiles the
+// win-x64 and win-arm64 slices in one process.
+fn pe_reset_import_use() {
+    pe_used_ws2_32 = 0
+    pe_used_bcrypt = 0
+}
 fn pe_note_iat_slot(uint64 slot) {
     if slot >= 26 && slot <= 47 { pe_used_ws2_32 = 1 }
     if slot == 49 { pe_used_bcrypt = 1 }
@@ -772,6 +779,7 @@ fn patch_uefi_headers(uint64 entry_rva, uint64 payload_size, uint64 data_start) 
 
 @export
 fn emit_pe_headers_x64(uint64 code_size) -> uint64 {
+    pe_reset_import_use()   // #424: this image's slots only
     uint64 text_aligned = (code_size + 0x1FF) & ~0x1FF
     uint64 idata_size = pe_idata_size()
 
@@ -887,6 +895,7 @@ fn pe_check_header_room(uint64 nsec, uint64 header_size) {
 }
 
 fn emit_pe_headers_a64(uint64 code_size) -> uint64 {
+    pe_reset_import_use()   // #424: this image's slots only
     // Same as x64 but with machine=0xAA64
     uint64 text_aligned = (code_size + 0x1FF) & ~0x1FF
     uint64 idata_size = pe_idata_size()

@@ -1,0 +1,7 @@
+// #424 --minimal-imports: a WinSock program keeps ws2_32.dll. WSAStartup(2.2) succeeds -> exit 7.
+extern fn WSAStartup(uint64 ver, uint64 wsadata) -> int32
+fn main() {
+    u8[512] wd
+    if WSAStartup(514, wd) != 0 { exit(1) }
+    exit(7)
+}

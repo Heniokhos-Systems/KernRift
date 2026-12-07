@@ -1,0 +1,7 @@
+// #423: a called extern nothing defines. macOS x86_64 and arm64 --legacy bind no imports: refused. macOS arm64
+// IR binds every extern from libSystem, so this builds and dyld refuses to launch it ("Symbol not found").
+extern fn nosuchfn_kr423(uint64 s) -> int32
+fn main() {
+    nosuchfn_kr423(1)
+    exit(0)
+}

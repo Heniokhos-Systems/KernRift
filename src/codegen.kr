@@ -17924,13 +17924,26 @@ fn emit_mode_is_executable(uint64 mode) -> uint64 {
 // re-derived here: callers that always build an executable (compile_fat's
 // eight ELF/Mach-O/PE/Android slices -- there is no --emit= in fat mode)
 // pass 1 directly instead of a meaningless mode number.
+// #423: does this macOS executable BIND its externs? Only arm64 with the IR
+// backend does: main.kr emits a GOT stub per extern (so_emit_extern_stub) and
+// format_macho.kr binds each slot from libSystem through LC_DYLD_CHAINED_FIXUPS.
+// x86_64 (IR and --legacy) and arm64 --legacy emit no stub and no import, so a
+// called extern there calls nothing. The ONE predicate for both uses: main.kr's
+// stub decision and refuse_unresolved_externs' skip.
+@export
+fn macho_binds_externs() -> uint64 {
+    if cg_emit_mode == 1 && target_os == 1 && target_arch == 1 && emit_ir_mode != 0 { return 1 }
+    return 0
+}
+
 fn refuse_unresolved_externs(uint64 check) {
     if check == 0 { return }
     // A compile_fat slice that --targets did not select is generated and
     // discarded; its externs resolve nothing that ships (main.kr).
     if fat_slice_ships() == 0 { return }
-    // Shared library (.so), APK, and macOS arm64 Mach-O resolve extern fn via GOT + dyld/GLOB_DAT
-    if cg_emit_mode == 12 || cg_emit_mode == 13 || (cg_emit_mode == 1 && target_os == 1) { return }
+    // Shared library (.so) and APK resolve extern fn via GOT + GLOB_DAT; a macOS
+    // executable only where it binds them (macho_binds_externs: arm64, IR).
+    if cg_emit_mode == 12 || cg_emit_mode == 13 || macho_binds_externs() != 0 { return }
     uint64 i = 0
     while i < extern_fn_count {
         uint64 entry = extern_fn_table + i * 8
@@ -17952,6 +17965,12 @@ fn refuse_unresolved_externs(uint64 check) {
             write(2, cg_source + ts, tl)
             uint64 em2 = "' is never defined and this emit mode produces\n  an executable; nothing will resolve it at run time. Provide a definition, or\n  use --emit=obj.\n"
             write(2, em2, str_len(em2))
+            // #423: why a macOS executable cannot bind it (the arm64 IR one would)
+            if cg_emit_mode == 1 && target_os == 1 {
+                uint64 em3 = "  macOS x86_64 executables bind no imports; use --emit=obj and link with the system linker.\n"
+                if target_arch == 1 { em3 = "  macOS arm64 binds externs from libSystem with the IR backend only; drop --legacy.\n" }
+                write(2, em3, str_len(em3))
+            }
             diag_span_of(wnt)
             fatal_exit()
         }
@@ -22829,7 +22848,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
-// main.kr:5925 (esp32 image) call this directly and bypass
+// main.kr:5927 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
