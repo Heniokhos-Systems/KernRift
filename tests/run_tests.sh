@@ -20156,6 +20156,30 @@ macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CH
     done
     echo "nofixups"
 }
+mo_text() {   # <macho> -> "<file offset> <size>" of the code: __TEXT,__text (arm64 executables), else (x86_64
+             # executables have no sections: LC_UNIXTHREAD) the entry rip to the end of the __TEXT segment
+    local f="$1" n off i c cs k ns so tvm=0 tfo=0 tfs=0 rip=""
+    n=$(mo_u "$f" 16 4); off=32
+    for ((i = 0; i < n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        if [ "$c" = $((0x19)) ]; then
+            if [ "$(dd if="$f" bs=1 skip=$((off + 8)) count=16 2>/dev/null | tr -d '\0')" = "__TEXT" ]; then
+                tvm=$(mo_u "$f" $((off + 24)) 8); tfo=$(mo_u "$f" $((off + 40)) 8); tfs=$(mo_u "$f" $((off + 48)) 8)
+            fi
+            ns=$(mo_u "$f" $((off + 64)) 4)
+            for ((k = 0; k < ns; k++)); do
+                so=$((off + 72 + k * 80))
+                if [ "$(dd if="$f" bs=1 skip=$so count=16 2>/dev/null | tr -d '\0')" = "__text" ]; then
+                    echo "$(mo_u "$f" $((so + 48)) 4) $(mo_u "$f" $((so + 40)) 8)"; return
+                fi
+            done
+        elif [ "$c" = 5 ] && [ "$(mo_u "$f" $((off + 8)) 4)" = 4 ]; then
+            rip=$(mo_u "$f" $((off + 16 + 16 * 8)) 8)     # x86_THREAD_STATE64: rip is the 17th register
+        fi
+        off=$((off + cs))
+    done
+    if [ -n "$rip" ] && [ "$tfs" -gt 0 ]; then local s=$((rip - tvm + tfo)); echo "$s $((tfo + tfs - s))"; fi
+}
 MX_DIR=$SUITE_TMP/krc_mx_$$; rm -rf "$MX_DIR"; mkdir -p "$MX_DIR"
 MX_TXT="is never defined and this emit mode produces"
 MX_HX="macOS x86_64 executables bind no imports; use --emit=obj and link with the system linker."
@@ -20198,16 +20222,19 @@ if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_uncalled_buil
 else FAIL=$((FAIL + 1)); echo "  macho_extern_uncalled_builds: FAIL ($MX_WHY)"; fi
 # F1: an extern called only in a dead compile-time OS arm is never refused, on any backend (refuse_unresolved_externs
 # asks dce_is_live, which prunes the arm everywhere). IR drops the arm from the image; --legacy keeps it (#430): a
-# never-taken unresolved call (one E8 00000000 on x86_64, one BL to itself on arm64), with no relocation, import or
-# bind. arm64 IR imports nothing.
+# never-taken unresolved call (one E8 00000000 on x86_64, one BL to itself on arm64 -- counted in __text), with no
+# relocation, import or bind. arm64 IR imports nothing.
 for MX_R in "x86_64_ir|--arch=x86_64|e8|0" "x86_64_legacy|--arch=x86_64 --legacy|e8|1" "arm64_legacy|--arch=arm64 --legacy|bl|1" "arm64_ir|--arch=arm64|bl|0"; do
     IFS='|' read -r MX_K MX_F MX_C MX_W <<< "$MX_R"; MX_N=macho_extern_in_dead_target_arm_$MX_K
     TOTAL=$((TOTAL + 1)); rm -f "$MX_DIR/o"
     if ! krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_deadarm.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
         FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (build: $(grep -m1 error "$MX_DIR/err" | cut -c1-120))"; continue
     fi
-    if [ $MX_C = e8 ]; then MX_G=$(od -An -v -tx1 "$MX_DIR/o" | tr -s ' \n' ' ' | grep -o 'e8 00 00 00 00' | wc -l)
-    else MX_G=$(od -An -v -tx4 -w4 "$MX_DIR/o" | grep -c '^ *94000000$'); fi
+    # counted in the code only (mo_text: __text, or x86_64's entry..__TEXT end): no header / load-command bytes
+    read -r MX_TO MX_TS <<< "$(mo_text "$MX_DIR/o")"
+    if [ -z "$MX_TS" ]; then MX_G="no __text"
+    elif [ $MX_C = e8 ]; then MX_G=$(od -An -v -tx1 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | tr -s ' \n' ' ' | grep -o 'e8 00 00 00 00' | wc -l)
+    else MX_G=$(od -An -v -tx4 -w4 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | grep -c '^ *94000000$'); fi
     MX_I=""; [ $MX_K = arm64_ir ] && MX_I=$(macho_imports "$MX_DIR/o")
     if [ "$MX_G" = "$MX_W" ] && { [ $MX_K != arm64_ir ] || [ "$MX_I" = 0 ]; }; then PASS=$((PASS + 1)); echo "  $MX_N: PASS (built; dead unresolved calls: $MX_G${MX_I:+; imports $MX_I})"
     else FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (dead unresolved calls $MX_G, want $MX_W${MX_I:+; imports '$MX_I', want 0})"; fi
