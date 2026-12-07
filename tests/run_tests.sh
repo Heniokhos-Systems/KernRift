@@ -41966,8 +41966,13 @@ for K10_B in $K10_REGS; do
     for K10_DIR in load store; do
         K10_N=asm_x86_mem_${K10_DIR}_base_$K10_B
         TOTAL=$((TOTAL + 1))
-        if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1 || ! command -v as > /dev/null 2>&1 || ! command -v objcopy > /dev/null 2>&1; then
-            skip_row $K10_N "needs python3, llvm-mc, GNU as and objcopy (the independent encoders)"; continue
+        # GNU as/objcopy FOR x86_64: the x86_64-linux-gnu-* cross tools, or the
+        # plain ones on an x86_64 host only (the helper picks the same way; on
+        # an arm64 host the plain `as` is the aarch64 assembler).
+        K10_GAS=$(command -v x86_64-linux-gnu-as 2>/dev/null); [ -z "$K10_GAS" ] && [ "$ARCH" = x86_64 ] && K10_GAS=$(command -v as 2>/dev/null)
+        K10_GOC=$(command -v x86_64-linux-gnu-objcopy 2>/dev/null); [ -z "$K10_GOC" ] && [ "$ARCH" = x86_64 ] && K10_GOC=$(command -v objcopy 2>/dev/null)
+        if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1 || [ -z "$K10_GAS" ] || [ -z "$K10_GOC" ]; then
+            skip_row $K10_N "needs python3, llvm-mc, and GNU as and objcopy for x86_64 (the independent encoders)"; continue
         fi
         : > $A1_D/k10.txt
         for K10_R in rax r15 $K10_B; do

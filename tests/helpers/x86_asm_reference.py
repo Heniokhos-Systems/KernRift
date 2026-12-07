@@ -17,9 +17,26 @@ every string agrees in both modes, 1 otherwise, 2 on a tool failure or a
 reference disagreement.
 """
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
+
+# GNU as and objcopy for x86_64: the cross binutils (x86_64-linux-gnu-*) where
+# installed, else the plain tools -- but those only on an x86_64 host, where
+# they ARE x86 tools. On an arm64 host the plain `as` is the aarch64 assembler
+# and cannot take `--64` (which once made every reference None on the Pi).
+def x86_tool(name):
+    t = shutil.which('x86_64-linux-gnu-' + name)
+    if t:
+        return t
+    if platform.machine() in ('x86_64', 'AMD64'):
+        return shutil.which(name)
+    return None
+
+AS = x86_tool('as')
+OBJCOPY = x86_tool('objcopy')
 
 M1, M2 = '4d89db', '4d89d2'
 LINE = re.compile(r'^\s+[0-9a-f]{8}: ((?:[0-9a-f]{2} )*[0-9a-f]{2})(?:\s|$)')
@@ -42,9 +59,9 @@ def gnu(s, wd):
     for f in (obj, out):
         if os.path.exists(f):
             os.unlink(f)
-    if subprocess.run(['as', '--64', '-o', obj, src], capture_output=True).returncode != 0:
+    if AS is None or subprocess.run([AS, '--64', '-o', obj, src], capture_output=True).returncode != 0:
         return None
-    if subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', obj, out], capture_output=True).returncode != 0:
+    if OBJCOPY is None or subprocess.run([OBJCOPY, '-O', 'binary', '-j', '.text', obj, out], capture_output=True).returncode != 0:
         return None
     return open(out, 'rb').read().hex()
 
