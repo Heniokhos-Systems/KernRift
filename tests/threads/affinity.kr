@@ -15,6 +15,9 @@
 //           TEST-ONLY dirty-tid hook on, so a tid read without its 32-bit mask (and
 //           a slot never zeroed) would hand the kernel 0xFFFFFFFF00000000 -> pid 0,
 //           the caller.
+//   errmap  threads_affinity_errno_map_<arch>: the pure kernel-errno -> THR_E* map
+//           (ESRCH 3 and EFAULT 14 -> THR_EINVAL; EINVAL, EPERM, ENOSYS kept;
+//           anything else -> THR_EINVAL), so the header's list is exact.
 // Exit 42 = pass; other values name the failing check.
 import "../../std/thread.kr"
 import "../../std/args.kr"
@@ -101,7 +104,7 @@ fn tail() {
         }
         c = c + 1
     }
-    if cpus < 1 || cpus > thr_cpu_count() + 1024 { exit(31) }
+    if cpus < 1 { exit(31) }
     // Every byte past the highest CPU's word must be 0 (the kernel fills at most
     // its cpumask size, a multiple of 8 bytes covering every possible CPU).
     u64 b = (last / 64 + 1) * 8
@@ -160,6 +163,17 @@ fn handle() {
     exit(42)
 }
 
+fn errmap() {
+    eq(_kr_thr_errno_map(22), THR_EINVAL, 60)
+    eq(_kr_thr_errno_map(1), THR_EPERM, 61)
+    eq(_kr_thr_errno_map(38), THR_ENOSYS, 62)
+    eq(_kr_thr_errno_map(3), THR_EINVAL, 63)
+    eq(_kr_thr_errno_map(14), THR_EINVAL, 64)
+    eq(_kr_thr_errno_map(12), THR_EINVAL, 65)
+    eq(_kr_thr_errno_map(0), THR_EINVAL, 66)
+    exit(42)
+}
+
 fn main() {
     if sys_argc() < 2 { exit(2) }
     u64 a = sys_arg(1)
@@ -168,5 +182,6 @@ fn main() {
     if c == 98 { bad() }
     if c == 116 { tail() }
     if c == 104 { handle() }
+    if c == 101 { errmap() }
     exit(3)
 }

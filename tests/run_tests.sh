@@ -42743,7 +42743,8 @@ for TH_A in x86_64 arm64; do
     for TH_V in "pin|pin_each_cpu|pinned to each CPU of the process mask in turn: thr_current_cpu reached it, thr_get_affinity returned exactly it; restored" \
                 "bad|bad_mask|0 / 7 / 136 bytes, an empty mask and nonexistent CPUs -> THR_EINVAL, the caller's mask unchanged" \
                 "tail|get_tail|0xFF-prefilled 128-byte buffer: result 0, the process CPUs set, every byte past them 0" \
-                "handle|handle|a live thread pinned by handle ran there; an exited, unjoined handle -> THR_EINVAL with the caller's mask unchanged (dirty-tid hook on)"; do
+                "handle|handle|a live thread pinned by handle ran there; an exited, unjoined handle -> THR_EINVAL with the caller's mask unchanged (dirty-tid hook on)" \
+                "errmap|errno_map|kernel errno -> THR_E*: ESRCH and EFAULT -> EINVAL; EINVAL, EPERM, ENOSYS kept; anything else EINVAL"; do
         TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_N=${TH_X%%|*}; TH_P=${TH_X#*|}
         TH_R=threads_affinity_${TH_N}_$TH_A; TOTAL=$((TOTAL + 1))
         or_runner $TH_A "$TH_R" || continue
