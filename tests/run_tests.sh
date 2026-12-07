@@ -37165,6 +37165,80 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: x86_cache_mnemonics (clflush/sfence do not match their bytes)"
 fi
 
+# R7a: the privileged cache/trap instructions and the general clflush operand.
+# ApexRift needs wbinvd and ud2 in inline asm and its asm-contract checker
+# forbids raw hex, so each is asserted against the exact bytes the CPU decodes
+# (SDM; cross-checked with llvm-mc), as a raw-hex twin that must be identical.
+TOTAL=$((TOTAL + 1))
+R7_D=$(mktemp -d)
+R7_F="--arch=x86_64 --freestanding --target=none --asm-strict --emit=image"
+R7_F="$R7_F --load-addr=0x400000 --stack-top=0x3F0000"
+r7_ok=0; r7_n=0; r7_seen=""
+r7_pair() {
+    r7_n=$((r7_n + 1))
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$1" > "$R7_D/a$r7_n.kr"
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$2" > "$R7_D/b$r7_n.kr"
+    $KRC $R7_F "$R7_D/a$r7_n.kr" -o "$R7_D/a$r7_n.bin" >/dev/null 2>&1
+    $KRC $R7_F "$R7_D/b$r7_n.kr" -o "$R7_D/b$r7_n.bin" >/dev/null 2>&1
+    if [ -f "$R7_D/a$r7_n.bin" ] && cmp -s "$R7_D/a$r7_n.bin" "$R7_D/b$r7_n.bin"; then
+        r7_ok=$((r7_ok + 1))
+    else
+        r7_seen="$r7_seen [$1]"
+    fi
+}
+r7_pair "wbinvd" "0x0F 0x09"
+r7_pair "invd" "0x0F 0x08"
+r7_pair "ud2" "0x0F 0x0B"
+r7_pair "clflush [rbx]" "0x0F 0xAE 0x3B"
+r7_pair "clflush [rax+8]" "0x0F 0xAE 0x78 0x08"
+r7_pair "clflush [rax+0x100]" "0x0F 0xAE 0xB8 0x00 0x01 0x00 0x00"
+r7_pair "clflush [r8]" "0x41 0x0F 0xAE 0x38"
+r7_pair "clflush [r13]" "0x41 0x0F 0xAE 0x7D 0x00"
+r7_pair "clflush [rsp]" "0x0F 0xAE 0x3C 0x24"
+r7_pair "clflush [rbp]" "0x0F 0xAE 0x7D 0x00"
+r7_pair "clflush [r12+16]" "0x41 0x0F 0xAE 0x7C 0x24 0x10"
+r7_pair "clflush [r15+0x7F]" "0x41 0x0F 0xAE 0x7F 0x7F"
+r7_pair "clflush [rdi+0x80]" "0x0F 0xAE 0xBF 0x80 0x00 0x00 0x00"
+# the three new mnemonics must differ from each other (not all wired to one encoding)
+r7_differ=0
+[ -f "$R7_D/a1.bin" ] && [ -f "$R7_D/a2.bin" ] && [ -f "$R7_D/a3.bin" ] && r7_differ=1
+cmp -s "$R7_D/a1.bin" "$R7_D/a2.bin" && r7_differ=0
+cmp -s "$R7_D/a2.bin" "$R7_D/a3.bin" && r7_differ=0
+cmp -s "$R7_D/a1.bin" "$R7_D/a3.bin" && r7_differ=0
+if [ "$r7_ok" = "$r7_n" ] && [ "$r7_differ" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_mnemonics: PASS ($r7_n forms == their raw bytes; wbinvd/invd/ud2 differ)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_mnemonics ($r7_ok of $r7_n match;$r7_seen; differ=$r7_differ)"
+fi
+# Refused, not mis-encoded: a clflush operand shape this assembler does not model.
+TOTAL=$((TOTAL + 1))
+r7_bad=0
+for r7_i in "clflush [rax+rbx]" "clflush [rax-8]" "clflush rax" "clflush [rax+0x80000000]" "clflush [eax]" "wbinvd rax" "ud2 1"; do
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$r7_i" > "$R7_D/bad.kr"
+    if $KRC $R7_F "$R7_D/bad.kr" -o "$R7_D/bad.bin" >/dev/null 2>&1; then r7_bad=$((r7_bad + 1)); fi
+done
+if [ "$r7_bad" = "0" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_refusals: PASS (7 unmodelled forms refused)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_refusals ($r7_bad of 7 accepted)"
+fi
+# An arm64 build refuses each one, and says it is x86 assembly.
+TOTAL=$((TOTAL + 1))
+r7_rej=0; r7_hint=0
+for r7_i in wbinvd invd ud2 sfence lfence mfence "clflush [rax]"; do
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$r7_i" > "$R7_D/arm.kr"
+    if ! $KRC --arch=arm64 --freestanding --target=none --emit=image --load-addr=0x400000 --stack-top=0x3F0000 "$R7_D/arm.kr" -o "$R7_D/arm.bin" > "$R7_D/arm.out" 2>&1; then
+        r7_rej=$((r7_rej + 1))
+        grep -q 'LOOKS LIKE x86_64 ASSEMBLY' "$R7_D/arm.out" && r7_hint=$((r7_hint + 1))
+    fi
+done
+if [ "$r7_rej" = "7" ] && [ "$r7_hint" = "7" ]; then
+    PASS=$((PASS + 1)); echo "  x86_r7a_arm64_refuses: PASS (7 of 7 refused with the architecture hint)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_arm64_refuses (refused $r7_rej of 7, hinted $r7_hint of 7)"
+fi
+rm -rf "$R7_D"
+
 # SYSRET, THE RETURN HALF OF THE SYSCALL FAST PATH. `syscall`, `swapgs`,
 # `wrmsr` and `rdmsr` were all assembled and `sysret` was not -- while
 # parser.kr's asm-return list already NAMED it, so the compiler diagnosed an

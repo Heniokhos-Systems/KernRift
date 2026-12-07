@@ -12658,6 +12658,13 @@ fn asm_looks_x86(uint64 sptr, uint64 slen) -> uint64 {
     if asm_contains(sptr, slen, "syscall", 7) != 0 { return 1 }
     if asm_contains(sptr, slen, "iret", 4) != 0 { return 1 }
     if asm_contains(sptr, slen, "cpuid", 5) != 0 { return 1 }
+    if asm_contains(sptr, slen, "wbinvd", 6) != 0 { return 1 }
+    if asm_contains(sptr, slen, "invd", 4) != 0 { return 1 }
+    if asm_contains(sptr, slen, "ud2", 3) != 0 { return 1 }
+    if asm_contains(sptr, slen, "clflush", 7) != 0 { return 1 }
+    if asm_contains(sptr, slen, "sfence", 6) != 0 { return 1 }
+    if asm_contains(sptr, slen, "lfence", 6) != 0 { return 1 }
+    if asm_contains(sptr, slen, "mfence", 6) != 0 { return 1 }
     return 0
 }
 
@@ -13214,14 +13221,67 @@ fn asm_emit_x86(uint64 str_tok) {
     // record it was protecting is lost on the next reset. Same failure, same
     // invisibility to every emulator, other architecture.
     //
-    // CLFLUSH's operand is a ModRM byte and only the [reg] forms are accepted:
-    // 0x38 is mod=00 reg=7 rm=000, i.e. [rax]. Spelling the others out rather
-    // than parsing a general memory operand keeps this honest about what it
-    // supports -- an addressing mode this does not handle must be a refusal,
-    // not a silently wrong ModRM.
+    // CLFLUSH (0F AE /7) takes a memory operand: `clflush [reg]` and
+    // `clflush [reg+disp]` (disp 0..0x7FFFFFFF, decimal or 0x hex), any of the
+    // 64-bit base registers. Index/scale, negative displacements and 32-bit
+    // bases are refused rather than guessed -- an addressing mode this does
+    // not model must not become a silently wrong ModRM.
+    if asm_match(sptr, 0, "clflush [", 9) != 0 && slen > 10 {
+        uint64 cf_last = 0
+        uint64 cf_la = sptr + slen - 1
+        unsafe { *(cf_la as uint8) -> cf_last }
+        if cf_last == 93 {
+            uint64 cf_i = 9
+            uint64 cf_plus = 0xFFFF
+            while cf_i < slen - 1 {
+                uint64 cf_c = 0
+                uint64 cf_ca = sptr + cf_i
+                unsafe { *(cf_ca as uint8) -> cf_c }
+                if cf_c == 43 { cf_plus = cf_i  cf_i = slen } else { cf_i = cf_i + 1 }
+            }
+            uint64 cf_rend = slen - 1
+            if cf_plus != 0xFFFF { cf_rend = cf_plus }
+            uint64 cf_reg = asm_x86_reg(sptr, 9, cf_rend - 9)
+            uint64 cf_disp = 0
+            uint64 cf_ok = 0
+            if cf_reg != 0xFFFF {
+                cf_ok = 1
+                if cf_plus != 0xFFFF {
+                    cf_disp = asm_parse_num(sptr, cf_plus + 1, (slen - 1) - (cf_plus + 1))
+                    if cf_disp == 0xFFFFFFFFFFFFFFFF { cf_ok = 0 }
+                    if cf_ok != 0 && cf_disp > 0x7FFFFFFF { asm_x86_disp_fatal(sptr, slen) }
+                }
+            }
+            if cf_ok != 0 {
+                if cf_reg >= 8 { emit_byte(0x41) }
+                emit_byte(0x0F); emit_byte(0xAE)
+                uint64 cf_rm = cf_reg & 7
+                uint64 cf_mod = 0
+                if cf_plus != 0xFFFF && cf_disp != 0 { cf_mod = 0x80 }
+                if cf_plus != 0xFFFF && cf_disp <= 0x7F { if cf_disp != 0 { cf_mod = 0x40 } }
+                // rbp/r13 as a base cannot use mod=00 (that means disp32-only): force disp8 0.
+                if cf_rm == 5 && cf_mod == 0 { cf_mod = 0x40 }
+                emit_byte(cf_mod | 0x38 | cf_rm)
+                if cf_rm == 4 { emit_byte(0x24) }          // rsp/r12 need a SIB, base only
+                if cf_mod == 0x40 { emit_byte(cf_disp & 0xFF) }
+                if cf_mod == 0x80 {
+                    emit_byte(cf_disp & 0xFF)
+                    emit_byte((cf_disp >> 8) & 0xFF)
+                    emit_byte((cf_disp >> 16) & 0xFF)
+                    emit_byte((cf_disp >> 24) & 0xFF)
+                }
+                return
+            }
+        }
+    }
     if asm_match(sptr, 0, "sfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF8); return }
     if asm_match(sptr, 0, "lfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xE8); return }
     if asm_match(sptr, 0, "mfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0); return }
+    // WBINVD / INVD write back (or discard!) and invalidate every cache; UD2 is
+    // the architecturally guaranteed #UD. None touches a general register.
+    if asm_match(sptr, 0, "wbinvd", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0x09); return }
+    if asm_match(sptr, 0, "invd", 4) != 0 && slen == 4 { emit_byte(0x0F); emit_byte(0x08); return }
+    if asm_match(sptr, 0, "ud2", 3) != 0 && slen == 3 { emit_byte(0x0F); emit_byte(0x0B); return }
     if asm_match(sptr, 0, "clflush [rax]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x38); return }
     if asm_match(sptr, 0, "clflush [rcx]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x39); return }
     if asm_match(sptr, 0, "clflush [rdx]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x3A); return }
