@@ -81,6 +81,20 @@ right — and **Xtensa/ESP32 was the goal and is the part that works**, with rea
 firmware flashed to real boards. Their lack of `std/` is by design; riscv32's
 own incompleteness is not, and does not hold Xtensa back.
 
+**v2.11.1 highlights** (full details in [CHANGELOG.md](CHANGELOG.md)):
+
+- **Shared libraries and Android APKs** -- `--emit=so` (dynamic ELF, x86_64 and arm64) and `--emit=apk`: a signed,
+  installable APK with a binary manifest, v2 (and opt-in v1) signing, `--apk-fat` dual-ABI, bundled assets and a
+  built-in Dalvik DEX for a foreground media service -- no Java, Gradle, Android SDK/NDK or OpenSSL.
+- **macOS Apple Silicon** executables carry their own ad-hoc code signature and bind `extern fn`s from libSystem at
+  load time; a macOS build that cannot bind an extern refuses it at compile time.
+- **Windows**: `LoadLibraryA` / `GetProcAddress` for loading any DLL, and `--minimal-imports`.
+- **Signedness follows the declared type everywhere** (#399), and `>>` is arithmetic exactly when its left operand
+  is signed (#406).
+- **Dozens of silent miscompilations fixed** -- inline-asm register reuse, `--legacy` struct and float ABIs,
+  writable object-file statics (zero ones in `.bss`), atomics, deleted memory reads -- each pinned by a row that was
+  red first.
+
 **v2.11.0 highlights** (full details in [CHANGELOG.md](CHANGELOG.md)):
 
 **Windows can unwind through KernRift code (#143).** PE images and Windows COFF objects now carry `.pdata`/`.xdata` unwind tables, so a fault in KernRift code is reported with its stack, and debuggers and `RtlCaptureStackBackTrace` see the callers. A function sets up a frame pointer only where its stack pointer moves after the prologue, so executed instruction counts are within 0.05 % of v2.10.0 on IR and up to 6.4 % lower on `--legacy`; native timings are within run-to-run noise. Checked natively on a physical Windows 11 x86_64 laptop (a debugger's stack walk chains through each fault fixture) and, for arm64, on GitHub's `windows-11-arm` runner, which walks the same fixtures; `windows-latest` runs the table-carrying x86_64 binaries. Not fixed: KernRift code does not preserve the Win64-nonvolatile `rsi`, `rdi` and `xmm6`-`xmm15` (#160), so C callers must treat them as clobbered; the suite pins this with its one known red row.
@@ -89,21 +103,6 @@ own incompleteness is not, and does not hold Xtensa back.
 - **Breaking:** a second `static` or `const` of the same name is now an error; `@shared` is how two files declare one variable. Until now the second declaration silently became the same variable as the first.
 - **Silent failures made errors:** integer literals that overflow 64 bits, character literals with more than one character, running out of stack on Linux and Android (was a bare SIGSEGV), and two `kr` runs at once overwriting each other's program.
 - **An honest test count:** skipped rows are counted as skips, not passes, so a box without Wine or qemu no longer reports a clean run.
-
-**v2.10.0 highlights:**
-
-**The release where bare metal stopped meaning QEMU.** A KernRift program, compiled by KernRift, boots from a USB stick on a physical AMD Ryzen 9 7900X with no operating system underneath it — and prints the CPU's own brand string out of `CPUID`, so the photograph above cannot have been produced under emulation. Three more results moved onto real devices in v2.10.0: the compiler self-compiles to a bootstrap fixed point on a physical Android handset under bionic and on a physical Windows laptop, and a KernRift-emitted kernel module loads into a running Linux kernel. Everything else bare-metal — arm64 images, UEFI under OVMF, the reset-vector path — is still QEMU, and [What is actually proven](#what-is-actually-proven) says so per row. Secure Boot is **incompatible** by construction: the images are unsigned. The boot gate has 59 legs and runs in CI on every push, including on a native ARM64 runner.
-
-v2.10.0 also fixed a long list of silent miscompiles, the worst of which made `bool b = true; b * 2` evaluate to **0** on the default backend. See the changelog.
-
-- **`--target=none`** — freestanding, no libc, no host OS. Refuses every OS-bound construct and routes `print`/`println`/f-strings/`alloc` through pluggable write/alloc providers instead.
-- **`--emit=image`** — raw flat binary, no container, plus a QEMU boot gate in the test suite that requires a computed sentinel value on the wire, not just "QEMU didn't crash".
-- **Compiler-emitted entry stubs** (`--stack-top`) — a `--target=none` binary no longer needs a hand-written loader to set up a stack before jumping into `main`; images are self-sufficient on both arches.
-- **`--image-header`** — prefixes the arm64 Linux `Image` header (64 bytes, magic `0x644d5241`) so an arm64 build can be handed directly to a Linux boot loader.
-- **`--emit=uefi`** — PE32+ EFI applications that load and print under QEMU's OVMF (x86_64) and AAVMF (arm64). Booting verified under emulated firmware only; unsigned, so Secure Boot refuses it.
-- **`--reset-vector`** — a 64 KiB x86_64 image that boots straight from the CPU reset vector under `qemu -bios`, reaching 16-bit real → 32-bit protected → long mode and running its payload, with no GNU `as`, `ld`, `objcopy`, or `--defsym` anywhere in the build.
-- **Defect fixes that change behaviour.** `call_ptr` silently dropped arguments 7+ *and their side effects*; now refused on both x86 backends. An unresolved `extern fn` produced a running binary with a wrong answer, differently per backend; now a hard error in executable emit modes. `--image-header=`, `--reset-vector=`, `-c=`, `-h=` were silently ignored — `--reset-vector=1` produced a *multiboot* artifact, `-c=1` an executable instead of a `.o`; now refused. `--debug` silently emitted no array bounds checks wherever arm64 legacy codegen was selected; now refused on every such path — and that refusal also disables the overflow/null/divide-by-zero checks that DO work there, because the checks are all-or-nothing per backend. 18 wrong `write()` byte lengths, 7 of which over-read past a NUL.
-- **Honesty correction.** The IR is not, and never has been, SSA — it is linear three-address code over unbounded vregs; named variables reuse one vreg across assignments, so no phi is ever needed and none is built. 17 sites said otherwise and are now corrected.
 
 ## Features
 
@@ -118,7 +117,11 @@ v2.10.0 also fixed a long list of silent miscompiles, the worst of which made `b
 - **Multi-return** — `return (a, b)` and `(u64 x, u64 y) = call()` for 2-tuple destructuring.
 - **Inline asm I/O** — `asm { "rdtsc" } out(rax -> lo, rdx -> hi)` with in/out/clobbers clauses.
 - **Fat binaries** — default output is a `.krbo` with 8 platform slices (BCJ+LZ-Rift compressed). The `kr` runner extracts and executes the right slice at startup.
-- **Zero dependencies at runtime** — static executables, no libc, no dynamic linker.
+- **Zero dependencies at runtime** — static executables, no libc, no dynamic linker (Linux, Windows, bare metal).
+  A `.so`, an APK and a macOS executable that calls an `extern fn` are bound by the platform's own dynamic linker.
+- **Windows imports** — a call to a known kernel32 / ws2_32 / bcrypt function is bound by the Windows loader
+  through the import table (no linker); `LoadLibraryA` / `GetProcAddress` load any other DLL at run time;
+  `--minimal-imports` lists only the DLLs an image calls.
 - **Kernel-first primitives** — `device` blocks for typed MMIO, `load/store/vload/vstore` builtins for clean pointer access, inline assembly with a large instruction table, signed comparisons, bitfield ops, atomic operations, `--freestanding` mode.
 - **Clean pointer syntax** — `store32(addr, val)` and `load64(addr)` instead of the verbose `unsafe { *(addr as uint32) = val }` form.
 - **Slice parameters** — `fn foo([u8] data)` with `data.len` for buffer-processing functions. It is sugar for a `(ptr, len)` pair, so the **caller passes two arguments**: `foo(buf, 4)`.
@@ -181,7 +184,7 @@ krc lc program.kr
 
 ### Self-compilation (about 450 000 tokens, 280 000 AST nodes, 4.1 MiB of source)
 
-The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5123 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.11.0 either.
+The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5123 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.11.1 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
@@ -208,6 +211,8 @@ echo "deb [signed-by=/usr/share/keyrings/kernrift-archive-keyring.gpg] https://a
   | sudo tee /etc/apt/sources.list.d/kernrift.list
 sudo apt update && sudo apt install kernrift
 ```
+
+The package also provides `krc` and `kr`, so `sudo apt install krc` installs the same package.
 
 (If you previously used the install script above, its copies in
 `~/.local/bin` will **shadow** the packaged ones — `apt install` succeeds and
@@ -446,7 +451,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 96 000 lines of KernRift across the 33 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.6 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.4 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5123 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
+About 96 000 lines of KernRift across the 33 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.6 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.4 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5123 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.1 either).
 
 | File | Purpose |
 |------|---------|
