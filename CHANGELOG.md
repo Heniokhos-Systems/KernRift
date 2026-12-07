@@ -28,6 +28,22 @@ for submitted jobs, then joins every worker before freeing anything (MLRift #343
 memory: ticket spin, 3-state futex mutex, sequence condvar, semaphore, sense-reversing barrier,
 `once`. All IR-only, Linux/Android/bare x86_64 and arm64.
 
+**`std/thread.kr`: P-core/E-core queries and CPU affinity (#439).** `thr_hybrid`, `thr_core_type(cpu)`
+(`THR_CORE_UNKNOWN` / `PERF` / `EFF` / `UNIFORM`), `thr_core_count(kind)` and `thr_core_mask(kind, mask,
+bytes)` (`THR_CORE_ALL` = every online CPU), `thr_core_type_here`. On Linux and Android the core types
+come from sysfs: x86 the hybrid PMU lists (`cpu_core` / `cpu_atom`, both required), else the CPUID
+leaf-0x1A type of the running CPU; arm64 `cpu_capacity` (one value UNIFORM, the minimum EFF, the rest
+PERF), else MIDR (implementer and part number). The detection runs once, never moves the caller,
+and reads the online set from `/sys/devices/system/cpu/online`. Affinity: `thr_set_affinity(h, mask,
+bytes)` / `thr_get_affinity` (`h` 0 = the caller, else a live handle), `thr_current_cpu`, and
+`thr_spawn_on(fn, arg, stack, bytes, mask, mask_bytes)`, whose new thread applies its own COPY of the
+mask before its user function runs (the caller may reuse its buffer at once) and records the outcome
+for `thr_affinity_status(h)` (pending until the thread starts; read it before `thr_join`). Errors are
+Linux errno numbers, exactly `THR_EINVAL`, `THR_EPERM` and `THR_ENOSYS`. On `--target=none` (B0) there
+is one CPU, 0: affinity {0} only, `thr_spawn_on` {0} is a fiber; none of it needs more than ~2.6 KB
+of fiber stack. Windows and macOS report UNKNOWN / `THR_ENOSYS` until their providers (Windows: after
+the import branch lands). IR only, x86_64 and arm64.
+
 **`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
 leaf module, so every module of the threads library shares one body.
 

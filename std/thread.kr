@@ -177,9 +177,19 @@
 // files are read into a 4096-byte buffer: any valid Linux CPU list within 1024
 // CPUs is at most 2674 bytes (the "two on, one off" pattern to 1023); anything
 // longer names a CPU >= 1024 or is malformed, and the parser rejects it (a file
-// that fills the buffer is treated as unreadable). The first query therefore
-// needs about 4.7 KB of stack (the 4096-byte list buffer, the 512-byte path
-// buffer and its 64-byte canary).
+// that fills the buffer is treated as unreadable). The first query on Linux /
+// Android therefore needs about 4.7 KB of stack (the 4096-byte list buffer, the
+// 512-byte path buffer and its 64-byte canary).
+//
+// #439 BY PLATFORM (core types / affinity / thr_spawn_on):
+//   Linux, Android   sysfs or CPUID types; sched_setaffinity / getaffinity /
+//                    getcpu; spawn_on applies a copied mask in the new thread
+//   --target=none    one CPU (0): UNIFORM, or the CPUID type when x86 has the
+//                    hybrid flag; affinity {0} only (else THR_EINVAL);
+//                    current CPU 0; spawn_on {0} = a fiber, else 0
+//   Windows, macOS   no provider: UNKNOWN, counts of UNKNOWN / ALL =
+//                    thr_cpu_count(), affinity THR_ENOSYS, current CPU all
+//                    ones, spawn_on 0 (Windows: until its imports land)
 //
 // BARE METAL: thr_bare_config records the region for the SMP providers. Every
 // smp_mode other than 0 is unavailable in this build: it records
