@@ -42573,6 +42573,21 @@ THPY
 TH_TF=$TH_D/topo_fix; rm -rf $TH_TF; mkdir -p $TH_TF; th_topo_fix_intel $TH_TF/intel
 # Only one hybrid PMU list readable = no data (note 3): fixture mode -> all UNKNOWN.
 th_topo_fix_intel $TH_TF/single; rm -f $TH_TF/single/devices/cpu_atom/cpus
+# The longest valid list within 1024 CPUs ("two on, one off" to 1023): 2674 bytes, 683 CPUs.
+mkdir -p $TH_TF/long/devices/system/cpu
+python3 -c "
+r=[]; i=0
+while i<=1023:
+    r.append('%d-%d'%(i,i+1) if i+1<=1023 else '%d'%i); i+=3
+print(','.join(r))" > $TH_TF/long/devices/system/cpu/online
+# arm64 trees: cpu_capacity per CPU (th_topo_fix_cap ROOT "cap cap ..."), MIDR per CPU.
+th_topo_fix_cap() { mkdir -p "$1/devices/system/cpu"; TH_I=0; for TH_C in $2; do mkdir -p "$1/devices/system/cpu/cpu$TH_I"; echo $TH_C > "$1/devices/system/cpu/cpu$TH_I/cpu_capacity"; TH_I=$((TH_I + 1)); done; printf '0-%d\n' $((TH_I - 1)) > "$1/devices/system/cpu/online"; }
+th_topo_fix_midr() { mkdir -p "$1/devices/system/cpu"; TH_I=0; for TH_C in $2; do mkdir -p "$1/devices/system/cpu/cpu$TH_I/regs/identification"; echo $TH_C > "$1/devices/system/cpu/cpu$TH_I/regs/identification/midr_el1"; TH_I=$((TH_I + 1)); done; printf '0-%d\n' $((TH_I - 1)) > "$1/devices/system/cpu/online"; }
+th_topo_fix_cap $TH_TF/biglittle "1024 1024 1024 446 446 446 446 446 446 446"
+th_topo_fix_cap $TH_TF/threetier "1024 800 800 800 800 800 300 300 300 300 300 300"
+TH_A72=0x00000000410fd083; TH_A53=0x00000000410fd034
+th_topo_fix_midr $TH_TF/midr_equal "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+th_topo_fix_midr $TH_TF/midr_mixed "$TH_A72 $TH_A72 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53"
 TH_TOPO_INTEL="hybrid= 1  n= 14  perf= 6 eff= 8  uniform= 0 unknown= 0  canary= 0"
 for TH_A in x86_64 arm64; do
     TH_TOK=0; or_runner $TH_A "threads_topo_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/topo.kr" $TH_D/topo_$TH_A && TH_TOK=1
@@ -42586,6 +42601,53 @@ for TH_A in x86_64 arm64; do
         if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every case of tests/threads/topo.kr $TH_V"
         else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/topo.kr)"; fi
     done
+    if [ $TH_A = arm64 ]; then
+        # #439 step 2: arm64 detection (cpu_capacity, then MIDR).
+        TH_R=threads_hybrid_query_uniform_arm64; TOTAL=$((TOTAL + 1))
+        if or_runner arm64 "$TH_R"; then
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+            else
+                TH_RC=$(th_exec arm64 $TH_D/topo_arm64 60 uniform)
+                case $TH_RC in
+                    42) th_pass $TH_R "$(head -1 $TH_D/topo_arm64.out) (the program's own capacity/MIDR oracle; $( [ "$RUN_ARCH" = arm64 ] && echo native || echo qemu-user on the host sysfs))" ;;
+                    90) th_fail $TH_R "the oracle found more than one capacity/MIDR class -- the uniform expectation does not hold here" ;;
+                    *) th_fail $TH_R "exit $TH_RC, want 42" ;;
+                esac
+            fi
+        fi
+        for TH_V in "biglittle|hybrid= 1  n= 10  perf= 3 eff= 7  uniform= 0 unknown= 0  canary= 0" \
+                    "threetier|hybrid= 1  n= 12  perf= 6 eff= 6  uniform= 0 unknown= 0  canary= 0" \
+                    "midr_equal|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "midr_mixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 0 unknown= 9  canary= 0" \
+                    "intel|hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0"; do
+            TH_FN=${TH_V%%|*}; TH_WANT=${TH_V#*|}
+            TH_R=threads_hybrid_sysfs_fixture_${TH_FN}_arm64; [ $TH_FN = intel ] && TH_R=threads_hybrid_sysfs_fixture_intel_ignored_arm64
+            TOTAL=$((TOTAL + 1))
+            or_runner arm64 "$TH_R" || continue
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"; continue; fi
+            th_exec arm64 $TH_D/topo_arm64 60 fixture $TH_TF/$TH_FN > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_arm64.out)
+            if [ "$TH_GOT" = "$TH_WANT" ]; then th_pass $TH_R "$TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WANT'"; fi
+        done
+        # Boundary pair: the longest arm64 read here is cpu<d>/cpu_capacity (37 bytes).
+        TH_R=threads_sysfs_root_overlong_arm64; TOTAL=$((TOTAL + 1))
+        if or_runner arm64 "$TH_R"; then
+            TH_CS=/devices/system/cpu/cpu0/cpu_capacity; TH_S=$(( 511 - ${#TH_CS} ))
+            TH_RA=$(th_topo_root $TH_TF/ab $TH_S); TH_RB=$(th_topo_root $TH_TF/ac $((TH_S + 1)))
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+            elif [ -z "$TH_RA" ] || [ -z "$TH_RB" ]; then th_fail $TH_R "could not build roots of $TH_S / $((TH_S + 1)) bytes"
+            else
+                mkdir -p "$TH_RA" "$TH_RB"
+                th_topo_fix_cap "$TH_RA" "1024 1024 1024 446 446 446 446 446 446 446"; th_topo_fix_cap "$TH_RB" "1024 1024 1024 446 446 446 446 446 446 446"
+                th_exec arm64 $TH_D/topo_arm64 60 fixture "$TH_RA" > /dev/null; TH_GA=$(head -1 $TH_D/topo_arm64.out)
+                th_exec arm64 $TH_D/topo_arm64 60 fixture "$TH_RB" > /dev/null; TH_GB=$(head -1 $TH_D/topo_arm64.out)
+                TH_WA="hybrid= 1  n= 10  perf= 3 eff= 7  uniform= 0 unknown= 0  canary= 0"; TH_WB="hybrid= 0  n= 10  perf= 0 eff= 0  uniform= 0 unknown= 10  canary= 0"
+                if [ "$TH_GA" = "$TH_WA" ] && [ "$TH_GB" = "$TH_WB" ]; then th_pass $TH_R "root $TH_S bytes: every read fits; $((TH_S + 1)): the capacity (and MIDR) reads no longer fit, online does -> 10 UNKNOWN; canary intact"
+                else th_fail $TH_R "root $TH_S: '$TH_GA' (want '$TH_WA'); root $((TH_S + 1)): '$TH_GB' (want '$TH_WB')"; fi
+            fi
+        fi
+    fi
     [ $TH_A = x86_64 ] || continue
     TH_R=threads_hybrid_query_uniform_x86_64; TOTAL=$((TOTAL + 1))
     if or_runner x86_64 "$TH_R"; then
@@ -42617,6 +42679,16 @@ for TH_A in x86_64 arm64; do
             TH_GOT=$(head -1 $TH_D/topo_x86_64.out); TH_WS="hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0"
             if [ "$TH_GOT" = "$TH_WS" ]; then th_pass $TH_R "cpu_core/cpus without cpu_atom/cpus = no data: $TH_GOT"
             else th_fail $TH_R "got '$TH_GOT', want '$TH_WS'"; fi
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_long_online_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/long > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out); TH_WL="hybrid= 0  n= 683  perf= 0 eff= 0  uniform= 0 unknown= 683  canary= 0"
+            if [ "$TH_GOT" = "$TH_WL" ]; then th_pass $TH_R "the longest valid list within 1024 CPUs (2674 bytes) parses fully: $TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WL'"; fi
         fi
     fi
     TH_R=threads_core_mask_short_buffer_x86_64; TOTAL=$((TOTAL + 1))
