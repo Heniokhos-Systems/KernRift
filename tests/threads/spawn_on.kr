@@ -52,9 +52,10 @@ fn dealloc(u64 p) {
     atomic_sub(live, 1)
 }
 
-// exit_group itself: the exit() builtin lowers to exit (93), not exit_group
-// (94), on Linux arm64 -- it ends only the calling thread, so a failing check
-// with a child still blocked would hang instead of reporting its code.
+// exit_group itself (#440: the exit() builtin lowers to exit (93), not
+// exit_group (94), on Linux arm64 -- it ends only the calling thread, so a
+// failing check with a child still blocked would hang instead of reporting its
+// code). Once #440 is fixed die() and exit() are equivalent.
 fn die(u64 code) {
     sys(231, 94, code, 0, 0, 0, 0, 0)
 }

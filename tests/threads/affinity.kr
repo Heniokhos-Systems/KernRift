@@ -27,7 +27,16 @@ static u64[16] m
 static u64[16] got
 static u64[8] state            // +0 go, +8 cpu seen, +16 release
 
-fn eq(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+// exit_group itself (#440: the exit() builtin lowers to the thread-only exit,
+// 93, on Linux arm64, so a failing check with the handle leg's thread alive
+// would hang instead of reporting its code). Once #440 is fixed die() and
+// exit() are equivalent.
+fn die(u64 code) {
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0) }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
 
 fn same(u64 a, u64 b) -> u64 {
     u64 i = 0
@@ -61,18 +70,18 @@ fn pin() {
         if ((load64(orig + (c / 64) * 8) >> (c % 64)) & 1) != 0 {
             one(c)
             eq(thr_set_affinity(0, m, 128), 0, 11)
-            if reach(c) == 0 { exit(12) }
+            if reach(c) == 0 { die(12) }
             eq(thr_get_affinity(0, got, 128), 0, 13)
-            if same(got, m) == 0 { exit(14) }
+            if same(got, m) == 0 { die(14) }
             n = n + 1
         }
         c = c + 1
     }
-    if n < 2 { exit(15) }
+    if n < 2 { die(15) }
     eq(thr_set_affinity(0, orig, 128), 0, 16)
     eq(thr_get_affinity(0, got, 128), 0, 17)
-    if same(got, orig) == 0 { exit(18) }
-    exit(42)
+    if same(got, orig) == 0 { die(18) }
+    die(42)
 }
 
 fn bad() {
@@ -86,9 +95,9 @@ fn bad() {
     store64(m + (1000 / 64) * 8, 1 << (1000 % 64))
     eq(thr_set_affinity(0, m, 128), THR_EINVAL, 25)
     eq(thr_get_affinity(0, got, 128), 0, 26)
-    if same(got, orig) == 0 { exit(27) }
+    if same(got, orig) == 0 { die(27) }
     eq(thr_get_affinity(0, got, 7), THR_EINVAL, 28)
-    exit(42)
+    die(42)
 }
 
 fn tail() {
@@ -112,16 +121,16 @@ fn tail() {
         if ((load64(got + (c / 64) * 8) >> (c % 64)) & 1) != 0 { cpus = cpus + 1 }
         c = c + 1
     }
-    if cpus < 1 { exit(31) }
+    if cpus < 1 { die(31) }
     // Every byte past the reference's highest CPU word must be 0 (the 0xFF
     // prefill shows any byte the library did not clear).
     u64 b = (last / 64 + 1) * 8
     while b < 128 {
-        if load8(got + b) != 0 { exit(32) }
+        if load8(got + b) != 0 { die(32) }
         b = b + 1
     }
-    if cpus != thr_cpu_count() { exit(33) }
-    exit(42)
+    if cpus != thr_cpu_count() { die(33) }
+    die(42)
 }
 
 fn worker(u64 x) -> u64 {
@@ -144,31 +153,31 @@ fn handle() {
         c = c + 1
     }
     u64 h = thr_spawn(fn_addr("worker"), 0, 0, 0)
-    if h == 0 { exit(41) }
+    if h == 0 { die(41) }
     while atomic_load(state) == 0 { thr_yield() }
     one(target)
     eq(thr_set_affinity(h, m, 128), 0, 42)
     memset(got, 0, 128)
     eq(thr_get_affinity(h, got, 128), 0, 43)
-    if same(got, m) == 0 { exit(44) }
+    if same(got, m) == 0 { die(44) }
     atomic_store(state + 16, 1)
     eq(thr_join(h), 7, 45)
     eq(atomic_load(state + 8), target + 1, 46)
     // exited but not joined
     u64 h2 = thr_spawn(fn_addr("quick"), 0, 0, 0)
-    if h2 == 0 { exit(47) }
+    if h2 == 0 { die(47) }
     u64 k = 0
     while (atomic_load(h2 + 8) & 0xFFFFFFFF) != 0 {
         thr_yield()
         k = k + 1
-        if k > 10000000 { exit(48) }
+        if k > 10000000 { die(48) }
     }
     one(target)
     eq(thr_set_affinity(h2, m, 128), THR_EINVAL, 49)
     eq(thr_get_affinity(0, got, 128), 0, 50)
-    if same(got, orig) == 0 { exit(51) }
+    if same(got, orig) == 0 { die(51) }
     eq(thr_join(h2), 9, 52)
-    exit(42)
+    die(42)
 }
 
 fn errmap() {
@@ -179,11 +188,11 @@ fn errmap() {
     eq(_kr_thr_errno_map(14), THR_EINVAL, 64)
     eq(_kr_thr_errno_map(12), THR_EINVAL, 65)
     eq(_kr_thr_errno_map(0), THR_EINVAL, 66)
-    exit(42)
+    die(42)
 }
 
 fn main() {
-    if sys_argc() < 2 { exit(2) }
+    if sys_argc() < 2 { die(2) }
     u64 a = sys_arg(1)
     u64 c = load8(a)
     if c == 112 { pin() }
@@ -191,5 +200,5 @@ fn main() {
     if c == 116 { tail() }
     if c == 104 { handle() }
     if c == 101 { errmap() }
-    exit(3)
+    die(3)
 }
