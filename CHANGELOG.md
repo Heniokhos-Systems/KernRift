@@ -62,9 +62,10 @@ unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new
 
 ### Fixed — correctness
 
-**`extern fn` float results reach the caller (x86_64, arm64).** A C function's `f32` / `f64` result arrives in
-xmm0 (x86_64) or s0 / d0 (arm64); the call now moves it to the register KernRift reads (rax / x0), and an
-`extern fn` declared to return a float or a signed integer is registered as such.
+**`extern fn` float results reach the caller (x86_64, arm64; the default IR backend).** A C function's `f32` /
+`f64` result arrives in xmm0 (x86_64) or s0 / d0 (arm64); with the IR backend the call now moves it to the register
+KernRift reads (rax / x0), and an `extern fn` declared to return a float or a signed integer is registered as such.
+`--legacy` still reads the integer register for an `extern fn` float result (#425, open).
 
 **`std/ps2.kr` / `std/console.kr`: typed input is not left in memory, and modifiers are tracked per key.**
 `ps2_kbd_pop` zeroes the keyboard-ring slot it pops (the ring holds typed scancodes -- a passphrase included --
