@@ -4071,7 +4071,13 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
 #        (two threads -- fibers on caller stacks -- ping-pong through
 #        thr_park/thr_wake/thr_yield; thr_self via IA32_GS_BASE / TPIDR_EL1;
 #        thr_join results; thr_bare_config smp_mode 1 -> reason 8, tp_n 0,
-#        inline pool jobs) print `THREADS PASS 100`; boot/threads_fp_fiber_
+#        inline pool jobs) print `THREADS PASS 100`, then (#439) a CORE line:
+#        the boot CPU's core type (arm64 UNIFORM 3; x86 3 with hyb=0, or the
+#        CPUID type 1/2 with hyb=1), affinity {0} -> 0 and {1} -> 22 (EINVAL),
+#        thr_get_affinity = {0}, thr_current_cpu 0, thr_spawn_on {0} -> a fiber
+#        that ran (7) and {1} -> 0, every query on a fiber given 2 KiB of
+#        stack above a 6 KiB pattern that must survive (stack=ok) -- checked
+#        as L_threads_core_{x86,a64}; boot/threads_fp_fiber_
 #        {x86,a64}.kr (f64 recurrences across fiber switches; arm64 also
 #        d8-d15 set around a switch while the other fiber overwrites them)
 #        print `FPFIB PASS`. x86_64 `-kernel`, arm64 the emitted stub; FP/SIMD
@@ -4104,7 +4110,7 @@ L12PY
 }
 leg12() {
     echo "--- L12: the threads library on bare metal, provider B0 (FT-L1) ---"
-    local a st e line ok_pub ok_ctx
+    local a st e line ok_pub ok_ctx want_t
     ok_pub=1; ok_ctx=1
     l12_mstd "$WORK/l12_pub" fiber.kr '    if get_arch_id() == 9 { store64(_kr_fib_cpu_blk, r) }\n    if get_arch_id() == 10 { store64(_kr_fib_cpu_blk, r) }\n' '' || ok_pub=0
     l12_mstd "$WORK/l12_ctx" ctx.kr '' '' || ok_ctx=0
@@ -4127,6 +4133,16 @@ L12PY
             line=$(l12_line "$WORK/thf_$a.ser" THREADS)
             if [ "$line" = "THREADS PASS 100" ]; then ok "L_threads_fibers_$a" "$line"
             else bad "L_threads_fibers_$a" "want 'THREADS PASS 100', got '${line:-no THREADS line}'"; fi
+            # #439: the same image's CORE line (B0 core type, affinity, spawn_on,
+            # and the 2 KiB query-fiber stack)
+            line=$(l12_line "$WORK/thf_$a.ser" CORE)
+            case "$a:$line" in
+                "x86:CORE type=3 hyb=0 "*|"x86:CORE type=1 hyb=1 "*|"x86:CORE type=2 hyb=1 "*|"a64:CORE type=3 hyb=0 "*) want_t=1 ;;
+                *) want_t=0 ;;
+            esac
+            if [ $want_t = 1 ] && printf '%s\n' "$line" | grep -qE ' aff0=0 aff1=22 get=1 cur=0 spawn0=[1-9][0-9]* ran=7 spawn1=0 stack=ok$'; then
+                ok "L_threads_core_$a" "$line"
+            else bad "L_threads_core_$a" "want 'CORE type=3 hyb=0 (x86 also 1/2 with hyb=1) aff0=0 aff1=22 get=1 cur=0 spawn0=<nonzero> ran=7 spawn1=0 stack=ok', got '${line:-no CORE line}'"; fi
         else bad "L_threads_fibers_$a" "threads_fibers_$a.kr did not compile"; fi
         if [ $ok_pub = 0 ]; then bad "L_threads_fibers_control_unpublished_self_$a" "the per-CPU publish lines were not found exactly once -- the control never ran"
         else
@@ -4205,8 +4221,8 @@ run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
               L11_fp_a64_el2_tfp_max L11_fp_a64_el2_e2h_max L11_fp_a64_el3_refused \
               L11_control_a64_el1_block_nopped L11_control_a64_el2_tfp_block_nopped \
               L11_control_a64_el2_e2h_block_nopped
-run_leg leg12 L_threads_fibers_x86 L_threads_fibers_control_unpublished_self_x86 \
-              L_threads_fp_fiber_switch_x86 L_threads_fibers_a64 \
+run_leg leg12 L_threads_fibers_x86 L_threads_core_x86 L_threads_fibers_control_unpublished_self_x86 \
+              L_threads_fp_fiber_switch_x86 L_threads_fibers_a64 L_threads_core_a64 \
               L_threads_fibers_control_unpublished_self_a64 L_threads_fp_fiber_switch_a64 \
               L_threads_fp_fiber_control_lost_save_a64
 

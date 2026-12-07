@@ -1,12 +1,19 @@
 // FT-L1 row threads_target_none_no_syscalls (N1): a --target=none program that
 // reaches every entry point of the threads library (relax, ctx, fiber, thread,
-// sync, the pool) so none of it is pruned; the row scans the image for every
+// sync, the pool, and #439's core-type / affinity / thr_spawn_on API) so none of
+// it is pruned; the row scans the image for every
 // architecture's trap encoding. It must build, and hold none.
 import "../../std/sync.kr"
 
 static u64[2048] stk
 static u64[8] w
 static u64 sink = 0
+static u64[16] m
+
+fn static_mask_zero() {
+    memset(m, 0, 128)
+    store64(m, 1)
+}
 
 fn f(u64 a) -> u64 { return a + 1 }
 fn j(u64 a, u64 b, u64 c) { sink = a + b + c }
@@ -42,6 +49,13 @@ fn main() -> uint64 {
     thread_pool_submit(0, fn_addr("j"), 1, 2, 3)
     thread_pool_wait()
     thread_pool_shutdown()
+    // #439: the core-type, affinity and spawn_on entry points (B0)
+    static_mask_zero()
+    sink = sink + thr_hybrid() + thr_core_type(0) + thr_core_count(THR_CORE_ALL)
+    sink = sink + thr_core_mask(THR_CORE_UNIFORM, m, 128) + thr_core_type_here()
+    sink = sink + thr_set_affinity(0, m, 128) + thr_get_affinity(0, m, 128) + thr_current_cpu()
+    u64 h2 = thr_spawn_on(fn_addr("f"), 1, stk, 16384, m, 128)
+    if h2 != 0 { sink = sink + thr_affinity_status(h2) + thr_join(h2) }
     fib_run()
     loop { }
 }

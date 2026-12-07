@@ -42783,6 +42783,27 @@ for TH_A in x86_64 arm64; do
     done
 done
 
+# ---- #439 step 5: the no-provider fallback, RUN on Linux through its helpers
+# (tests/threads/noprov.kr), and the fallback slices built (hybrid_all.kr).
+for TH_A in x86_64 arm64; do
+    TH_R=threads_affinity_no_provider_unit_$TH_A; TOTAL=$((TOTAL + 1))
+    or_runner $TH_A "$TH_R" || continue
+    if ! th_build $TH_A "$DIR/threads/noprov.kr" $TH_D/np_$TH_A; then th_fail $TH_R "tests/threads/noprov.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+    TH_RC=$(th_exec $TH_A $TH_D/np_$TH_A 30)
+    if [ "$TH_RC" = 42 ]; then th_pass $TH_R "_kr_thr_np_*: type UNKNOWN (CPUs 0-3), UNKNOWN/ALL count = thr_cpu_count(), PERF/EFF/UNIFORM/unrecognised 0, hybrid 0, set/get affinity ENOSYS (buffer untouched), current CPU unknown, spawn_on 0 (nothing ran)"
+    else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/noprov.kr)"; fi
+done
+TH_R=threads_hybrid_fallback_builds; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+for TH_B in "fat" "x86_64 macos" "arm64 macos" "x86_64 windows" "arm64 windows"; do
+    rm -f $TH_D/hfb
+    if [ "$TH_B" = fat ]; then TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1)
+    else TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=${TH_B% *} --target=${TH_B#* } "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1); fi
+    if [ ! -s $TH_D/hfb ] || printf '%s\n' "$TH_E" | grep -qi 'error'; then TH_BAD="$TH_BAD $TH_B: $(printf '%s\n' "$TH_E" | grep -m1 -i 'error' | cut -c1-120);"; fi
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "a program using the whole #439 API builds fat and for --target=macos / --target=windows (x86_64, arm64) without errors"
+else th_fail $TH_R "$TH_BAD"; fi
+
 rm -rf $TH_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------

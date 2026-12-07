@@ -6,6 +6,13 @@
 // spawn handle; thr_join returns each
 // result; thr_bare_config with smp_mode 1 records reason 8 and leaves tp_n 0,
 // and pool jobs then run inline.
+// #439 (step 5, M9): a second line `CORE type=<t> hyb=<h> aff0=<r> aff1=<r>
+// get=<w> cur=<c> spawn0=<h> ran=<n> spawn1=<h> stack=<ok|BAD>`: the boot CPU's
+// core type and thr_hybrid; thr_set_affinity(0, {0}) and (0, {1});
+// thr_get_affinity's first word; thr_current_cpu; thr_spawn_on with {0} (a
+// fiber, joined: ran = its result) and {1}. Every query runs on a FIBER given
+// only the top 2 KiB of a 8 KiB array whose lower 6 KiB hold a pattern: any
+// write below the 2 KiB (a query needing more stack) shows as stack=BAD.
 import "../std/uart_16550.kr"
 import "../std/thread.kr"
 
@@ -16,6 +23,10 @@ static u64[8] trace
 static u64[8] bad
 static u64[8] inl
 static u64[2] hs
+static u64[1024] stk_q          // 8 KiB: the low 6 KiB are the pattern, the top 2 KiB the stack
+static u64[4096] stk_s          // thr_spawn_on's fiber
+static u64[16] core             // the CORE values, filled by the query fiber
+static u64[16] mk
 
 fn side(u64 who) -> u64 {
     u64 me = thr_self()
@@ -35,6 +46,69 @@ fn side(u64 who) -> u64 {
 }
 
 fn job(u64 a, u64 b, u64 c) { store64(inl, a + b + c) }
+
+fn on0(u64 x) -> u64 { return x + 1 }
+
+fn one_cpu(u64 c) {
+    memset(mk, 0, 128)
+    store64(mk + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn queries(u64 x) -> u64 {
+    store64(core, thr_core_type(0))
+    store64(core + 8, thr_hybrid())
+    one_cpu(0)
+    store64(core + 16, thr_set_affinity(0, mk, 128))
+    one_cpu(1)
+    store64(core + 24, thr_set_affinity(0, mk, 128))
+    memset(mk, 0xFF, 128)
+    if thr_get_affinity(0, mk, 128) == 0 { store64(core + 32, load64(mk)) }
+    else { store64(core + 32, 0xDEAD) }
+    store64(core + 40, thr_current_cpu())
+    one_cpu(0)
+    u64 h0 = thr_spawn_on(fn_addr("on0"), 6, stk_s, 32768, mk, 128)
+    store64(core + 48, h0)
+    if h0 != 0 { store64(core + 56, thr_join(h0)) }
+    one_cpu(1)
+    store64(core + 64, thr_spawn_on(fn_addr("on0"), 6, stk_s, 32768, mk, 128))
+    return 0
+}
+
+fn core_line() {
+    u64 i = 0
+    while i < 768 {
+        store64(stk_q + i * 8, 0x5A5A5A5A5A5A5A5A)
+        i = i + 1
+    }
+    u64 hq = thr_spawn(fn_addr("queries"), 0, stk_q + 6144, 2048)
+    if hq != 0 { thr_join(hq) }
+    u64 ok = 1
+    if hq == 0 { ok = 0 }
+    i = 0
+    while i < 768 {
+        if load64(stk_q + i * 8) != 0x5A5A5A5A5A5A5A5A { ok = 0 }
+        i = i + 1
+    }
+    print_str("CORE type=")
+    print(load64(core))
+    print_str(" hyb=")
+    print(load64(core + 8))
+    print_str(" aff0=")
+    print(load64(core + 16))
+    print_str(" aff1=")
+    print(load64(core + 24))
+    print_str(" get=")
+    print(load64(core + 32))
+    print_str(" cur=")
+    print(load64(core + 40))
+    print_str(" spawn0=")
+    print(load64(core + 48))
+    print_str(" ran=")
+    print(load64(core + 56))
+    print_str(" spawn1=")
+    print(load64(core + 64))
+    if ok != 0 { println_str(" stack=ok") } else { println_str(" stack=BAD") }
+}
 
 fn main() -> uint64 {
     uart16550_init()
@@ -66,5 +140,6 @@ fn main() -> uint64 {
         print(r)
     }
     println_str("")
+    core_line()
     return 0
 }
