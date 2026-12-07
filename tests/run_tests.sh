@@ -20173,16 +20173,16 @@ for MX_R in "x86_64_ir|--arch=x86_64|$MX_HX" "x86_64_legacy|--arch=x86_64 --lega
         PASS=$((PASS + 1)); echo "  $MX_N: PASS (refused with the hint, no output)"
     fi
 done
-# arm64 IR binds: puts imports _puts; the unknown name imports _nosuchfn_kr423 (dyld decides, at launch).
+# arm64 IR binds: puts + fflush import _puts and _fflush; the unknown name imports _nosuchfn_kr423 (dyld decides, at launch).
 TOTAL=$((TOTAL + 1)); MX_WHY=""
-for MX_P in "macho_ext_good|1 1:_puts" "macho_ext_bad|1 1:_nosuchfn_kr423"; do
+for MX_P in "macho_ext_good|2 1:_puts 1:_fflush" "macho_ext_bad|1 1:_nosuchfn_kr423"; do
     rm -f "$MX_DIR/o"
     if ! krc_raw --arch=arm64 --target=macos "$DIR/fixtures/${MX_P%%|*}.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
         MX_WHY="$MX_WHY [${MX_P%%|*}: build: $(grep -m1 error "$MX_DIR/err" | cut -c1-100)]"; continue
     fi
     MX_G=$(macho_imports "$MX_DIR/o"); [ "$MX_G" = "${MX_P#*|}" ] || MX_WHY="$MX_WHY [${MX_P%%|*}: imports '$MX_G', want '${MX_P#*|}']"
 done
-if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_bound_arm64: PASS (_puts / _nosuchfn_kr423 each one libSystem import, ordinal 1)"
+if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_bound_arm64: PASS (_puts + _fflush / _nosuchfn_kr423: libSystem imports, ordinal 1)"
 else FAIL=$((FAIL + 1)); echo "  macho_extern_bound_arm64: FAIL ($MX_WHY)"; fi
 # An extern that is never called is never live: it builds everywhere and is imported nowhere (an imported dead
 # extern would make a correct arm64 program fail at launch).

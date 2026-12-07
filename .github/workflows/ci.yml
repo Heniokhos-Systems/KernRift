@@ -832,7 +832,7 @@ jobs:
           G=$(/tmp/bins/k423-good-arm 2>&1); GRC=$?
           B=$(/tmp/bins/k423-bad-arm 2>&1); BRC=$?
           set -e
-          echo "puts: exit $GRC, output '$G'"; echo "unknown name: exit $BRC, output '$B'"
+          echo "puts + fflush(NULL): exit $GRC, output '$G'"; echo "unknown name: exit $BRC, output '$B'"
           FAIL=0
           if [ "$GRC" = 0 ] && [ "$G" = "hi" ]; then echo "  k423_puts_bound_arm64: PASS"; else echo "FAIL: k423_puts_bound_arm64 (want exit 0 and 'hi')"; FAIL=1; fi
           if [ "$BRC" != 0 ] && printf '%s' "$B" | grep -q "Symbol not found" && printf '%s' "$B" | grep -q "_nosuchfn_kr423"; then
