@@ -42571,11 +42571,14 @@ print(p if len(p) == want else '')
 THPY
 }
 TH_TF=$TH_D/topo_fix; rm -rf $TH_TF; mkdir -p $TH_TF; th_topo_fix_intel $TH_TF/intel
+# Only one hybrid PMU list readable = no data (note 3): fixture mode -> all UNKNOWN.
+th_topo_fix_intel $TH_TF/single; rm -f $TH_TF/single/devices/cpu_atom/cpus
 TH_TOPO_INTEL="hybrid= 1  n= 14  perf= 6 eff= 8  uniform= 0 unknown= 0  canary= 0"
 for TH_A in x86_64 arm64; do
     TH_TOK=0; or_runner $TH_A "threads_topo_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/topo.kr" $TH_D/topo_$TH_A && TH_TOK=1
-    for TH_V in parser map fill; do
-        case $TH_V in parser) TH_R=threads_cpu_list_parser_$TH_A ;; map) TH_R=threads_cpu_core_type_map_$TH_A ;; fill) TH_R=threads_topo_fill_cpuid_unit_$TH_A ;; esac
+    for TH_V in parser map fill pinned; do
+        case $TH_V in parser) TH_R=threads_cpu_list_parser_$TH_A ;; map) TH_R=threads_cpu_core_type_map_$TH_A ;; fill) TH_R=threads_topo_fill_cpuid_unit_$TH_A ;;
+            pinned) TH_R=threads_hybrid_online_pinned_before_query_$TH_A ;; esac
         TOTAL=$((TOTAL + 1))
         or_runner $TH_A "$TH_R" || continue
         if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
@@ -42604,6 +42607,16 @@ for TH_A in x86_64 arm64; do
             TH_GOT=$(head -1 $TH_D/topo_x86_64.out)
             if [ "$TH_GOT" = "$TH_TOPO_INTEL" ]; then th_pass $TH_R "$TH_GOT"
             else th_fail $TH_R "got '$TH_GOT', want '$TH_TOPO_INTEL'"; fi
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_single_list_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/single > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out); TH_WS="hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0"
+            if [ "$TH_GOT" = "$TH_WS" ]; then th_pass $TH_R "cpu_core/cpus without cpu_atom/cpus = no data: $TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WS'"; fi
         fi
     fi
     TH_R=threads_core_mask_short_buffer_x86_64; TOTAL=$((TOTAL + 1))

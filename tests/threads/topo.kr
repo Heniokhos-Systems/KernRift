@@ -12,6 +12,9 @@
 //   map            threads_cpu_core_type_map_<arch>
 //   fill           threads_topo_fill_cpuid_unit_<arch>
 //   shortmask <root> threads_core_mask_short_buffer_x86_64 (the intel fixture)
+//   pinned         threads_hybrid_online_pinned_before_query_<arch>: main pins
+//                  itself to its current CPU (raw sched_setaffinity) BEFORE the
+//                  first query; the online count must still be sysfs's.
 // Exit 42 = pass (uniform/parser/map/fill/shortmask); 0 after printing (fixture);
 // 10+ = which check failed.
 import "../../std/thread.kr"
@@ -31,6 +34,30 @@ fn readall(u64 path, u64 out, u64 cap) -> u64 {
     return n
 }
 
+fn hex(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    if load8(p) == 48 && (load8(p + 1) == 120 || load8(p + 1) == 88) { i = 2 }
+    loop {
+        u64 c = load8(p + i)
+        if c >= 48 && c <= 57 { v = v * 16 + (c - 48) }
+        else if c >= 97 && c <= 102 { v = v * 16 + (c - 87) }
+        else if c >= 65 && c <= 70 { v = v * 16 + (c - 55) }
+        else { break }
+        i = i + 1
+    }
+    return v
+}
+
+// The oracle's own count of /sys/devices/system/cpu/online.
+fn sysfs_online() -> u64 {
+    u8[1024] t
+    u64[16] om
+    u64 n = readall("/sys/devices/system/cpu/online", t, 1024)
+    if n == 0 { exit(91) }
+    return _kr_thr_cpulist_parse(t, n, om, 16)
+}
+
 fn num(u64 p) -> u64 {
     u64 v = 0
     u64 i = 0
@@ -42,17 +69,9 @@ fn num(u64 p) -> u64 {
 }
 
 fn summary() {
-    print("hybrid=", thr_hybrid(), " n=", thr_core_count(0), " perf=", thr_core_count(THR_CORE_PERF))
+    print("hybrid=", thr_hybrid(), " n=", thr_core_count(THR_CORE_ALL), " perf=", thr_core_count(THR_CORE_PERF))
     print(" eff=", thr_core_count(THR_CORE_EFF), " uniform=", thr_core_count(THR_CORE_UNIFORM))
-    // THR_CORE_UNKNOWN is 0 and thr_core_count(0) means "all online", so the
-    // UNKNOWN CPUs are counted through thr_core_type.
-    u64 unk = 0
-    u64 i = 0
-    while i < 1024 {
-        if _kr_thr_bit(_kr_thr_topo_online, i) != 0 && thr_core_type(i) == THR_CORE_UNKNOWN { unk = unk + 1 }
-        i = i + 1
-    }
-    println(" unknown=", unk, " canary=", _kr_thr_topo_canary_bad)
+    println(" unknown=", thr_core_count(THR_CORE_UNKNOWN), " canary=", _kr_thr_topo_canary_bad)
 }
 
 fn uniform() {
@@ -99,7 +118,8 @@ fn uniform() {
             }
             memcpy(path + pos, "/regs/identification/midr_el1", 30)
             if readall(path, b, 256) != 0 {
-                u64 v = num(b + 2)
+                u64 h = hex(b)
+                u64 v = ((h >> 24) & 0xFF) * 0x10000 + ((h >> 4) & 0xFFF)   // implementer, part number
                 if midrs == 0 { midr0 = v }
                 else if v != midr0 { exit(90) }
                 midrs = midrs + 1
@@ -108,9 +128,10 @@ fn uniform() {
         }
         if caps == 0 && midrs == 0 { want = THR_CORE_UNKNOWN }
     }
+    u64 on = sysfs_online()
     eq(thr_hybrid(), 0, 10)
-    eq(thr_core_count(0), thr_cpu_count(), 11)
-    eq(thr_core_count(want), thr_cpu_count(), 12)
+    eq(thr_core_count(THR_CORE_ALL), on, 11)
+    eq(thr_core_count(want), on, 12)
     eq(thr_core_count(THR_CORE_PERF), 0, 13)
     eq(thr_core_count(THR_CORE_EFF), 0, 14)
     u64 c = 0
@@ -125,7 +146,8 @@ fn uniform() {
         }
         c = c + 1
     }
-    eq(seen, thr_cpu_count(), 16)
+    eq(seen, on, 16)
+    eq(thr_core_count(99), 0, 17)
     if want == THR_CORE_UNIFORM { println("expect=UNIFORM") } else { println("expect=UNKNOWN") }
     exit(42)
 }
@@ -211,12 +233,26 @@ fn shortmask() {
     exit(42)
 }
 
+fn pinned() {
+    u64 c = _kr_thr_getcpu()
+    u64[16] one
+    memset(one, 0, 128)
+    store64(one + (c / 64) * 8, 1 << (c % 64))
+    if get_arch_id() == 1 { if syscall_raw(203, 0, 128, one, 0, 0, 0) != 0 { exit(19) } }
+    if get_arch_id() == 2 { if syscall_raw(122, 0, 128, one, 0, 0, 0) != 0 { exit(19) } }
+    u64 on = sysfs_online()
+    if on < 2 { exit(18) }
+    eq(thr_core_count(THR_CORE_ALL), on, 11)
+    exit(42)
+}
+
 fn main() {
     if sys_argc() < 2 { exit(2) }
     u64 a = sys_arg(1)
     u64 c = load8(a)
     if c == 117 { uniform() }
-    if c == 112 { parser() }
+    if c == 112 && load8(a + 1) == 105 { pinned() }
+    if c == 112 && load8(a + 1) == 97 { parser() }
     if c == 109 { map() }
     if c == 102 && load8(a + 1) == 105 && load8(a + 2) == 108 { fill() }
     if sys_argc() < 3 { exit(3) }
