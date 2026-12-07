@@ -20028,6 +20028,30 @@ for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
 done
 rm -rf "$MI_DIR"
 
+# #444: --apk-asset and --apk-perm hold at most 16 entries each; a 17th was dropped without a word (the APK simply
+# lacked the asset / permission). It is now refused, naming the flag, the limit and the entry, and no APK is
+# written; 16 still build. One row per flag.
+AL_DIR=$SUITE_TMP/krc_apklim_$$; rm -rf "$AL_DIR"; mkdir -p "$AL_DIR"
+printf 'fn main() { exit(0) }\n' > "$AL_DIR/a.kr"; printf 'x' > "$AL_DIR/f.bin"
+for AL_R in "asset|--apk-asset=$AL_DIR/f.bin:assets/a@.bin" "perm|--apk-perm=PERM_@"; do
+    AL_K=${AL_R%%|*}; AL_T=${AL_R#*|}; AL_N=apk_${AL_K}_limit_refused
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    for AL_C in 16 17; do
+        AL_A=(); for ((AL_I = 1; AL_I <= AL_C; AL_I++)); do AL_A+=("${AL_T//@/$AL_I}"); done
+        rm -f "$AL_DIR/o.apk"
+        krc_raw --emit=apk --arch=arm64 "${AL_A[@]}" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; AL_RC=$?
+        if [ $AL_C = 16 ]; then
+            { [ $AL_RC = 0 ] && [ -s "$AL_DIR/o.apk" ]; } || AL_WHY="$AL_WHY [16: rc $AL_RC, want a built APK]"
+        elif [ $AL_RC = 0 ] || [ -e "$AL_DIR/o.apk" ]; then AL_WHY="$AL_WHY [17: rc $AL_RC$([ -e "$AL_DIR/o.apk" ] && echo ', an APK written'), want a refusal and no APK]"
+        elif ! grep -qF -- "error: --apk-$AL_K: at most 16" "$AL_DIR/err" || { AL_V=${AL_T#*=}; ! grep -qF -- "'${AL_V//@/17}'" "$AL_DIR/err"; }; then
+            AL_WHY="$AL_WHY [17: the refusal does not name the flag, the limit and the 17th entry: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+        fi
+    done
+    if [ -z "$AL_WHY" ]; then PASS=$((PASS + 1)); echo "  $AL_N: PASS (16 build; the 17th is refused, named, no APK)"
+    else FAIL=$((FAIL + 1)); echo "  $AL_N: FAIL ($AL_WHY)"; fi
+done
+rm -rf "$AL_DIR"
+
 echo ""
 echo "--- extern fn (libc linking) ---"
 # These tests link against the HOST gcc's libc. On cross-compile runs

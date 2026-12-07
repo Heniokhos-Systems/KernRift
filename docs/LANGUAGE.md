@@ -3860,8 +3860,8 @@ X.509v3 certificate). Its options:
 | `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
 | `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | a built-in debug key |
 | `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
-| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, up to 16 | none |
-| `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, up to 16 | none |
+| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, at most 16 (a 17th is an error) | none |
 | `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
 | `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
 

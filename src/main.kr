@@ -11174,9 +11174,9 @@ fn main() {
                 write(1, h_apk8, str_len(h_apk8))
                 uint64 h_apk9 = "    --apk-icon=<png>          app icon (res/drawable/icon.png + resources.arsc)\n"
                 write(1, h_apk9, str_len(h_apk9))
-                uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable (no '.' -> android.permission.<name>)\n"
+                uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable, at most 16 (no '.' -> android.permission.<name>)\n"
                 write(1, h_apk10, str_len(h_apk10))
-                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable (DEFLATE when smaller)\n"
+                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable, at most 16 (DEFLATE when smaller)\n"
                 write(1, h_apk11, str_len(h_apk11))
                 uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
                 write(1, h_apk12, str_len(h_apk12))

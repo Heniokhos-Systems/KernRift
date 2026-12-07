@@ -64,7 +64,14 @@ fn apk_add_asset(uint64 spec) {
         apk_cfg_asset_src = cg_alloc_or_die(16 * 8, "apk asset src")
         apk_cfg_asset_dst = cg_alloc_or_die(16 * 8, "apk asset dst")
     }
-    if apk_cfg_asset_cnt >= 16 { return }
+    // #444: at most 16; a 17th used to be dropped without a word
+    if apk_cfg_asset_cnt >= 16 {
+        uint64 ea = "error: --apk-asset: at most 16 assets; refusing the 17th, '"
+        write(2, ea, str_len(ea))
+        write(2, spec, str_len(spec))
+        write(2, "'\n", 2)
+        fatal_exit()
+    }
     uint64 colon = 0
     uint64 found = 0
     while load8(spec + colon) != 0 {
@@ -89,7 +96,14 @@ fn apk_add_permission(uint64 s) {
     if apk_cfg_perms == 0 {
         apk_cfg_perms = cg_alloc_or_die(16 * 8, "apk perms")
     }
-    if apk_cfg_perm_cnt >= 16 { return }
+    // #444: at most 16; a 17th used to be dropped without a word
+    if apk_cfg_perm_cnt >= 16 {
+        uint64 ep = "error: --apk-perm: at most 16 permissions; refusing the 17th, '"
+        write(2, ep, str_len(ep))
+        write(2, s, str_len(s))
+        write(2, "'\n", 2)
+        fatal_exit()
+    }
 
     // If `s` has no '.', auto-prefix "android.permission."
     uint64 has_dot = 0

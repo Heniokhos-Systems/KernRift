@@ -368,6 +368,9 @@ precedence table and the four common traps worked out with values.
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
+- **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
+  was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
+  and the refused entry, and no APK is written.
 - **A macOS executable calling an undefined `extern fn` is refused again, except on ARM64 with the IR
   backend (#423)** — since the macOS ARM64 libSystem binding (unreleased), the "extern fn ... is never
   defined" check was skipped for every macOS executable, so macOS x86_64 (both backends) and ARM64
