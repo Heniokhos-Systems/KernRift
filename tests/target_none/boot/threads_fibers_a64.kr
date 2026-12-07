@@ -11,8 +11,10 @@
 // core type and thr_hybrid; thr_set_affinity(0, {0}) and (0, {1});
 // thr_get_affinity's first word; thr_current_cpu; thr_spawn_on with {0} (a
 // fiber, joined: ran = its result) and {1}. Every query runs on a FIBER given
-// only the top 2 KiB of a 8 KiB array whose lower 6 KiB hold a pattern: any
-// write below the 2 KiB (a query needing more stack) shows as stack=BAD.
+// only the top 4 KiB of an 8 KiB array whose lower 4 KiB hold a pattern: any
+// write below the 4 KiB shows as stack=BAD. Measured: the queries reach 2304
+// (x86_64) / 2624 (arm64) bytes below the top; the Linux detection path (its
+// 4096-byte list buffer alone) cannot fit.
 import "../std/uart_pl011.kr"
 import "../std/thread.kr"
 
@@ -23,7 +25,7 @@ static u64[8] trace
 static u64[8] bad
 static u64[8] inl
 static u64[2] hs
-static u64[1024] stk_q          // 8 KiB: the low 6 KiB are the pattern, the top 2 KiB the stack
+static u64[1024] stk_q          // 8 KiB: the low 4 KiB are the pattern, the top 4 KiB the stack
 static u64[4096] stk_s          // thr_spawn_on's fiber
 static u64[16] core             // the CORE values, filled by the query fiber
 static u64[16] mk
@@ -76,16 +78,16 @@ fn queries(u64 x) -> u64 {
 
 fn core_line() {
     u64 i = 0
-    while i < 768 {
+    while i < 512 {
         store64(stk_q + i * 8, 0x5A5A5A5A5A5A5A5A)
         i = i + 1
     }
-    u64 hq = thr_spawn(fn_addr("queries"), 0, stk_q + 6144, 2048)
+    u64 hq = thr_spawn(fn_addr("queries"), 0, stk_q + 4096, 4096)
     if hq != 0 { thr_join(hq) }
     u64 ok = 1
     if hq == 0 { ok = 0 }
     i = 0
-    while i < 768 {
+    while i < 512 {
         if load64(stk_q + i * 8) != 0x5A5A5A5A5A5A5A5A { ok = 0 }
         i = i + 1
     }

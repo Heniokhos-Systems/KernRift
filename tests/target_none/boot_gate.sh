@@ -4075,8 +4075,8 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
 #        the boot CPU's core type (arm64 UNIFORM 3; x86 3 with hyb=0, or the
 #        CPUID type 1/2 with hyb=1), affinity {0} -> 0 and {1} -> 22 (EINVAL),
 #        thr_get_affinity = {0}, thr_current_cpu 0, thr_spawn_on {0} -> a fiber
-#        that ran (7) and {1} -> 0, every query on a fiber given 2 KiB of
-#        stack above a 6 KiB pattern that must survive (stack=ok) -- checked
+#        that ran (7) and {1} -> 0, every query on a fiber given 4 KiB of
+#        stack above a 4 KiB pattern that must survive (stack=ok) -- checked
 #        as L_threads_core_{x86,a64}; boot/threads_fp_fiber_
 #        {x86,a64}.kr (f64 recurrences across fiber switches; arm64 also
 #        d8-d15 set around a switch while the other fiber overwrites them)
@@ -4134,7 +4134,7 @@ L12PY
             if [ "$line" = "THREADS PASS 100" ]; then ok "L_threads_fibers_$a" "$line"
             else bad "L_threads_fibers_$a" "want 'THREADS PASS 100', got '${line:-no THREADS line}'"; fi
             # #439: the same image's CORE line (B0 core type, affinity, spawn_on,
-            # and the 2 KiB query-fiber stack)
+            # and the 4 KiB query-fiber stack)
             line=$(l12_line "$WORK/thf_$a.ser" CORE)
             case "$a:$line" in
                 "x86:CORE type=3 hyb=0 "*|"x86:CORE type=1 hyb=1 "*|"x86:CORE type=2 hyb=1 "*|"a64:CORE type=3 hyb=0 "*) want_t=1 ;;

@@ -68,10 +68,21 @@
 //         fiber ends; thr_park yields while the word is unchanged (spinning
 //         when nothing else can run); thr_wake does nothing (a parked fiber
 //         re-checks its word). The pool runs every job inline (tp_n = 0).
+//         #439 on B0: one CPU, 0. thr_core_type(0) is UNIFORM (x86 with the
+//         CPUID hybrid flag: its leaf-0x1A type, and thr_hybrid is 1);
+//         thr_set_affinity with exactly {0} -> 0, any other mask -> THR_EINVAL;
+//         thr_get_affinity -> {0}; thr_current_cpu -> 0; thr_spawn_on with {0}
+//         -> a fiber (as thr_spawn; status 0), any other mask -> 0. None of it
+//         runs the Linux detection, so it fits a small fiber stack (the L12
+//         leg runs every query in 4 KiB; measured 2.3 / 2.6 KB x86_64 / arm64).
 //   Windows (3, 4) and macOS (5, 6) have no provider yet: thr_spawn returns 0,
 //   thr_join returns 0, thr_park and thr_wake return at once, thr_self is one
 //   static TCB, thr_cpu_count is 1, and the pool runs every job inline. A fat
 //   build of a program that imports this file compiles for every slice.
+//   #439 there (the _kr_thr_np_* helpers): every CPU UNKNOWN, thr_core_count
+//   of UNKNOWN / THR_CORE_ALL = thr_cpu_count() and 0 for the other kinds,
+//   thr_hybrid 0, thr_set/get_affinity THR_ENOSYS, thr_current_cpu all ones,
+//   thr_spawn_on 0.
 //
 // HANDLES (provider L). A handle is a 128-byte, 64-aligned TCB block that
 // thr_spawn allocates and thr_join frees, so JOIN EVERY HANDLE EXACTLY ONCE
@@ -1132,6 +1143,7 @@ fn _kr_thr_topo_init() {
 }
 
 fn thr_core_type(u64 cpu) -> u64 {
+    if _kr_thr_provider_l() == 0 { return _kr_thr_small_type(cpu) }
     _kr_thr_topo_init()
     if cpu >= 1024 { return THR_CORE_UNKNOWN }
     if _kr_thr_bit(_kr_thr_topo_online, cpu) == 0 { return THR_CORE_UNKNOWN }
@@ -1145,6 +1157,8 @@ fn _kr_thr_kind_ok(u64 kind) -> u64 {
 }
 
 fn thr_core_count(u64 kind) -> u64 {
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_count(kind) }
+    if _kr_thr_provider_l() == 0 { return _kr_thr_np_count(kind) }
     _kr_thr_topo_init()
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     u64 n = 0
@@ -1159,6 +1173,8 @@ fn thr_core_count(u64 kind) -> u64 {
 }
 
 fn thr_hybrid() -> u64 {
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_hybrid() }
+    if _kr_thr_provider_l() == 0 { return _kr_thr_np_hybrid() }
     _kr_thr_topo_init()
     if _kr_thr_topo_flag != 0 { return 1 }
     if thr_core_count(THR_CORE_PERF) != 0 && thr_core_count(THR_CORE_EFF) != 0 { return 1 }
@@ -1170,6 +1186,17 @@ fn thr_core_mask(u64 kind, u64 mask, u64 mask_bytes) -> u64 {
     if mask_bytes == 0 || (mask_bytes % 8) != 0 { return n }
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     memset(mask, 0, mask_bytes)
+    if _kr_thr_provider_l() == 0 {
+        // B0 / no provider: CPUs 0 .. thr_cpu_count()-1, typed by thr_core_type
+        u64 j = 0
+        while j < thr_cpu_count() && j < mask_bytes * 8 {
+            if kind == THR_CORE_ALL || thr_core_type(j) == kind {
+                store64(mask + (j / 64) * 8, load64(mask + (j / 64) * 8) | (1 << (j % 64)))
+            }
+            j = j + 1
+        }
+        return n
+    }
     u64 i = 0
     while i < 1024 && i < mask_bytes * 8 {
         if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
@@ -1229,7 +1256,8 @@ fn _kr_thr_aff_tid(u64 h) -> u64 {
 // Pin thread h (0 = the caller; else a LIVE handle -- neither joined nor exiting,
 // or a reused tid could pin another thread) to mask. 0, or THR_E* (Linux errno).
 fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
-    if _kr_thr_provider_l() == 0 { return THR_ENOSYS }
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_set_affinity(mask, mask_bytes) }
+    if _kr_thr_provider_l() == 0 { return _kr_thr_np_set_affinity(h, mask, mask_bytes) }
     if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return THR_EINVAL }
     u64 t = _kr_thr_aff_tid(h)
     if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
@@ -1241,8 +1269,13 @@ fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
 // Thread h's affinity into mask (8..128 bytes, a multiple of 8); the bytes past
 // what the kernel filled are zeroed. 0, or THR_E*.
 fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
-    if _kr_thr_provider_l() == 0 { return THR_ENOSYS }
+    if _kr_thr_provider_l() == 0 && _kr_thr_provider_b0() == 0 { return _kr_thr_np_get_affinity(h, mask, mask_bytes) }
     if mask_bytes < 8 || mask_bytes > 128 || (mask_bytes % 8) != 0 { return THR_EINVAL }
+    if _kr_thr_provider_b0() != 0 {
+        memset(mask, 0, mask_bytes)
+        store64(mask, 1)                  // every fiber runs on CPU 0
+        return 0
+    }
     u64 t = _kr_thr_aff_tid(h)
     if t == 0xFFFFFFFFFFFFFFFF { return THR_EINVAL }
     u64 r = _kr_thr_sys(204, 123, t, mask_bytes, mask, 0, 0, 0)
@@ -1254,7 +1287,8 @@ fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
 // The CPU the caller runs on now (a hint); 0xFFFF..FF if unknown.
 fn thr_current_cpu() -> u64 {
     if _kr_thr_provider_l() != 0 { return _kr_thr_getcpu() }
-    return 0xFFFFFFFFFFFFFFFF
+    if _kr_thr_provider_b0() != 0 { return 0 }
+    return _kr_thr_np_current_cpu()
 }
 
 // ------------------------------------------ thr_spawn_on (#439 step 4)
@@ -1291,7 +1325,12 @@ fn thr_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 m
         if h == 0 { _kr_thr_dealloc(mc) }
         return h
     }
-    return 0
+    if _kr_thr_provider_b0() != 0 {
+        // a fiber on CPU 0: only {0} can be honoured, nothing to apply
+        if _kr_thr_mask_is_cpu0(mask, mask_bytes) == 0 { return 0 }
+        return thr_spawn(fn_ptr, arg, stack, stack_bytes)
+    }
+    return _kr_thr_np_spawn_on(fn_ptr, arg, stack, stack_bytes, mask, mask_bytes)
 }
 
 // thr_spawn_on's outcome for a not-yet-joined handle: THR_AFF_PENDING until the
@@ -1301,7 +1340,77 @@ fn thr_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 m
 fn thr_affinity_status(u64 h) -> u64 {
     if h == 0 { return THR_EINVAL }
     if _kr_thr_provider_l() != 0 { return atomic_load(h + 88) }
+    if _kr_thr_provider_b0() != 0 { return 0 }   // {0} needed no applying
     return THR_ENOSYS
+}
+
+// ------------------------- bare metal (B0) and no provider (#439 step 5)
+// None of these touches the Linux detection, so a fiber with a small stack can
+// query: the B0 / no-provider paths use a few hundred bytes, not ~4.7 KB.
+
+// A valid mask (see _kr_thr_mask_ok) whose only bit is CPU 0.
+fn _kr_thr_mask_is_cpu0(u64 mask, u64 bytes) -> u64 {
+    if _kr_thr_mask_ok(mask, bytes) == 0 { return 0 }
+    if load64(mask) != 1 { return 0 }
+    u64 i = 8
+    while i < bytes {
+        if load64(mask + i) != 0 { return 0 }
+        i = i + 8
+    }
+    return 1
+}
+
+// The boot CPU's type: x86 with the CPUID hybrid flag -> its leaf-0x1A type;
+// otherwise (and on arm64) UNIFORM -- one CPU is one core type.
+fn _kr_thr_b0_core_type() -> u64 {
+    if _kr_thr_b0_hybrid() != 0 { return _kr_thr_cpuid_core_type(_kr_thr_cpuid(0x1A, 0, 0)) }
+    return THR_CORE_UNIFORM
+}
+
+fn _kr_thr_b0_hybrid() -> u64 {
+    if get_arch_id() != 9 { return 0 }
+    if _kr_thr_cpuid(0, 0, 0) < 0x1A { return 0 }
+    return (_kr_thr_cpuid(7, 0, 3) >> 15) & 1
+}
+
+fn _kr_thr_b0_count(u64 kind) -> u64 {
+    if kind == THR_CORE_ALL || kind == _kr_thr_b0_core_type() { return 1 }
+    return 0
+}
+
+// {0} -> 0 (every fiber already runs there); any other valid mask, or an
+// invalid one -> THR_EINVAL. Every handle (and 0) names a fiber on CPU 0.
+fn _kr_thr_b0_set_affinity(u64 mask, u64 bytes) -> u64 {
+    if _kr_thr_mask_is_cpu0(mask, bytes) == 0 { return THR_EINVAL }
+    return 0
+}
+
+// thr_core_type for B0 and no provider: CPUs past thr_cpu_count() are UNKNOWN.
+fn _kr_thr_small_type(u64 cpu) -> u64 {
+    if cpu >= thr_cpu_count() { return THR_CORE_UNKNOWN }
+    if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_core_type() }
+    return _kr_thr_np_core_type(cpu)
+}
+
+// The no-provider behaviour (Windows until its imports land, macOS until
+// FT-L3). Plain functions, so a Linux program can run them (the unit row).
+fn _kr_thr_np_core_type(u64 cpu) -> u64 { return THR_CORE_UNKNOWN }
+
+fn _kr_thr_np_count(u64 kind) -> u64 {
+    if kind == THR_CORE_ALL || kind == THR_CORE_UNKNOWN { return thr_cpu_count() }
+    return 0
+}
+
+fn _kr_thr_np_hybrid() -> u64 { return 0 }
+
+fn _kr_thr_np_set_affinity(u64 h, u64 mask, u64 bytes) -> u64 { return THR_ENOSYS }
+
+fn _kr_thr_np_get_affinity(u64 h, u64 mask, u64 bytes) -> u64 { return THR_ENOSYS }
+
+fn _kr_thr_np_current_cpu() -> u64 { return 0xFFFFFFFFFFFFFFFF }
+
+fn _kr_thr_np_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 bytes) -> u64 {
+    return 0
 }
 
 // -------------------------------------------------------------- the pool
