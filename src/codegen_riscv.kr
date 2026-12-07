@@ -85,6 +85,11 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     // Reset output buffer
     out_len = 0
 
+    // #401: split the static block into .data (initialised) and .bss (zero),
+    // as emit_elf_relocatable does (obj_static_partition, codegen.kr).
+    obj_static_partition(blob + text_len, data_len)
+    uint64 bss_size = obp_zero_size
+
     // Build section name string table (.shstrtab) content:
     // idx 0: \0
     // idx 1: .text\0           (6 bytes)
@@ -105,6 +110,8 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     if extern_call_count > 0 || static_rel_n > 0 { has_relocs = 1 }
     uint64 shstrtab_size = 55
     if has_relocs != 0 { shstrtab_size = 66 }
+    uint64 shstr_bss_off = shstrtab_size
+    if obp_on != 0 { shstrtab_size = shstrtab_size + 5 }   // .bss\0, appended (#401)
 
     // Build string table (.strtab) for symbol names:
     // idx 0: \0 (null symbol name)
@@ -122,6 +129,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     // Elf32_Sym = 16 bytes each
     uint64 sym_count = 1 + fn_count + extern_fn_count
     if static_rel_n > 0 { sym_count = sym_count + 1 + static_rel_n }
+    if static_rel_n > 0 && obp_on != 0 { sym_count = sym_count + 1 }   // .bss section symbol (#401)
     uint64 symtab_size = sym_count * 16
 
     // Build strtab: copy each function name from source
@@ -205,7 +213,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     uint64 elf_hdr_size = 52
     uint64 text_off = elf_hdr_size
     uint64 data_off = text_off + text_len
-    uint64 symtab_off = data_off + data_len
+    uint64 symtab_off = data_off + obp_data_size
     uint64 strtab_off = symtab_off + symtab_size
     uint64 shstrtab_off = strtab_off + strtab_len
     // Align .rela.text to 4 bytes
@@ -219,6 +227,8 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     // null, .text, .data, .symtab, .strtab, .shstrtab, .note.GNU-stack
     uint64 num_sections = 7
     if has_relocs != 0 { num_sections = 8 }  // + .rela.text
+    uint64 bss_shndx = num_sections          // #401: .bss is appended last
+    if obp_on != 0 { num_sections = num_sections + 1 }
 
     // --- Emit ELF header (52 bytes) ---
     // e_ident[0..3]: magic
@@ -272,16 +282,8 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
         ci = ci + 1
     }
 
-    // --- Emit .data section content ---
-    ci = 0
-    while ci < data_len {
-        uint64 p = blob + text_len + ci
-        uint64 bv = 0
-        unsafe { *(p as uint8) -> bv }
-        uint8 bb = bv
-        emit_byte(bb)
-        ci = ci + 1
-    }
+    // --- Emit .data section content (the initialised statics, #401) ---
+    obj_emit_data_part(blob + text_len, data_len)
 
     // --- Emit .symtab ---
     // Entry 0: STN_UNDEF (16 zero bytes — Elf32_Sym is 16 bytes)
@@ -309,6 +311,12 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
         emit_byte(0x03); emit_byte(0); emit_u16_le(2)
         rv_data_sym = local_count
         local_count = local_count + 1
+        if obp_on != 0 {
+            // #401: the .bss section symbol, right after .data's.
+            emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+            emit_byte(0x03); emit_byte(0); emit_u16_le(bss_shndx)
+            local_count = local_count + 1
+        }
         uint64 lbi = 0
         while lbi < static_rel_n {
             uint64 lbe = static_fixups + lbi * 8
@@ -402,6 +410,10 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
         emit_byte(46); emit_byte(114); emit_byte(101); emit_byte(108); emit_byte(97)
         emit_byte(46); emit_byte(116); emit_byte(101); emit_byte(120); emit_byte(116); emit_byte(0)
     }
+    if obp_on != 0 {
+        // .bss\0
+        emit_byte(46); emit_byte(98); emit_byte(115); emit_byte(115); emit_byte(0)
+    }
 
     // --- Pad up to rela.text's 4-byte alignment BEFORE the (optional)
     // relocation content. shdr_off is computed assuming these pad bytes
@@ -442,11 +454,16 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
             uint64 rse4 = rse + 4
             uint32 rs_data = 0
             unsafe { *(rse4 as uint32) -> rs_data }
+            uint64 rs_new = obj_static_map(rs_data)          // #401: offset inside its part
+            uint64 rs_sym = rv_data_sym
+            uint64 rs_lab0 = rv_data_sym + 1                  // first auipc label
+            if obp_on != 0 { rs_lab0 = rv_data_sym + 2 }      // after the .bss symbol
+            if obp_map_part != 0 { rs_sym = rv_data_sym + 1 }
             emit_u32_le(rs_site)
-            emit_u32_le((rv_data_sym << 8) | 23)            // R_RISCV_PCREL_HI20
-            emit_u32_le(rs_data)
+            emit_u32_le((rs_sym << 8) | 23)                  // R_RISCV_PCREL_HI20
+            emit_u32_le(rs_new)
             emit_u32_le(rs_site + 4)
-            emit_u32_le(((rv_data_sym + 1 + rsi) << 8) | 24) // R_RISCV_PCREL_LO12_I -> label at the auipc
+            emit_u32_le(((rs_lab0 + rsi) << 8) | 24)          // R_RISCV_PCREL_LO12_I -> label at the auipc
             emit_u32_le(0)
             rsi = rsi + 1
         }
@@ -480,7 +497,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     emit_u32_le(3)          // sh_flags = SHF_ALLOC | SHF_WRITE
     emit_u32_le(0)          // sh_addr = 0
     emit_u32_le(data_off)   // sh_offset
-    emit_u32_le(data_len)   // sh_size
+    emit_u32_le(obp_data_size)   // sh_size (the initialised statics, #401)
     emit_u32_le(0)          // sh_link
     emit_u32_le(0)          // sh_info
     emit_u32_le(8)          // sh_addralign
@@ -549,6 +566,21 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
         emit_u32_le(1)          // sh_info = index of .text (section 1)
         emit_u32_le(4)          // sh_addralign
         emit_u32_le(12)         // sh_entsize = sizeof(Elf32_Rela)
+    }
+
+    // Last section (#401): .bss, SHT_NOBITS, no file bytes, sh_offset at the
+    // end of the file contents.
+    if obp_on != 0 {
+        emit_u32_le(shstr_bss_off) // sh_name
+        emit_u32_le(8)          // sh_type = SHT_NOBITS
+        emit_u32_le(3)          // sh_flags = SHF_ALLOC | SHF_WRITE
+        emit_u32_le(0)          // sh_addr
+        emit_u32_le(shdr_off)   // sh_offset
+        emit_u32_le(bss_size)   // sh_size
+        emit_u32_le(0)          // sh_link
+        emit_u32_le(0)          // sh_info
+        emit_u32_le(8)          // sh_addralign
+        emit_u32_le(0)          // sh_entsize
     }
 }
 

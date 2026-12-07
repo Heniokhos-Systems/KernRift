@@ -236,6 +236,58 @@ anything else, and the kernel reaches every module entry indirectly (`init_modul
 misc-device/PCI `init_module`/`cleanup_module` now begin with `f3 0f 1e fa`; the relocations inside
 the generated bodies moved with it. Non-LKM output is unchanged. See docs/LKM.md.
 
+**Signedness follows the declared type through every expression form (#399).** A value declared
+`int8`..`int64` is signed wherever it comes from: a `static` read by name, a local or static array
+element, a struct field (of a local, a static, a struct array element or a nested struct), the
+target of a compound assignment, a function, method or `extern fn` declared to return one, and a
+ternary or `match` with any signed arm. Before, many of these were unsigned in one backend or both:
+`--legacy` and `-c` treated every call, method, ternary and match as unsigned (`(56 * s(x)) >> 8`
+gave `SHR`), both backends treated statics and array elements as unsigned, IR read only a ternary's
+then-arm, and `extern fn` returns were never registered -- so `>>`, `/`, `%` and the ordered
+compares silently produced unsigned results for negative values. An `int8`, `int16` or `int32`
+field, element or static is now also sign-extended when read; it was zero-extended (`-100` read back
+as `156`). So is the result of an `extern fn` declared to return one: a C callee leaves the bits above
+that width undefined (an `int`'s upper 32 are zero), and `-64` from an `int32` extern read back as
+`4294967232`. That includes a Windows import called through the IAT (`connect` returning `-1` as an
+`int32` read back as `4294967295` under `--legacy`). An extern returning `f16` is not signed (#428:
+an unreleased change registered it as signed). A newly signed operand makes the whole expression
+signed, as LANGUAGE.md §4 always said: with `static int64 g = -1000` and `uint64 n = 7`, `n < g` is
+now a signed compare and false, and `u / s()` under `--legacy` divides signed. What stays unsigned
+(`call_ptr` results, functions with no declared return type, the raw-memory built-ins) is listed in
+LANGUAGE.md §4.
+
+**A negated float zero in a static initialiser keeps its sign (#409).** `static f64 z = -0.0` (and
+`-0.0e0`, `-0.0f`, `-0e0`, for f64 and f32) stored +0.0, because the initialiser computed `0.0 - v`.
+It now flips the sign, so the static holds -0.0 (`0x8000000000000000`, f32 `0x80000000`); every
+other value is unchanged.
+
+**Zero-initialised statics go to `.bss` in `-c` objects (#401).** ELF (x86_64, arm64, riscv32),
+COFF (x86_64, arm64) and Mach-O (x86_64, arm64) relocatable objects wrote every static, zero or
+not, into `.data`, so a large zero array took its full size in the object and in the linked image.
+Zero statics now go to a zero-fill section (`.bss`, COFF `.bss`, Mach-O `__DATA,__bss`) with no file
+bytes, and their relocations name it. An object with no zero static is byte-identical; executables,
+`.ko` and bare images are unchanged.
+
+### Language change
+
+**`>>` is arithmetic iff its left operand is signed (#406).** A signed shift count no longer makes `>>`
+(or `>>=`) arithmetic: the value being shifted decides, as in C, Rust and Go. With `uint64 w = 0 -
+16` and `int64 sh = 2`, `w >> sh` was `0xFFFFFFFFFFFFFFFC` and is now `0x3FFFFFFFFFFFFFFC`; `-16 >> c`
+with an unsigned `c` stays `-4`. A shift's result has its left operand's signedness. Every
+unsigned-by-signed shift prints, once per operator: `warning: '>>' shifts an unsigned value: the
+shift is logical even though the count is signed -- make the left operand signed if you meant an
+arithmetic shift`. Where the compiler folds a shift of constants nothing is printed. The warning is a
+transition aid in 2.11.1 and 2.12 and goes away after 2.12. See LANGUAGE.md §4.
+
+### Diagnostics
+
+**The C-divergence warning names the operators and both groupings (#400).** It was one fixed string
+("KernRift binds & | ^ tighter than + and <<") for every pair. It now names the pair that fired and
+how KernRift and C each group it: `warning: '*' and '>>' group differently in C: KernRift reads 'a *
+b >> c' as 'a * (b >> c)', C as '(a * b) >> c' -- add parentheses to say which you mean`. It also
+fires inside a parenthesised expression (`r + (a | b & c)`). LANGUAGE.md §4 has a KernRift-vs-C
+precedence table and the four common traps worked out with values.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -377,6 +429,19 @@ ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground change
 building.
 
 ### Tests / infrastructure
+
+**`make` uses the host architecture (#394).** `build/krc2`, `build-import`, `test`, `check`'s
+used-before-init step and `bootstrap` all passed `--arch=x86_64`, so on an ARM64 host `make
+build/krc2` replaced the native compiler with an x86_64 one, `make test` built every row for x86_64
+and `make check` stopped in `bootstrap`. They now use the host's architecture, and the first-build
+seed is `dist/krc-linux-<host arch>`. `dist` builds `krc-linux-x86_64` from source with
+`--arch=x86_64` on any host, so its file set does not depend on the host. On x86_64 every rule's
+command text is unchanged.
+
+**README's numbers are measured and pinned (#403).** The line counts, stdlib size, binary sizes and
+the self-compilation figures were stale. They are now stated rounded, so ordinary commits do not move
+them, and `readme_numbers_match_tree` measures each one from the tree. The self-compilation timings
+are host-dependent and are no longer described as re-measured.
 
 **`make check` runs every step and fails at the end (#373).** `test` was a prerequisite, so one red
 suite row (a known red included) silently skipped the IR-vs-legacy differentials, the cap headroom

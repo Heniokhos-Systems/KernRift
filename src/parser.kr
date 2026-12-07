@@ -3836,8 +3836,12 @@ fn parse_module() -> uint64 {
                 uint64 ret_tok = advance_tok()
                 uint32 rt = ret_tok
                 ast_set_data2(ext_fn_node, rt)
-                uint64 ext_rk = tok_kind_at(ret_tok)
-                if ext_rk == 91 || ext_rk == 92 || ext_rk == 93 || ext_rk == 94 { fn_ret_signed_register(ext_name_tok) }
+                // #399: a signed return (int8..int64, kinds 84..87) is
+                // registered as for a defined fn; 1b2312c6: so is a float
+                // one (96 = f64, 95 = f32).
+                uint64 ext_rk = tok_kind_at_raw(ret_tok)
+                if ext_rk >= 84 && ext_rk <= 87 { fn_ret_signed_register(ext_name_tok) }
+                extern_ret_kind_set(ext_name_tok, ext_rk)
                 if ext_rk == 96 { fn_ret_float_register(ext_name_tok, 1) }
                 if ext_rk == 95 { fn_ret_float_register(ext_name_tok, 2) }
             }
@@ -4131,7 +4135,10 @@ fn parse_module() -> uint64 {
                             if fexp_neg != 0 { fv = fv / fscale }
                             else { fv = fv * fscale }
                         }
-                        if sinit_neg != 0 { fv = 0.0 - fv }
+                        // Negate by flipping the sign, not as 0.0 - fv: 0.0 - 0.0 is
+                        // +0.0, so `static f64 z = -0.0` stored +0.0 (#409). For every
+                        // other value the two agree exactly.
+                        if sinit_neg != 0 { fv = fv * (0.0 - 1.0) }
                         // Pack bits according to the static's declared type.
                         // emit_static_data writes 8 bytes per scalar slot; for
                         // f32 the runtime load is 4-byte movss, so the f32

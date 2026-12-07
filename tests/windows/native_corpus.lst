@@ -485,3 +485,8 @@ wine_fault_text_not_native_accepted
 # pe-dynamic-load: LoadLibraryA + GetProcAddress in kernel32 IAT
 pe_dynamic_load_x86_64_ir_wine
 pe_dynamic_load_x86_64_legacy_wine
+
+# S2 #399: a narrow signed result of a routed Windows import (IAT call) is sign-extended, IR and --legacy
+s2_routed_narrow_ret_ir_windows_x86_64_wine
+s2_routed_narrow_ret_legacy_windows_x86_64_wine
+s2_routed_narrow_ret_windows_static

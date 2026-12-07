@@ -1,0 +1,103 @@
+// S2 #401 rows (obj_zero_statics_in_bss_*, obj_bss_links_and_runs): a -c object whose initialised
+// statics (iv, i2, i3, i4: distinct values with no zero bytes) are declared BEFORE the zero ones (zs, the
+// 8192-word array za, and sp, assigned a string at run time), so each zero static's offset in the zero
+// section differs from its offset in the old one-block layout.
+// nz = -0.0, zero by value but not by bytes, stays in .data.
+// Every static has two code references in different functions: a writer w_<name> and a reader r_<name>
+// (iv's reader calls the extern s2_ext, the identity in the C caller, so the global symbol indexes that
+// .bss's symbol moves are exercised). tests/helpers/s2_objcheck.py reads where each reference lands;
+// tests/fixtures/s2_bss_main.c checks the values across writer and reader. gd, the last zero static (16
+// words, more than the initialised part), is never written: r_gd ORs it, a_gd gives its address.
+extern fn s2_ext(uint64 v) -> uint64
+static uint64 iv = 0x1122334455667788
+static uint64 i2 = 0x2132435465768798
+static uint64 i3 = 0x31A2B3C4D5E6F718
+static uint64 i4 = 0x41526374A5B6C7D8
+static f64 nz = -0.0
+static uint64 zs = 0
+static uint64[8192] za
+static uint64 sp = 0
+static uint64[16] gd
+@export
+fn r_zs() -> uint64 {
+    return zs
+}
+@export
+fn w_zs(uint64 v) {
+    zs = v
+}
+@export
+fn r_za() -> uint64 {
+    return za[5]
+}
+@export
+fn w_za(uint64 v) {
+    za[5] = v
+}
+@export
+fn r_iv() -> uint64 {
+    return s2_ext(iv)
+}
+@export
+fn w_iv(uint64 v) {
+    iv = v
+}
+@export
+fn r_i2() -> uint64 {
+    return i2
+}
+@export
+fn w_i2(uint64 v) {
+    i2 = v
+}
+@export
+fn r_i3() -> uint64 {
+    return i3
+}
+@export
+fn w_i3(uint64 v) {
+    i3 = v
+}
+@export
+fn r_i4() -> uint64 {
+    return i4
+}
+@export
+fn w_i4(uint64 v) {
+    i4 = v
+}
+@export
+fn r_sp() -> uint64 {
+    return sp
+}
+@export
+fn w_sp() {
+    sp = "bss-probe"
+}
+@export
+fn r_spc() -> uint64 {
+    return load8(sp)
+}
+@export
+fn r_nz() -> f64 {
+    return nz
+}
+@export
+fn w_nz() {
+    nz = nz * 1.0
+}
+@export
+fn r_gd() -> uint64 {
+    uint64 acc = 0
+    uint64 i = 0
+    while i < 16 {
+        acc = acc | gd[i]
+        i = i + 1
+    }
+    return acc
+}
+@export
+fn a_gd() -> uint64 {
+    uint64 p = gd
+    return p
+}

@@ -1926,6 +1926,78 @@ fn var_type_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// The `>>` rule (#406, LANGUAGE.md §4): a shift is arithmetic iff its LEFT
+// operand is signed; the count's signedness never matters. Where that makes a
+// shift logical although its count is signed, every lowering (IR, both legacy
+// backends) warns at the operator -- once per operator token, so a fat build,
+// whose slices lower the same tokens again, prints each warning once.
+static uint64 shw_seen = 0
+static uint64 shw_n = 0
+static uint64 shw_cap = 0
+fn shift_rule_warn(uint64 op_tok) {
+    uint64 i = 0
+    while i < shw_n {
+        uint64 ep = shw_seen + i * 4
+        uint32 t = 0
+        unsafe { *(ep as uint32) -> t }
+        if t == op_tok { return }
+        i = i + 1
+    }
+    if shw_n == shw_cap {
+        uint64 ncap = shw_cap * 2
+        if ncap == 0 { ncap = 64 }
+        uint64 nb = cg_alloc_or_die(ncap * 4, "the >> warning seen-set")
+        uint64 j = 0
+        while j < shw_n {
+            uint64 sp = shw_seen + j * 4
+            uint64 dp = nb + j * 4
+            uint32 v = 0
+            unsafe { *(sp as uint32) -> v }
+            unsafe { *(dp as uint32) = v }
+            j = j + 1
+        }
+        shw_seen = nb
+        shw_cap = ncap
+    }
+    uint64 np = shw_seen + shw_n * 4
+    uint32 ot = op_tok
+    unsafe { *(np as uint32) = ot }
+    shw_n = shw_n + 1
+    report_warn_at(op_tok, "'>>' shifts an unsigned value: the shift is logical even though the count is signed -- make the left operand signed if you meant an arithmetic shift")
+}
+
+// 1 when the operator token of a BinOp is a shift (<< >> <<= >>=).
+fn op_tok_is_shift(uint64 op_tok) -> uint64 {
+    uint64 p = cg_tokens + op_tok * 16
+    uint32 k = 0
+    unsafe { *(p as uint32) -> k }
+    if k == 43 || k == 44 || k == 53 || k == 54 { return 1 }
+    return 0
+}
+
+// #399: the struct index a FieldAccess chain `a.b` (Ident base) evaluates to,
+// or 0xFFFFFFFF when it is not a nested struct field.
+fn legacy_fa_struct_idx(uint64 node) -> uint64 {
+    uint32 ch = ast_child(node)
+    uint64 wch = ch
+    if wch == 0 { return 0xFFFFFFFF }
+    uint32 ck = ast_kind(wch)
+    uint64 si = 0xFFFFFFFF
+    if ck == 32 {
+        uint32 bt = ast_data1(wch)
+        uint64 wbt = bt
+        si = struct_var_lookup(wbt)
+    } else if ck == 36 {
+        si = legacy_fa_struct_idx(wch)
+    }
+    if si == 0xFFFFFFFF { return 0xFFFFFFFF }
+    uint32 ft = ast_data2(node)
+    uint64 wft = ft
+    uint64 tk = struct_field_type_kind_by_tok(si, wft)
+    if tk >= 256 { return tk - 256 }
+    return 0xFFFFFFFF
+}
+
 // Walk an AST expression to decide whether it produces a signed-int value.
 // The legacy backend has no per-vreg metadata, so we re-derive signedness
 // from the source. Used to pick setl/setle/setg/setge over setb/setbe/seta/
@@ -1944,13 +2016,27 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
         if vt == 85 { return 1 }
         if vt == 86 { return 1 }
         if vt == 87 { return 1 }
+        // #399: a static scalar by its declared kind (a local shadows it).
+        if var_lookup(wntok) == 0xFFFFFFFF && static_scalar_signed_kind(wntok) != 0 { return 1 }
         return 0
     }
-    // BinOp: signed if either operand is.
+    // Index (37), #399: signed iff the array's declared element kind is.
+    if wnk == 37 {
+        uint32 ix_tok = ast_data1(ast_node)
+        uint64 wix = ix_tok
+        if struct_var_lookup(wix) != 0xFFFFFFFF { return 0 }
+        if arr_elem_kind(wix) != 0 { return 1 }
+        return 0
+    }
+    // BinOp: signed if either operand is -- except a shift, which is signed
+    // iff its LEFT operand is (the `>>` rule, #406).
     if wnk == 33 {
         uint32 lhs_n = ast_child(ast_node)
         uint64 wlhs_n = lhs_n
         if legacy_node_is_signed(wlhs_n) != 0 { return 1 }
+        uint32 bop_t = ast_data1(ast_node)
+        uint64 wbop_t = bop_t
+        if op_tok_is_shift(wbop_t) != 0 { return 0 }
         uint32 rhs_n = ast_data2(ast_node)
         uint64 wrhs_n = rhs_n
         if legacy_node_is_signed(wrhs_n) != 0 { return 1 }
@@ -1971,6 +2057,34 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
         uint32 ct = ast_data1(ast_node)
         uint64 wct = ct
         if tok_matches(wct, "f64_to_int", 10) != 0 { return 1 }
+        // #399: a function or method (`o.m()` is a Call named m, self
+        // first) declared to return int8..int64 -- the parser-filled table
+        // IR tags its call results from.
+        if fn_ret_signed_lookup(wct) != 0 { return 1 }
+        return 0
+    }
+    // TernaryOp (53) and MatchExpr (54), #399: signed iff ANY arm is.
+    if wnk == 53 {
+        uint32 tt = ast_data1(ast_node)
+        uint32 te = ast_data2(ast_node)
+        uint64 wtt = tt
+        uint64 wte = te
+        if legacy_node_is_signed(wtt) != 0 { return 1 }
+        return legacy_node_is_signed(wte)
+    }
+    if wnk == 54 {
+        uint32 ma = ast_data1(ast_node)
+        uint64 wma = ma
+        while wma != 0 {
+            uint32 mak = ast_kind(wma)
+            if mak == 20 {
+                uint32 mb = ast_data2(wma)
+                uint64 wmb = mb
+                if legacy_node_is_signed(wmb) != 0 { return 1 }
+            }
+            uint32 mn = ast_next(wma)
+            wma = mn
+        }
         return 0
     }
     // FieldAccess (36): signed iff the field's declared type is int8..int64.
@@ -1979,8 +2093,24 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
     if wnk == 36 {
         uint32 obj_node = ast_child(ast_node)
         uint64 wobj_node = obj_node
+        uint32 fa_fld = ast_data2(ast_node)
+        uint64 wfa_fld = fa_fld
         if wobj_node != 0 {
             uint32 obj_k = ast_kind(wobj_node)
+            // #399: `arr[i].f` (a struct array element) and `a.b.f` (a nested
+            // struct) by the field's declared kind, as the loads read them.
+            if obj_k == 37 {
+                uint32 sa_tok = ast_data1(wobj_node)
+                uint64 wsa = sa_tok
+                uint64 sai = struct_var_lookup(wsa)
+                if sai != 0xFFFFFFFF { return kind_is_signed_int(struct_field_type_kind_by_tok(sai, wfa_fld)) }
+                return 0
+            }
+            if obj_k == 36 {
+                uint64 nsi = legacy_fa_struct_idx(wobj_node)
+                if nsi != 0xFFFFFFFF { return kind_is_signed_int(struct_field_type_kind_by_tok(nsi, wfa_fld)) }
+                return 0
+            }
             if obj_k == 32 {
                 uint32 obj_tok = ast_data1(wobj_node)
                 uint64 wobj = obj_tok
@@ -3369,11 +3499,56 @@ fn arr_fkind_lookup(uint64 name_tok) -> uint64 {
             uint64 e12 = entry + 12
             uint32 fk = 0
             unsafe { *(e12 as uint32) -> fk }
-            uint64 wfk = fk
+            uint64 wfk = fk & 0xFF
             return wfk
         }
     }
     return static_fkind_of(name_tok)
+}
+
+// #399: the declared element kind of a signed-integer array (84..87 = int8..
+// int64, else 0) -- the array declared last records it in bits 8..15 of e12,
+// next to its float kind; `name_tok` is looked up as arr_fkind_lookup does
+// (local first, then a static array).
+fn arr_sign_set_last(uint64 tk) {
+    if arr_elem_count == 0 { return }
+    if tk < 84 || tk > 87 { return }
+    uint64 e12 = arr_elem_table + (arr_elem_count - 1) * 16 + 12
+    uint32 v = 0
+    unsafe { *(e12 as uint32) -> v }
+    uint64 wv0 = v
+    uint32 nv = wv0 | (tk << 8)
+    unsafe { *(e12 as uint32) = nv }
+}
+fn arr_elem_kind(uint64 name_tok) -> uint64 {
+    uint64 i = arr_elem_count
+    while i > 0 {
+        i = i - 1
+        uint64 entry = arr_elem_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint64 e12 = entry + 12
+            uint32 v = 0
+            unsafe { *(e12 as uint32) -> v }
+            uint64 wv = v
+            return (wv >> 8) & 0xFF
+        }
+    }
+    uint64 bytes = static_array_size_of(name_tok)
+    if bytes == 0 || bytes == 0xFFFFFFFF { return 0 }
+    uint64 k = static_kind_of(name_tok)
+    if k < 84 || k > 87 { return 0 }
+    return k
+}
+
+// #399: the declared kind of a signed-integer SCALAR static (84..87), else 0.
+fn static_scalar_signed_kind(uint64 name_tok) -> uint64 {
+    if static_array_size_of(name_tok) != 0 { return 0 }
+    uint64 k = static_kind_of(name_tok)
+    if k < 84 || k > 87 { return 0 }
+    return k
 }
 
 // Look up an array's element size. Checks local (per-function) array
@@ -3426,6 +3601,38 @@ fn arr_count_lookup(uint64 name_tok) -> uint64 {
     uint64 es = static_elem_size_of(name_tok)
     if es == 0 { return 0xFFFFFFFF }
     return bytes / es
+}
+
+// #399: load a `sz`-byte value from [rax] (modrm 0x00) or from a SIB address
+// (modrm 0x04, `sib` < 0x100) into rax. `sgn` != 0 (a declared int8..int32)
+// sign-extends: movsx rax, byte/word (48 0F BE/BF) and movsxd rax (48 63);
+// otherwise movzx/mov zero-extend as before. 8 bytes is always mov rax.
+fn emit_rax_load_sized(uint64 sz, uint64 sgn, uint64 modrm, uint64 sib) {
+    if sz == 1 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBE) } else { emit_byte(0x0F); emit_byte(0xB6) }
+    } else if sz == 2 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBF) } else { emit_byte(0x0F); emit_byte(0xB7) }
+    } else if sz == 4 {
+        if sgn != 0 { emit_byte(0x48); emit_byte(0x63) } else { emit_byte(0x8B) }
+    } else {
+        emit_byte(0x48); emit_byte(0x8B)
+    }
+    emit_byte(modrm)
+    if sib < 0x100 { emit_byte(sib) }
+}
+
+// #399: sign-extend rax from its low `sz` bytes (a signed static read with an
+// 8-byte load): movsx rax, al / ax (48 0F BE/BF C0), movsxd rax, eax (48 63 C0).
+fn emit_sx_rax(uint64 sz) {
+    if sz == 1 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBE); emit_byte(0xC0) }
+    if sz == 2 { emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBF); emit_byte(0xC0) }
+    if sz == 4 { emit_byte(0x48); emit_byte(0x63); emit_byte(0xC0) }
+}
+
+// #399: 1 when a declared kind is a signed integer (84..87 = int8..int64).
+fn kind_is_signed_int(uint64 k) -> uint64 {
+    if k >= 84 && k <= 87 { return 1 }
+    return 0
 }
 
 // Emit: load static at data_offset into rax (RIP-relative, placeholder)
@@ -3949,8 +4156,35 @@ fn extern_fn_register(uint64 name_tok) -> uint64 {
     uint64 entry = extern_fn_table + extern_fn_count * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
+    uint64 e4k = entry + 4
+    uint32 zk = 0
+    unsafe { *(e4k as uint32) = zk }
     extern_fn_count = extern_fn_count + 1
     return idx
+}
+
+// #399: the declared return kind of an extern fn rides in its table entry's
+// second word. A C callee returning int8/int16/int32 leaves the bits above
+// that width undefined (an int's upper 32 are zero), so the caller
+// sign-extends the result from the width the call returns: 1, 2 or 4 bytes
+// (extern_ret_sx_size), 0 for every other return.
+fn extern_ret_kind_set(uint64 name_tok, uint64 kind) {
+    uint64 idx = extern_fn_lookup(name_tok)
+    if idx == 0xFFFFFFFF { return }
+    uint64 e4 = extern_fn_table + idx * 8 + 4
+    uint32 k32 = kind
+    unsafe { *(e4 as uint32) = k32 }
+}
+fn extern_ret_sx_size(uint64 name_tok) -> uint64 {
+    uint64 idx = extern_fn_lookup(name_tok)
+    if idx == 0xFFFFFFFF { return 0 }
+    uint64 e4 = extern_fn_table + idx * 8 + 4
+    uint32 k = 0
+    unsafe { *(e4 as uint32) -> k }
+    if k == 84 { return 1 }
+    if k == 85 { return 2 }
+    if k == 86 { return 4 }
+    return 0
 }
 
 // Register a @builtin_override fn name. Called from the parser's
@@ -6784,19 +7018,9 @@ fn gen_expr_node(uint64 node) {
         if elem_sz == 2 { sib = 0x48 }
         if elem_sz == 4 { sib = 0x88 }
         if elem_sz == 8 { sib = 0xC8 }
-        if elem_sz == 1 {
-            // movzbl (%rax,%rcx,1), %eax
-            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x04); emit_byte(sib)
-        } else if elem_sz == 2 {
-            // movzwl (%rax,%rcx,2), %eax
-            emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x04); emit_byte(sib)
-        } else if elem_sz == 4 {
-            // movl (%rax,%rcx,4), %eax  (zero-extends to rax)
-            emit_byte(0x8B); emit_byte(0x04); emit_byte(sib)
-        } else {
-            // movq (%rax,%rcx,8), %rax
-            emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(sib)
-        }
+        // movzbl/movzwl/movl/movq (%rax,%rcx,N); a signed element (#399)
+        // sign-extends instead.
+        emit_rax_load_sized(elem_sz, arr_elem_kind(warrt), 0x04, sib)
         return
     }
 
@@ -6839,16 +7063,8 @@ fn gen_expr_node(uint64 node) {
                         emit_byte(0x48); emit_byte(0x05)
                         emit_u32_le(foff_i)
                     }
-                    // Load field value based on size
-                    if fsz_i == 1 {
-                        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-                    } else if fsz_i == 2 {
-                        emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)
-                    } else if fsz_i == 4 {
-                        emit_byte(0x8B); emit_byte(0x00)
-                    } else {
-                        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-                    }
+                    // Load field value based on size (#399: signed fields sign-extend)
+                    emit_rax_load_sized(fsz_i, kind_is_signed_int(struct_field_type_kind_by_tok(sia, field_tok)), 0x00, 0x100)
                     return
                 }
             }
@@ -6884,15 +7100,8 @@ fn gen_expr_node(uint64 node) {
                         expr_is_float = 2
                         return
                     }
-                    if nfsz == 1 {
-                        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-                    } else if nfsz == 2 {
-                        emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)   // movzx eax, word [rax] (H11)
-                    } else if nfsz == 4 {
-                        emit_byte(0x8B); emit_byte(0x00)
-                    } else {
-                        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-                    }
+                    // movzx eax, word [rax] for 2 bytes (H11); #399: signed fields sign-extend
+                    emit_rax_load_sized(nfsz, kind_is_signed_int(nftk), 0x00, 0x100)
                     return
                 }
             }
@@ -6983,16 +7192,9 @@ fn gen_expr_node(uint64 node) {
                 expr_is_float = 2
                 return
             }
-            // Load field value based on size
-            if fsz == 1 {
-                emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x00)
-            } else if fsz == 2 {
-                emit_byte(0x0F); emit_byte(0xB7); emit_byte(0x00)   // movzx eax, word [rax] (H11)
-            } else if fsz == 4 {
-                emit_byte(0x8B); emit_byte(0x00)
-            } else {
-                emit_byte(0x48); emit_byte(0x8B); emit_byte(0x00)
-            }
+            // Load field value based on size: movzx eax, word [rax] for 2 bytes
+            // (H11); #399: signed fields sign-extend
+            emit_rax_load_sized(fsz, kind_is_signed_int(fftk), 0x00, 0x100)
             return
         }
         // Enum constant
@@ -7035,6 +7237,9 @@ fn gen_expr_node(uint64 node) {
                     emit_static_lea(soff)
                 } else {
                     emit_static_load(soff)
+                    // #399: a signed static, read at its declared width.
+                    uint64 ssk_l = static_scalar_signed_kind(wident_tok)
+                    if ssk_l != 0 { emit_sx_rax(1 << (ssk_l - 84)) }
                     // #302: an f32/f64 static's value is a float (in xmm0); an
                     // f16 static stays a u64 bit pattern, like every f16 value
                     uint64 sfk_l = static_fkind_of(wident_tok)
@@ -7545,11 +7750,14 @@ fn gen_expr_node(uint64 node) {
             emit_byte(0xE0)
         }
         else if op_kind == 44 || op_kind == 54 {
-            // >> >>= shift right: SAR (sign-extending) for signed inputs,
-            // SHR (zero-fill) otherwise. ModRM /7 = 0xF8, /5 = 0xE8.
+            // >> >>= shift right: SAR (sign-extending) iff the LEFT operand
+            // is signed (#406), SHR (zero-fill) otherwise. ModRM /7 = 0xF8,
+            // /5 = 0xE8.
+            uint64 shr_l_sgn = legacy_node_is_signed(wlhs)
+            if shr_l_sgn == 0 && legacy_node_is_signed(wrhs) != 0 { shift_rule_warn(wop) }
             emit_byte(0x48)
             emit_byte(0xD3)
-            if binop_is_signed != 0 { emit_byte(0xF8) } else { emit_byte(0xE8) }
+            if shr_l_sgn != 0 { emit_byte(0xF8) } else { emit_byte(0xE8) }
         }
         // Compound assignment ops (desugared by parser: x += y → x = x + y)
         else if op_kind == 45 {
@@ -12166,11 +12374,17 @@ fn gen_expr_node(uint64 node) {
         // If the callee is an extern fn, record a call site for the linker
         // relocation and skip the internal fixup table — the linker fills the
         // disp32 at .o emit time with R_X86_64_PLT32.
-        if lg_iat_slot != PE_IMPORT_NO_SLOT { return }
+        // A routed Windows import is an extern fn too: the same #399 widening
+        // before the early return (no extern call record -- the loader binds the slot).
+        if lg_iat_slot != PE_IMPORT_NO_SLOT {
+            emit_sx_rax(extern_ret_sx_size(callee_tok))   // #399: narrow signed return
+            return
+        }
         uint64 wct_ext = callee_tok
         uint64 ext_idx = extern_fn_lookup(wct_ext)
         if ext_idx != 0xFFFFFFFF {
             extern_call_record(fixup_off, ext_idx)
+            emit_sx_rax(extern_ret_sx_size(wct_ext))   // #399: narrow signed return
             return
         }
 
@@ -14246,7 +14460,7 @@ fn gen_stmt(uint64 node) {
             // Record per-element size for correct index scaling later
             arr_elem_register(name_tok, elem_size_v)
             arr_count_set_last(arr_size)
-            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node)))   // #305
+            arr_fkind_set_last(legacy_fkind_of_type(vardecl_resolved_kind(node))); arr_sign_set_last(vardecl_resolved_kind(node))   // #305, #399
             // lea rax, [rsp + arr_offset]
             emit_byte(0x48)
             emit_byte(0x8D)
@@ -20499,6 +20713,196 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// #401: zero-initialised statics go to the object's zero-fill section.
+//
+// The three object writers (ELF incl. rv32, COFF, Mach-O) used to emit the
+// whole static block as one .data. At object-write time only (executables,
+// .ko and every other output are unchanged) obj_static_partition() splits it
+// into the INITIALISED statics (.data / __data) and the ZERO ones (.bss /
+// __bss), each part packed in declaration order. A static is zero when every
+// byte of its initial value is zero -- judged on the bytes, never the value,
+// so `static f64 z = -0.0` (0x8000000000000000) stays in .data. No static
+// initialiser carries a relocation (a string or `&f` initialiser is refused
+// since #383, and the object writers have no data-relocation table): a change
+// that allows one must classify it here, because its placeholder bytes are
+// zero. obj_static_map() then maps every old block offset to (part, offset).
+//
+// When nothing is zero the partition is OFF: one .data at the old offsets,
+// byte-identical to before. A block that is not exactly the static table (a
+// layout this does not recognise) is an internal error when it holds a zero
+// static -- silently leaving it in .data would hide the bug -- and is written
+// unsplit otherwise.
+static uint64 obp_on = 0
+static uint64 obp_object_path = 0   // the object being written, for that error
+fn obj_set_output_path(uint64 p) { obp_object_path = p }
+static uint64 obp_data_size = 0
+static uint64 obp_zero_size = 0
+static uint64 obp_new = 0      // per static: new offset inside its part (u64)
+static uint64 obp_part = 0     // per static: 0 = initialised, 1 = zero (u64)
+static uint64 obp_map_part = 0 // obj_static_map's second result
+
+fn obp_static_size(uint64 si) -> uint64 {
+    uint64 asp = static_array_sizes + si * 4
+    uint32 asz = 0
+    unsafe { *(asp as uint32) -> asz }
+    if asz == 0 { return 8 }
+    uint64 w = asz
+    uint64 rem = w & 7
+    if rem != 0 { w = w + 8 - rem }
+    return w
+}
+
+fn obp_static_off(uint64 si) -> uint64 {
+    uint64 e4 = static_table + si * 8 + 4
+    uint32 off = 0
+    unsafe { *(e4 as uint32) -> off }
+    return off
+}
+
+fn obj_static_partition(uint64 data, uint64 data_len) {
+    obp_on = 0
+    obp_data_size = data_len
+    obp_zero_size = 0
+    if static_count == 0 { return }
+    obp_new = cg_alloc(static_count * 8)
+    obp_part = cg_alloc(static_count * 8)
+    // Recognise the layout: the statics tile [0, data_len) in order.
+    uint64 run = 0
+    uint64 tiled = 1
+    uint64 si = 0
+    while si < static_count {
+        if obp_static_off(si) != run { tiled = 0 }
+        run = run + obp_static_size(si)
+        si = si + 1
+    }
+    if run != data_len { tiled = 0 }
+    if tiled == 0 {
+        if obp_any_zero(data, data_len) != 0 {
+            write(2, "internal error: ", 16)
+            if obp_object_path != 0 { write(2, obp_object_path, str_len(obp_object_path)) }
+            write(2, ": the static block is not laid out as the static table, so its zero statics cannot be moved to .bss (#401)\n", 107)
+            fatal_exit()
+        }
+        return
+    }
+    uint64 dsz = 0
+    uint64 zsz = 0
+    si = 0
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        uint64 zero = 1
+        uint64 bi = 0
+        while bi < sz && zero != 0 {
+            uint64 bp = data + off + bi
+            uint8 bv = 0
+            unsafe { *(bp as uint8) -> bv }
+            if bv != 0 { zero = 0 }
+            bi = bi + 1
+        }
+        uint64 np = obp_new + si * 8
+        uint64 pp = obp_part + si * 8
+        if zero != 0 {
+            unsafe { *(np as uint64) = zsz }
+            unsafe { *(pp as uint64) = 1 }
+            zsz = zsz + sz
+        } else {
+            unsafe { *(np as uint64) = dsz }
+            unsafe { *(pp as uint64) = 0 }
+            dsz = dsz + sz
+        }
+        si = si + 1
+    }
+    if zsz == 0 { return }
+    obp_on = 1
+    obp_data_size = dsz
+    obp_zero_size = zsz
+}
+
+// 1 if some static that lies inside the block has all-zero bytes.
+fn obp_any_zero(uint64 data, uint64 data_len) -> uint64 {
+    uint64 si = 0
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        if off + sz <= data_len {
+            uint64 zero = 1
+            uint64 bi = 0
+            while bi < sz && zero != 0 {
+                uint64 bp = data + off + bi
+                uint8 bv = 0
+                unsafe { *(bp as uint8) -> bv }
+                if bv != 0 { zero = 0 }
+                bi = bi + 1
+            }
+            if zero != 0 { return 1 }
+        }
+        si = si + 1
+    }
+    return 0
+}
+
+// Old block offset -> offset inside its part; the part is left in
+// obp_map_part. An offset one past a static's end (an address formed past an
+// array) belongs to that static.
+fn obj_static_map(uint64 x) -> uint64 {
+    obp_map_part = 0
+    if obp_on == 0 { return x }
+    uint64 si = 0
+    uint64 hit = 0xFFFFFFFF
+    while si < static_count {
+        uint64 off = obp_static_off(si)
+        uint64 sz = obp_static_size(si)
+        if x >= off && x < off + sz { hit = si }
+        if hit == 0xFFFFFFFF && x == off + sz { hit = si }
+        si = si + 1
+    }
+    if hit == 0xFFFFFFFF { return x }
+    uint64 np = obp_new + hit * 8
+    uint64 pp = obp_part + hit * 8
+    uint64 nv = 0
+    uint64 pv = 0
+    unsafe { *(np as uint64) -> nv }
+    unsafe { *(pp as uint64) -> pv }
+    obp_map_part = pv
+    return nv + (x - obp_static_off(hit))
+}
+
+// Emit the initialised part (all data_len bytes when the partition is off).
+fn obj_emit_data_part(uint64 data, uint64 data_len) {
+    if obp_on == 0 {
+        uint64 ci = 0
+        while ci < data_len {
+            uint64 p = data + ci
+            uint8 bv = 0
+            unsafe { *(p as uint8) -> bv }
+            emit_byte(bv)
+            ci = ci + 1
+        }
+        return
+    }
+    uint64 si = 0
+    while si < static_count {
+        uint64 pp = obp_part + si * 8
+        uint64 pv = 0
+        unsafe { *(pp as uint64) -> pv }
+        if pv == 0 {
+            uint64 off = obp_static_off(si)
+            uint64 sz = obp_static_size(si)
+            uint64 bi = 0
+            while bi < sz {
+                uint64 p = data + off + bi
+                uint8 bv = 0
+                unsafe { *(p as uint8) -> bv }
+                emit_byte(bv)
+                bi = bi + 1
+            }
+        }
+        si = si + 1
+    }
+}
+
 // Emit an ELF relocatable object file (.o) wrapping the code already in out_buf.
 // text_len = size of executable code (from offset 0)
 // data_len = size of static data (immediately after code)
@@ -20523,6 +20927,10 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Reset output buffer
     out_len = 0
+
+    // #401: split the static block into .data (initialised) and .bss (zero).
+    obj_static_partition(blob + text_len, data_len)
+    uint64 bss_size = obp_zero_size
 
     // Build section name string table (.shstrtab) content:
     // idx 0: \0
@@ -20552,6 +20960,9 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     if extern_call_count > 0 || static_rel_n > 0 || pc_rel_n > 0 { has_relocs = 1 }
     uint64 shstrtab_size = 55
     if has_relocs != 0 { shstrtab_size = 66 }
+    // #401: `.bss\0` is appended to .shstrtab, after every existing name.
+    uint64 shstr_bss_off = shstrtab_size
+    if obp_on != 0 { shstrtab_size = shstrtab_size + 5 }
 
     // Build string table (.strtab) for symbol names:
     // idx 0: \0 (null symbol name)
@@ -20569,6 +20980,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Elf64_Sym = 24 bytes each
     uint64 sym_count = 1 + fn_count + extern_fn_count
     if static_rel_n > 0 { sym_count = sym_count + 1 }   // .data section symbol
+    if static_rel_n > 0 && obp_on != 0 { sym_count = sym_count + 1 }   // .bss section symbol (#401)
     if pc_rel_n > 0 { sym_count = sym_count + 1 }       // .text section symbol
     uint64 symtab_size = sym_count * 24
 
@@ -20659,7 +21071,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 elf_hdr_size = 64
     uint64 text_off = elf_hdr_size
     uint64 data_off = text_off + text_len
-    uint64 symtab_off = data_off + data_len
+    uint64 symtab_off = data_off + obp_data_size
     uint64 strtab_off = symtab_off + symtab_size
     uint64 shstrtab_off = strtab_off + strtab_len
     // Align .rela.text to 8 bytes
@@ -20673,6 +21085,10 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // null, .text, .data, .symtab, .strtab, .shstrtab, .note.GNU-stack
     uint64 num_sections = 7
     if has_relocs != 0 { num_sections = 8 }  // + .rela.text
+    // #401: .bss is appended after the last existing section header, so no
+    // existing section index moves.
+    uint64 bss_shndx = num_sections
+    if obp_on != 0 { num_sections = num_sections + 1 }
 
     // --- Emit ELF header (64 bytes) ---
     // e_ident[0..3]: magic
@@ -20730,16 +21146,8 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         ci = ci + 1
     }
 
-    // --- Emit .data section content ---
-    ci = 0
-    while ci < data_len {
-        uint64 p = blob + text_len + ci
-        uint64 bv = 0
-        unsafe { *(p as uint8) -> bv }
-        uint8 bb = bv
-        emit_byte(bb)
-        ci = ci + 1
-    }
+    // --- Emit .data section content (the initialised statics, #401) ---
+    obj_emit_data_part(blob + text_len, data_len)
 
     // --- Emit .symtab ---
     // Entry 0: STN_UNDEF (24 zero bytes)
@@ -20797,6 +21205,20 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u64_le(0)
         emit_u64_le(0)
         data_sec_sym = local_count
+        local_count = local_count + 1
+    }
+    // #401: the .bss STT_SECTION symbol, right after .data's. Locals precede
+    // globals, so every global index (local_count onwards) moves up by one,
+    // and .symtab's sh_info with it.
+    uint64 bss_sec_sym = 0
+    if static_rel_n > 0 && obp_on != 0 {
+        emit_u32_le(0)
+        emit_byte(0x03)
+        emit_byte(0)
+        emit_u16_le(bss_shndx)
+        emit_u64_le(0)
+        emit_u64_le(0)
+        bss_sec_sym = local_count
         local_count = local_count + 1
     }
 
@@ -20929,6 +21351,10 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(46); emit_byte(114); emit_byte(101); emit_byte(108); emit_byte(97)
         emit_byte(46); emit_byte(116); emit_byte(101); emit_byte(120); emit_byte(116); emit_byte(0)
     }
+    if obp_on != 0 {
+        // .bss\0
+        emit_byte(46); emit_byte(98); emit_byte(115); emit_byte(115); emit_byte(0)
+    }
 
     // --- Pad up to rela.text's 8-byte alignment BEFORE the (optional)
     // relocation content. shdr_off is computed assuming these pad bytes
@@ -20975,10 +21401,12 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint32 sf_data = 0
             unsafe { *(sfe4 as uint32) -> sf_data }
             uint64 wsc = sf_code
-            uint64 wsd = sf_data
+            uint64 wsd = obj_static_map(sf_data)       // #401: offset inside its part
+            uint64 sec_sym = data_sec_sym
+            if obp_map_part != 0 { sec_sym = bss_sec_sym }
             if arch == 1 {
                 emit_u64_le(wsc)                               // ADRP
-                emit_u64_le((data_sec_sym << 32) | 275)        // R_AARCH64_ADR_PREL_PG_HI21
+                emit_u64_le((sec_sym << 32) | 275)             // R_AARCH64_ADR_PREL_PG_HI21
                 emit_u64_le(wsd)
                 uint64 lo_p = blob + wsc + 4
                 uint32 lo_insn = 0
@@ -20986,11 +21414,11 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
                 uint64 lo_type = 286                           // R_AARCH64_LDST64_ABS_LO12_NC
                 if (lo_insn & 0xFF800000) == 0x91000000 { lo_type = 277 }   // ADD (imm) -> ADD_ABS_LO12_NC
                 emit_u64_le(wsc + 4)
-                emit_u64_le((data_sec_sym << 32) | lo_type)
+                emit_u64_le((sec_sym << 32) | lo_type)
                 emit_u64_le(wsd)
             } else {
                 emit_u64_le(wsc)                               // disp32 field
-                emit_u64_le((data_sec_sym << 32) | 2)          // R_X86_64_PC32
+                emit_u64_le((sec_sym << 32) | 2)               // R_X86_64_PC32
                 emit_u64_le(wsd - 4)
             }
             sfi = sfi + 1
@@ -21037,7 +21465,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     emit_u64_le(3)          // sh_flags = SHF_ALLOC | SHF_WRITE
     emit_u64_le(0)          // sh_addr = 0
     emit_u64_le(data_off)   // sh_offset
-    emit_u64_le(data_len)   // sh_size
+    emit_u64_le(obp_data_size)   // sh_size (the initialised statics, #401)
     emit_u32_le(0)          // sh_link
     emit_u32_le(0)          // sh_info
     emit_u64_le(8)          // sh_addralign
@@ -21106,6 +21534,21 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u32_le(1)          // sh_info = index of .text (section 1)
         emit_u64_le(8)          // sh_addralign
         emit_u64_le(24)         // sh_entsize = sizeof(Elf64_Rela)
+    }
+
+    // Last section (#401): .bss, SHT_NOBITS, no file bytes. Its sh_offset is
+    // the end of the file contents (where the section headers start).
+    if obp_on != 0 {
+        emit_u32_le(shstr_bss_off) // sh_name
+        emit_u32_le(8)          // sh_type = SHT_NOBITS
+        emit_u64_le(3)          // sh_flags = SHF_ALLOC | SHF_WRITE
+        emit_u64_le(0)          // sh_addr
+        emit_u64_le(shdr_off)   // sh_offset
+        emit_u64_le(bss_size)   // sh_size
+        emit_u32_le(0)          // sh_link
+        emit_u32_le(0)          // sh_info
+        emit_u64_le(8)          // sh_addralign
+        emit_u64_le(0)          // sh_entsize
     }
 }
 
@@ -21246,9 +21689,42 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     if has_data != 0 { n_sfix = static_fixup_count }
     uint64 n_pc = 0
     if arch == 1 { n_pc = a64_pc_count() }
+    // #401: split the static block into __data (initialised) and __bss (zero).
+    // __bss follows __data in the segment, at __data's end (both parts are
+    // multiples of 8, so that is 8-aligned): a zero static at new offset o
+    // lives at section_size + data_size + o.
+    obj_static_partition(blob + text_len, data_len)
+    uint64 has_bss = 0
+    if has_data != 0 && obp_on != 0 { has_bss = 1 }
+    uint64 data_size = data_len
+    if has_bss != 0 { data_size = obp_data_size }
+    uint64 bss_addr = section_size + data_size
     uint64 n_ltmp = 0
     if arch == 1 && n_pc > 0 { n_ltmp = 1 }
     if arch == 1 && n_sfix > 0 { n_ltmp = 2 }
+    if arch == 1 && n_sfix > 0 && has_bss != 0 { n_ltmp = 3 }   // ltmp2 = __bss start (#401)
+    if arch == 0 && has_bss != 0 {
+        // x86_64 keeps non-external X86_64_RELOC_SIGNED with the target
+        // address in the instruction: re-bake every static displacement
+        // against the new layout (resolve_static_fixups baked the old one).
+        uint64 rbi = 0
+        while rbi < n_sfix {
+            uint64 rbe = static_fixups + rbi * 8
+            uint32 rbc = 0
+            unsafe { *(rbe as uint32) -> rbc }
+            uint64 rbe4 = rbe + 4
+            uint32 rbd = 0
+            unsafe { *(rbe4 as uint32) -> rbd }
+            uint64 rbn = obj_static_map(rbd)
+            uint64 rbt = section_size + rbn
+            if obp_map_part != 0 { rbt = bss_addr + rbn }
+            uint64 wrbc = rbc
+            uint64 rbp = blob + wrbc
+            uint32 rbdisp = rbt - (wrbc + 4)
+            unsafe { *(rbp as uint32) = rbdisp }
+            rbi = rbi + 1
+        }
+    }
     if arch == 1 {
         uint64 zi = 0
         while zi < n_sfix + n_pc {
@@ -21289,9 +21765,10 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
                 uint64 mxe = static_fixups + mxi * 8 + 4
                 uint32 mxd = 0
                 unsafe { *(mxe as uint32) -> mxd }
-                uint64 wmxd = mxd
+                uint64 wmxd = obj_static_map(mxd)         // #401: offset inside its part
+                uint64 mxsect = 2 + obp_map_part          // section ordinal: 2 __data, 3 __bss
                 uint64 mxchunk = wmxd / 0x400000
-                if mxchunk != 0 { mo_extra_add(2, mxchunk * 0x400000) }
+                if mxchunk != 0 { mo_extra_add(mxsect, mxchunk * 0x400000) }
             } else {
                 uint64 mxt = a64_pc_target(mxi - n_sfix)
                 uint64 mxs = macho_a64_text_ref_sym(mxt, 0, 0xFFFFFFFF)
@@ -21385,8 +21862,10 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     uint64 ltmp0_str = strtab_len
     if n_ltmp > 0 {
+        uint64 n_ltstr = 2
+        if n_ltmp > 2 { n_ltstr = n_ltmp }        // #401: ltmp2 for __bss
         uint64 lt = 0
-        while lt < 2 {
+        while lt < n_ltstr {
             uint64 lp0 = strtab_buf + strtab_len
             uint8 c_l = 108
             unsafe { *(lp0 as uint8) = c_l }
@@ -21432,6 +21911,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint64 mxp3 = mxp + 3
         uint8 mc_s = 116
         if mxns == 2 { mc_s = 100 }
+        if mxns == 3 { mc_s = 98 }      // _krb<offset>: a __bss label (#401)
         unsafe { *(mxp3 as uint8) = mc_s }
         uint64 mxh = 0
         while mxh < 8 {
@@ -21451,8 +21931,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Layout offsets
     uint64 hdr_size = 288  // mach_header + LC_SEGMENT_64 + LC_SYMTAB + LC_DYSYMTAB
     if has_data != 0 { hdr_size = 288 + 80 }
+    hdr_size = hdr_size + 80 * has_bss      // #401: the __bss section header
     uint64 text_off = hdr_size
-    uint64 text_end = text_off + section_size + data_len
+    uint64 text_end = text_off + section_size + data_size
     // Align to 8
     uint64 pad_text = (8 - (text_end & 7)) & 7
     uint64 reloc_off = text_end + pad_text
@@ -21496,23 +21977,23 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     emit_u32_le(1)                   // MH_OBJECT
     emit_u32_le(3)                   // ncmds
-    emit_u32_le(152 + 80 * has_data + 24 + 80)   // sizeofcmds
+    emit_u32_le(152 + 80 * has_data + 80 * has_bss + 24 + 80)   // sizeofcmds
     emit_u32_le(0x2000)              // MH_SUBSECTIONS_VIA_SYMBOLS
     emit_u32_le(0)                   // reserved
 
     // --- LC_SEGMENT_64 (72 header + 80 section = 152) ---
     emit_u32_le(0x19)                // LC_SEGMENT_64
-    emit_u32_le(152 + 80 * has_data) // cmdsize
+    emit_u32_le(152 + 80 * has_data + 80 * has_bss) // cmdsize
     // segname: empty (16 bytes of zero)
     uint64 pi = 0
     while pi < 16 { emit_byte(0); pi = pi + 1 }
     emit_u64_le(0)                   // vmaddr
-    emit_u64_le(section_size + data_len)  // vmsize
+    emit_u64_le(section_size + data_size + obp_zero_size * has_bss)  // vmsize (covers __bss, #401)
     emit_u64_le(text_off)            // fileoff
-    emit_u64_le(section_size + data_len)  // filesize
+    emit_u64_le(section_size + data_size)  // filesize (excludes __bss)
     emit_u32_le(7)                   // maxprot
     emit_u32_le(7)                   // initprot
-    emit_u32_le(1 + has_data)        // nsects
+    emit_u32_le(1 + has_data + has_bss)        // nsects
     emit_u32_le(0)                   // flags
 
     // Section: __text,__TEXT
@@ -21543,12 +22024,30 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(84); emit_byte(65); emit_byte(0); emit_byte(0)
         emit_u64_le(0)
         emit_u64_le(section_size)        // addr = data_start
-        emit_u64_le(data_len)            // size
+        emit_u64_le(data_size)           // size (the initialised statics, #401)
         emit_u32_le(text_off + section_size)  // offset
         emit_u32_le(3)                   // align = 2^3
         emit_u32_le(0)                   // reloff
         emit_u32_le(0)                   // nreloc
         emit_u32_le(0)                   // S_REGULAR
+        emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+    }
+    if has_bss != 0 {
+        // #401: Section __bss,__DATA, S_ZEROFILL, last (ld64 wants zerofill
+        // sections last), at __data's end, no file bytes.
+        emit_byte(95); emit_byte(95); emit_byte(98); emit_byte(115)
+        emit_byte(115); emit_byte(0); emit_byte(0); emit_byte(0)
+        emit_u64_le(0)
+        emit_byte(95); emit_byte(95); emit_byte(68); emit_byte(65)
+        emit_byte(84); emit_byte(65); emit_byte(0); emit_byte(0)
+        emit_u64_le(0)
+        emit_u64_le(bss_addr)            // addr
+        emit_u64_le(obp_zero_size)       // size
+        emit_u32_le(0)                   // offset: no file bytes
+        emit_u32_le(3)                   // align = 2^3
+        emit_u32_le(0)                   // reloff
+        emit_u32_le(0)                   // nreloc
+        emit_u32_le(1)                   // S_ZEROFILL
         emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
     }
 
@@ -21576,9 +22075,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     emit_u32_le(0); emit_u32_le(0)   // extreloff, nextrel
     emit_u32_le(0); emit_u32_le(0)   // locreloff, nlocrel
 
-    // --- Section content ---
+    // --- Section content: __text, then __data's initialised statics (#401) ---
     mi = 0
-    while mi < section_size + data_len {
+    while mi < section_size {
         uint64 p = blob + mi
         uint64 bv = 0
         unsafe { *(p as uint8) -> bv }
@@ -21586,6 +22085,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(bb)
         mi = mi + 1
     }
+    obj_emit_data_part(blob + text_len, data_len)
     // Align to 8 before relocations
     pi = 0
     while pi < pad_text { emit_byte(0); pi = pi + 1 }
@@ -21630,7 +22130,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint32 rd = 0
             unsafe { *(rfe4 as uint32) -> rd }
             rsite = rc
-            rtarget = rd
+            rtarget = obj_static_map(rd)         // #401: offset inside its part
+            rsec = 1 + obp_map_part              // ltmp1 __data, ltmp2 __bss
         } else {
             rsite = a64_pc_site(sr - n_sfix)
             rtarget = a64_pc_target(sr - n_sfix)
@@ -21638,8 +22139,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         if arch == 0 {
             emit_u32_le(rsite)
-            // symbolnum = section ordinal 2, pcrel, length 2, extern 0, X86_64_RELOC_SIGNED (1)
-            emit_u32_le(2 | (1 << 24) | (2 << 25) | (1 << 28))
+            // symbolnum = section ordinal (2 __data, 3 __bss #401), pcrel, length 2, extern 0, X86_64_RELOC_SIGNED (1)
+            emit_u32_le((rsec + 1) | (1 << 24) | (2 << 25) | (1 << 28))
         } else {
             uint64 lsym = ltmp_base + rsec
             if rsec == 0 {
@@ -21655,8 +22156,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             } else {
                 uint64 rchunk = rtarget / 0x400000
                 if rchunk != 0 {
-                    // #345: a static 4 MiB or more into __data: the label at its 4 MiB boundary
-                    lsym = ltmp_base + n_ltmp + mo_extra_find(2, rchunk * 0x400000)
+                    // #345: a static 4 MiB or more into __data / __bss: the label at its 4 MiB boundary
+                    lsym = ltmp_base + n_ltmp + mo_extra_find(rsec + 1, rchunk * 0x400000)
                     rtarget = rtarget - rchunk * 0x400000
                 }
             }
@@ -21704,7 +22205,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(0x0E)
         emit_byte(1 + ltn)
         emit_u16_le(0)
-        if ltn == 0 { emit_u64_le(0) } else { emit_u64_le(section_size) }
+        if ltn == 0 { emit_u64_le(0) } else if ltn == 1 { emit_u64_le(section_size) } else { emit_u64_le(bss_addr) }
         ltn = ltn + 1
     }
     // #345: the far-reference labels, right after the ltmp symbols
@@ -21720,7 +22221,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(0x0E)
         emit_byte(mxsect)
         emit_u16_le(0)
-        if mxsect == 2 { emit_u64_le(section_size + mxoff) } else { emit_u64_le(mxoff) }
+        if mxsect == 2 { emit_u64_le(section_size + mxoff) } else if mxsect == 3 { emit_u64_le(bss_addr + mxoff) } else { emit_u64_le(mxoff) }
         mxs2 = mxs2 + 1
     }
     // 2) Extdef: every @export function, then main
@@ -21846,6 +22347,11 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     out_len = 0
 
+    // #401: split the static block into .data (initialised) and .bss (zero).
+    obj_static_partition(blob + text_len, data_len)
+    uint64 has_bss = 0
+    if data_len > 0 && obp_on != 0 { has_bss = 1 }
+
     // #149: statics go in their own writable .data section (data_len > 0),
     // reached through relocations against one STATIC symbol per reference
     // (value = the target's offset in its section, so every addend is 0:
@@ -21906,6 +22412,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 nsect = 1
     if uw_tabs != 0 { nsect = 3 }
     uint64 data_secno = nsect + 1          // appended last: .pdata/.xdata keep their numbers
+    uint64 bss_secno = data_secno + 1      // #401: .bss after .data, so no number moves
     uint64 sym_text = total_syms             // section symbols follow every existing one
     uint64 sym_xdata = total_syms + 4
 
@@ -22042,10 +22549,10 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Layout
     uint64 hdr_size = 20
     uint64 sec_hdr_size = 40
-    uint64 text_off = hdr_size + sec_hdr_size * (nsect + has_data)  // 60, or 140 with .pdata/.xdata (+40 with .data)
+    uint64 text_off = hdr_size + sec_hdr_size * (nsect + has_data + has_bss)  // 60, or 140 with .pdata/.xdata (+40 with .data, +40 with .bss)
     uint64 nreloc = extern_call_count + (n_sfix + n_pc) * rel_per
     uint64 data_raw_off = text_off + section_size
-    uint64 reloc_off = data_raw_off + data_len
+    uint64 reloc_off = data_raw_off + obp_data_size
     uint64 reloc_size = nreloc * 10
     uint64 symtab_off = reloc_off + reloc_size
     uint64 stroff = symtab_off + sym_size  // string table comes right after
@@ -22056,12 +22563,12 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     } else {
         emit_u16_le(0xAA64)          // IMAGE_FILE_MACHINE_ARM64
     }
-    emit_u16_le(nsect + has_data)    // NumberOfSections
+    emit_u16_le(nsect + has_data + has_bss)    // NumberOfSections
     emit_u32_le(0)                   // TimeDateStamp
     emit_u32_le(symtab_off)          // PointerToSymbolTable (patched below with tables)
     uint64 extra_base = total_syms
     if uw_tabs != 0 { extra_base = total_syms + 6 }
-    emit_u32_le(extra_base + n_sfix + n_pc)   // NumberOfSymbols (+ one per relocated reference)
+    emit_u32_le(extra_base + n_sfix + n_pc + 2 * has_bss)   // NumberOfSymbols (+ one per relocated reference, + .bss and its aux, #401)
     emit_u16_le(0)                   // SizeOfOptionalHeader
     emit_u16_le(0)                   // Characteristics
 
@@ -22088,17 +22595,30 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(97); emit_byte(0); emit_byte(0); emit_byte(0)
         emit_u32_le(0)                   // VirtualSize
         emit_u32_le(0)                   // VirtualAddress
-        emit_u32_le(data_len)            // SizeOfRawData
+        emit_u32_le(obp_data_size)       // SizeOfRawData (the initialised statics, #401)
         emit_u32_le(data_raw_off)        // PointerToRawData
         emit_u32_le(0)                   // PointerToRelocations
         emit_u32_le(0)                   // PointerToLineNumbers
         emit_u32_le(0)                   // NumberOfRelocations, NumberOfLineNumbers
         emit_u32_le(0xC0400040)          // INITIALIZED_DATA | ALIGN_8BYTES | READ | WRITE
     }
+    if has_bss != 0 {
+        // #401: ".bss\0\0\0\0", the zero statics, no raw data.
+        emit_byte(46); emit_byte(98); emit_byte(115); emit_byte(115)
+        emit_byte(0); emit_byte(0); emit_byte(0); emit_byte(0)
+        emit_u32_le(0)                   // VirtualSize
+        emit_u32_le(0)                   // VirtualAddress
+        emit_u32_le(obp_zero_size)       // SizeOfRawData (the size, for an uninitialised section)
+        emit_u32_le(0)                   // PointerToRawData = 0: no file bytes
+        emit_u32_le(0)                   // PointerToRelocations
+        emit_u32_le(0)                   // PointerToLineNumbers
+        emit_u32_le(0)                   // NumberOfRelocations, NumberOfLineNumbers
+        emit_u32_le(0xC0400080)          // UNINITIALIZED_DATA | ALIGN_8BYTES | READ | WRITE
+    }
 
-    // --- Section raw data ---
+    // --- Section raw data: .text, then .data's initialised statics (#401) ---
     ci = 0
-    while ci < section_size + data_len {
+    while ci < section_size {
         uint64 p = blob + ci
         uint64 bv = 0
         unsafe { *(p as uint8) -> bv }
@@ -22106,6 +22626,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(bb)
         ci = ci + 1
     }
+    obj_emit_data_part(blob + text_len, data_len)
 
     // --- Relocations ---
     uint64 undef_base = fn_count
@@ -22253,8 +22774,9 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint64 xfe2 = static_fixups + xs * 8 + 4
             uint32 xd = 0
             unsafe { *(xfe2 as uint32) -> xd }
-            xval = xd
+            xval = obj_static_map(xd)            // #401: offset inside its part
             xsec = data_secno
+            if obp_map_part != 0 { xsec = bss_secno }
             emit_u32_le(0x73726B24)          // "$krs"
         } else {
             xval = a64_pc_target(xs - n_sfix)
@@ -22267,6 +22789,11 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_byte(3)                         // STATIC
         emit_byte(0)
         xs = xs + 1
+    }
+    // #401: the .bss section-definition symbol and its aux record, appended
+    // last, so no existing symbol index moves (the string table moves by 36).
+    if has_bss != 0 {
+        coff_section_symbol(0x7373622E, 0, bss_secno, obp_zero_size, 0)     // ".bss"
     }
 
     // --- String table ---
@@ -22301,7 +22828,7 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1967 (asm listing) and
+// Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
 // main.kr:5925 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.

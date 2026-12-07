@@ -109,7 +109,7 @@ KRC="${KRC:-$REPO/build/krc2}"
 # divergence:
 #
 #   gate 1 applies $KRC to the AFTER build but invokes $TMP/krc_before
-#   DIRECTLY. `make test`'s wrapper is `exec ./build/krc2 --arch=x86_64 "$@"`
+#   DIRECTLY. `make test`'s wrapper is `exec ./build/krc2 --arch=<host> "$@"`
 #   (Makefile), so BEFORE builds a fat KRBOFAT container and AFTER builds one
 #   native ELF slice. cmp differs at BYTE 1 -- 13300 B vs 4016 B for
 #   fat_probe. It is not a field, it is a different container, so the run
@@ -354,6 +354,23 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   that go are replaced by the same zero padding (PE and Android record the
 #   code size in a header, so their rows of the same sources do move). (S1 #370
 #   moves only --emit=lkm output, which gate 1 does not build.)
+# S2 #401: -c objects put their zero statics in .bss / __bss, so the 14 *_obj
+#   rows whose source has a zero static and that build move again (all already
+#   listed above, from L1): krc_{x86_64,arm64}_{linux,macos,android}_obj and
+#   probe_{x86_64,arm64}_{linux,macos,windows,android}_obj (krc.kr has 554
+#   statics `= 0`, probe_io.kr its `sink = 0`; krc_*_windows_obj is refused on
+#   both sides). Measured against main before S2 (TN_BASE=804b275f,
+#   G1_MOVED_WANT=those 14): exactly those 14 move, exit statuses unchanged.
+# 4e31bfe5 (main): the kernel32 IAT gained LoadLibraryA and GetProcAddress, so
+#   every PE output changes; against this pin the only row that was not already
+#   listed is probe_x86_64_pe (measured with main f1b71711's own compiler: it,
+#   and nothing else, differed unlisted -- the other PE / windows rows were
+#   listed by earlier changes).
+# cc095279 (main): every arm64 Mach-O executable carries an ad-hoc
+#   LC_CODE_SIGNATURE (CS_SuperBlob + SHA-256 CodeDirectory); against this pin
+#   the only row that was not already listed is probe_arm64_macho (measured
+#   with main 6440165a's own compiler: it, and nothing else, differed unlisted;
+#   krc_arm64_macho was listed by an earlier change).
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -445,7 +462,9 @@ xt_freestanding_bmarr
 fat_probe
 probe_arm64_android_ir
 probe_arm64_pe
-probe_x86_64_android_ir"
+probe_x86_64_android_ir
+probe_x86_64_pe
+probe_arm64_macho"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 

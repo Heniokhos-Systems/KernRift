@@ -46,6 +46,11 @@ build/kr-runner.kr: src/runner.kr src/bcj.kr
 # while claiming to build a "host-native" binary, so on an ARM64 host it
 # produced an x86_64 binary that could not execute at all. CI's native ARM64
 # job surfaced it once the suite started running `kr --version`.
+# Every rule that builds, tests or checks the compiler for this machine uses
+# it too (#394): build/krc2 (and its dist/ seed), build-import, test's
+# krc-test wrapper, check's used-before-init step and bootstrap. Before, they
+# all said x86_64, so on an ARM64 host `make build/krc2` replaced the native
+# compiler with an x86_64 one. `dist` names each target explicitly.
 HOST_UNAME_M := $(shell uname -m)
 KR_HOST_ARCH := $(if $(filter aarch64 arm64,$(HOST_UNAME_M)),arm64,x86_64)
 
@@ -80,11 +85,11 @@ build/krc.kr: $(SRCS)
 # Use the pre-built self-hosted compiler to self-compile
 build/krc2: build/krc.kr
 	@if [ -f build/krc2 ]; then \
-		./build/krc2 --arch=x86_64 build/krc.kr -o build/krc2.new && \
+		./build/krc2 --arch=$(KR_HOST_ARCH) build/krc.kr -o build/krc2.new && \
 		mv build/krc2.new build/krc2 && chmod +x build/krc2; \
-	elif [ -f $(DIST_DIR)/krc-linux-x86_64 ]; then \
-		cp $(DIST_DIR)/krc-linux-x86_64 build/krc2 && chmod +x build/krc2 && \
-		./build/krc2 --arch=x86_64 build/krc.kr -o build/krc2.new && \
+	elif [ -f $(DIST_DIR)/krc-linux-$(KR_HOST_ARCH) ]; then \
+		cp $(DIST_DIR)/krc-linux-$(KR_HOST_ARCH) build/krc2 && chmod +x build/krc2 && \
+		./build/krc2 --arch=$(KR_HOST_ARCH) build/krc.kr -o build/krc2.new && \
 		mv build/krc2.new build/krc2; \
 	else \
 		echo "No self-hosted compiler found. Bootstrap from Rust:"; \
@@ -96,7 +101,7 @@ build/krc2: build/krc.kr
 
 # Build using the import system (no cat needed)
 build-import: build/krc2
-	./build/krc2 --arch=x86_64 src/main.kr -o build/krc-import
+	./build/krc2 --arch=$(KR_HOST_ARCH) src/main.kr -o build/krc-import
 	chmod +x build/krc-import
 
 # Run test suite
@@ -142,7 +147,7 @@ test: build/krc2 build/kr-bin
 	 trap 'p=$$!; [ -z "$$p" ] || { pkill -TERM -s "$$p" 2>/dev/null; kill -TERM -"$$p" 2>/dev/null; kill -TERM "$$p" 2>/dev/null; }; exit 130' INT; \
 	 trap 'p=$$!; [ -z "$$p" ] || { pkill -TERM -s "$$p" 2>/dev/null; kill -TERM -"$$p" 2>/dev/null; kill -TERM "$$p" 2>/dev/null; }; exit 143' TERM; \
 	 trap 'p=$$!; [ -z "$$p" ] || { pkill -TERM -s "$$p" 2>/dev/null; kill -TERM -"$$p" 2>/dev/null; kill -TERM "$$p" 2>/dev/null; }; exit 129' HUP; \
-	 printf '%s\n' '#!/bin/bash' 'exec "$${0%/*}/krc2" --arch=x86_64 "$$@"' > "$$t" && chmod +x "$$t" && mv -f "$$t" build/krc-test || exit 1; \
+	 printf '%s\n' '#!/bin/bash' 'exec "$${0%/*}/krc2" --arch=$(KR_HOST_ARCH) "$$@"' > "$$t" && chmod +x "$$t" && mv -f "$$t" build/krc-test || exit 1; \
 	 S=; command -v setsid > /dev/null 2>&1 && S=setsid; \
 	 KRC="$(CURDIR)/build/krc-test" KRC_RAW="$(CURDIR)/build/krc2" $$S bash tests/run_tests.sh & \
 	 wait $$!; st=$$?; exit $$st
@@ -212,7 +217,7 @@ check: build/krc2 bootstrap
 	 echo "=== Token/AST cap headroom (fail at 80% of a cap, 95% of the bootstrap pin's) ==="; \
 	 st cap_headroom bash tests/helpers/cap_headroom.sh ./build/krc2 build/krc.kr; \
 	 echo "=== Self-host warning invariant (no spurious used-before-init) ==="; \
-	 st used_before_init sh -c 'n=$$(./build/krc2 --arch=x86_64 build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization"); echo "used-before-init warnings on self-compile: $$n"; [ "$$n" -eq 0 ] || { echo "FAIL: spurious used-before-init warnings -- a working compiler never reads an uninitialized local"; exit 1; }'; \
+	 st used_before_init sh -c 'n=$$(./build/krc2 --arch=$(KR_HOST_ARCH) build/krc.kr -o /dev/null 2>&1 | grep -c "used before initialization"); echo "used-before-init warnings on self-compile: $$n"; [ "$$n" -eq 0 ] || { echo "FAIL: spurious used-before-init warnings -- a working compiler never reads an uninitialized local"; exit 1; }'; \
 	 echo "=== Differential fuzz (deterministic seed, 20 programs + regressions) ==="; \
 	 if command -v python3 > /dev/null 2>&1; then \
 	     st fuzz env KRC=./build/krc2 FUZZ_COUNT=20 bash tests/fuzz/run.sh; \
@@ -236,8 +241,8 @@ check-test-fake-sleep:
 bootstrap: build/krc2
 	@echo "=== Bootstrap verification ==="
 	@. tests/helpers/test_tmp.sh && R=$$(kr_test_root "$(CURDIR)") && B=$$(mktemp -d "$$R/krc_bs.XXXXXX") || exit 2; trap 'rm -rf "$$B"' EXIT; \
-	 cp build/krc.kr "$$B/src.kr"; ./build/krc2 --arch=x86_64 "$$B/src.kr" -o "$$B/krc3" 2>/dev/null; chmod +x "$$B/krc3" 2>/dev/null; \
-	 "$$B/krc3" --arch=x86_64 "$$B/src.kr" -o "$$B/krc4" 2>/dev/null; \
+	 cp build/krc.kr "$$B/src.kr"; ./build/krc2 --arch=$(KR_HOST_ARCH) "$$B/src.kr" -o "$$B/krc3" 2>/dev/null; chmod +x "$$B/krc3" 2>/dev/null; \
+	 "$$B/krc3" --arch=$(KR_HOST_ARCH) "$$B/src.kr" -o "$$B/krc4" 2>/dev/null; \
 	 if [ -s "$$B/krc3" ] && cmp -s "$$B/krc3" "$$B/krc4"; then echo "PASS: fixed point at $$(wc -c < "$$B/krc3") bytes"; else echo "FAIL: krc3 != krc4"; exit 1; fi
 
 # Install to INSTALL_DIR
@@ -277,8 +282,11 @@ endef
 dist: build/krc2
 	@mkdir -p $(DIST_DIR)
 	@echo "=== Building distribution ==="
-	@# x86_64 Linux ELF
-	$(call dist_build,cp build/krc2 $(DIST_DIR)/krc-linux-x86_64 && chmod +x $(DIST_DIR)/krc-linux-x86_64,$(DIST_DIR)/krc-linux-x86_64)
+	@# x86_64 Linux ELF, built from source like every other line: build/krc2
+	@# is the HOST's compiler (#394), so copying it would ship an arm64
+	@# compiler under this name on an ARM64 host. On x86_64 the two are
+	@# byte-identical (build/krc2 is the fixed point).
+	$(call dist_build,./build/krc2 --arch=x86_64 build/krc.kr -o $(DIST_DIR)/krc-linux-x86_64 && chmod +x $(DIST_DIR)/krc-linux-x86_64,$(DIST_DIR)/krc-linux-x86_64)
 	@# ARM64 Linux ELF (cross-compiled). R1 fix landed — IR ARM64 now
 	@# handles 9+ arg calls correctly so the previous --legacy override
 	@# is no longer needed. Validated natively on Redmi Note 8 Pro.

@@ -356,11 +356,104 @@ loosest (matching `binop_precedence` in `src/parser.kr` and the table in
 > `6 & 1 == 0` is `(6 & 1) == 0` (true), and `2 + 3 & 4` is `2 + (3 & 4)`
 > = 2. Parenthesize when porting C code.
 
+### KernRift and C group differently
+
+The same text can mean something else in C. Side by side, tightest first:
+
+| KernRift                           | C                         |
+|------------------------------------|---------------------------|
+| `&`, `\|`, `^` (one level, left to right) | `*`, `/`, `%`     |
+| `<<`, `>>`                         | `+`, `-`                  |
+| `*`, `/`, `%`                      | `<<`, `>>`                |
+| `+`, `-`                           | `<`, `<=`, `>`, `>=`      |
+| `<`, `<=`, `>`, `>=`               | `==`, `!=`                |
+| `==`, `!=`                         | `&`                       |
+| `&&`                               | `^`                       |
+| `\|\|`                             | `\|`                      |
+|                                    | `&&`, then `\|\|`          |
+
+The traps, worked out with values (each one compiles as written in both
+languages and gives these results):
+
+| C trap | values | KernRift reads | KernRift | C reads | C |
+|---|---|---|---|---|---|
+| `a * b >> 8` | a = 3, b = 1000 | `a * (b >> 8)` | 9 | `(a * b) >> 8` | 11 |
+| `a \| b & c` | a = 4, b = 2, c = 3 | `(a \| b) & c` | 2 | `a \| (b & c)` | 6 |
+| `x + n - 1 & mask` | x = 13, n = 8, mask = 7 | `x + n - (1 & mask)` | 20 | `(x + n - 1) & mask` | 4 |
+| `x & 1 == 0` | x = 4 | `(x & 1) == 0` | 1 | `x & (1 == 0)` | 0 |
+
+- `a * b >> 8` is the fixed-point multiply: in KernRift it shifts `b` first,
+  so write `(a * b) >> 8`.
+- `a | b & c`: `&`, `|` and `^` share one level here and group left to right,
+  so the `|` happens first; C does the `&` first.
+- `x + n - 1 & mask` (rounding up to a power of two): KernRift masks only the
+  `1`; write `(x + n - 1) & mask`.
+- `x & 1 == 0`: KernRift reads it as you meant, `(x & 1) == 0`; C does not,
+  it reads `x & (1 == 0)`. The warning still fires, because the same text
+  means something else in C.
+
+**Porting rule:** parenthesise every mix of a bit operator or a shift with
+arithmetic, with a comparison, or with another bit operator.
+
+The compiler warns wherever a pair of operators would group differently in
+C, naming the two operators and both groupings, with the operands written
+`a`, `b` and `c` (the caret points at the expression):
+
+```
+p.kr:3:18: warning: '*' and '>>' group differently in C: KernRift reads 'a * b >> c' as 'a * (b >> c)', C as '(a * b) >> c' -- add parentheses to say which you mean
+```
+
+It also warns inside parentheses that group a whole expression
+(`r + (a | b & c)`), and stays silent once the pair itself is parenthesised
+(`(a | b) & c`) and on compound assignments (`x &= a + b`).
+
 `<`, `<=`, `>`, `>=` are **type-directed**: when either operand has a
 signed type (`i8`..`i64`) the comparison is signed; otherwise it is
 unsigned. The `signed_lt` / `signed_gt` / `signed_le` / `signed_ge`
 built-ins force a signed comparison regardless of operand types (useful
 on raw `u64` bit patterns).
+
+`/` and `%` follow the same rule: signed division and remainder (rounding
+toward zero) when either operand is signed, unsigned otherwise. A value is
+signed when its **declared** type is `int8`..`int64`, wherever it comes from:
+
+- a local, a parameter, a `static` read by name;
+- an element of a local or `static` array declared with a signed element type;
+- a struct field declared signed (of a local, a `static`, a struct array
+  element or a nested struct);
+- the result of a function, method or `extern fn` declared `-> int8`..`-> int64`;
+- a ternary or `match` value when **any** of its arms is signed;
+- the target of a compound assignment (`g >>= 4`, `a[i] /= 7` and `s.f %= 3`
+  read their target with its declared type).
+
+An `int8`, `int16` or `int32` field, array element or static is
+sign-extended when it is read, so `-100` stored in an `int8` reads back as
+`-100`. These stay unsigned: a `call_ptr(...)` result, the result of a
+function with no declared return type, and the raw-memory built-ins
+(`load8`..`load64`, the `vload` family and the atomics), which are unsigned
+by definition. Use `signed_lt` and friends, or a signed variable, to force
+signedness there. A newly signed operand makes the whole expression
+signed: with `static int64 g = -1000` and `uint64 n = 7`, `n < g` is a
+signed compare and is false.
+
+`>>` is **arithmetic iff its left operand is signed**. The value being
+shifted decides; the signedness of the count never matters, as in C, Rust
+and Go. So with `uint64 w = 0 - 16` and `int64 sh = 2`, `w >> sh` is a
+logical shift (`0x3FFFFFFFFFFFFFFC`), and with `int64 x = -16` and `uint64 c = 2`,
+`x >> c` is `-4`. `>>=` follows the same rule, and a shift's result has
+its left operand's type, so `(w >> sh) < 0` stays an unsigned compare.
+Before 2.11.1 a signed count also made the shift arithmetic. Where an
+unsigned value is shifted by a signed count, the compiler prints, at the
+operator:
+
+```
+p.kr:5:10: warning: '>>' shifts an unsigned value: the shift is logical even though the count is signed -- make the left operand signed if you meant an arithmetic shift
+```
+
+The warning is printed once per operator, also in a fat build. It can be
+missed but never added: where the compiler folds a shift of constants, no
+shift is generated and nothing is printed. It is a transition aid for 2.11.1
+and 2.12, and goes away after 2.12.
 
 ### Evaluation order
 

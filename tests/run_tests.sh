@@ -11161,8 +11161,10 @@ l1_cobj obj_static_extern_mix_arm64 arm64 83 "$L1_OR/ext.kr" "$L1_OR/c_linux_arm
 # 88. Red: 0 and SIGILL.
 l1_cobj obj_string_arm64 arm64 87 "$L1_OR/strl.kr" "$L1_OR/c_linux_arm64.c"
 l1_cobj obj_fn_addr_arm64 arm64 88 "$L1_OR/fa.kr" "$L1_OR/c_linux_arm64.c"
-# l1_elf_check OBJ: "<.data size> <.data flags> <relocations against .data or
-# local labels, by type> symtab-info-ok|symtab-info-bad" of an ELF object.
+# l1_elf_check OBJ: "<.data size> <.data flags> [.bss <size> <flags>]
+# <relocations against .data, .bss or local labels, by type>
+# symtab-info-ok|symtab-info-bad" of an ELF object (.bss only when it has one:
+# the zero statics' section since #401).
 l1_elf_check() {
     python3 -B - "$1" <<'L1PY'
 import struct, sys
@@ -11186,6 +11188,8 @@ for s in S: s['n'] = nm(s)
 data = [s for s in S if s['n'] == '.data']
 dsz = data[0]['size'] if data else -1
 dfl = ('W' if data and data[0]['flags'] & 1 else '') + ('A' if data and data[0]['flags'] & 2 else '')
+bss = [s for s in S if s['n'] == '.bss']
+bpart = (' .bss %d %s' % (bss[0]['size'], ('W' if bss[0]['flags'] & 1 else '') + ('A' if bss[0]['flags'] & 2 else ''))) if bss else ''
 symtab = [s for s in S if s['type'] == 2][0]
 syms = []
 for i in range(symtab['size'] // symtab['entsize']):
@@ -11206,17 +11210,18 @@ for s in S:
         info = struct.unpack_from('<Q', b, o + 8)[0] if c64 else struct.unpack_from('<I', b, o + 4)[0]
         sym, t = (info >> 32, info & 0xffffffff) if c64 else (info >> 8, info & 0xff)
         bind, typ, shndx = syms[sym]
-        if bind == 0 and shndx < len(S) and S[shndx]['n'] in ('.data', '.text'):
+        if bind == 0 and shndx < len(S) and S[shndx]['n'] in ('.data', '.bss', '.text'):
             types[t] = types.get(t, 0) + 1
-print(dsz, dfl or '-', ' '.join('%d:%d' % kv for kv in sorted(types.items())) or 'none', 'symtab-info-ok' if ok else 'symtab-info-bad')
+print(str(dsz) + ' ' + (dfl or '-') + bpart, ' '.join('%d:%d' % kv for kv in sorted(types.items())) or 'none', 'symtab-info-ok' if ok else 'symtab-info-bad')
 L1PY
 }
 # obj_static_relocs_<arch>: multi.kr (multir.kr on riscv32): .data is WA and
-# holds the 160 (144) static bytes; one R_X86_64_PC32 (2) per static site; on
+# holds the 16 bytes of s and ro, .bss (WA) the 144 (128) of the zero statics
+# (#401); one R_X86_64_PC32 (2) per static site; on
 # arm64 one ADR_PREL_PG_HI21 (275) per site + 4 ADD_ABS_LO12_NC (277) + 7
 # LDST64_ABS_LO12_NC (286); on riscv32 one PCREL_HI20 (23) + PCREL_LO12_I (24)
 # per site; .symtab's sh_info = the first GLOBAL. Red: .data size 0, none.
-for L1_S in x86_64:multi:"160 WA 2:11 symtab-info-ok" arm64:multi:"160 WA 275:11 277:4 286:7 symtab-info-ok" riscv32:multir:"144 WA 23:11 24:11 symtab-info-ok"; do
+for L1_S in x86_64:multi:"16 WA .bss 144 WA 2:11 symtab-info-ok" arm64:multi:"16 WA .bss 144 WA 275:11 277:4 286:7 symtab-info-ok" riscv32:multir:"16 WA .bss 128 WA 23:11 24:11 symtab-info-ok"; do
     L1_A=${L1_S%%:*}; L1_F=${L1_S#*:}; L1_W=${L1_F#*:}; L1_F=${L1_F%%:*}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/r.o
@@ -11256,7 +11261,8 @@ l1_coff obj_export_coff_x86_64_wine 11 "$L1_OR/exp.kr" "$L1_OR/c_win.c"
 # multi, ext, strl, fa and exp, each linked by lld-link /machine:arm64 with
 # c_win.c (exp has no ADRP: it must link, #296); every decoded ADRP pair of
 # the image must land in .data or .text (tests/helpers/a64_adrp_targets.py),
-# and multi's 11 static references in .data. Red:
+# and multi's 11 static references in .data (the image's: lld-link merges
+# the object's .bss, where #401 puts multi's zero statics, into it). Red:
 # undefined symbol f (#296); renamed, the targets fall outside every section.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1 || ! l1_win_tools; then
@@ -11301,14 +11307,15 @@ else
     if [ -z "$L1_W" ]; then l1_ok obj_no_static_identical_coff "x86_64 and arm64: .text, no .data"; else l1_bad obj_no_static_identical_coff "$L1_W"; fi
 fi
 
-# #301 / #296 (Mach-O, --target=macos -c): statics in __DATA,__data;
+# #301 / #296 (Mach-O, --target=macos -c): statics in __DATA,__data (16 bytes)
+# and, since #401, the zero ones in __DATA,__bss (144);
 # X86_64_RELOC_SIGNED (section-relative) per site on x86_64, ARM64_RELOC_ADDEND
 # + PAGE21 / PAGEOFF12 against the local ltmp0 / ltmp1 on arm64 (strings and
 # fn_addr too); @export functions are external. Nothing on this host runs
 # Mach-O: these rows are build-side, and the runtime is deferred to CI
 # (test-macos / test-macos-x64, the macho_obj_* rows). Red: one __text
 # section, no relocations, _f undefined.
-for L1_S in x86_64:"2 X86_64_RELOC_SIGNED:11" arm64:"2 ARM64_RELOC_PAGE21:11 ARM64_RELOC_PAGEOFF12:11 ARM64_RELOC_ADDEND:22"; do
+for L1_S in x86_64:"3 X86_64_RELOC_SIGNED:11" arm64:"3 ARM64_RELOC_PAGE21:11 ARM64_RELOC_PAGEOFF12:11 ARM64_RELOC_ADDEND:22"; do
     L1_A=${L1_S%%:*}; L1_W=${L1_S#*:}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/m.o
@@ -11317,12 +11324,13 @@ for L1_S in x86_64:"2 X86_64_RELOC_SIGNED:11" arm64:"2 ARM64_RELOC_PAGE21:11 ARM
         l1_bad obj_macho_relocs_$L1_A "krc failed: $(grep -m1 error $L1_D/err | cut -c1-140)"; continue
     fi
     llvm-objdump -h -r --syms $L1_D/m.o > $L1_D/m.txt 2>&1
-    L1_G="$(grep -cE '^ +[0-9]+ __(text|data) ' $L1_D/m.txt)"
+    L1_G="$(grep -cE '^ +[0-9]+ __(text|data|bss) ' $L1_D/m.txt)"
     for L1_T in $(echo "$L1_W" | tr ' ' '\n' | grep : | cut -d: -f1); do
         L1_G="$L1_G $L1_T:$(grep -c " $L1_T " $L1_D/m.txt)"
     done
     L1_X=""
-    grep -qE '^ +1 __data +000000a0 ' $L1_D/m.txt || L1_X="$L1_X __data is not the 160 static bytes;"
+    grep -qE '^ +1 __data +00000010 ' $L1_D/m.txt || L1_X="$L1_X __data is not the 16 bytes of s and ro;"
+    grep -qE '^ +2 __bss +00000090 ' $L1_D/m.txt || L1_X="$L1_X __bss is not the 144 zero-static bytes;"
     grep -qE ' g +F __TEXT,__text _f$' $L1_D/m.txt || L1_X="$L1_X _f is not external;"
     if [ $L1_A = arm64 ]; then
         grep -qE ' l +F __TEXT,__text ltmp0$' $L1_D/m.txt && grep -qE ' l +O __DATA,__data ltmp1$' $L1_D/m.txt || L1_X="$L1_X no local ltmp0/ltmp1;"
@@ -11332,7 +11340,8 @@ for L1_S in x86_64:"2 X86_64_RELOC_SIGNED:11" arm64:"2 ARM64_RELOC_PAGE21:11 ARM
 done
 # obj_macho_link_<arch>: multi, strl, fa and exp linked by ld64.lld with the
 # hosted C caller (built for <arch>-apple-macos11): every reference f makes
-# must resolve into __data (multi's statics) or __text (strl's string, fa's g):
+# must resolve into __data or __bss (multi's statics: s and ro in __data, the
+# zero ones in __bss since #401, both present) or __text (strl's string, fa's g):
 # arm64 decoded by tests/helpers/a64_adrp_targets.py --list, x86_64 from
 # llvm-objdump's `##` targets; on arm64 no relocation may name ltmp0 (CI
 # found Apple's ld refusing it). Runtime: CI test-macos / test-macos-x64.
@@ -11344,7 +11353,7 @@ for L1_A in x86_64 arm64; do
     L1_W=""
     rm -f $L1_D/cm.o
     clang --target=$L1_A-apple-macos11 -O1 -c "$L1_OR/c_macos.c" -o $L1_D/cm.o > /dev/null 2>&1 || L1_W="the C caller does not build;"
-    for L1_S in multi:__data strl:__text fa:__text exp:-; do
+    for L1_S in multi:__data,__bss strl:__text fa:__text exp:-; do
         L1_F=${L1_S%%:*}; L1_E=${L1_S#*:}
         rm -f $L1_D/m.o $L1_D/mm
         if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$L1_A --target=macos -c "$L1_OR/$L1_F.kr" -o $L1_D/m.o > $L1_D/err 2>&1; then
@@ -11361,19 +11370,22 @@ for L1_A in x86_64 arm64; do
             L1_W="$L1_W $L1_F: a relocation names ltmp0 (Apple ld: invalid r_symbolnum);"
         fi
         python3 -B "$DIR/helpers/a64_adrp_targets.py" --list $L1_D/mm _f > $L1_D/t 2>&1
-        if [ ! -s $L1_D/t ] || grep -qv " in $L1_E\$" $L1_D/t; then
-            L1_W="$L1_W $L1_F: $(grep -v " in $L1_E\$" $L1_D/t | head -1) (want every reference in $L1_E);"
+        L1_RE=" in (${L1_E//,/|})\$"
+        if [ ! -s $L1_D/t ] || grep -qvE "$L1_RE" $L1_D/t; then
+            L1_W="$L1_W $L1_F: $(grep -vE "$L1_RE" $L1_D/t | head -1) (want every reference in $L1_E);"
         fi
+        for L1_C in ${L1_E//,/ }; do grep -q " in $L1_C\$" $L1_D/t || L1_W="$L1_W $L1_F: no reference into $L1_C;"; done
     done
-    if [ -z "$L1_W" ]; then l1_ok obj_macho_link_$L1_A "statics resolve into __data, the string and fn_addr into __text, _f links (runtime: CI)"
+    if [ -z "$L1_W" ]; then l1_ok obj_macho_link_$L1_A "statics resolve into __data and __bss, the string and fn_addr into __text, _f links (runtime: CI)"
     else l1_bad obj_macho_link_$L1_A "$L1_W"; fi
 done
 # obj_macho_far_refs_arm64 (#345): ARM64_RELOC_ADDEND holds a signed 24-bit
 # addend, so a reference 8 MiB or more past its symbol resolved elsewhere. Two
 # objects linked by ld64.lld with the hosted C caller: far.kr's static 9000000
-# bytes into __data, and a "hello" placed after a 9000000-byte string literal
-# (more than 8 MiB past f's start). Every reference f makes must resolve: the
-# static to __data + 9000000, the string to the bytes `hello`. Red (main@A1
+# bytes into its section (__bss since #401: far.kr's statics are all zero),
+# and a "hello" placed after a 9000000-byte string literal (more than 8 MiB
+# past f's start). Every reference f makes must resolve: the static to __bss +
+# 9000000, the string to the bytes `hello`. Red (main@A1
 # and L1 before #345): targets outside every section.
 TOTAL=$((TOTAL + 1))
 if ! command -v ld64.lld > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1 || ! command -v llvm-objcopy > /dev/null 2>&1 \
@@ -11404,9 +11416,9 @@ for l in subprocess.run(['llvm-objdump', '-h', img], capture_output=True, text=T
 tg = [(int(m.group(1), 16), m.group(2)) for m in re.finditer(r'-> 0x([0-9a-f]+) in (\S+)', open(lst).read())]
 if not tg: print('no references decoded'); sys.exit()
 if kind == 'data':
-    bad = [hex(t) for t, s in tg if s != '__data']
-    if bad: print('outside __data: ' + ' '.join(bad)); sys.exit()
-    if secs['__data'] + 9000000 not in [t for t, s in tg]: print('no reference to __data + 9000000'); sys.exit()
+    bad = [hex(t) for t, s in tg if s != '__bss']
+    if bad: print('outside __bss: ' + ' '.join(bad)); sys.exit()
+    if secs['__bss'] + 9000000 not in [t for t, s in tg]: print('no reference to __bss + 9000000'); sys.exit()
 else:
     subprocess.run(['llvm-objcopy', '--dump-section', '__TEXT,__text=' + img + '.text', img], capture_output=True)
     b = open(img + '.text', 'rb').read()
@@ -11419,7 +11431,7 @@ L1PY
 )
         [ "$L1_O" = ok ] || L1_W="$L1_W $L1_N: $L1_O;"
     done
-    if [ -z "$L1_W" ]; then l1_ok obj_macho_far_refs_arm64 "a static 9000000 bytes into __data and a string 9 MB past f resolve exactly (runtime: CI macho_obj_far_static_arm64)"
+    if [ -z "$L1_W" ]; then l1_ok obj_macho_far_refs_arm64 "a static 9000000 bytes into __bss and a string 9 MB past f resolve exactly (runtime: CI macho_obj_far_static_arm64)"
     else l1_bad obj_macho_far_refs_arm64 "$L1_W"; fi
 fi
 # Control (green at base): a Mach-O object without statics, arm64 references
@@ -13231,6 +13243,403 @@ PY
 done
 rm -rf "$S1_D"
 # --- end S1 ---
+# --- S2: README's numbers (#403), host-arch make rules (#394), the
+# C-divergence warning and LANGUAGE.md §4's traps (#400), zero statics in the
+# object formats' .bss (#401), and signedness through every expression form
+# with the `>>` rule (#399). -----------------------------------------------
+S2_D=$(mktemp -d "$SUITE_TMP/krc_s2.XXXXXX")
+S2_ROOT="$DIR/.."
+S2_H="$DIR/helpers"
+S2_F="$DIR/fixtures"
+s2_res() {   # ROW WHY OKTEXT: PASS when WHY is empty
+    if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+s2_end() {   # ROW OKTEXT, for a multi-leg row (S2_WHY / S2_SK / S2_RAN): FAIL on any problem; else a leg
+             # that could not run makes it a counted SKIP, as in const_fold_agrees_with_runtime; else PASS
+    if [ -n "$S2_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($S2_WHY)"
+    elif [ -n "$S2_SK" ]; then skip_row "$1" "a leg could not run:$S2_SK${S2_RAN:+ (ran:$S2_RAN)}"
+    else PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; fi
+}
+s2_py() {   # ROW HELPER ARGS...: a helper whose last line is `ok ...` or `FAIL n problems`; FAIL lines kept
+    local row=$1 h=$2 out rc
+    shift 2
+    out=$(timeout -k 5 900 python3 -I "$S2_H/$h" "$@" 2>&1); rc=$?
+    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $row: PASS (${out##*$'\n'})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (rc $rc: $(printf '%s\n' "$out" | grep -v '^FAIL [0-9]* problems$' | head -3 | tr '\n' ' ' | cut -c1-600))"; fi
+}
+
+# 1. #403: README's line, module, token/node and size numbers -- the
+# Architecture paragraph, the Self-compilation heading and its size table --
+# stated rounded (lines to the nearest thousand, tokens and AST nodes to the
+# nearest ten thousand, sizes to 0.1 MiB, the IR-vs-legacy change to a whole
+# percent), measured from the tree: $(SRCS),
+# std/*.kr, and the compiler self-compiled for x86_64 and arm64 (IR and
+# --legacy) and as the fat binary. Timings are host-dependent and not checked.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row readme_numbers_match_tree "no python3"
+else
+    S2_O=$(timeout -k 5 900 python3 -I "$S2_H/s2_readme_numbers.py" "$S2_ROOT" "$KRC_RAW_CC" "$S2_D" 2>&1); S2_RC=$?
+    if [ $S2_RC = 0 ]; then PASS=$((PASS + 1)); echo "  readme_numbers_match_tree: PASS (${S2_O##*$'\n'})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: readme_numbers_match_tree ($(printf '%s\n' "$S2_O" | head -6 | tr '\n' ' '))"; fi
+fi
+
+# 2. #394: build/krc2, build-import, bootstrap and test (make -n) take the
+# host's architecture, so with HOST_UNAME_M=aarch64 every one prints
+# --arch=arm64 and no --arch=x86_64, and with x86_64 the reverse. check runs
+# $(MAKE), which -n would execute, so its recipe is read as text: no literal
+# arch, the host one present.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""
+for s2_m in aarch64:arm64:x86_64 x86_64:x86_64:arm64; do
+    IFS=: read -r s2_u s2_want s2_not <<EOF
+$s2_m
+EOF
+    for s2_t in build/krc2 build-import bootstrap test; do
+        env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL timeout 60 make -n -B --no-print-directory -C "$S2_ROOT" HOST_UNAME_M=$s2_u $s2_t > "$S2_D/mk.out" 2>&1
+        grep -q -- "--arch=$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has no --arch=$s2_want]"
+        grep -q -- "--arch=$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n $s2_t has --arch=$s2_not]"
+    done
+    # build/krc2's seed when there is none yet: the dist/ compiler for this host
+    grep -q -- "krc-linux-$s2_want" "$S2_D/mk.out" || S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from no dist/krc-linux-$s2_want]"
+    grep -q -- "krc-linux-$s2_not" "$S2_D/mk.out" && S2_WHY="$S2_WHY [$s2_u: make -n test (build/krc2) seeds from dist/krc-linux-$s2_not]"
+done
+# dist names every target itself, so its file set does not depend on the
+# host: on an aarch64 host the x86_64 Linux compiler is still built from
+# source with --arch=x86_64, never a copy of build/krc2 (the host's compiler).
+env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL timeout 60 make -n -B --no-print-directory -C "$S2_ROOT" HOST_UNAME_M=aarch64 dist > "$S2_D/mk.out" 2>&1
+grep -qF -- '--arch=x86_64 build/krc.kr -o dist/krc-linux-x86_64' "$S2_D/mk.out" || S2_WHY="$S2_WHY [aarch64: make -n dist does not build dist/krc-linux-x86_64 with --arch=x86_64 from build/krc.kr]"
+grep -qE -- 'cp build/krc2 [^ ]*krc-linux-x86_64' "$S2_D/mk.out" && S2_WHY="$S2_WHY [aarch64: make -n dist copies build/krc2 to krc-linux-x86_64]"
+awk '/^check:/{p=1; next} p && !/^\t/{exit} p' "$S2_ROOT/Makefile" > "$S2_D/check.rcp"
+grep -q -- '--arch=x86_64\|--arch=arm64' "$S2_D/check.rcp" && S2_WHY="$S2_WHY [check's recipe names a literal --arch]"
+grep -qF -- '--arch=$(KR_HOST_ARCH)' "$S2_D/check.rcp" || S2_WHY="$S2_WHY [check's recipe has no --arch=\$(KR_HOST_ARCH)]"
+s2_res make_rules_use_host_arch "$S2_WHY" "4 rules x 2 hosts, the seed, dist on aarch64, check's recipe"
+
+# 3-4. #400: the warning names the two operators and both groupings (every
+# operand written a / b / c), also for a pair inside a parenthesised node
+# (`r + (x | y & z)`); explicit parentheses keep it silent. §4 of LANGUAGE.md
+# works the C traps out with values, checked against this compiler (x86_64 and
+# arm64) and the host C compiler.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row c_divergence_warning_names_the_pair "no python3"
+else s2_py c_divergence_warning_names_the_pair s2_cdiv.py warn "$KRC_RAW_CC" "$S2_D/cdiv"; fi
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1 || ! command -v cc > /dev/null 2>&1; then skip_row lang_doc_precedence_examples "needs python3 and cc"
+elif ! arch_runner x86_64; then skip_row lang_doc_precedence_examples "$ARCH_NORUN"
+else
+    S2_RX="${ARCH_RUNNER:+$ARCH_RUNNER }{}"
+    if ! arch_runner arm64; then skip_row lang_doc_precedence_examples "$ARCH_NORUN"
+    else s2_py lang_doc_precedence_examples s2_cdiv.py doc "$S2_ROOT" "$KRC_RAW_CC" "$S2_D/doc" "$S2_RX" "${ARCH_RUNNER:+$ARCH_RUNNER }{}"; fi
+fi
+
+# 5-11. #401: in every -c object format, the zero statics (a scalar, an array,
+# and a scalar assigned a string at run time) live in the zero-fill section
+# and take no file bytes; the initialised one stays in .data with its value,
+# and so does an f64 -0.0 (zero by value, not by bytes; no floats on riscv32).
+# Read from the file by tests/helpers/s2_objcheck.py.
+for s2_s in "elf_x86_64:x86_64:-c" "elf_arm64:arm64:-c" "elf_riscv32:riscv32:-c" \
+            "coff_x86_64:x86_64:--target=windows -c" "coff_arm64:arm64:--target=windows -c" \
+            "macho_x86_64:x86_64:--target=macos -c" "macho_arm64:arm64:--target=macos -c"; do
+    IFS=: read -r s2_n s2_a s2_fl <<EOF
+$s2_s
+EOF
+    TOTAL=$((TOTAL + 1))
+    s2_k="$S2_F/s2_bssp.kr"; s2_ko="$S2_F/s2_bssodd.kr"
+    [ $s2_a = riscv32 ] && { s2_k="$S2_F/s2_bssp32.kr"; s2_ko="$S2_F/s2_bssodd32.kr"; }
+    if ! command -v python3 > /dev/null 2>&1; then skip_row obj_zero_statics_in_bss_$s2_n "no python3"; continue; fi
+    S2_WHY=""; S2_OKT=""
+    # leg 1: the mixed probe; leg 2: odd-size statics, padded to 8-byte slots (.data 0x10, zero-fill 0x18)
+    for s2_leg in "$s2_k|--expect=bss" "$s2_ko|--sizes=0x10,0x18"; do
+        s2_src=${s2_leg%%|*}; s2_opt=${s2_leg#*|}
+        rm -f "$S2_D/b.o"
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_fl "$s2_src" -o "$S2_D/b.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/b.o" ]; then
+            S2_WHY="$S2_WHY [${s2_src##*/}: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+        fi
+        s2_o=$(timeout -k 5 300 python3 -I "$S2_H/s2_objcheck.py" "$S2_D/b.o" $s2_opt 2>&1); s2_rc=$?
+        if [ $s2_rc = 0 ]; then S2_OKT="$S2_OKT ${s2_src##*/}: ${s2_o##*$'\n'};"
+        else S2_WHY="$S2_WHY [${s2_src##*/}: $(printf '%s\n' "$s2_o" | head -3 | tr '\n' ' ' | cut -c1-300)]"; fi
+    done
+    s2_res obj_zero_statics_in_bss_$s2_n "$S2_WHY" "${S2_OKT% ;}"
+done
+
+# 12. Guard: an object with no zero static is byte-identical to the one
+# krc-base (804b275f) wrote, in every format.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""
+while read -r s2_a s2_fl s2_h; do
+    s2_k="$S2_F/s2_noz.kr"; [ $s2_a = riscv32 ] && s2_k="$S2_F/s2_noz32.kr"
+    rm -f "$S2_D/n.o"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a ${s2_fl//,/ } "$s2_k" -o "$S2_D/n.o" > /dev/null 2>&1
+    s2_g=$(sha256sum < "$S2_D/n.o" 2> /dev/null | cut -d' ' -f1)
+    [ "$s2_g" = "$s2_h" ] || S2_WHY="$S2_WHY [$s2_a $s2_fl: sha256 ${s2_g:-none}, want $s2_h]"
+done <<'EOF'
+x86_64 -c 8374ce4a7e02a7e993fdf2f3614907fc752e0070cef264bee71dec7ae1dd74c4
+arm64 -c 3943ca2dfd4de515764785dce8788b6583f0db6ea9f82f4f11e3cbb16f3d1164
+riscv32 -c 0b3491880755b0787f05a5060b98885f7e94f527785725417e14fc534bdf06b7
+x86_64 --target=windows,-c 8c910037949fb4067708790b061922eadbaca71ea7561a80739edc87a5a7b0e9
+arm64 --target=windows,-c b3eb81551cf31dc3bfdb951bf88d7f0806ca4acdabff6e6b26ace460c8e37984
+x86_64 --target=macos,-c 1d0bbaa24369dd15c729b247ed1ec09b80debfae9cc25978c196071eb4f753dc
+arm64 --target=macos,-c abd7039d0ba587bdb0fc35163081e307e7be85c521c5c5474578ea243d5fef29
+EOF
+s2_res obj_no_zero_static_byte_identical "$S2_WHY" "7 formats, pinned"
+
+# 13. #401: the bss objects link with each format's linker and run where the
+# box runs them (ELF x86_64 / arm64 / riscv32 freestanding, COFF x86_64 under
+# wine; Mach-O is linked only), and the linked file is smaller than the zero
+# array it holds (8192 words): the zero statics take no file bytes. Every
+# static is written by one KernRift function and read by another, the zero
+# ones are zero before their first write, gd (the last zero static, never
+# written) stays zero, and the C caller's own zero data (linked after the
+# KernRift object, which comes first) stays zero: a reference that keeps an
+# old, larger offset writes into it. Its placement is checked, not assumed:
+# it must start within 64 bytes after gd's end. A leg
+# whose tools are missing is named and makes the row a counted SKIP; under
+# REQUIRE_FULL_RUN=1 it fails the row.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_RAN=""; S2_SK=""
+S2_FF="-O1 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -static"
+S2_WINE=$(wine_path)
+s2_have() { local t; for t in "$@"; do command -v $t > /dev/null 2>&1 || return 1; done; }
+s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per LEG; sets S2_WHY / S2_RAN / S2_SK
+    local leg=$1 a=$2 fl=$3 lim=$4 k="$S2_F/s2_bssp.kr" exe="$S2_D/bl_$1" run="" r
+    [ $a = riscv32 ] && k="$S2_F/s2_bssp32.kr"
+    case $leg in
+        elf_x86_64|elf_arm64)
+            if ! arch_runner $a; then S2_SK="$S2_SK $leg($ARCH_NORUN)"; return; fi
+            run=$ARCH_RUNNER
+            # the native cc pins 4 KiB pages: GNU ld's aarch64 default (64 KiB) pads the file past the size check
+            if [ "$RUN_ARCH" = $a ] && s2_have cc; then set -- cc $S2_FF -Wl,-z,max-page-size=4096
+            elif s2_have clang ld.lld; then set -- clang --target=${a/arm64/aarch64}-linux-gnu $S2_FF -fuse-ld=lld
+            else S2_SK="$S2_SK $leg(no cc / clang+ld.lld)"; return; fi ;;
+        elf_riscv32)
+            if [ -z "$QEMU_RV32" ]; then S2_SK="$S2_SK $leg(no qemu-riscv32)"; return; fi
+            if ! s2_have clang ld.lld; then S2_SK="$S2_SK $leg(no clang+ld.lld)"; return; fi
+            run="$QEMU_RV32 -R 0x20000000"
+            set -- clang --target=riscv32-linux-gnu -march=rv32imac $S2_FF -fuse-ld=lld ;;
+        coff_x86_64)
+            if [ -z "$S2_WINE" ]; then S2_SK="$S2_SK $leg(no wine)"; return; fi
+            if ! s2_have clang lld-link; then S2_SK="$S2_SK $leg(no clang+lld-link)"; return; fi ;;
+        macho_*)
+            if ! s2_have clang ld64.lld; then S2_SK="$S2_SK $leg(no clang+ld64.lld)"; return; fi ;;
+    esac
+    rm -f "$S2_D/bl.o" "$exe"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$a $fl "$k" -o "$S2_D/bl.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/bl.o" ]; then
+        S2_WHY="$S2_WHY [$leg: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; return
+    fi
+    case $leg in
+        elf_*) "$@" "$S2_D/bl.o" "$S2_F/s2_bss_main.c" -o "$exe" > "$S2_D/err" 2>&1 ;;
+        coff_x86_64) clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.obj" > "$S2_D/err" 2>&1 \
+                     && lld-link /nodefaultlib /entry:start /subsystem:console "$S2_D/bl.o" "$S2_D/bc.obj" "/out:$exe.exe" > "$S2_D/err" 2>&1 && mv "$exe.exe" "$exe" ;;
+        macho_*) clang --target=$a-apple-macos11 -O1 -c "$S2_F/s2_bss_main.c" -o "$S2_D/bc.o" > "$S2_D/err" 2>&1 \
+                 && ld64.lld -arch $a -platform_version macos 11.0 11.0 -e _main "$S2_D/bl.o" "$S2_D/bc.o" -o "$exe" > "$S2_D/err" 2>&1 ;;
+    esac
+    if [ $? != 0 ] || [ ! -f "$exe" ]; then S2_WHY="$S2_WHY [$leg: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; return; fi
+    # the probe's initialised part is D bytes, at least the C caller's canary alignment (32; the caller asserts
+    # D >= it at compile time): pin D, and the zero part, in the object the leg linked
+    local D=40 Z=65680; [ $a = riscv32 ] && { D=32; Z=32848; }
+    if ! s2_have python3; then S2_SK="$S2_SK $leg(no python3 for the size pin)"; return; fi
+    if ! r=$(python3 -I "$S2_H/s2_objcheck.py" "$S2_D/bl.o" --sizes=$D,$Z 2>&1); then S2_WHY="$S2_WHY [$leg: ${r##*$'\n'}]"; return; fi
+    case $leg in
+        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && l1_status $S2_WINE ./bl.exe ) ;;
+        macho_*) r=0 ;;
+        *) r=$(l1_status $run "$exe") ;;
+    esac
+    [ "$r" = 0 ] || S2_WHY="$S2_WHY [$leg: exit $r, want 0]"
+    r=$(wc -c < "$exe")
+    [ "$r" -lt "$lim" ] || S2_WHY="$S2_WHY [$leg: the linked file is $r bytes, not under the zero array's $lim]"
+    S2_RAN="$S2_RAN $leg"
+}
+s2_bss_leg elf_x86_64 x86_64 -c 65536
+s2_bss_leg elf_arm64 arm64 -c 65536
+s2_bss_leg elf_riscv32 riscv32 -c 32768
+s2_bss_leg coff_x86_64 x86_64 "--target=windows -c" 65536
+s2_bss_leg macho_x86_64 x86_64 "--target=macos -c" 65536
+s2_bss_leg macho_arm64 arm64 "--target=macos -c" 65536
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+s2_end obj_bss_links_and_runs "ran:$S2_RAN"
+
+# 14-20, 22-27. #399 and the `>>` rule: tests/helpers/s2_signflow.py writes a
+# probe per suite and arch, computes every expected value itself, and runs
+# each leg the arch has (IR, --O0, --legacy; xtensa: --freestanding only,
+# booted by xt_boot). every_form: the design's §1.1 forms; narrow_loads:
+# int8/16/32 fields (also nested, of struct array elements, at a packed
+# struct's misaligned offsets) and elements sign-extended (no misaligned ones
+# on xtensa, where a misaligned 16-bit store hangs,
+# #407, so its fields are ordered widest first). xtensa has no local-struct or
+# method forms: a local struct needs IR_ALLOC, which xtensa does not lower
+# (#408). mixed: a signed static against an
+# unsigned constant; shift: `>>` arithmetic iff its left operand is signed,
+# with the warning exactly once at each unsigned-by-signed shift (x86_64 also
+# as a fat binary).
+s2_sf() {   # ROW SUITE ARCH [FAT]
+    local row=$1 suite=$2 a=$3 run
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "$row" "no python3"; return; fi
+    case $a in
+        x86_64|arm64) if ! arch_runner $a; then skip_row "$row" "$ARCH_NORUN"; return; fi
+                      run="${ARCH_RUNNER:+$ARCH_RUNNER }{}" ;;
+        riscv32) if [ -z "$QEMU_RV32" ]; then skip_row "$row" "no qemu-riscv32"; return; fi
+                 run="$QEMU_RV32 -R 0x20000000 {}" ;;
+        xtensa) if ! command -v qemu-system-xtensa > /dev/null 2>&1; then skip_row "$row" "no qemu-system-xtensa"; return; fi
+                run="bash -c '. $S2_H/xtensa_boot.sh; xt_boot 8 {}'" ;;
+    esac
+    s2_py "$row" s2_signflow.py $suite $a "$KRC_RAW_CC" "$S2_D/sf_${suite}_$a" "$run" $4
+}
+for s2_a in x86_64 arm64; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
+for s2_a in x86_64 arm64; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
+s2_sf sign_flow_mixed_compare mixed x86_64
+s2_sf "shift_rule_left_operand x86_64" shift x86_64 FAT
+s2_sf "shift_rule_left_operand arm64" shift arm64
+
+# 21. #399, the report's reproducer as a -c object called from C: f4b shifts
+# a signed call result, g an extern's signed result, g8/g16/g32 an extern's
+# int8/int16/int32 result (sign-extended after the call: a C callee leaves the
+# bits above that width undefined). All run right, and the object has only
+# arithmetic shifts (x86_64 sar, arm64 asr). A second object shifts an extern's
+# f16 result, which is not signed (#428): logical shifts only. The IR backends
+# get the same narrow legs: an x86_64 --emit=so library run from a dynamic C
+# executable, the arm64 library's sign extensions (build-side), and a riscv32
+# -c object whose C callees (assembly) return garbage above the declared width.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_SK=""; S2_RAN=""
+for s2_a in x86_64 arm64; do
+    if ! arch_runner $s2_a; then S2_SK="$S2_SK $s2_a($ARCH_NORUN)"; continue; fi
+    if [ "$RUN_ARCH" = $s2_a ] && command -v cc > /dev/null 2>&1; then s2_cc="cc $S2_FF"
+    elif command -v clang > /dev/null 2>&1 && command -v ld.lld > /dev/null 2>&1; then s2_cc="clang --target=${s2_a/arm64/aarch64}-linux-gnu $S2_FF -fuse-ld=lld"
+    else S2_SK="$S2_SK $s2_a(no cc / clang+ld.lld)"; continue; fi
+    s2_od=$(command -v llvm-objdump || command -v objdump)
+    [ $s2_a = arm64 ] && s2_od=$(command -v llvm-objdump)
+    if [ -z "$s2_od" ]; then S2_SK="$S2_SK $s2_a(no objdump)"; continue; fi
+    rm -f "$S2_D/rp.o" "$S2_D/rp"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a -c "$S2_F/s2_repro.kr" -o "$S2_D/rp.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rp.o" ]; then
+        S2_WHY="$S2_WHY [$s2_a: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+    fi
+    if ! $s2_cc "$S2_F/s2_repro_main.c" "$S2_D/rp.o" -o "$S2_D/rp" > "$S2_D/err" 2>&1; then
+        S2_WHY="$S2_WHY [$s2_a: link: $(grep -m1 -i 'error\|undefined' "$S2_D/err" | cut -c1-120)]"; continue
+    fi
+    s2_r=$(l1_status $ARCH_RUNNER "$S2_D/rp")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [$s2_a: exit $s2_r, want 0 (1: f4b(1000) != -219, 2: g(64) != -4, 4/8/16: g8/g16/g32(64) != -4)]"
+    "$s2_od" -d "$S2_D/rp.o" > "$S2_D/rp.dis" 2> /dev/null
+    case $s2_a in x86_64) s2_ar='sar'; s2_lo='shr' ;; arm64) s2_ar='asr'; s2_lo='lsr' ;; esac
+    s2_n=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_ar[a-z]*[[:space:]]" "$S2_D/rp.dis")
+    s2_l=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_lo[a-z]*[[:space:]]" "$S2_D/rp.dis")
+    [ "$s2_n" -ge 5 ] && [ "$s2_l" = 0 ] || S2_WHY="$S2_WHY [$s2_a: $s2_n $s2_ar and $s2_l $s2_lo in the object, want >= 5 and 0]"
+    # the f16 leg: its own object, logical shifts only
+    rm -f "$S2_D/rh.o"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a -c "$S2_F/s2_repro_f16.kr" -o "$S2_D/rh.o" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rh.o" ]; then
+        S2_WHY="$S2_WHY [$s2_a: krc (f16 leg): $(grep -m1 error "$S2_D/err" | cut -c1-120)]"
+    else
+        "$s2_od" -d "$S2_D/rh.o" > "$S2_D/rh.dis" 2> /dev/null
+        s2_n=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_ar[a-z]*[[:space:]]" "$S2_D/rh.dis")
+        s2_l=$(grep -cE "^ *[0-9a-f]+:.*[[:space:]]$s2_lo[a-z]*[[:space:]]" "$S2_D/rh.dis")
+        [ "$s2_n" = 0 ] && [ "$s2_l" -ge 1 ] || S2_WHY="$S2_WHY [$s2_a: the f16 extern's result shifted by $s2_n $s2_ar and $s2_l $s2_lo, want 0 and >= 1 (#428)]"
+    fi
+    S2_RAN="$S2_RAN $s2_a"
+done
+# the IR paths (-c is legacy on x86_64 and arm64): --emit=so goes through IR there, riscv32 is IR only
+s2_od=$(command -v llvm-objdump)
+rm -f "$S2_D/rs.so" "$S2_D/rs"
+if [ "$RUN_ARCH" != x86_64 ] || ! command -v cc > /dev/null 2>&1; then S2_SK="$S2_SK so_x86_64(not an x86_64 host with cc)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=linux --emit=so "$S2_F/s2_repro_so.kr" -o "$S2_D/rs.so" > "$S2_D/err" 2>&1 \
+     || ! cc -O1 -rdynamic "$S2_F/s2_repro_so_main.c" "$S2_D/rs.so" -o "$S2_D/rs" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [so_x86_64: build: $(grep -m1 -i error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_r=$(LD_LIBRARY_PATH="$S2_D" l1_status "$S2_D/rs")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [so_x86_64: exit $s2_r, want 0 (1/2/4: h8/h16/h32(64) != -4)]"
+    S2_RAN="$S2_RAN so_x86_64"
+fi
+rm -f "$S2_D/rsa.so"
+if [ -z "$s2_od" ]; then S2_SK="$S2_SK so_arm64(no llvm-objdump)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=arm64 --target=linux --emit=so "$S2_F/s2_repro_so.kr" -o "$S2_D/rsa.so" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [so_arm64: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_n=$("$s2_od" -d "$S2_D/rsa.so" 2> /dev/null | grep -cE '[[:space:]](sxtb|sxth|sxtw)[[:space:]]')
+    [ "$s2_n" = 3 ] || S2_WHY="$S2_WHY [so_arm64: $s2_n sxtb/sxth/sxtw in the library, want 3 (one per narrow extern call; build-side, no arm64 loader here)]"
+    S2_RAN="$S2_RAN so_arm64"
+fi
+rm -f "$S2_D/rv.o" "$S2_D/rv"
+if [ -z "$QEMU_RV32" ] || ! command -v clang > /dev/null 2>&1 || ! command -v ld.lld > /dev/null 2>&1; then S2_SK="$S2_SK rv32(no qemu-riscv32 / clang+ld.lld)"
+elif ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=riscv32 -c "$S2_F/s2_repro_rv.kr" -o "$S2_D/rv.o" > "$S2_D/err" 2>&1 \
+     || ! clang --target=riscv32-linux-gnu -march=rv32imac $S2_FF -fuse-ld=lld "$S2_D/rv.o" "$S2_F/s2_repro_rv_main.c" -o "$S2_D/rv" > "$S2_D/err" 2>&1; then
+    S2_WHY="$S2_WHY [rv32: build: $(grep -m1 -i error "$S2_D/err" | cut -c1-120)]"
+else
+    s2_r=$(l1_status $QEMU_RV32 "$S2_D/rv")
+    [ "$s2_r" = 0 ] || S2_WHY="$S2_WHY [rv32: exit $s2_r, want 0 (1/2: r8/r16(64) != -4)]"
+    S2_RAN="$S2_RAN rv32"
+fi
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+s2_end sign_flow_obj_reproducer "-c + C caller, ran:$S2_RAN"
+
+# 21b. #399 on a routed Windows import (G-REV of 65f3c15b): a call through the IAT is an extern call too, so an
+# int8/16/32 result is sign-extended after it -- the legacy x86_64 and arm64 backends returned before the widening.
+# tests/fixtures/s2_routed_i32.kr calls connect on an invalid socket (SOCKET_ERROR, -1 as a C int) three times.
+#  * s2_routed_narrow_ret_{ir,legacy}_windows_x86_64_wine run it (Wine, or natively under G-WIN): exit 7; 31 or 32
+#    is the unwidened result, 30 means connect did not return -1 (the leg would prove nothing).
+#  * s2_routed_narrow_ret_windows_static decodes the images, no runner, every host: on arm64 each `blr x16` (the
+#    IAT call) followed by `sxtw x0, w0` (0x93407C00), on x86_64 each `movsxd rax, eax` (48 63 C0) -- 3 in the int32
+#    image, 0 in s2_routed_u32.kr's (the same program returning uint32), for IR and --legacy. arm64 Windows also
+#    runs it on the windows-11-arm CI runner (ci.yml).
+s2_rt_a64() { od -An -v -tx4 -w4 "$1" | tr -d ' ' | awk 'p == "d63f0200" && $0 == "93407c00" { n++ } { p = $0 } END { print n + 0 }'; }
+s2_rt_x86() { od -An -v -tx1 "$1" | tr -s ' \n' ' ' | grep -o '48 63 c0' | wc -l; }
+S2_WHY=""; S2_SK=""; S2_RAN=""
+TOTAL=$((TOTAL + 1))
+for s2_a in x86_64 arm64; do
+    for s2_m in "" --legacy; do
+        s2_l=$s2_a${s2_m:+_legacy}; s2_c=""
+        for s2_v in i32 u32; do
+            rm -f "$S2_D/rt_$s2_v.exe"
+            if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a --target=windows --emit=pe $s2_m "$S2_F/s2_routed_$s2_v.kr" -o "$S2_D/rt_$s2_v.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rt_$s2_v.exe" ]; then
+                S2_WHY="$S2_WHY [$s2_l $s2_v: build: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue 2
+            fi
+            if [ $s2_a = arm64 ]; then s2_c="$s2_c $(s2_rt_a64 "$S2_D/rt_$s2_v.exe")"; else s2_c="$s2_c $(s2_rt_x86 "$S2_D/rt_$s2_v.exe")"; fi
+        done
+        [ "$s2_c" = " 3 0" ] || S2_WHY="$S2_WHY [$s2_l: int32/uint32 widenings after the IAT calls:$s2_c, want 3 0]"
+        S2_RAN="$S2_RAN $s2_l"
+    done
+done
+s2_end s2_routed_narrow_ret_windows_static "3 widenings in the int32 image, 0 in the uint32 one:$S2_RAN"
+S2_RTW=$(wine_path)
+for s2_k in ir legacy; do
+    s2_n=s2_routed_narrow_ret_${s2_k}_windows_x86_64_wine; s2_m=""; [ $s2_k = legacy ] && s2_m=--legacy
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$S2_RTW" ]; then wine_na $s2_n; continue; fi
+    rm -rf "$S2_D/rtw"; mkdir -p "$S2_D/rtw"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=windows --emit=pe $s2_m "$S2_F/s2_routed_i32.kr" -o "$S2_D/rtw/p.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rtw/p.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (build: $(grep -m1 error "$S2_D/err" | cut -c1-120))"; continue
+    fi
+    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    if [ "$s2_r" = 7 ]; then PASS=$((PASS + 1)); echo "  $s2_n: PASS (connect's -1 through the IAT is negative: exit 7)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (exit $s2_r, want 7: 30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; fi
+done
+
+for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
+for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
+for s2_a in riscv32 xtensa; do s2_sf "shift_rule_left_operand $s2_a" shift $s2_a; done
+
+# 28. #409: a negated float zero in a static initialiser keeps its sign bit,
+# in every spelling (-0.0, -0.0e0, -0.0f, -0e0, -0.00; `-0.` is refused) and
+# for f64 and f32, on x86_64 and arm64, IR and --legacy. The initialiser was
+# negated as 0.0 - v, which is +0.0 for v = 0. -1.5 and 0.0 are the controls.
+# riscv32 has no floating-point types.
+TOTAL=$((TOTAL + 1))
+S2_WHY=""; S2_SK=""; S2_RAN=""
+S2_NZ="9223372036854775808 9223372036854775808 9223372036854775808 9223372036854775808 9223372036854775808 13832806255468478464 0 2147483648 2147483648 2147483648 2147483648 2147483648 3217031168 0"
+for s2_a in x86_64 arm64; do
+    if ! arch_runner $s2_a; then S2_SK="$S2_SK $s2_a($ARCH_NORUN)"; continue; fi
+    for s2_m in "" --legacy; do
+        rm -f "$S2_D/nz"
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=$s2_a $s2_m "$S2_F/s2_negzero.kr" -o "$S2_D/nz" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/nz" ]; then
+            S2_WHY="$S2_WHY [$s2_a ${s2_m:-IR}: krc: $(grep -m1 error "$S2_D/err" | cut -c1-120)]"; continue
+        fi
+        s2_g=$( ( ulimit -c 0; timeout -k 5 "$RUN_TEST_TIMEOUT" $ARCH_RUNNER "$S2_D/nz" < /dev/null 2> /dev/null ) | tr '\n' ' ')
+        [ "${s2_g% }" = "$S2_NZ" ] || S2_WHY="$S2_WHY [$s2_a ${s2_m:-IR}: bits '${s2_g% }', want '$S2_NZ']"
+        S2_RAN="$S2_RAN $s2_a${s2_m:+/$s2_m}"
+    done
+done
+[ -n "$S2_SK" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ] && S2_WHY="$S2_WHY [legs not run under REQUIRE_FULL_RUN=1:$S2_SK]"
+s2_end static_neg_zero_keeps_sign "f64 and f32, 5 spellings, ran:$S2_RAN"
+rm -rf "$S2_D"
+# --- end S2 ---
 # --- TC: the token and AST caps (#338), located overflow, the xtensa slot
 # (NEW-X), the headroom gate with the v2.9.0 bootstrap pin, `make check`
 # running every step (#373), and the suite's nesting guard. --------------
@@ -15316,7 +15725,7 @@ rm -rf "$lcx_dir"
 # without this the default first experience is a file that does not run with
 # nothing saying what does.
 #
-# MUST use build/krc2 bare: `make test` sets KRC='./build/krc2 --arch=x86_64',
+# MUST use build/krc2 bare: `make test` sets KRC='./build/krc2 --arch=<host arch>',
 # which emits a single ELF and no fat line at all, so $KRC could never pass.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ exit(0) }\n' > "$DIR/../a1_tmp_$$.kr"
@@ -15434,13 +15843,13 @@ rm -f "$DIR/../a2r_tmp_$$.kr"
 # (rows 8-10), which exist solely because KernRift collapses & ^ | to one level.
 a3_fire() {
     printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 d=3 u64 r = %s  exit(r) }\n' "$2" > "$DIR/../a3_tmp_$$.kr"
-    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
     if [ "$a3_n" -ge 1 ]; then a3_pass=$((a3_pass + 1)); else
         a3_bad="$a3_bad $1"; fi
 }
 a3_silent() {
     printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 d=3 u64 r = %s  exit(r) }\n' "$2" > "$DIR/../a3_tmp_$$.kr"
-    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+    a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
     if [ "$a3_n" = "0" ]; then a3_pass=$((a3_pass + 1)); else
         a3_bad="$a3_bad $1"; fi
 }
@@ -15482,10 +15891,10 @@ a3_silent minus_plus      'a - b + c'
 a3_silent shift_shift     'a >> b >> c'
 a3_n=0
 printf 'fn main(){ u64 x=7 u64 a=1 u64 b=2\n x &= a + b\n exit(x) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 [ "$a3_n" = "0" ] && a3_pass=$((a3_pass + 1)) || a3_bad="$a3_bad compound_assign"
 printf 'fn main(){ u64 s=0\n for i in 0..4 { s = s + i }\n exit(s) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_n=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 [ "$a3_n" = "0" ] && a3_pass=$((a3_pass + 1)) || a3_bad="$a3_bad for_increment"
 if [ "$a3_pass" = "12" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_silent_on_correct_code: PASS (12 shapes incl. desugared)"
@@ -15498,9 +15907,9 @@ fi
 # what catches that, and this makes the pairing explicit rather than implied.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + b & c  exit(r) }\n' > "$DIR/../a3_tmp_$$.kr"
-a3_ctl=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_ctl=$($KRC "$DIR/../a3_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + (b & c)  exit(r) }\n' > "$DIR/../a3_tmp2_$$.kr"
-a3_ctl2=$($KRC "$DIR/../a3_tmp2_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_ctl2=$($KRC "$DIR/../a3_tmp2_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 if [ "$a3_ctl" -ge 1 ] && [ "$a3_ctl2" = "0" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_paren_is_the_difference: PASS (same expression, parens flip it)"
 else
@@ -15513,10 +15922,10 @@ rm -f "$DIR/../a3_tmp_$$.kr" "$DIR/../a3_tmp2_$$.kr"
 # self-build plus every std module and example -- this bar was originally set
 # when the tree was much smaller, and it still holds.
 TOTAL=$((TOTAL + 1))
-a3_scale=$($KRC "$DIR/../build/krc.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+a3_scale=$($KRC "$DIR/../build/krc.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 a3_std=0
 for a3_f in "$DIR"/../std/*.kr; do
-    a3_std=$((a3_std + $($KRC "$a3_f" -o /dev/null 2>&1 | grep -c 'groups differently')))
+    a3_std=$((a3_std + $($KRC "$a3_f" -o /dev/null 2>&1 | grep -c 'group differently in C')))
 done
 if [ "$a3_scale" = "0" ] && [ "$a3_std" = "0" ]; then
     PASS=$((PASS + 1)); echo "  c_divergence_tree_stays_clean: PASS (self-build 0, std/ 0)"
@@ -15532,8 +15941,8 @@ fi
 # broken build.
 TOTAL=$((TOTAL + 1))
 printf 'fn main(){ u64 a=1 u64 b=2 u64 c=4 u64 r = a + b & c  exit(r) }\n' > "$DIR/../w_tmp_$$.kr"
-w_off=$($KRC "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
-w_on=$($KRC -w "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'groups differently')
+w_off=$($KRC "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
+w_on=$($KRC -w "$DIR/../w_tmp_$$.kr" -o /dev/null 2>&1 | grep -c 'group differently in C')
 # The error probe MUST travel the path -w intercepts. Two earlier probes did
 # not, and both passed while -w wrongly suppressed diag_emit ENTIRELY: an
 # undefined call and a duplicate FUNCTION both go through report_error_at.
@@ -15570,7 +15979,7 @@ TOTAL=$((TOTAL + 1))
   echo '}'
 } > "$DIR/../cap_tmp_$$.kr"
 cap_out=$($KRC "$DIR/../cap_tmp_$$.kr" -o /dev/null 2>&1)
-cap_shown=$(printf '%s' "$cap_out" | grep -c 'groups differently')
+cap_shown=$(printf '%s' "$cap_out" | grep -c 'group differently in C')
 cap_drop=$(printf '%s' "$cap_out" | sed -n 's/.*\.\.\. \([0-9]*\) further diagnostic.*/\1/p')
 cap_ok=1
 cap_why=""
@@ -15588,7 +15997,7 @@ fi
 TOTAL=$((TOTAL + 1))
 capw_out=$($KRC -w "$DIR/../cap_tmp_$$.kr" -o /dev/null 2>&1)
 if [ "$(printf '%s' "$capw_out" | grep -c 'further diagnostic')" = "0" ] \
-   && [ "$(printf '%s' "$capw_out" | grep -c 'groups differently')" = "0" ]; then
+   && [ "$(printf '%s' "$capw_out" | grep -c 'group differently in C')" = "0" ]; then
     PASS=$((PASS + 1)); echo "  minus_w_consumes_no_diag_cap: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: minus_w_consumes_no_diag_cap (suppressed warnings still filled the table)"
@@ -19414,7 +19823,7 @@ for wsr in "win_syscall_raw_fat_win_x64_refused --targets=win-x64 win-x64 ir" \
            "win_syscall_raw_fat_default_refused - win-x64 ir"; do
     set -- $wsr
     # None of these fat rows can go through $KRC: `make test`'s $KRC is a
-    # wrapper that always injects --arch=x86_64, which no later flag can take
+    # wrapper that always injects the host's --arch, which no later flag can take
     # back. The default case needs NO --arch and NO --targets (that absence is
     # the default-fat entrance), and since C1 (#234) the --targets= cases
     # cannot carry an --arch= either -- it used to be silently dropped next to
@@ -22115,7 +22524,7 @@ fi
 # qemu/objdump are dev-only toolchain: SKIP cleanly when absent so their
 # absence can never fail the suite (mirrors the asm_hex x86-only skips).
 # Note: a later --arch= flag overrides an earlier one, so this works
-# through the `make test` wrapper that bakes in --arch=x86_64.
+# through the `make test` wrapper that bakes in the host's --arch.
 echo ""
 echo "--- riscv32 freestanding boot test ---"
 if command -v qemu-system-riscv32 >/dev/null 2>&1 \
@@ -25118,7 +25527,7 @@ done
 #    a KRBOFAT header is not.
 TN_FAT_MAGIC="4b52424f46415400"
 # 5a. No --arch at all: the default-fat-binary path. $KRC under `make test`
-#     is a wrapper that unconditionally injects --arch=x86_64 ahead of every
+#     is a wrapper that unconditionally injects the host's --arch ahead of every
 #     test's own args (see the Makefile's test recipe), which would mask exactly the
 #     "arch_set == 0" entrance this case exists to catch. Use the raw
 #     compiler binary instead, same fallback `build/krc2` then `build/krc3`
@@ -25218,7 +25627,7 @@ rm -f "$TN_SRC" $SUITE_TMP/krc_tnone_bin_$$
 echo ""
 echo "--- --debug / --legacy / emit modes / arch x OS pairs ---"
 # Raw compiler binary: under `make test` $KRC is a wrapper (the Makefile's test recipe) that
-# injects --arch=x86_64 ahead of every test's own arguments, which would mask
+# injects the host's --arch ahead of every test's own arguments, which would mask
 # every --arch case in this block. Same build/krc2 then build/krc3 fallback
 # the blocks below use.
 if [ -f "$DIR/../build/krc2" ]; then
@@ -25861,7 +26270,7 @@ img_refuses image_targets_with_none "cannot build a fat binary" --arch=x86_64 --
 # 16. NO --arch AT ALL: must refuse. V11: with emit_set=1 the fat-guard
 #     "pass --arch" refusal never fires and arch silently defaults to
 #     x86_64 -- which would skip the arm64 alignment validation entirely.
-#     Uses the RAW build/krc2: the make-test wrapper injects --arch=x86_64,
+#     Uses the RAW build/krc2: the make-test wrapper injects the host's --arch,
 #     which is the exact condition under test.
 TOTAL=$((TOTAL + 1))
 if [ -f "$DIR/../build/krc2" ]; then IMG_RAW_KRC=$(cd "$DIR/../build" && pwd)/krc2; else IMG_RAW_KRC=""; fi
@@ -26945,7 +27354,7 @@ uefi_refuses uefi_refuses_xtensa "no PE Machine value for xtensa" --arch=xtensa 
 #    emit mode -- --emit= sets emit_set, which skips the fat path AND its
 #    "pass --arch" refusal, so the arch would silently default to x86_64 and
 #    the PE Machine field would name a CPU nobody asked for. Uses the RAW
-#    build/krc2 because the make-test wrapper injects --arch=x86_64, which is
+#    build/krc2 because the make-test wrapper injects the host's --arch, which is
 #    the exact condition under test.
 TOTAL=$((TOTAL + 1))
 if [ -f "$DIR/../build/krc2" ]; then UEFI_RAW_KRC=$(cd "$DIR/../build" && pwd)/krc2; else UEFI_RAW_KRC=""; fi
@@ -29261,7 +29670,7 @@ echo "--- syscall choke points under --target=none ---"
 CP_SRC="$SUITE_TMP/krc_choke_$$.kr"
 printf 'fn main() { exit(0) }\n' > "$CP_SRC"
 # Use the RAW compiler binary, not $KRC: under `make test` $KRC is a wrapper
-# (the Makefile's test recipe) that unconditionally injects --arch=x86_64 ahead of every
+# (the Makefile's test recipe) that unconditionally injects the host's --arch ahead of every
 # test's own arguments. --arch is last-wins today so the wrapper does not
 # actually mask these cases, but relying on that is exactly the accident
 # Task 1 hit; the raw binary keeps the invocation honest. Same build/krc2
@@ -29706,7 +30115,7 @@ echo "--- --target=none @builtin_override providers ---"
 # tree under test.
 PV_D=$(mktemp -d "$DIR/../krc_pv_XXXXXX")
 # Raw compiler binary, not $KRC: under `make test` $KRC is a wrapper that
-# injects --arch=x86_64 ahead of every argument (Makefile), and the --arch and
+# injects the host's --arch ahead of every argument (Makefile), and the --arch and
 # --target combinations below have to be exactly what is written here.
 if [ -f "$DIR/../build/krc2" ]; then
     PV_KRC=$(cd "$DIR/../build" && pwd)/krc2
@@ -30553,7 +30962,7 @@ rm -rf "$TN_D"
 #   Run the script with no arguments to get both.
 #
 # The script is invoked WITHOUT KRC set, so it uses build/krc2 directly rather
-# than $KRC, which under `make test` is a wrapper that injects --arch=x86_64
+# than $KRC, which under `make test` is a wrapper that injects the host's --arch
 # ahead of every argument -- and the arch is the variable under test here.
 #
 # READ THE SCRIPT'S HEADER BEFORE CITING A GREEN RUN. Nothing in this
