@@ -311,6 +311,19 @@ jobs:
           done; done
           echo "Windows routed narrow-return probes: OK"
 
+          # #423: macOS arm64 (IR) binds externs from libSystem at LOAD time -- puts runs; a name libSystem lacks
+          # builds and dyld refuses to launch it (the macos-26 job runs both).
+          ./build/krc2 --arch=arm64 --target=macos tests/fixtures/macho_ext_good.kr -o /tmp/k423-good-arm
+          ./build/krc2 --arch=arm64 --target=macos tests/fixtures/macho_ext_bad.kr -o /tmp/k423-bad-arm
+          file /tmp/k423-good-arm | grep -q "Mach-O 64-bit arm64"
+          file /tmp/k423-bad-arm | grep -q "Mach-O 64-bit arm64"
+          # #424: --minimal-imports arm64 PE images that call WinSock / BCryptGenRandom (windows-11-arm runs them)
+          for F in ws2 bcrypt; do for M in "" --legacy; do
+            ./build/krc2 --arch=arm64 --target=windows --emit=pe --minimal-imports $M tests/fixtures/mi_$F.kr -o /tmp/mi-$F-arm${M:+-legacy}.exe
+            file /tmp/mi-$F-arm${M:+-legacy}.exe | grep -q "PE32+"
+          done; done
+          echo "#423 macOS / #424 minimal-imports probes: OK"
+
           ./build/krc2 --emit=android /tmp/cross.kr -o /tmp/cross-android-arm
           file /tmp/cross-android-arm | grep -q "ARM aarch64"
           echo "Android ARM64 PIE: OK"
@@ -540,6 +553,12 @@ jobs:
             /tmp/s2routed-x64-legacy.exe
             /tmp/s2routed-arm.exe
             /tmp/s2routed-arm-legacy.exe
+            /tmp/k423-good-arm
+            /tmp/k423-bad-arm
+            /tmp/mi-ws2-arm.exe
+            /tmp/mi-ws2-arm-legacy.exe
+            /tmp/mi-bcrypt-arm.exe
+            /tmp/mi-bcrypt-arm-legacy.exe
             /tmp/peu-arm64/
             /tmp/obj-rows/
 
@@ -805,6 +824,22 @@ jobs:
       # and run (x86_64 under Rosetta; natively in cross-platform.yml
       # test-macos-x64). A signal is a FAIL whatever the want; all 83 rows
       # must PASS.
+      - name: macOS arm64 binds externs from libSystem at load time (#423)
+        run: |
+          set -u
+          chmod +x /tmp/bins/k423-good-arm /tmp/bins/k423-bad-arm
+          set +e
+          G=$(/tmp/bins/k423-good-arm 2>&1); GRC=$?
+          B=$(/tmp/bins/k423-bad-arm 2>&1); BRC=$?
+          set -e
+          echo "puts + fflush(NULL): exit $GRC, output '$G'"; echo "unknown name: exit $BRC, output '$B'"
+          FAIL=0
+          if [ "$GRC" = 0 ] && [ "$G" = "hi" ]; then echo "  k423_puts_bound_arm64: PASS"; else echo "FAIL: k423_puts_bound_arm64 (want exit 0 and 'hi')"; FAIL=1; fi
+          if [ "$BRC" != 0 ] && printf '%s' "$B" | grep -q "Symbol not found" && printf '%s' "$B" | grep -q "_nosuchfn_kr423"; then
+            echo "  k423_unknown_name_fails_at_launch_arm64: PASS"
+          else echo "FAIL: k423_unknown_name_fails_at_launch_arm64 (want a dyld launch failure naming _nosuchfn_kr423)"; FAIL=1; fi
+          exit $FAIL
+
       - name: Mach-O object rows (#294 #301 #296 #298 #299 + C struct ABI)
         run: |
           set -u; FAIL=0; D=/tmp/bins/obj-rows; N=0
@@ -1203,6 +1238,18 @@ jobs:
           }
           Write-Host "PASS: Windows ARM64 LoadLibraryA + GetProcAddress"
           exit 0
+
+      - name: Windows ARM64 --minimal-imports images run (#424, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in "mi-ws2-arm", "mi-ws2-arm-legacy", "mi-bcrypt-arm", "mi-bcrypt-arm-legacy") {
+            & "C:\tmp\bins\$f.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: $f (exit 7)" }
+            else { Write-Host ("FAIL: $f exit $code (0x{0:X8}), want 7 (1 = the import call failed; a crash = an unbound slot)" -f $code); $bad = 1 }
+          }
+          exit $bad
 
       - name: Windows ARM64 routed import narrow return is sign-extended (#399, IR and --legacy)
         shell: pwsh

@@ -490,3 +490,9 @@ pe_dynamic_load_x86_64_legacy_wine
 s2_routed_narrow_ret_ir_windows_x86_64_wine
 s2_routed_narrow_ret_legacy_windows_x86_64_wine
 s2_routed_narrow_ret_windows_static
+
+# #424: the --minimal-imports images run (x86_64, IR and --legacy)
+min_imports_ws2_32_runs_x86_64_wine
+min_imports_ws2_32_runs_x86_64_legacy_wine
+min_imports_bcrypt_runs_x86_64_wine
+min_imports_bcrypt_runs_x86_64_legacy_wine

@@ -1,0 +1,9 @@
+// #423 / F1: a Windows import called only in the dead get_target_os() == 2 arm of a macOS build: never refused;
+// IR drops the arm, --legacy keeps a never-taken unresolved call (#430); never imported.
+extern fn WSAStartup(uint64 ver, uint64 wsadata) -> int32
+fn main() {
+    if get_target_os() == 2 {
+        WSAStartup(514, 0)
+    }
+    exit(0)
+}

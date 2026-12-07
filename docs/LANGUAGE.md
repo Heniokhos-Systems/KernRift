@@ -2039,7 +2039,7 @@ signed_le(a, b)    signed_ge(a, b)
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
-**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target is dropped entirely, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build). Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
+**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including that extern's call, left unresolved (#430) — harmless (the branch is never taken; no relocation, import or binding is made for it), but portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
 
 ### Function pointers
 
@@ -3751,7 +3751,22 @@ error saying it is bound through the IAT. Routing happens only when an
 executable is produced, so `--emit=asm` and `--emit=ir` dumps for
 `--target=windows` show the pre-routing form (a stub body for the extern and
 a direct call to it), while the `.exe` calls through the IAT; `--emit=obj`
-keeps ordinary linker relocations.
+keeps ordinary linker relocations. Every PE lists all three DLLs; with
+`--minimal-imports` it lists ws2_32 and bcrypt only when the image calls one of
+their imports (on x86_64 and ARM64 alike, and per slice in a fat build).
+
+**macOS executables: ARM64 binds externs from libSystem, at load time.** A
+macOS ARM64 executable built with the default (IR) backend (`--target=macos`
+or `--emit=macho`, `--arch=arm64`) binds every called `extern fn` as an import
+from `/usr/lib/libSystem.B.dylib`: the call goes through a GOT slot that dyld
+fills when the program starts (LC_DYLD_CHAINED_FIXUPS). Any name is accepted
+at compile time — the compiler has no list of what libSystem exports — so a
+name libSystem does not define builds, and dyld refuses to launch the program
+("Symbol not found: _name ... Expected in: /usr/lib/libSystem.B.dylib"). A
+macOS x86_64 executable, and an ARM64 one built with `--legacy`, bind no
+imports at all: a called `extern fn` with no definition is refused there,
+with a hint (use `--emit=obj` and link with the system linker; on ARM64, drop
+`--legacy`). The slices of a fat build bind no imports either.
 
 **What an object file holds.** `static` variables live in a writable data
 section of the object — `.data` in ELF and COFF, `__DATA,__data` in Mach-O —
