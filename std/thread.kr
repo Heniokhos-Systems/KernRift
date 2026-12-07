@@ -19,7 +19,10 @@
 //   thr_core_count(kind) -> u64     // online CPUs of that kind; THR_CORE_ALL (all ones) = every
 //                                   // online CPU; an unrecognised kind counts 0
 //   thr_core_mask(kind, mask, bytes) -> u64 // fills the bits that fit (bit i = CPU i),
-//                                   // drops CPUs beyond the buffer, returns the full count
+//                                   // drops CPUs beyond the buffer, returns the full count;
+//                                   // bytes 0 or not a multiple of 8: writes nothing, returns
+//                                   // the count; an unrecognised kind: returns 0 and leaves
+//                                   // the buffer untouched (checked before anything is written)
 //   thr_core_type_here() -> u64     // the running CPU's CPUID type (x86); meaningful only
 //                                   // when the caller is pinned to ONE CPU
 //
@@ -119,10 +122,13 @@
 // never moves the caller to another CPU. It runs once, on first use. The online
 // set is /sys/devices/system/cpu/online; only if that is unreadable (e.g.
 // Android SELinux) is it the affinity mask of the thread that ran the detection.
-// Only both PMU lists together count: one without the other is no data. The
-// first query needs about 2 KB of stack (a 1024-byte list buffer, the 512-byte
-// path buffer and its 64-byte canary); a list file that fills the 1024 bytes is
-// treated as unreadable.
+// Only both PMU lists together count: one without the other is no data. List
+// files are read into a 4096-byte buffer: any valid Linux CPU list within 1024
+// CPUs is at most 2674 bytes (the "two on, one off" pattern to 1023); anything
+// longer names a CPU >= 1024 or is malformed, and the parser rejects it (a file
+// that fills the buffer is treated as unreadable). The first query therefore
+// needs about 4.7 KB of stack (the 4096-byte list buffer, the 512-byte path
+// buffer and its 64-byte canary).
 //
 // BARE METAL: thr_bare_config records the region for the SMP providers. Every
 // smp_mode other than 0 is unavailable in this build: it records
@@ -880,8 +886,8 @@ fn _kr_thr_getcpu() -> u64 {
 fn _kr_thr_topo_online_fill() {
     u64 m = _kr_thr_topo_online
     memset(m, 0, 128)
-    u8[1024] t
-    u64 n = _kr_thr_sysfs_read("/devices/system/cpu/online", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    u8[4096] t
+    u64 n = _kr_thr_sysfs_read("/devices/system/cpu/online", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
     if n != 0 {
         if _kr_thr_cpulist_parse(t, n, m, 16) != 0 { return }
     }
@@ -902,15 +908,15 @@ fn _kr_thr_topo_online_fill() {
     }
 }
 
-// x86 hybrid PMU lists (sysfs); 1 if at least one list was read.
+// x86 hybrid PMU lists (sysfs); 1 only if BOTH lists were read and parsed.
 // Both lists are needed: one list without the other is treated as no data.
 fn _kr_thr_topo_x86_sysfs() -> u64 {
-    u8[1024] t
+    u8[4096] t
     u64[16] pm
     u64[16] em
-    u64 np = _kr_thr_sysfs_read("/devices/cpu_core/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    u64 np = _kr_thr_sysfs_read("/devices/cpu_core/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
     if np != 0 { np = _kr_thr_cpulist_parse(t, np, pm, 16) }
-    u64 ne = _kr_thr_sysfs_read("/devices/cpu_atom/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 1024)
+    u64 ne = _kr_thr_sysfs_read("/devices/cpu_atom/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
     if ne != 0 { ne = _kr_thr_cpulist_parse(t, ne, em, 16) }
     if np == 0 || ne == 0 { return 0 }
     u64 i = 0
