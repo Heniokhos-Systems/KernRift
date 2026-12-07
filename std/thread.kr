@@ -14,6 +14,15 @@
 //                             // spurious wakeups allowed -- callers loop on their condition
 //   thr_wake(addr, n)         // wake up to n parked on addr; n = 0xFFFFFFFFFFFFFFFF wakes all
 //
+//   thr_hybrid() -> u64       // 1: the CPUID hybrid flag is set, or both PERF and EFF CPUs exist
+//   thr_core_type(cpu) -> u64 // THR_CORE_UNKNOWN 0 / PERF 1 / EFF 2 / UNIFORM 3 (one core type)
+//   thr_core_count(kind) -> u64     // CPUs of that kind; kind 0 = ALL online CPUs (so the
+//                                   // UNKNOWN ones are counted through thr_core_type)
+//   thr_core_mask(kind, mask, bytes) -> u64 // fills the bits that fit (bit i = CPU i),
+//                                   // drops CPUs beyond the buffer, returns the full count
+//   thr_core_type_here() -> u64     // the running CPU's CPUID type (x86); meaningful only
+//                                   // when the caller is pinned to ONE CPU
+//
 //   static u64 tp_n, TP_MAX = 32, TP_STACK_SIZE = 0x200000
 //   thread_pool_init(n)  thread_pool_submit(wid, fn_ptr, a0, a1, a2)
 //   thread_pool_wait()   thread_pool_shutdown()
@@ -94,9 +103,20 @@
 //   _kr_thr_test_mprotect_fail is TEST-ONLY (0, the default, is off): when it
 //   is nonzero, re-protecting a provider stack's guard page before freeing it
 //   fails (EINVAL), so a test can show that the stack is then leaked.
+//   _kr_thr_test_sysfs_root is TEST-ONLY (0, the default, is off): the address of
+//   a NUL-terminated directory read instead of /sys for every core-type read, the
+//   online set included (devices/system/cpu/online; unreadable = no CPUs); in that
+//   mode CPUID is never consulted.
 //   _kr_tp_test_pickup_gate is TEST-ONLY (0, the default, is off): when it
 //   holds the address of a word, each worker waits, before every load of its
 //   state word, until that word is nonzero and then 50 ms more.
+//
+// CORE TYPES (Linux/Android): x86 reads the hybrid PMU lists
+// /sys/devices/cpu_core/cpus (PERF) and cpu_atom/cpus (EFF); without them, CPUID:
+// no hybrid flag -> every online CPU UNIFORM; the hybrid flag but no OS data ->
+// the CPU that ran the detection gets its leaf-0x1A type and every other CPU is
+// UNKNOWN (P/E counts then cover only that CPU; thr_hybrid is 1). The detection
+// never moves the caller to another CPU. It runs once, on first use.
 //
 // BARE METAL: thr_bare_config records the region for the SMP providers. Every
 // smp_mode other than 0 is unavailable in this build: it records
@@ -628,6 +648,361 @@ fn thr_wake(u64 addr, u64 n) {
         if k > 0x7FFFFFFF { k = 0x7FFFFFFF }
         _kr_thr_futex_wake_private(addr, k)
     }
+}
+
+// ------------------------------------------------ core types (#439, step 1)
+// thr_hybrid / thr_core_type / thr_core_count / thr_core_mask: see the header.
+// The table is filled ONCE, lazily, by _kr_thr_topo_init (a run-once word:
+// 0 not started, 1 filling, 2 ready -- the first caller fills, every other
+// caller waits for 2, so no reader sees a half-filled table).
+
+const u64 THR_CORE_UNKNOWN = 0
+const u64 THR_CORE_PERF = 1
+const u64 THR_CORE_EFF = 2
+const u64 THR_CORE_UNIFORM = 3
+const u64 THR_EPERM = 1
+const u64 THR_EINVAL = 22
+const u64 THR_ENOSYS = 38
+
+static u8[1024] _kr_thr_topo_type        // one THR_CORE_* per logical CPU
+static u64[16] _kr_thr_topo_online       // 1024-bit online set
+static u64[1] _kr_thr_topo_state
+static u64 _kr_thr_topo_flag = 0         // the CPUID hybrid flag (x86)
+// TEST-ONLY (see the header): the address of a NUL-terminated directory used
+// instead of /sys for every topology read, the online set included; 0 = off.
+static u64 _kr_thr_test_sysfs_root = 0
+// Set by the sysfs reader if its stack canary (the 64 bytes above the path
+// buffer) ever changes -- a diagnostic the rows read; stays 0.
+static u64 _kr_thr_topo_canary_bad = 0
+
+// Parse a Linux CPU list ("0-3,8,10-11\n") into a 1024-bit mask (mask_words
+// u64s, cleared first). Returns the number of CPUs, or 0 for an empty or
+// malformed list (the mask is then all zero).
+fn _kr_thr_cpulist_parse(u64 text, u64 len, u64 mask, u64 mask_words) -> u64 {
+    memset(mask, 0, mask_words * 8)
+    u64 i = 0
+    u64 n = 0
+    while i < len {
+        u64 c = load8(text + i)
+        if c == 10 || c == 0 { break }
+        if c < 48 || c > 57 { memset(mask, 0, mask_words * 8)
+            return 0 }
+        u64 a = 0
+        u64 nd = 0
+        while i < len && load8(text + i) >= 48 && load8(text + i) <= 57 {
+            a = a * 10 + (load8(text + i) - 48)
+            nd = nd + 1
+            i = i + 1
+            if nd > 5 { memset(mask, 0, mask_words * 8)
+                return 0 }
+        }
+        u64 b = a
+        if i < len && load8(text + i) == 45 {
+            i = i + 1
+            b = 0
+            nd = 0
+            while i < len && load8(text + i) >= 48 && load8(text + i) <= 57 {
+                b = b * 10 + (load8(text + i) - 48)
+                nd = nd + 1
+                i = i + 1
+                if nd > 5 { memset(mask, 0, mask_words * 8)
+                    return 0 }
+            }
+            if nd == 0 || b < a { memset(mask, 0, mask_words * 8)
+                return 0 }
+        }
+        if b >= mask_words * 64 { memset(mask, 0, mask_words * 8)
+            return 0 }
+        u64 k = a
+        while k <= b {
+            u64 w = mask + (k / 64) * 8
+            u64 bit = 1 << (k % 64)
+            if (load64(w) & bit) == 0 {
+                store64(w, load64(w) | bit)
+                n = n + 1
+            }
+            k = k + 1
+        }
+        if i < len && load8(text + i) == 44 { i = i + 1 }
+        else if i < len {
+            u64 e = load8(text + i)
+            if e != 10 && e != 0 { memset(mask, 0, mask_words * 8)
+                return 0 }
+        }
+    }
+    return n
+}
+
+fn _kr_thr_bit(u64 mask, u64 i) -> u64 { return (load64(mask + (i / 64) * 8) >> (i % 64)) & 1 }
+
+// Append NUL-terminated `s` at buf[pos]; 0xFFFF..FF if it would not fit in cap
+// bytes with its NUL (nothing written past the buffer), else the new length.
+fn _kr_thr_path_put(u64 buf, u64 pos, u64 cap, u64 s) -> u64 {
+    if pos == 0xFFFFFFFFFFFFFFFF { return pos }
+    u64 n = str_len(s)
+    if pos + n + 1 > cap { return 0xFFFFFFFFFFFFFFFF }
+    memcpy(buf + pos, s, n)
+    store8(buf + pos + n, 0)
+    return pos + n
+}
+
+fn _kr_thr_path_dec(u64 buf, u64 pos, u64 cap, u64 v) -> u64 {
+    u8[24] d
+    u64 n = 0
+    u64 x = v
+    loop {
+        d[n] = 48 + x % 10
+        n = n + 1
+        x = x / 10
+        if x == 0 { break }
+    }
+    u8[24] r
+    u64 k = 0
+    while k < n {
+        r[k] = d[n - 1 - k]
+        k = k + 1
+    }
+    r[n] = 0
+    return _kr_thr_path_put(buf, pos, cap, r)
+}
+
+// Read <root><s1>[<cpu><s2>] into out (at most cap - 1 bytes, NUL added);
+// returns the byte count, 0 on any failure (path too long, no file, error).
+// <root> is /sys, or the TEST-ONLY fixture root. cpu = 0xFFFF..FF: no cpu part.
+fn _kr_thr_sysfs_read(u64 s1, u64 cpu, u64 s2, u64 out, u64 cap) -> u64 {
+    u8[512] path
+    u8[64] canary
+    memset(canary, 0xA5, 64)
+    u64 root = "/sys"
+    if _kr_thr_test_sysfs_root != 0 { root = _kr_thr_test_sysfs_root }
+    u64 pos = _kr_thr_path_put(path, 0, 512, root)
+    pos = _kr_thr_path_put(path, pos, 512, s1)
+    if cpu != 0xFFFFFFFFFFFFFFFF {
+        pos = _kr_thr_path_dec(path, pos, 512, cpu)
+        pos = _kr_thr_path_put(path, pos, 512, s2)
+    }
+    u64 k = 0
+    while k < 64 {
+        if canary[k] != 0xA5 { _kr_thr_topo_canary_bad = 1 }
+        k = k + 1
+    }
+    store8(out, 0)
+    if pos == 0xFFFFFFFFFFFFFFFF { return 0 }
+    return _kr_thr_file_read_all(path, out, cap)
+}
+
+fn _kr_thr_file_read_all(u64 path, u64 out, u64 cap) -> u64 {
+    if get_arch_id() == 1 { return _kr_thr_file_read_l(path, out, cap) }
+    if get_arch_id() == 2 { return _kr_thr_file_read_l(path, out, cap) }
+    if get_arch_id() == 7 { return _kr_thr_file_read_l(path, out, cap) }
+    if get_arch_id() == 8 { return _kr_thr_file_read_l(path, out, cap) }
+    return 0
+}
+
+// Hosted file builtins exist only in the provider-L arms (literal-arm callers).
+fn _kr_thr_file_read_l(u64 path, u64 out, u64 cap) -> u64 {
+    u64 fd = file_open(path, 0)
+    if fd > 0x7FFFFFFFFFFFFFFF { return 0 }
+    u64 n = 0
+    loop {
+        if n + 1 >= cap { break }
+        u64 r = file_read(fd, out + n, cap - 1 - n)
+        if r == 0 || r > 0x7FFFFFFFFFFFFFFF { break }
+        n = n + r
+    }
+    file_close(fd)
+    store8(out + n, 0)
+    return n
+}
+
+fn _kr_thr_cpuid(u64 leaf, u64 sub, u64 reg) -> u64 {
+    u64 a = 0
+    u64 b = 0
+    u64 c = 0
+    u64 d = 0
+    if get_arch_id() == 1 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
+    if get_arch_id() == 8 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
+    if get_arch_id() == 9 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
+    if reg == 0 { return a }
+    if reg == 1 { return b }
+    if reg == 2 { return c }
+    return d
+}
+
+// CPUID leaf 0x1A EAX[31:24] -> a core type (pure).
+fn _kr_thr_cpuid_core_type(u64 eax1a) -> u64 {
+    u64 t = (eax1a >> 24) & 0xFF
+    if t == 0x40 { return THR_CORE_PERF }
+    if t == 0x20 { return THR_CORE_EFF }
+    return THR_CORE_UNKNOWN
+}
+
+// Fill `table` (one byte per CPU) for the CPUID path (pure): every online CPU
+// UNIFORM when the hybrid flag is clear; when it is set, CPU `cpu` gets its
+// leaf-0x1A type and every other online CPU UNKNOWN (cpu = 0xFFFF..FF: the
+// migration guard failed, all UNKNOWN). Returns the hybrid result.
+fn _kr_thr_fill_cpuid_types(u64 table, u64 online, u64 flag, u64 eax1a, u64 cpu) -> u64 {
+    u64 i = 0
+    while i < 1024 {
+        u64 t = THR_CORE_UNKNOWN
+        if _kr_thr_bit(online, i) != 0 {
+            if flag == 0 { t = THR_CORE_UNIFORM }
+            else if i == cpu { t = _kr_thr_cpuid_core_type(eax1a) }
+        }
+        store8(table + i, t)
+        i = i + 1
+    }
+    if flag != 0 { return 1 }
+    return 0
+}
+
+fn _kr_thr_getcpu() -> u64 {
+    u64[1] c
+    c[0] = 0xFFFFFFFFFFFFFFFF
+    u64 r = _kr_thr_sys(309, 168, c, 0, 0, 0, 0, 0)
+    if r != 0 { return 0xFFFFFFFFFFFFFFFF }
+    return c[0] & 0xFFFFFFFF
+}
+
+// The online set: the fixture's devices/system/cpu/online in fixture mode (an
+// unreadable file = EMPTY), else sched_getaffinity on provider L, else CPUs
+// 0 .. thr_cpu_count()-1.
+fn _kr_thr_topo_online_fill() {
+    u64 m = _kr_thr_topo_online
+    memset(m, 0, 128)
+    if _kr_thr_test_sysfs_root != 0 {
+        u8[4096] t
+        u64 n = _kr_thr_sysfs_read("/devices/system/cpu/online", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
+        if n != 0 { _kr_thr_cpulist_parse(t, n, m, 16) }
+        return
+    }
+    if _kr_thr_provider_l() != 0 {
+        u64 r = _kr_thr_sys(204, 123, 0, 128, m, 0, 0, 0)
+        if r > 0 && r <= 128 { return }
+        memset(m, 0, 128)
+    }
+    u64 c = thr_cpu_count()
+    u64 i = 0
+    while i < c && i < 1024 {
+        store64(m + (i / 64) * 8, load64(m + (i / 64) * 8) | (1 << (i % 64)))
+        i = i + 1
+    }
+}
+
+// x86 hybrid PMU lists (sysfs); 1 if at least one list was read.
+fn _kr_thr_topo_x86_sysfs() -> u64 {
+    u8[4096] t
+    u64[16] pm
+    u64[16] em
+    u64 np = _kr_thr_sysfs_read("/devices/cpu_core/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
+    if np != 0 { _kr_thr_cpulist_parse(t, np, pm, 16) } else { memset(pm, 0, 128) }
+    u64 ne = _kr_thr_sysfs_read("/devices/cpu_atom/cpus", 0xFFFFFFFFFFFFFFFF, 0, t, 4096)
+    if ne != 0 { _kr_thr_cpulist_parse(t, ne, em, 16) } else { memset(em, 0, 128) }
+    if np == 0 && ne == 0 { return 0 }
+    u64 i = 0
+    while i < 1024 {
+        u64 ty = THR_CORE_UNKNOWN
+        if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
+            if _kr_thr_bit(pm, i) != 0 { ty = THR_CORE_PERF }
+            else if _kr_thr_bit(em, i) != 0 { ty = THR_CORE_EFF }
+        }
+        store8(_kr_thr_topo_type + i, ty)
+        i = i + 1
+    }
+    return 1
+}
+
+fn _kr_thr_topo_x86() {
+    if _kr_thr_topo_x86_sysfs() != 0 { return }
+    // No OS data: fixture mode never uses CPUID (all UNKNOWN); the real path asks CPUID.
+    if _kr_thr_test_sysfs_root != 0 { return }
+    u64 flag = 0
+    if _kr_thr_cpuid(0, 0, 0) >= 7 { flag = (_kr_thr_cpuid(7, 0, 3) >> 15) & 1 }
+    u64 eax = 0
+    u64 cpu = 0xFFFFFFFFFFFFFFFF
+    if flag != 0 && _kr_thr_cpuid(0, 0, 0) >= 0x1A {
+        u64 k = 0
+        while k < 8 {
+            u64 c1 = _kr_thr_getcpu()
+            eax = _kr_thr_cpuid(0x1A, 0, 0)
+            u64 c2 = _kr_thr_getcpu()
+            if c1 == c2 && c1 != 0xFFFFFFFFFFFFFFFF {
+                cpu = c1
+                break
+            }
+            k = k + 1
+        }
+    }
+    _kr_thr_topo_flag = _kr_thr_fill_cpuid_types(_kr_thr_topo_type, _kr_thr_topo_online, flag, eax, cpu)
+}
+
+fn _kr_thr_topo_init() {
+    u64 st = _kr_thr_topo_state
+    if atomic_load(st) == 2 { return }
+    if atomic_cas(st, 0, 1) != 0 {
+        memset(_kr_thr_topo_type, 0, 1024)
+        _kr_thr_topo_flag = 0
+        _kr_thr_topo_online_fill()
+        if get_arch_id() == 1 { _kr_thr_topo_x86() }
+        if get_arch_id() == 8 { _kr_thr_topo_x86() }
+        atomic_store(st, 2)
+        return
+    }
+    while atomic_load(st) != 2 { spin_relax() }
+}
+
+// TEST-ONLY: forget the table so the next query re-detects (rows switch fixtures).
+fn _kr_thr_topo_reset() { atomic_store(_kr_thr_topo_state, 0) }
+
+fn thr_core_type(u64 cpu) -> u64 {
+    _kr_thr_topo_init()
+    if cpu >= 1024 { return THR_CORE_UNKNOWN }
+    if _kr_thr_bit(_kr_thr_topo_online, cpu) == 0 { return THR_CORE_UNKNOWN }
+    return load8(_kr_thr_topo_type + cpu)
+}
+
+fn thr_core_count(u64 kind) -> u64 {
+    _kr_thr_topo_init()
+    u64 n = 0
+    u64 i = 0
+    while i < 1024 {
+        if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
+            if kind == 0 || load8(_kr_thr_topo_type + i) == kind { n = n + 1 }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn thr_hybrid() -> u64 {
+    _kr_thr_topo_init()
+    if _kr_thr_topo_flag != 0 { return 1 }
+    if thr_core_count(THR_CORE_PERF) != 0 && thr_core_count(THR_CORE_EFF) != 0 { return 1 }
+    return 0
+}
+
+fn thr_core_mask(u64 kind, u64 mask, u64 mask_bytes) -> u64 {
+    u64 n = thr_core_count(kind)
+    if mask_bytes == 0 || (mask_bytes % 8) != 0 { return n }
+    memset(mask, 0, mask_bytes)
+    u64 i = 0
+    while i < 1024 && i < mask_bytes * 8 {
+        if _kr_thr_bit(_kr_thr_topo_online, i) != 0 {
+            if kind == 0 || load8(_kr_thr_topo_type + i) == kind {
+                store64(mask + (i / 64) * 8, load64(mask + (i / 64) * 8) | (1 << (i % 64)))
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// The running CPU's CPUID core type (x86); meaningful only when the caller is
+// pinned to one CPU. UNKNOWN elsewhere.
+fn thr_core_type_here() -> u64 {
+    if _kr_thr_cpuid(0, 0, 0) < 0x1A { return THR_CORE_UNKNOWN }
+    if ((_kr_thr_cpuid(7, 0, 3) >> 15) & 1) == 0 { return THR_CORE_UNKNOWN }
+    return _kr_thr_cpuid_core_type(_kr_thr_cpuid(0x1A, 0, 0))
 }
 
 // -------------------------------------------------------------- the pool
