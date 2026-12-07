@@ -13274,6 +13274,12 @@ fn asm_emit_x86(uint64 str_tok) {
             }
         }
     }
+    // A clflush operand outside the modelled forms: a located refusal naming the
+    // rule, not the generic "unrecognized asm instruction" (which hides why).
+    // `clflush [rax + 8]` (spaces inside the brackets) is one such refusal.
+    if asm_match(sptr, 0, "clflush", 7) != 0 {
+        asm_x86_unsupported(sptr, slen, "this clflush operand (modelled: [reg] and [reg+disp], 64-bit base, no spaces inside the brackets)")
+    }
     if asm_match(sptr, 0, "sfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF8); return }
     if asm_match(sptr, 0, "lfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xE8); return }
     if asm_match(sptr, 0, "mfence", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0); return }
@@ -13282,12 +13288,6 @@ fn asm_emit_x86(uint64 str_tok) {
     if asm_match(sptr, 0, "wbinvd", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0x09); return }
     if asm_match(sptr, 0, "invd", 4) != 0 && slen == 4 { emit_byte(0x0F); emit_byte(0x08); return }
     if asm_match(sptr, 0, "ud2", 3) != 0 && slen == 3 { emit_byte(0x0F); emit_byte(0x0B); return }
-    if asm_match(sptr, 0, "clflush [rax]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x38); return }
-    if asm_match(sptr, 0, "clflush [rcx]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x39); return }
-    if asm_match(sptr, 0, "clflush [rdx]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x3A); return }
-    if asm_match(sptr, 0, "clflush [rbx]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x3B); return }
-    if asm_match(sptr, 0, "clflush [rsi]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x3E); return }
-    if asm_match(sptr, 0, "clflush [rdi]", 13) != 0 && slen == 13 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0x3F); return }
     // what = 0: an explicit inline `asm { "syscall" }`. Permitted under
     // --target=none because the programmer typed the instruction (see
     // emit_x86_syscall_insn); routed through the choke point anyway so the

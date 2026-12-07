@@ -37189,7 +37189,12 @@ r7_pair() {
 r7_pair "wbinvd" "0x0F 0x09"
 r7_pair "invd" "0x0F 0x08"
 r7_pair "ud2" "0x0F 0x0B"
+r7_pair "clflush [rax]" "0x0F 0xAE 0x38"
+r7_pair "clflush [rcx]" "0x0F 0xAE 0x39"
+r7_pair "clflush [rdx]" "0x0F 0xAE 0x3A"
 r7_pair "clflush [rbx]" "0x0F 0xAE 0x3B"
+r7_pair "clflush [rsi]" "0x0F 0xAE 0x3E"
+r7_pair "clflush [rdi]" "0x0F 0xAE 0x3F"
 r7_pair "clflush [rax+8]" "0x0F 0xAE 0x78 0x08"
 r7_pair "clflush [rax+0x100]" "0x0F 0xAE 0xB8 0x00 0x01 0x00 0x00"
 r7_pair "clflush [r8]" "0x41 0x0F 0xAE 0x38"
@@ -37213,14 +37218,29 @@ fi
 # Refused, not mis-encoded: a clflush operand shape this assembler does not model.
 TOTAL=$((TOTAL + 1))
 r7_bad=0
-for r7_i in "clflush [rax+rbx]" "clflush [rax-8]" "clflush rax" "clflush [rax+0x80000000]" "clflush [eax]" "wbinvd rax" "ud2 1"; do
-    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$r7_i" > "$R7_D/bad.kr"
-    if $KRC $R7_F "$R7_D/bad.kr" -o "$R7_D/bad.bin" >/dev/null 2>&1; then r7_bad=$((r7_bad + 1)); fi
-done
+r7_check() {   # $1 source, $2 text the refusal must contain
+    printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$1" > "$R7_D/bad.kr"
+    rm -f "$R7_D/bad.bin"
+    $KRC $R7_F "$R7_D/bad.kr" -o "$R7_D/bad.bin" > "$R7_D/bad.out" 2>&1
+    r7_rc=$?
+    # a refusal is exit 1 WITH the located text; a crash (139 etc.) or a build must not pass
+    if [ "$r7_rc" != "1" ] || [ -f "$R7_D/bad.bin" ] || ! grep -q "$2" "$R7_D/bad.out"; then
+        r7_bad=$((r7_bad + 1)); r7_seen2="$r7_seen2 [$1 rc=$r7_rc]"
+    fi
+}
+r7_seen2=""
+r7_check "clflush [rax+rbx]" "not supported by the inline assembler"
+r7_check "clflush [rax-8]" "not supported by the inline assembler"
+r7_check "clflush rax" "not supported by the inline assembler"
+r7_check "clflush [rax + 8]" "not supported by the inline assembler"
+r7_check "clflush [eax]" "not supported by the inline assembler"
+r7_check "clflush [rax+0x80000000]" "signed 32-bit value"
+r7_check "wbinvd rax" "unrecognized asm instruction"
+r7_check "ud2 1" "unrecognized asm instruction"
 if [ "$r7_bad" = "0" ]; then
-    PASS=$((PASS + 1)); echo "  x86_r7a_refusals: PASS (7 unmodelled forms refused)"
+    PASS=$((PASS + 1)); echo "  x86_r7a_refusals: PASS (8 unmodelled forms refused: exit 1, no output file, the located reason in the text)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_refusals ($r7_bad of 7 accepted)"
+    FAIL=$((FAIL + 1)); echo "FAIL: x86_r7a_refusals ($r7_bad of 8 not refused with their text:$r7_seen2)"
 fi
 # An arm64 build refuses each one, and says it is x86 assembly.
 TOTAL=$((TOTAL + 1))

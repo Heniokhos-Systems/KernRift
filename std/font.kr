@@ -8,11 +8,11 @@ fn font_init() -> u64 {
     u64 data = alloc(1536)
     font_data_ptr = data
     memset(data, 0, 1536)
-    // SPLIT INTO PARTS FOR THE STACK, not for reading (SP1 Plan B, B3 fix round 2). KernRift gives every
-    // expression its own frame slot and never reuses one, so 94 glyph calls of 17 arguments made a
-    // 14432-byte frame -- reserved by the prologue on EVERY call, including fb_char's per-glyph one, and
-    // so on the UI services' IST1 stack with interrupts on. Each part is twelve glyphs or fewer; the
-    // statements and their order are unchanged, so the font bytes are identical (compared byte for byte).
+    // Split into parts to bound the stack frame, not for reading. KernRift gives every expression its
+    // own frame slot and never reuses one, so 94 glyph calls of 17 arguments in one function made a
+    // 14432-byte frame, reserved by the prologue on every call -- too much on a small (say 16 KiB)
+    // stack. Each part is twelve glyphs or fewer; the statements and their order are unchanged, so the
+    // font bytes are identical (pinned by tests/run_tests.sh font_init_split_table_unchanged).
     font_init_part1(data)
     font_init_part2(data)
     font_init_part3(data)
