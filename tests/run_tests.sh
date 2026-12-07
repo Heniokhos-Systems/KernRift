@@ -37239,6 +37239,27 @@ else
 fi
 rm -rf "$R7_D"
 
+# std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
+# small -- KernRift gives every expression its own frame slot and never reuses one, so the single
+# 94-call function had a 14432-byte frame, too big for a 16 KiB interrupt stack. The split must not
+# change the table: the 1536 bytes are pinned by sha256 (taken from the pre-split function), and
+# the part size by a structural count.
+TOTAL=$((TOTAL + 1))
+FT_P="$DIR/../test_font_$$.kr"
+printf 'import "std/font.kr"\nfn main() -> uint64 {\n    u64 d = font_init()\n    write(1, d, 1536)\n    return 0\n}\n' > "$FT_P"
+if $KRC $KRC_FLAGS "$FT_P" -o "$SUITE_TMP/ft_$$" >/dev/null 2>&1; then
+    ft_sha=$("$SUITE_TMP/ft_$$" 2>/dev/null | sha256sum | cut -d' ' -f1)
+else
+    ft_sha="build-failed"
+fi
+rm -f "$FT_P" "$SUITE_TMP/ft_$$"
+ft_max=$(awk '/^fn /{if(n>m)m=n; n=0} /^[ \t]*font_set_glyph\(/{n++} END{if(n>m)m=n; print m+0}' "$DIR/../std/font.kr")
+if [ "$ft_sha" = "b637daff63d79316c9a66d13a3661be3901cad5753a2042c26aa9e955dedf67a" ] && [ "$ft_max" -le 12 ] && [ "$ft_max" -gt 0 ]; then
+    PASS=$((PASS + 1)); echo "  font_init_split_table_unchanged: PASS (1536-byte table sha256 matches the pre-split one; at most $ft_max glyph calls per function)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: font_init_split_table_unchanged (sha256 $ft_sha, max glyph calls per function $ft_max)"
+fi
+
 # SYSRET, THE RETURN HALF OF THE SYSCALL FAST PATH. `syscall`, `swapgs`,
 # `wrmsr` and `rdmsr` were all assembled and `sysret` was not -- while
 # parser.kr's asm-return list already NAMED it, so the compiler diagnosed an
