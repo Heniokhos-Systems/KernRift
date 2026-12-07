@@ -42735,6 +42735,25 @@ for TH_A in x86_64 arm64; do
     fi
 done
 
+# ---- #439 step 3: affinity on Linux (tests/threads/affinity.kr). Pinning is
+# real under qemu-user too: each guest thread is a host thread, and
+# sched_setaffinity / getcpu pass through (measured on qemu-aarch64 10.2.1).
+for TH_A in x86_64 arm64; do
+    TH_AOK=0; or_runner $TH_A "threads_affinity_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/affinity.kr" $TH_D/aff_$TH_A && TH_AOK=1
+    for TH_V in "pin|pin_each_cpu|pinned to each CPU of the process mask in turn: thr_current_cpu reached it, thr_get_affinity returned exactly it; restored" \
+                "bad|bad_mask|0 / 7 / 136 bytes, an empty mask and nonexistent CPUs -> THR_EINVAL, the caller's mask unchanged" \
+                "tail|get_tail|0xFF-prefilled 128-byte buffer: result 0, the process CPUs set, every byte past them 0" \
+                "handle|handle|a live thread pinned by handle ran there; an exited, unjoined handle -> THR_EINVAL with the caller's mask unchanged (dirty-tid hook on)"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_N=${TH_X%%|*}; TH_P=${TH_X#*|}
+        TH_R=threads_affinity_${TH_N}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_AOK = 0 ]; then th_fail $TH_R "tests/threads/affinity.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_RC=$(th_exec $TH_A $TH_D/aff_$TH_A 60 $TH_M)
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_P"
+        else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/affinity.kr)"; fi
+    done
+done
+
 rm -rf $TH_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------

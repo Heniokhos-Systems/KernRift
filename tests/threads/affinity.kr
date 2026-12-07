@@ -1,0 +1,172 @@
+// FT-L1 #439 step 3 rows: thread affinity on Linux (std/thread.kr). argv[1]:
+//   pin     threads_affinity_pin_each_cpu_<arch>: pin the caller to each CPU of the
+//           PROCESS affinity mask in turn; thr_current_cpu() must reach it (bounded
+//           retries) and thr_get_affinity(0) must return exactly that CPU; restore.
+//   bad     threads_affinity_bad_mask_<arch>: 0, 7 and 136 bytes, an empty mask, and
+//           a mask of nonexistent CPUs (bit 1000 only) -> THR_EINVAL; the caller's
+//           affinity is unchanged after each.
+//   tail    threads_affinity_get_tail_<arch>: a 128-byte buffer prefilled with 0xFF;
+//           thr_get_affinity returns 0, the process CPUs are set, every byte past
+//           what the kernel filled is 0.
+//   handle  threads_affinity_handle_<arch>: pin a LIVE spawned thread by handle (it
+//           reports the CPU it runs on); then a thread that has EXITED but is not
+//           joined (poll until its tid word's low 32 bits are 0): thr_set_affinity(h)
+//           must be THR_EINVAL and leave the CALLER's mask unchanged. Runs with the
+//           TEST-ONLY dirty-tid hook on, so a tid read without its 32-bit mask (and
+//           a slot never zeroed) would hand the kernel 0xFFFFFFFF00000000 -> pid 0,
+//           the caller.
+// Exit 42 = pass; other values name the failing check.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+static u64[16] orig
+static u64[16] m
+static u64[16] got
+static u64[8] state            // +0 go, +8 cpu seen, +16 release
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+
+fn same(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 16 {
+        if load64(a + i * 8) != load64(b + i * 8) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn reach(u64 c) -> u64 {
+    u64 k = 0
+    while k < 200 {
+        if thr_current_cpu() == c { return 1 }
+        thr_yield()
+        k = k + 1
+    }
+    return 0
+}
+
+fn pin() {
+    eq(thr_get_affinity(0, orig, 128), 0, 10)
+    u64 n = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(orig + (c / 64) * 8) >> (c % 64)) & 1) != 0 {
+            one(c)
+            eq(thr_set_affinity(0, m, 128), 0, 11)
+            if reach(c) == 0 { exit(12) }
+            eq(thr_get_affinity(0, got, 128), 0, 13)
+            if same(got, m) == 0 { exit(14) }
+            n = n + 1
+        }
+        c = c + 1
+    }
+    if n < 2 { exit(15) }
+    eq(thr_set_affinity(0, orig, 128), 0, 16)
+    eq(thr_get_affinity(0, got, 128), 0, 17)
+    if same(got, orig) == 0 { exit(18) }
+    exit(42)
+}
+
+fn bad() {
+    eq(thr_get_affinity(0, orig, 128), 0, 20)
+    one(0)
+    eq(thr_set_affinity(0, m, 0), THR_EINVAL, 21)
+    eq(thr_set_affinity(0, m, 7), THR_EINVAL, 22)
+    eq(thr_set_affinity(0, m, 136), THR_EINVAL, 23)
+    memset(m, 0, 128)
+    eq(thr_set_affinity(0, m, 128), THR_EINVAL, 24)
+    store64(m + (1000 / 64) * 8, 1 << (1000 % 64))
+    eq(thr_set_affinity(0, m, 128), THR_EINVAL, 25)
+    eq(thr_get_affinity(0, got, 128), 0, 26)
+    if same(got, orig) == 0 { exit(27) }
+    eq(thr_get_affinity(0, got, 7), THR_EINVAL, 28)
+    exit(42)
+}
+
+fn tail() {
+    memset(got, 0xFF, 128)
+    eq(thr_get_affinity(0, got, 128), 0, 30)
+    u64 cpus = 0
+    u64 last = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(got + (c / 64) * 8) >> (c % 64)) & 1) != 0 {
+            cpus = cpus + 1
+            last = c
+        }
+        c = c + 1
+    }
+    if cpus < 1 || cpus > thr_cpu_count() + 1024 { exit(31) }
+    // Every byte past the highest CPU's word must be 0 (the kernel fills at most
+    // its cpumask size, a multiple of 8 bytes covering every possible CPU).
+    u64 b = (last / 64 + 1) * 8
+    while b < 128 {
+        if load8(got + b) != 0 { exit(32) }
+        b = b + 1
+    }
+    if cpus != thr_cpu_count() { exit(33) }
+    exit(42)
+}
+
+fn worker(u64 x) -> u64 {
+    atomic_store(state, 1)
+    while atomic_load(state + 16) == 0 { thr_yield() }
+    atomic_store(state + 8, thr_current_cpu() + 1)
+    return 7
+}
+
+fn quick(u64 x) -> u64 { return 9 }
+
+fn handle() {
+    _kr_thr_test_tid_dirty = 1
+    eq(thr_get_affinity(0, orig, 128), 0, 40)
+    // pick a CPU of the process mask other than the lowest, if there is one
+    u64 target = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(orig + (c / 64) * 8) >> (c % 64)) & 1) != 0 { target = c }
+        c = c + 1
+    }
+    u64 h = thr_spawn(fn_addr("worker"), 0, 0, 0)
+    if h == 0 { exit(41) }
+    while atomic_load(state) == 0 { thr_yield() }
+    one(target)
+    eq(thr_set_affinity(h, m, 128), 0, 42)
+    memset(got, 0, 128)
+    eq(thr_get_affinity(h, got, 128), 0, 43)
+    if same(got, m) == 0 { exit(44) }
+    atomic_store(state + 16, 1)
+    eq(thr_join(h), 7, 45)
+    eq(atomic_load(state + 8), target + 1, 46)
+    // exited but not joined
+    u64 h2 = thr_spawn(fn_addr("quick"), 0, 0, 0)
+    if h2 == 0 { exit(47) }
+    u64 k = 0
+    while (atomic_load(h2 + 8) & 0xFFFFFFFF) != 0 {
+        thr_yield()
+        k = k + 1
+        if k > 10000000 { exit(48) }
+    }
+    one(target)
+    eq(thr_set_affinity(h2, m, 128), THR_EINVAL, 49)
+    eq(thr_get_affinity(0, got, 128), 0, 50)
+    if same(got, orig) == 0 { exit(51) }
+    eq(thr_join(h2), 9, 52)
+    exit(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { exit(2) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 112 { pin() }
+    if c == 98 { bad() }
+    if c == 116 { tail() }
+    if c == 104 { handle() }
+    exit(3)
+}
