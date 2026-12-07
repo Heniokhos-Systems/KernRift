@@ -11218,6 +11218,8 @@ fn main() {
                 write(1, h_ih, str_len(h_ih))
                 uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top=, refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
                 write(1, h_rv, str_len(h_rv))
+                uint64 hmi = "  --minimal-imports         PE only: list ws2_32.dll / bcrypt.dll only when the image calls one of their imports\n"
+                write(1, hmi, str_len(hmi))
                 write(1, "  -c                        shorthand for --emit=obj\n", 53)
                 write(1, "  -o <path>                 output path\n\n", 41)
 
