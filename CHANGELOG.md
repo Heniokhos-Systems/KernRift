@@ -4,7 +4,48 @@ All notable changes to `kernriftc` are documented in this file.
 
 ## v2.11.1 (unreleased)
 
+### Highlights
+
+- **New output formats**: dynamic ELF shared libraries (`--emit=so`) and complete, signed, installable Android
+  APKs (`--emit=apk`) -- binary manifest, resources, a 16 KiB-aligned ZIP, v2 (and opt-in v1) signing, a dual-ABI
+  `--apk-fat`, bundled assets, and a built-in Dalvik DEX for a foreground media service -- with no Java, Gradle,
+  Android SDK / NDK or OpenSSL.
+- **macOS Apple Silicon**: executables carry their own ad-hoc code signature and bind `extern fn` imports from
+  libSystem at load time (chained fixups); macOS executables that cannot bind an extern refuse it at compile time.
+- **Windows**: `LoadLibraryA` / `GetProcAddress` for loading any DLL at run time, `--minimal-imports` (only the
+  DLLs an image calls; both arches), and narrow signed results of imported functions sign-extended.
+- **Signedness everywhere**: a value declared `int8`..`int64` is signed through every expression form on every
+  backend (#399), and `>>` is arithmetic exactly when its left operand is signed (#406).
+- **Many silent miscompilations fixed** -- inline-asm register reuse, `--legacy` struct and float ABIs, object-file
+  statics (now writable, zero ones in `.bss`), atomics, unused memory reads, `loop` and more -- most of them
+  silent before, each now pinned by a row that was red first.
+- **x86_64 inline asm**: `wbinvd`, `invd`, `ud2` and a general `clflush` operand.
+
 ### Added
+
+**Shared libraries: `--emit=so` (x86_64, arm64).** A dynamic ELF `ET_DYN` library: every `@export` fn is a
+dynamic symbol, and each `extern fn` it calls is bound by the dynamic linker through a GOT slot
+(`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT`) and an indirect stub; `DT_NEEDED` names libc (on Android only the
+Bionic / NDK libraries the code actually references: libdl, libandroid, liblog).
+
+**Android APKs: `--emit=apk`.** A complete installable APK built by krc alone: binary AXML manifest (package,
+label, permissions, icon), `resources.arsc`, the native library under `lib/<abi>/`, a 16 KiB-aligned ZIP, and APK
+signature scheme v2 (ECDSA P-256 over a self-signed X.509v3 certificate krc builds -- from a built-in debug key,
+or `--apk-key=`), with opt-in v1 / PKCS#7 signing
+(`--apk-v1`, `--apk-min-sdk=21`) for Android 5.1+. `--apk-fat` packs both ABIs; `--apk-asset=<host>:<apk path>`
+bundles files (DEFLATE-compressed when smaller); `--apk-media-service` adds a 1,760-byte Dalvik DEX v035 (also
+emitted by krc) with a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy /
+focus receiver forwarding to native code. `std/android.kr` gives the NativeActivity / ANativeWindow ABI.
+
+**macOS Apple Silicon: ad-hoc code signature and libSystem imports.** `--arch=arm64 --target=macos` executables
+carry an `LC_CODE_SIGNATURE` (a `CS_SuperBlob` with a SHA-256 CodeDirectory), so they run without `codesign`, and
+bind each called `extern fn` from `/usr/lib/libSystem.B.dylib` through `LC_DYLD_CHAINED_FIXUPS` at load time
+(LANGUAGE.md §24; see #423 below for what the other macOS builds do).
+
+**Windows: `LoadLibraryA` / `GetProcAddress` in every PE (kernel32), and `--minimal-imports`.** Any DLL can be
+loaded at run time through the two routed imports. `--minimal-imports` lists ws2_32.dll and bcrypt.dll only when
+the image calls one of their imports (see #424 below for arm64).
+
 
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
@@ -20,6 +61,18 @@ unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new
 `font_init_split_table_unchanged`, 5093 tests).
 
 ### Fixed — correctness
+
+**`extern fn` float results reach the caller (x86_64, arm64).** A C function's `f32` / `f64` result arrives in
+xmm0 (x86_64) or s0 / d0 (arm64); the call now moves it to the register KernRift reads (rax / x0), and an
+`extern fn` declared to return a float or a signed integer is registered as such.
+
+**`std/ps2.kr` / `std/console.kr`: typed input is not left in memory, and modifiers are tracked per key.**
+`ps2_kbd_pop` zeroes the keyboard-ring slot it pops (the ring holds typed scancodes -- a passphrase included --
+which stayed in RAM until overwritten); `console_readline` leaves the rest of the caller's buffer zeroed (bytes
+rubbed out with Backspace survived above the returned length). Left / right Shift, Ctrl and Alt (AltGr) are
+tracked per key, so releasing one while the other is held keeps the modifier; right Ctrl counts as Ctrl;
+`ps2_alt_held()` is new and `ps2_feed` is the host-testable translator.
+
 
 **`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
 operand was not in a register -- a static's address hoisted out of a CAS loop, or plain register
