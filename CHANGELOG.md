@@ -10,7 +10,7 @@ All notable changes to `kernriftc` are documented in this file.
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
 `clflush [reg+disp]` (`0F AE /7`) takes any 64-bit base register and a 0..0x7FFFFFFF displacement
 (it accepted only `[rax]`..`[rdi]` minus rsp/rbp before). Unmodelled operand shapes are refused.
-An arm64 build rejects them with the x86_64-assembly hint. Three new suite rows (5093 tests).
+An arm64 build rejects them with the x86_64-assembly hint. Three new suite rows.
 
 **`std/font.kr`: `font_init` split into eight parts to bound its stack frame.** KernRift gives every
 expression its own frame slot and never reuses one, so the single function with 94 `font_set_glyph`
