@@ -96,7 +96,7 @@ fn so_emit_extern_stub(uint64 arch, uint64 fn_name) {
         so_imp_toks  = cg_alloc_or_die(so_imp_cap * 8, "elf_so imp toks")
         so_imp_stubs = cg_alloc_or_die(so_imp_cap * 8, "elf_so imp stubs")
     }
-    if arch == 1 {
+    if arch == 1 || arch == 4 {
         while (codegen_output_len() & 3) != 0 { emit_byte(0) }
     }
     uint64 stub_off = codegen_output_len()
@@ -118,6 +118,12 @@ fn so_emit_extern_stub(uint64 arch, uint64 fn_name) {
         emit_u32_le(0)
         emit_u32_le(0)
         emit_u32_le(0xD61F0200)
+    } else if arch == 4 {
+        // arm32: movw r12, #lo16; movt r12, #hi16; add r12, pc, r12; ldr pc, [r12] (16 bytes)
+        emit_u32_le(0xE300C000)
+        emit_u32_le(0xE340C000)
+        emit_u32_le(0xE08FC00C)
+        emit_u32_le(0xE59CF000)
     }
 }
 
@@ -200,6 +206,10 @@ fn so_basename(uint64 path) -> uint64 {
 
 @export
 fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
+    if arch == 4 {
+        finalize_elf32_so(arch, target_os, output_path)
+        return
+    }
     uint64 text_end = codegen_output_len()
     uint64 text_sz  = text_end - 1024
 
@@ -553,4 +563,401 @@ fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
     emit_u32_le(s_shstr);   emit_u32_le(3); emit_u64_le(0)
     emit_u64_le(0);         emit_u64_le(shstr_off); emit_u64_le(shstr_sz)
     emit_u32_le(0);         emit_u32_le(0); emit_u64_le(1); emit_u64_le(0)
+}
+
+
+// ===========================================================================
+// ELF32 Shared Library (.so, ET_DYN) for ARM32 (EM_ARM = 40, EABI5)
+// ===========================================================================
+//
+// Header layout (5 Elf32_Phdrs, 52 + 160 = 212 bytes, padded to 1024 bytes):
+//   Elf32_Ehdr:   [0..52)      e_shoff @32
+//   PT_PHDR:      [52..84)
+//   PT_LOAD RX:   [84..116)    p_filesz @100, p_memsz @104
+//   PT_DYNAMIC:   [116..148)   p_offset @120, p_vaddr @124, p_paddr @128, p_filesz @132, p_memsz @136
+//   PT_LOAD RW:   [148..180)   p_offset @152, p_vaddr @156, p_paddr @160, p_filesz @164, p_memsz @168
+//   PT_GNU_STACK: [180..212)
+
+@export
+fn emit_elf32_so_header(uint64 e_machine) {
+    so_imp_count = 0
+
+    // ---- Elf32_Ehdr [0..52) ----
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)  // ELFCLASS32, LSB, EV_CURRENT, SYSV
+    uint64 i = 0
+    while i < 8 { emit_byte(0); i = i + 1 }
+    emit_u16_le(3)           // e_type = ET_DYN
+    emit_u16_le(e_machine)   // 40 = EM_ARM
+    emit_u32_le(1)           // e_version
+    emit_u32_le(0)           // e_entry = 0
+    emit_u32_le(52)          // e_phoff = 52
+    emit_u32_le(0)           // e_shoff @32 (patched at finalize)
+    uint64 eflags = 0
+    if e_machine == 40 { eflags = 0x05000200 }  // EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT
+    emit_u32_le(eflags)      // e_flags
+    emit_u16_le(52)          // e_ehsize
+    emit_u16_le(32)          // e_phentsize
+    emit_u16_le(5)           // e_phnum = 5
+    emit_u16_le(40)          // e_shentsize
+    emit_u16_le(7)           // e_shnum = 7
+    emit_u16_le(6)           // e_shstrndx = 6
+
+    // ---- PT_PHDR [52..84) ----
+    emit_u32_le(6)           // p_type = PT_PHDR
+    emit_u32_le(52)          // p_offset
+    emit_u32_le(52)          // p_vaddr
+    emit_u32_le(52)          // p_paddr
+    emit_u32_le(160)         // p_filesz (5 * 32)
+    emit_u32_le(160)         // p_memsz
+    emit_u32_le(4)           // p_flags = PF_R
+    emit_u32_le(4)           // p_align
+
+    // ---- PT_LOAD RX [84..116) ----
+    emit_u32_le(1)           // p_type = PT_LOAD
+    emit_u32_le(0)           // p_offset
+    emit_u32_le(0)           // p_vaddr
+    emit_u32_le(0)           // p_paddr
+    emit_u32_le(0)           // p_filesz @100 (patched)
+    emit_u32_le(0)           // p_memsz  @104 (patched)
+    emit_u32_le(5)           // p_flags = PF_R | PF_X
+    emit_u32_le(0x10000)     // p_align = 64 KiB (Android 15+/16 16 KiB safe)
+
+    // ---- PT_DYNAMIC [116..148) ----
+    emit_u32_le(2)           // p_type = PT_DYNAMIC
+    emit_u32_le(0)           // p_offset @120 (patched)
+    emit_u32_le(0)           // p_vaddr  @124 (patched)
+    emit_u32_le(0)           // p_paddr  @128 (patched)
+    emit_u32_le(0)           // p_filesz @132 (patched)
+    emit_u32_le(0)           // p_memsz  @136 (patched)
+    emit_u32_le(4)           // p_flags = PF_R
+    emit_u32_le(4)           // p_align
+
+    // ---- PT_LOAD RW [148..180) ----
+    emit_u32_le(1)           // p_type = PT_LOAD
+    emit_u32_le(0)           // p_offset @152 (patched)
+    emit_u32_le(0)           // p_vaddr  @156 (patched)
+    emit_u32_le(0)           // p_paddr  @160 (patched)
+    emit_u32_le(0)           // p_filesz @164 (patched)
+    emit_u32_le(0)           // p_memsz  @168 (patched)
+    emit_u32_le(6)           // p_flags = PF_R | PF_W
+    emit_u32_le(0x10000)     // p_align = 64 KiB
+
+    // ---- PT_GNU_STACK [180..212) ----
+    emit_u32_le(0x6474e551)  // p_type = PT_GNU_STACK
+    emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(6)           // p_flags = PF_R | PF_W
+    emit_u32_le(16)          // p_align
+
+    // Pad header to 1024 bytes so .text starts at 0x400
+    while out_len < 1024 { emit_byte(0) }
+}
+
+@export
+fn finalize_elf32_so(uint64 arch, uint64 target_os, uint64 output_path) {
+    uint64 text_end = codegen_output_len()
+    uint64 text_sz  = text_end - 1024
+
+    // Collect valid exported functions
+    uint64 max_exp  = export_fn_count + 4
+    uint64 exp_toks = cg_alloc_or_die(max_exp * 8, "elf32_so export table")
+    uint64 exp_offs = cg_alloc_or_die(max_exp * 8, "elf32_so offset table")
+    uint64 exp_strs = cg_alloc_or_die(max_exp * 8, "elf32_so str offset table")
+    uint64 n_exp    = 0
+
+    uint64 ei = 0
+    while ei < export_fn_count {
+        uint64 ep = export_fn_table + ei * 8
+        uint32 tok32 = 0
+        unsafe { *(ep as uint32) -> tok32 }
+        uint64 wtok = tok32
+        uint64 foff = fn_lookup(wtok)
+        if foff != 0xFFFFFFFF {
+            unsafe { *((exp_toks + n_exp * 8) as uint64) = wtok }
+            unsafe { *((exp_offs + n_exp * 8) as uint64) = foff }
+            n_exp = n_exp + 1
+        }
+        ei = ei + 1
+    }
+
+    uint64 imp_strs = 0
+    if so_imp_count > 0 {
+        imp_strs = cg_alloc_or_die(so_imp_count * 8, "elf32_so imp str offsets")
+    }
+
+    // ---- 1. .dynstr ----
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 dynstr_off = codegen_output_len()
+    emit_byte(0)
+    uint64 soname_str = so_basename(output_path)
+    uint64 soname_off = codegen_output_len() - dynstr_off
+    so_emit_cstr(soname_str)
+
+    uint64 need_lib0 = 0
+    uint64 need_lib1 = 0
+    uint64 need_lib2 = 0
+    uint64 need_lib3 = 0
+    if so_imp_count > 0 {
+        if target_os == 3 {
+            uint64 uses_dl = 0
+            uint64 uses_and = 0
+            uint64 uses_log = 0
+            uint64 si = 0
+            while si < so_imp_count {
+                uint64 wtok = 0
+                unsafe { *((so_imp_toks + si * 8) as uint64) -> wtok }
+                if so_tok_eq(wtok, "dlopen", 6) != 0 || so_tok_eq(wtok, "dlsym", 5) != 0 ||
+                   so_tok_eq(wtok, "dlclose", 7) != 0 || so_tok_eq(wtok, "dlerror", 7) != 0 {
+                    uses_dl = 1
+                } else if so_tok_starts_with(wtok, "__android_log_", 14) != 0 {
+                    uses_log = 1
+                } else if so_tok_starts_with(wtok, "ANative", 7) != 0 || so_tok_starts_with(wtok, "AAsset", 6) != 0 ||
+                          so_tok_starts_with(wtok, "ALooper", 7) != 0 || so_tok_starts_with(wtok, "AInput", 6) != 0 ||
+                          so_tok_starts_with(wtok, "AConfig", 7) != 0 {
+                    uses_and = 1
+                }
+                si = si + 1
+            }
+            if uses_dl != 0  { need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libdl.so") }
+            if uses_and != 0 { need_lib1 = codegen_output_len() - dynstr_off; so_emit_cstr("libandroid.so") }
+            if uses_log != 0 { need_lib2 = codegen_output_len() - dynstr_off; so_emit_cstr("liblog.so") }
+            need_lib3 = codegen_output_len() - dynstr_off; so_emit_cstr("libc.so")
+        } else {
+            need_lib0 = codegen_output_len() - dynstr_off; so_emit_cstr("libc.so.6")
+        }
+    }
+
+    uint64 k = 0
+    while k < so_imp_count {
+        uint64 wtok = 0
+        unsafe { *((so_imp_toks + k * 8) as uint64) -> wtok }
+        uint64 soff = codegen_output_len() - dynstr_off
+        unsafe { *((imp_strs + k * 8) as uint64) = soff }
+        so_emit_tok_cstr(wtok)
+        k = k + 1
+    }
+
+    k = 0
+    while k < n_exp {
+        uint64 wtok = 0
+        unsafe { *((exp_toks + k * 8) as uint64) -> wtok }
+        uint64 soff = codegen_output_len() - dynstr_off
+        unsafe { *((exp_strs + k * 8) as uint64) = soff }
+        so_emit_tok_cstr(wtok)
+        k = k + 1
+    }
+    uint64 dynstr_sz = codegen_output_len() - dynstr_off
+
+    // ---- 2. .dynsym (Elf32_Sym = 16 bytes: name, value, size, info, other, shndx) ----
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 dynsym_off = codegen_output_len()
+    uint64 z = 0
+    while z < 16 { emit_byte(0); z = z + 1 }
+
+    k = 0
+    while k < so_imp_count {
+        uint64 st_name = 0
+        unsafe { *((imp_strs + k * 8) as uint64) -> st_name }
+        emit_u32_le(st_name)
+        emit_u32_le(0)        // st_value
+        emit_u32_le(0)        // st_size
+        emit_byte(0x12)       // STB_GLOBAL | STT_FUNC
+        emit_byte(0)          // STV_DEFAULT
+        emit_u16_le(0)        // SHN_UNDEF
+        k = k + 1
+    }
+
+    k = 0
+    while k < n_exp {
+        uint64 st_name = 0
+        uint64 st_val  = 0
+        unsafe { *((exp_strs + k * 8) as uint64) -> st_name }
+        unsafe { *((exp_offs + k * 8) as uint64) -> st_val }
+        emit_u32_le(st_name)
+        emit_u32_le(st_val)   // st_value (VA from base 0)
+        emit_u32_le(0)        // st_size
+        emit_byte(0x12)       // STB_GLOBAL | STT_FUNC
+        emit_byte(0)          // STV_DEFAULT
+        emit_u16_le(1)        // .text
+        k = k + 1
+    }
+    uint64 dynsym_sz = codegen_output_len() - dynsym_off
+
+    // ---- 3. .gnu.hash (ELF32: 32-bit bloom word!) ----
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 gnuhash_off = codegen_output_len()
+    uint64 first_exp_sym = 1 + so_imp_count
+    emit_u32_le(1)              // nbuckets
+    emit_u32_le(first_exp_sym)  // symndx
+    emit_u32_le(1)              // maskwords
+    emit_u32_le(5)              // shift2 (32-bit bloom)
+    if n_exp > 0 {
+        emit_u32_le(0xFFFFFFFF)          // bloom[0] (u32 on ELF32)
+        emit_u32_le(first_exp_sym)       // buckets[0]
+        k = 0
+        while k < n_exp {
+            uint64 wtok = 0
+            unsafe { *((exp_toks + k * 8) as uint64) -> wtok }
+            uint64 h = so_gnu_hash_tok(wtok) & 0xFFFFFFFE
+            if k + 1 == n_exp { h = h | 1 }
+            emit_u32_le(h)
+            k = k + 1
+        }
+    } else {
+        emit_u32_le(0)
+        emit_u32_le(0)
+    }
+    uint64 gnuhash_sz = codegen_output_len() - gnuhash_off
+
+    // ---- 3b. SysV .hash (DT_HASH=4) ----
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 sysvhash_off = codegen_output_len()
+    uint64 total_syms = 1 + so_imp_count + n_exp
+    emit_u32_le(1)
+    emit_u32_le(total_syms)
+    if total_syms > 1 { emit_u32_le(1) } else { emit_u32_le(0) }
+    emit_u32_le(0)
+    k = 1
+    while k < total_syms {
+        if k + 1 < total_syms { emit_u32_le(k + 1) } else { emit_u32_le(0) }
+        k = k + 1
+    }
+
+    // ---- 4. .rel.dyn (Elf32_Rel = 8 bytes: r_offset, r_info = (sym<<8)|R_ARM_GLOB_DAT(21)) ----
+    uint64 rel_off = 0
+    uint64 rel_sz  = 0
+    if so_imp_count > 0 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+        rel_off = codegen_output_len()
+        k = 0
+        while k < so_imp_count {
+            uint64 sym_idx = 1 + k
+            uint64 r_info  = (sym_idx << 8) | 21  // R_ARM_GLOB_DAT = 21
+            emit_u32_le(0)       // r_offset (patched once got_va is known)
+            emit_u32_le(r_info)  // r_info
+            k = k + 1
+        }
+        rel_sz = codegen_output_len() - rel_off
+    }
+
+    // ---- 5. .dynamic (Elf32_Dyn = 8 bytes: d_tag(u32), d_val(u32)) ----
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 dyn_off = codegen_output_len()
+    if so_imp_count > 0 {
+        if need_lib0 != 0 { emit_u32_le(1); emit_u32_le(need_lib0) }  // DT_NEEDED
+        if target_os == 3 {
+            if need_lib1 != 0 { emit_u32_le(1); emit_u32_le(need_lib1) }
+            if need_lib2 != 0 { emit_u32_le(1); emit_u32_le(need_lib2) }
+            if need_lib3 != 0 { emit_u32_le(1); emit_u32_le(need_lib3) }
+        }
+    }
+    emit_u32_le(14);         emit_u32_le(soname_off)   // DT_SONAME
+    emit_u32_le(5);          emit_u32_le(dynstr_off)   // DT_STRTAB
+    emit_u32_le(10);         emit_u32_le(dynstr_sz)    // DT_STRSZ
+    emit_u32_le(6);          emit_u32_le(dynsym_off)   // DT_SYMTAB
+    emit_u32_le(11);         emit_u32_le(16)           // DT_SYMENT (16 for Elf32_Sym)
+    emit_u32_le(4);          emit_u32_le(sysvhash_off) // DT_HASH
+    emit_u32_le(0x6FFFFEF5); emit_u32_le(gnuhash_off)  // DT_GNU_HASH
+    if so_imp_count > 0 {
+        emit_u32_le(17); emit_u32_le(rel_off)   // DT_REL
+        emit_u32_le(18); emit_u32_le(rel_sz)    // DT_RELSZ
+        emit_u32_le(19); emit_u32_le(8)         // DT_RELENT (8 for Elf32_Rel)
+        emit_u32_le(30); emit_u32_le(8)         // DT_FLAGS = DF_BIND_NOW
+    }
+    emit_u32_le(0);          emit_u32_le(0)            // DT_NULL
+    uint64 dyn_sz = codegen_output_len() - dyn_off
+
+    // Patch PT_LOAD RX and PT_DYNAMIC
+    uint64 rx_size = codegen_output_len()
+    patch_u32(100, rx_size)
+    patch_u32(104, rx_size)
+    patch_u32(120, dyn_off)
+    patch_u32(124, dyn_off)
+    patch_u32(128, dyn_off)
+    patch_u32(132, dyn_sz)
+    patch_u32(136, dyn_sz)
+
+    // ---- 6. PT_LOAD RW (64 KiB aligned static data + .got) ----
+    uint64 rx_aligned = (rx_size + 0xFFFF) & ~0xFFFF
+    while codegen_output_len() < rx_aligned { emit_byte(0) }
+    uint64 rw_off = codegen_output_len()
+    emit_static_data()
+
+    if so_imp_count > 0 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+        uint64 got_va = codegen_output_len()
+        k = 0
+        while k < so_imp_count {
+            emit_u32_le(0)
+            uint64 slot_va = got_va + k * 4
+            patch_u32(rel_off + k * 8, slot_va)
+            uint64 stub_va = 0
+            unsafe { *((so_imp_stubs + k * 8) as uint64) -> stub_va }
+            a32_patch_pcrel_triple(stub_va, slot_va)
+            k = k + 1
+        }
+    }
+
+    uint64 rw_raw = codegen_output_len() - rw_off
+    uint64 rw_al  = (rw_raw + 0xFFFF) & ~0xFFFF
+    if rw_al == 0 { rw_al = 0x10000 }
+    while codegen_output_len() < rw_off + rw_al { emit_byte(0) }
+
+    resolve_static_fixups_arm32(rw_off)
+
+    patch_u32(152, rw_off)
+    patch_u32(156, rw_off)
+    patch_u32(160, rw_off)
+    patch_u32(164, rw_raw)
+    patch_u32(168, rw_al)
+
+    // ---- 7. .shstrtab + 7 Elf32_Shdrs (40 bytes each) ----
+    uint64 shstr_off = codegen_output_len()
+    emit_byte(0)
+    uint64 s_text    = codegen_output_len() - shstr_off; so_emit_cstr(".text")
+    uint64 s_dynstr  = codegen_output_len() - shstr_off; so_emit_cstr(".dynstr")
+    uint64 s_dynsym  = codegen_output_len() - shstr_off; so_emit_cstr(".dynsym")
+    uint64 s_gnuhash = codegen_output_len() - shstr_off; so_emit_cstr(".gnu.hash")
+    uint64 s_dynamic = codegen_output_len() - shstr_off; so_emit_cstr(".dynamic")
+    uint64 s_shstr   = codegen_output_len() - shstr_off; so_emit_cstr(".shstrtab")
+    uint64 shstr_sz  = codegen_output_len() - shstr_off
+
+    while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    uint64 shoff = codegen_output_len()
+    patch_u32(32, shoff)
+
+    // Section 0: SHT_NULL (40 bytes)
+    z = 0
+    while z < 40 { emit_byte(0); z = z + 1 }
+
+    // Section 1: .text
+    emit_u32_le(s_text);    emit_u32_le(1); emit_u32_le(6)
+    emit_u32_le(1024);      emit_u32_le(1024); emit_u32_le(text_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u32_le(16); emit_u32_le(0)
+
+    // Section 2: .dynstr
+    emit_u32_le(s_dynstr);  emit_u32_le(3); emit_u32_le(2)
+    emit_u32_le(dynstr_off); emit_u32_le(dynstr_off); emit_u32_le(dynstr_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u32_le(1); emit_u32_le(0)
+
+    // Section 3: .dynsym
+    emit_u32_le(s_dynsym);  emit_u32_le(11); emit_u32_le(2)
+    emit_u32_le(dynsym_off); emit_u32_le(dynsym_off); emit_u32_le(dynsym_sz)
+    emit_u32_le(2);         emit_u32_le(1); emit_u32_le(4); emit_u32_le(16)
+
+    // Section 4: .gnu.hash
+    emit_u32_le(s_gnuhash); emit_u32_le(0x6FFFFFF6); emit_u32_le(2)
+    emit_u32_le(gnuhash_off); emit_u32_le(gnuhash_off); emit_u32_le(gnuhash_sz)
+    emit_u32_le(3);         emit_u32_le(0); emit_u32_le(4); emit_u32_le(0)
+
+    // Section 5: .dynamic
+    emit_u32_le(s_dynamic); emit_u32_le(6); emit_u32_le(2)
+    emit_u32_le(dyn_off);   emit_u32_le(dyn_off); emit_u32_le(dyn_sz)
+    emit_u32_le(2);         emit_u32_le(0); emit_u32_le(4); emit_u32_le(8)
+
+    // Section 6: .shstrtab
+    emit_u32_le(s_shstr);   emit_u32_le(3); emit_u32_le(0)
+    emit_u32_le(0);         emit_u32_le(shstr_off); emit_u32_le(shstr_sz)
+    emit_u32_le(0);         emit_u32_le(0); emit_u32_le(1); emit_u32_le(0)
 }

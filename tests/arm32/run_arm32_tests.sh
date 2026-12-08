@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# KernRift ARM32 (ARMv7-A A32, EABI5) ELF32 / .so / armeabi-v7a APK test suite
+# Runs every compiled binary under qemu-arm and verifies ELF32/.so/APK structure.
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+KRC="${1:-/tmp/krc_arm32_dev}"
+TMP="$(mktemp -d /tmp/kr_arm32_test.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+
+run_qemu_test() {
+    local name="$1"
+    local src="$2"
+    local want_rc="$3"
+    local want_out="${4:-}"
+    local bin="$TMP/$name"
+
+    if ! "$KRC" --arch=arm32 --target=linux "$src" -o "$bin" >/dev/null 2>"$TMP/$name.err"; then
+        fail "$name (compile failed: $(cat "$TMP/$name.err"))"
+        return
+    fi
+    if ! readelf -h "$bin" | grep -q "Class:.*ELF32"; then
+        fail "$name (not ELF32)"
+        return
+    fi
+    if ! readelf -h "$bin" | grep -q "Machine:.*ARM"; then
+        fail "$name (not EM_ARM)"
+        return
+    fi
+    set +e
+    local out
+    out="$(qemu-arm "$bin" 2>&1)"
+    local rc=$?
+    set -e
+    if [ "$rc" -ne "$want_rc" ]; then
+        fail "$name (rc=$rc, want=$want_rc, out='$out')"
+        return
+    fi
+    if [ -n "$want_out" ] && [ "$out" != "$want_out" ]; then
+        fail "$name (out='$out', want='$want_out')"
+        return
+    fi
+    ok "$name (rc=$rc)"
+}
+
+echo "=== KernRift ARM32 Test Suite (krc=$KRC) ==="
+
+# 1. ALU, div/mod, shifts, signed & unsigned comparisons
+cat > "$TMP/01_alu_cmp.kr" << 'EOF'
+fn main() -> u32 {
+    u32 a = 100
+    u32 b = 7
+    if a + b != 107 { return 1 }
+    if a - b != 93 { return 2 }
+    if a * b != 700 { return 3 }
+    if a / b != 14 { return 4 }
+    if a % b != 2 { return 5 }
+    if (a & 0x0F) != 4 { return 6 }
+    if (a | 0x0F) != 111 { return 7 }
+    if (a ^ 0xFF) != 155 { return 8 }
+    if (b << 3) != 56 { return 9 }
+    if (a >> 2) != 25 { return 10 }
+
+    // Big immediates (> 255)
+    u32 big = a + 1000
+    if big != 1100 { return 11 }
+    big = big - 500
+    if big != 600 { return 12 }
+
+    // Signed arithmetic & comparisons
+    i32 s1 = 0 - 15
+    i32 s2 = 4
+    if s1 >= s2 { return 13 }
+    if !(s1 < s2) { return 14 }
+    if (s1 / s2) != (0 - 3) { return 15 }
+    if (s1 % s2) != (0 - 3) { return 16 }
+    if (s1 >> 1) != (0 - 8) { return 17 }
+
+    // Unsigned comparison where MSB is set
+    u32 hi = 0xFFFFFFF0
+    if hi < 5 { return 18 }
+    if !(hi > 5) { return 19 }
+
+    return 42
+}
+EOF
+run_qemu_test "01_alu_cmp" "$TMP/01_alu_cmp.kr" 42
+
+# 2. Memory widths (u8/u16/u32, signed i8/i16 sign-extend, large stack frame > 4096)
+cat > "$TMP/02_mem_widths.kr" << 'EOF'
+fn big_frame(u32 x) -> u32 {
+    u8[5000] pad
+    unsafe { *((pad + 0) as u32) = x }
+    unsafe { *((pad + 4992) as u32) = x + 10 }
+    u32 a = 0
+    u32 b = 0
+    unsafe { *((pad + 0) as u32) -> a }
+    unsafe { *((pad + 4992) as u32) -> b }
+    return a + b
+}
+
+fn main() -> u32 {
+    u8[32] buf
+    u8 bval = 0xFE
+    u16 hval = 0xFF01
+    u32 wval = 0x12345678
+    unsafe { *(buf as u8) = bval }
+    unsafe { *((buf + 4) as u16) = hval }
+    unsafe { *((buf + 8) as u32) = wval }
+
+    u8 rb = 0
+    u16 rh = 0
+    u32 rw = 0
+    unsafe { *(buf as u8) -> rb }
+    unsafe { *((buf + 4) as u16) -> rh }
+    unsafe { *((buf + 8) as u32) -> rw }
+    if rb != 0xFE { return 1 }
+    if rh != 0xFF01 { return 2 }
+    if rw != 0x12345678 { return 3 }
+
+    // Sign-extending i8 load
+    i8 sb = 0
+    unsafe { *(buf as i8) -> sb }
+    i32 sb32 = sb
+    if sb32 != (0 - 2) { return 4 }
+
+    // Large stack frame (> 4096 bytes)
+    if big_frame(15) != 40 { return 5 }
+
+    return 42
+}
+EOF
+run_qemu_test "02_mem_widths" "$TMP/02_mem_widths.kr" 42
+
+# 3. Recursion, 8-arg overflow calls, fn_addr + call_ptr, register spill pressure
+cat > "$TMP/03_calls_overflow.kr" << 'EOF'
+fn fib(u32 n) -> u32 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn sum8(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h) -> u32 {
+    return a + b + c + d + e + f + g + h
+}
+
+fn mul2(u32 x) -> u32 { return x * 2 }
+
+fn spill_pressure(u32 x) -> u32 {
+    u32 v0 = x + 1
+    u32 v1 = x + 2
+    u32 v2 = x + 3
+    u32 v3 = x + 4
+    u32 v4 = x + 5
+    u32 v5 = x + 6
+    u32 v6 = x + 7
+    u32 v7 = x + 8
+    u32 v8 = x + 9
+    u32 v9 = x + 10
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+}
+
+fn main() -> u32 {
+    if fib(12) != 144 { return 1 }
+    if sum8(1, 2, 3, 4, 5, 6, 7, 8) != 36 { return 2 }
+    u32 fp = fn_addr("mul2")
+    if call_ptr(fp, 21) != 42 { return 3 }
+    if spill_pressure(1) != 65 { return 4 }
+    return 42
+}
+EOF
+run_qemu_test "03_calls_overflow" "$TMP/03_calls_overflow.kr" 42
+
+# 4. Statics, strings, str_len, write, alloc/dealloc, dealloc(0), inline asm
+cat > "$TMP/04_statics_heap_asm.kr" << 'EOF'
+static u32 g_val = 30
+static u32[2] g_arr
+
+fn main() -> u32 {
+    u32 msg = "arm32-ok"
+    if str_len(msg) != 8 { return 1 }
+    write(1, msg, str_len(msg))
+
+    g_val = g_val + 5
+    unsafe { *(g_arr as u32) = g_val }
+    u32 gv = 0
+    unsafe { *(g_arr as u32) -> gv }
+    if gv != 35 { return 2 }
+
+    // Heap alloc/dealloc + dealloc(0)
+    dealloc(0)
+    u32 p = alloc(128)
+    if p == 0 { return 3 }
+    unsafe { *((p + 120) as u32) = gv }
+    u32 rv = 0
+    unsafe { *((p + 120) as u32) -> rv }
+    dealloc(p)
+    if rv != 35 { return 4 }
+
+    // Inline A32 asm: add r0, r0, #7 (0xE2800007)
+    u32 out = 0
+    asm {
+        "0xE2800007"
+    } in(rv -> r0) out(r0 -> out)
+    return out
+}
+EOF
+run_qemu_test "04_statics_heap_asm" "$TMP/04_statics_heap_asm.kr" 42 "arm32-ok"
+
+# 5. ELF32 Shared Library (.so, ET_DYN, EM_ARM)
+cat > "$TMP/05_so.kr" << 'EOF'
+extern fn strlen(u32 s) -> u32
+
+static u32 g_acc = 10
+
+@export
+fn kr_add(u32 a, u32 b) -> u32 {
+    g_acc = g_acc + a + b
+    return g_acc
+}
+
+@export
+fn kr_ext_len(u32 s) -> u32 {
+    return strlen(s)
+}
+EOF
+if "$KRC" --arch=arm32 --emit=so "$TMP/05_so.kr" -o "$TMP/libkr32.so" >/dev/null 2>"$TMP/05_so.err"; then
+    SO_OK=1
+    readelf -h "$TMP/libkr32.so" | grep -q "Class:.*ELF32" || SO_OK=0
+    readelf -h "$TMP/libkr32.so" | grep -q "Type:.*DYN" || SO_OK=0
+    readelf -h "$TMP/libkr32.so" | grep -q "Machine:.*ARM" || SO_OK=0
+    readelf -l "$TMP/libkr32.so" | grep -q "GNU_STACK.*RW" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | grep -q "SYMENT.*16" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | grep -q "RELENT.*8" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | grep -q "BIND_NOW" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkr32.so" | grep -q "kr_add" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkr32.so" | grep -q "kr_ext_len" || SO_OK=0
+    readelf -r --use-dynamic "$TMP/libkr32.so" | grep -q "R_ARM_GLOB_DAT.*strlen" || SO_OK=0
+    if [ "$SO_OK" -eq 1 ]; then
+        ok "05_elf32_so (ET_DYN, EM_ARM, R_ARM_GLOB_DAT, .dynsym, BIND_NOW)"
+    else
+        fail "05_elf32_so (readelf verification failed)"
+    fi
+else
+    fail "05_elf32_so (compile failed: $(cat "$TMP/05_so.err"))"
+fi
+
+# 6. Zero-Java armeabi-v7a Android APK
+cat > "$TMP/06_apk.kr" << 'EOF'
+extern fn __android_log_write(u32 prio, u32 tag, u32 msg) -> u32
+
+@export
+fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
+    __android_log_write(4, "KernRift32", "armeabi-v7a NativeActivity")
+}
+EOF
+if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-name="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
+    APK_OK=1
+    unzip -l "$TMP/kr32.apk" | grep -q "lib/armeabi-v7a/libmain.so" || APK_OK=0
+    unzip -p "$TMP/kr32.apk" "lib/armeabi-v7a/libmain.so" > "$TMP/extracted_libmain.so"
+    readelf -h "$TMP/extracted_libmain.so" | grep -q "Machine:.*ARM" || APK_OK=0
+    readelf -d "$TMP/extracted_libmain.so" | grep -q "liblog.so" || APK_OK=0
+    readelf -W --dyn-syms "$TMP/extracted_libmain.so" | grep -q "ANativeActivity_onCreate" || APK_OK=0
+    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
+        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr32.apk" >/dev/null 2>&1 || APK_OK=0
+    fi
+    if [ "$APK_OK" -eq 1 ]; then
+        ok "06_armeabi_v7a_apk (lib/armeabi-v7a/libmain.so, liblog.so, v2 signed)"
+    else
+        fail "06_armeabi_v7a_apk (verification failed)"
+    fi
+else
+    fail "06_armeabi_v7a_apk (compile failed: $(cat "$TMP/06_apk.err"))"
+fi
+
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

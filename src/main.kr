@@ -9,6 +9,8 @@ import "ir_riscv.kr"
 import "codegen_riscv.kr"
 import "ir_xtensa.kr"
 import "codegen_xtensa.kr"
+import "ir_arm32.kr"
+import "codegen_arm32.kr"
 import "format_macho.kr"
 import "format_pe_unwind.kr"
 import "format_pe.kr"
@@ -4884,6 +4886,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // riscv32 hosted: Elf32 executable header + program header.
             emit_elf_header_rv32()
             header_size = 84
+        } else if arch == 4 {
+            // arm32 (ARMv7-A A32 EABI5): Elf32 executable header + program header.
+            emit_elf_header_arm32()
+            header_size = 84
         } else if xt_raw != 0 {
             if machine_target == 1 {
                 // xtensa --freestanding --target=esp32: no container header at
@@ -4908,6 +4914,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             emit_program_header(0)
         } else if arch == 2 && rv_raw == 0 {
             emit_program_header_rv32(0)
+        } else if arch == 4 {
+            emit_program_header_arm32(0)
         } else if xt_raw != 0 && machine_target == 0 {
             emit_program_header_xtensa(0)
         }
@@ -4941,8 +4949,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             emit_elf_so_header(0x3E)
         } else if arch == 1 {
             emit_elf_so_header(0xB7)
+        } else if arch == 4 {
+            emit_elf32_so_header(40)
         } else {
-            write(2, "error: --emit=so supports x86_64 and arm64 only\n", 48)
+            write(2, "error: --emit=so supports x86_64, arm64 and arm32 only\n", 55)
             fatal_exit()
         }
         header_size = 1024
@@ -5442,6 +5452,19 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                         line_table_record_fn_entry(fn_name)
                         ir_init()
                         ir_riscv_gen(wchild)
+                    }
+                } else if arch == 4 {
+                    // ARM32 (ARMv7-A A32 EABI5) — IR-only backend.
+                    uint32 a32_ann_flags = ast_data4(wchild)
+                    uint64 a32_is_extern = a32_ann_flags & 8
+                    if (emit_mode == 12 || emit_mode == 13) && a32_is_extern != 0 {
+                        so_emit_extern_stub(4, fn_name)
+                    } else if a32_is_extern == 0 {
+                        fn_register(fn_name, out_len)
+                        if (a32_ann_flags & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_arm32_gen(wchild)
                     }
                 } else if arch == 0 {
                     // Legacy x86: gen_function registers internally.
@@ -6051,6 +6074,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // xtensa: patch the call0 sites (ir_xtensa.kr). fn_addr() pool
         // address-literals are a later task, so no resolve_fnaddr here yet.
         resolve_fixups_xtensa()
+    } else if arch == 4 {
+        resolve_fixups_arm32()
+        resolve_fnaddr_fixups_arm32()
     }
     // #143: the end of code (before any string or static byte, spec M1):
     // the last function's record ends here, and so does a --test-listing.
@@ -6074,6 +6100,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     } else if arch == 3 {
         // xtensa: 4-byte alignment (instruction-fetch alignment).
         while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    } else if arch == 4 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
     }
     uint64 str_start = codegen_output_len()
     emit_string_data()
@@ -6086,6 +6114,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // at str_start + str_offset (ir_riscv.kr). Sites were already
         // remapped through C-compression, and the string blob now exists.
         resolve_string_fixups_riscv(str_start)
+    } else if arch == 4 {
+        resolve_string_fixups_arm32(str_start)
     } else if arch == 3 {
         xtensa_nyi("fixup resolution")
     }
@@ -6131,7 +6161,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // chunks). The .o, Mach-O, PE, LKM, image/UEFI/ARX, raw riscv, listing and
     // DWARF paths read out_buf and out_len directly, so there the fill is
     // emitted as before.
-    if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2) {
+    if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2 || arch == 4) {
         codegen_set_vzero_ok(1)
     }
     // The finalizer emits the statics itself for these containers (#356).
@@ -6162,6 +6192,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // (ir_riscv.kr). Sites were already remapped through
             // C-compression, and the static-data segment now exists.
             resolve_static_fixups_riscv(data_start)
+        } else if arch == 4 {
+            resolve_static_fixups_arm32(data_start)
         } else if arch == 3 {
             xtensa_nyi("fixup resolution")
         }
@@ -6403,7 +6435,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if debug_info_mode != 0 {
             emit_elf_debug_footer(text_start, input_path)
         }
-    } else if emit_mode == 0 && rv_raw == 0 && arch == 2 {
+    } else if emit_mode == 0 && rv_raw == 0 && (arch == 2 || arch == 4) {
         // RV32 hosted: Elf32 entry + BSS patch. Distinct offsets from the
         // Elf64 path above — e_entry is a single u32 at 24 (offset 28 is
         // e_phoff in Elf32); p_filesz/p_memsz live at 68/72.
@@ -9170,6 +9202,13 @@ fn arch_os_pair_supported(uint64 arch, uint64 os) -> uint64 {
         if os == 4 { return 1 }
         return 0
     }
+    if arch == 4 {
+        // arm32 (ARMv7-A A32 EABI5) — hosted Linux ELF32, Android armeabi-v7a, bare metal.
+        if os == 0 { return 1 }
+        if os == 3 { return 1 }
+        if os == 4 { return 1 }
+        return 0
+    }
     return 0
 }
 
@@ -9287,6 +9326,7 @@ fn arch_flag_name(uint64 arch) -> uint64 {
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
     if arch == 3 { return "xtensa" }
+    if arch == 4 { return "arm32" }
     return "x86_64"
 }
 
@@ -10683,6 +10723,12 @@ fn main() {
                     fatal_exit()
                 } else if str_eq_full(arch_str, "xtensa") != 0 {
                     arch = 3
+                } else if str_eq_full(arch_str, "arm32") != 0 {
+                    arch = 4
+                } else if str_eq_full(arch_str, "armv7") != 0 {
+                    arch = 4
+                } else if str_eq_full(arch_str, "arm") != 0 {
+                    arch = 4
                 } else if str_eq_full(arch_str, "x86_64") != 0 {
                     arch = 0
                 } else if str_eq_full(arch_str, "x86-64") != 0 {

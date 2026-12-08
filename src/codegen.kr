@@ -302,7 +302,7 @@ fn set_target_arch(uint64 v) { target_arch = v }
 // every parse_module (single-arch and each compile_fat slice alike).
 @export
 fn target_word_size() -> uint64 {
-    if target_arch == 2 { return 4 }
+    if target_arch == 2 || target_arch == 4 { return 4 }
     return 8
 }
 
@@ -5043,6 +5043,7 @@ fn asm_reg_try(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 1 { return a64_reg_code(name_tok) }
     if arch == 2 { return rv_reg_try(name_tok) }
     if arch == 3 { return xt_reg_try(name_tok) }
+    if arch == 4 { return a32_reg_try(name_tok) }
     return x86_reg_try(name_tok)
 }
 
@@ -5052,6 +5053,7 @@ fn asm_sp_code(uint64 arch) -> uint64 {
     if arch == 0 { return 4 }
     if arch == 2 { return 2 }
     if arch == 3 { return 1 }
+    if arch == 4 { return 13 }
     return 0xFFFF
 }
 
@@ -17586,6 +17588,10 @@ fn target_arch_id() -> uint64 {
         if target_arch == 1 { arch_id = 10 }
         if target_arch == 2 { arch_id = 11 }
         if target_arch == 3 { arch_id = 12 }
+        if target_arch == 4 { arch_id = 13 }
+    } else if target_arch == 4 {
+        arch_id = 13
+        if target_os == 3 { arch_id = 14 }
     } else if target_arch == 1 {
         arch_id = 2
         if target_os == 2 { arch_id = 4 }
@@ -23575,6 +23581,7 @@ fn asm_arch_name(uint64 arch) -> uint64 {
     if arch == 0 { return "x86_64" }
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
+    if arch == 4 { return "arm32" }
     return "xtensa"
 }
 

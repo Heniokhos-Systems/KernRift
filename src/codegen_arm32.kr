@@ -1,0 +1,41 @@
+// codegen_arm32.kr — hosted ARM32 (ARMv7-A A32, EABI5) emission for target_arch == 4:
+// Elf32 executable headers (Milestone 1). Mirrors codegen_riscv.kr.
+
+// Elf32_Ehdr (52 bytes). e_entry is patched by main.kr's Elf32 finalize
+// branch (offset 24). e_machine = 40 (EM_ARM). e_flags = 0x05000200
+// (EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT — matches both Linux EABI5
+// static executables and Android armeabi-v7a softfp).
+fn emit_elf_header_arm32() {
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)  // \x7F E L F
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)        // ELFCLASS32, LSB, EV_CURRENT, OSABI
+    uint64 i = 0
+    while i < 8 { emit_byte(0); i = i + 1 }                       // e_ident padding
+    emit_u16_le(2)          // e_type = ET_EXEC
+    emit_u16_le(40)         // e_machine = EM_ARM
+    emit_u32_le(1)          // e_version
+    emit_u32_le(0)          // e_entry  (u32; patched at offset 24)
+    emit_u32_le(52)         // e_phoff  = 52
+    emit_u32_le(0)          // e_shoff  = 0
+    emit_u32_le(0x05000200) // e_flags  = EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_SOFT
+    emit_u16_le(52)         // e_ehsize
+    emit_u16_le(32)         // e_phentsize
+    emit_u16_le(1)          // e_phnum
+    emit_u16_le(0)          // e_shentsize
+    emit_u16_le(0)          // e_shnum
+    emit_u16_le(0)          // e_shstrndx
+}
+
+// Elf32_Phdr (32 bytes). Single PT_LOAD, RWX, maps file offset 0 -> vaddr
+// 0x10000 so file offset F lives at vaddr 0x10000 + F.
+// p_filesz (offset 68) and p_memsz (offset 72) are patched by main.kr.
+fn emit_program_header_arm32(uint64 text_size) {
+    uint64 total = 84 + text_size
+    emit_u32_le(1)          // p_type = PT_LOAD
+    emit_u32_le(0)          // p_offset = 0
+    emit_u32_le(0x10000)    // p_vaddr = load base
+    emit_u32_le(0x10000)    // p_paddr
+    emit_u32_le(total)      // p_filesz (offset 68; patched)
+    emit_u32_le(total)      // p_memsz  (offset 72; patched)
+    emit_u32_le(7)          // p_flags = PF_R | PF_W | PF_X
+    emit_u32_le(0x1000)     // p_align
+}
