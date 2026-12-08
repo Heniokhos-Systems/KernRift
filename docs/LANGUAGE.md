@@ -4026,6 +4026,15 @@ number used by each builtin on each supported (OS × arch) target.
 Useful when reading `--emit=asm` output, stepping through with a
 debugger, or writing portable code that uses `syscall_raw`.
 
+**Process exit.** On every hosted Linux and Android arch, `exit(code)`,
+a return from `main` (its implicit exit) and a `--debug` trap (status 1)
+end the WHOLE process — `exit_group` — whatever other threads are running.
+The same holds inside a `--emit=so` library: its `exit()` ends the host
+process, as bionic's and glibc's `exit` do. riscv32 has no `--debug`
+traps. `syscall_raw` is never remapped: the number you pass is the syscall
+made, so `syscall_raw` with Linux's `exit` number (60 x86_64, 93 arm64 and
+riscv32) ends only the calling thread — the threads library relies on it.
+
 ### Linux x86_64
 
 | Builtin    | nr  | C name          |
@@ -4056,7 +4065,7 @@ Example: `getpid` is syscall 39 — `uint64 pid = syscall_raw(39, 0, 0, 0, 0, 0,
 |------------|-----|
 | `write`    | 64  |
 | `read`     | 63  |
-| `exit`     | 93  |
+| `exit`     | 94 (`exit_group`) |
 | `alloc`    | 222 (`mmap`)  |
 | `dealloc`  | 215 (`munmap`) |
 | `file_open`| 56  (`openat`) |

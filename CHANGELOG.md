@@ -74,6 +74,13 @@ rubbed out with Backspace survived above the returned length). Left / right Shif
 tracked per key, so releasing one while the other is held keeps the modifier; right Ctrl counts as Ctrl;
 `ps2_alt_held()` is new and `ps2_feed` is the host-testable translator.
 
+**`exit()` ends the process on Linux / Android arm64 and riscv32 (#440).** Every process exit there used syscall
+93 (`exit`), which ends only the calling thread: with another thread alive (a thread library, a raw `clone`), the
+program did not end -- or ended later with another thread's status. `exit()`, a return from `main` and every
+`--debug` trap (status 1) now use `exit_group` (94), as x86_64 always did (231): 26 sites, both arm64 backends and
+riscv32, one immediate each (no size or layout change). `syscall_raw` is unchanged and never remapped, so
+`syscall_raw(93, …)` still ends one thread. A `--emit=so` library's `exit()` now ends the host process (as bionic's
+does). LANGUAGE.md Appendix B states the rule; the perf ports' hand-written exits follow it.
 
 **`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
 operand was not in a register -- a static's address hoisted out of a CAS loop, or plain register

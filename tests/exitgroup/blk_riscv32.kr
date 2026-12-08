@@ -1,0 +1,37 @@
+// #440 rows, riscv32 helper (see blk_arm64.kr): the same two threads with the asm-generic numbers (clone 220,
+// futex_time64 422, clock_nanosleep_time64 407, exit_group 94).
+static u32[1024] _blk_stk
+static u32[1024] _late_stk
+const u32 THR_EXIT = 93
+
+fn spawn_blocker() {
+    u32 top = _blk_stk + 4096
+    asm {
+        "0x00051537"; "0xF0050513";                 // lui a0, 0x51; addi a0, a0, -256 -> 0x50F00
+        "0x00000613"; "0x00000693"; "0x00000713";   // a2 = a3 = a4 = 0 (a1 = the stack top, from `in`)
+        "0x0DC00893"; "0x00000073";                 // li a7, 220 (clone); ecall
+        "0x02051063";                               // bnez a0, +32 (the parent goes on)
+        "0xFF010513";                               // child: addi a0, sp, -16 (a zero word of its stack)
+        "0x08000593"; "0x00000613"; "0x00000693";   // a1 = 128 (FUTEX_WAIT_PRIVATE), a2 = 0, a3 = 0 (no timeout)
+        "0x1A600893"; "0x00000073";                 // li a7, 422 (futex_time64); ecall
+        "0xFE9FF06F"                                // j back to the futex setup
+    } in(top -> a1) clobbers(a0, a2, a3, a4, a7)
+}
+
+fn spawn_late_exit42() {
+    u32 top = _late_stk + 4096
+    asm {
+        "0x00051537"; "0xF0050513";
+        "0x00000613"; "0x00000693"; "0x00000713";
+        "0x0DC00893"; "0x00000073";                 // clone
+        "0x04051263";                               // bnez a0, +68
+        "0xFE010613";                               // child: addi a2, sp, -32 (a __kernel_timespec)
+        "0x00062023"; "0x00062223";                 // sw zero, 0(a2); sw zero, 4(a2) (tv_sec 0)
+        "0x0BEBC2B7"; "0x20028293";                 // t0 = 200000000
+        "0x00562423"; "0x00062623";                 // sw t0, 8(a2); sw zero, 12(a2) (tv_nsec)
+        "0x00100513"; "0x00000593"; "0x00000693";   // a0 = CLOCK_MONOTONIC, a1 = 0, a3 = 0
+        "0x19700893"; "0x00000073";                 // li a7, 407 (clock_nanosleep_time64); ecall
+        "0x02A00513"; "0x05E00893"; "0x00000073";   // a0 = 42; li a7, 94 (exit_group); ecall
+        "0x0000006F"                                // j . (never reached)
+    } in(top -> a1) clobbers(a0, a2, a3, a4, a7, t0)
+}

@@ -1,0 +1,5 @@
+// #440 row exit_group_main_return_riscv32_ir: main_return.kr with riscv32's 32-bit return type.
+fn main() -> u32 {
+    spawn_blocker()
+    return 9
+}
