@@ -32751,7 +32751,7 @@ fi
 # record a call and fail. No row signs, downloads or writes outside SUITE_TMP.
 # One function, so its working names stay local and no suite global is clobbered; the counters are global.
 pkr_rows() {
-local a b d f k l n o p r t u v w x kv leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
+local a b d f k l n o p r t u v w x kv k0 k1 leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
 PKR="$SUITE_TMP/pkgrows"; mkdir -p "$PKR"
 PKR_ROOT="$(cd "$DIR/.." && pwd)"
 PKR_DEB="$PKR_ROOT/packaging/deb/build-deb.sh"; PKR_APT="$PKR_ROOT/packaging/deb/update-apt-repo.sh"
@@ -32856,15 +32856,17 @@ pkr_reldeb() {   # <local .deb> <out .deb> [Version]: the package without its lo
         && dpkg-deb --build --root-owner-group "$u" "$2" > /dev/null
     local rc=$?; rm -rf "$u"; return $rc
 }
-pkr_index() {   # <repo>: Packages, Packages.gz, Release over every debs/*.deb (no dpkg-scanpackages needed)
+pkr_index() {   # <repo>: Packages, Packages.gz, Release (the live header) over every debs/*.deb (no dpkg-scanpackages)
     ( cd "$1" && for f in debs/*.deb; do
           dpkg-deb -f "$f" Package Version Architecture
           printf 'Filename: %s\nSize: %s\nSHA256: %s\n\n' "$f" "$(stat -c %s "$f")" "$(sha256sum < "$f" | cut -d' ' -f1)"
       done > Packages && gzip -9cn Packages > Packages.gz \
-      && for alg in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum SHA512:sha512sum; do
+      && { printf 'Origin: KernRift\nLabel: KernRift\nSuite: stable\nCodename: stable\nArchitectures: amd64 arm64\nComponents: main\n'
+           printf 'Date: %s\n' "$(date -R -u)"
+           for alg in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum SHA512:sha512sum; do
              echo "${alg%%:*}:"
              for f in Packages Packages.gz; do printf ' %s %16d %s\n' "$(${alg#*:} < $f | cut -d' ' -f1)" "$(stat -c %s $f)" "$f"; done
-         done > Release )
+           done; } > Release )
 }
 pkr_snap() {   # every path, its size, mtime and content (not its mode: pkr_check toggles that)
     (cd "$1" && find . -printf '%p %s %T@\n' | LC_ALL=C sort; find . -type f | LC_ALL=C sort | xargs sha256sum) 2>&1 | sha256sum
@@ -32943,39 +32945,126 @@ pkr_refusal apt_repo_refuses_local_build \
 pkr_refusal apt_repo_check_refuses_sums_mismatch 'true' \
     "usr/bin/krc is not the released krc-linux-x86_64" "$PKR/SUMS.bad"
 
-TOTAL=$((TOTAL + 1))
-if [ -n "$PKR_WHY" ]; then skip_row apt_repo_failure_leaves_live_metadata "$PKR_WHY"
-elif [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_failure_leaves_live_metadata ($PKR_FWHY)"
-else
-    # Two SIGNING runs that fail, on a writable repo with live signed metadata: (a) a bad .deb (refused before
-    # anything is built); (b) a good repo whose signing fails after the staging directory is built (shims: curl
-    # supplies the fixture SHA256SUMS, gpg has the key but cannot sign). Both: exit 1, every live metadata file
-    # byte-identical, no .staging.* left.
-    mkdir -p "$PKR/shim_fail"
-    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && cp "%s" "$2"; shift; done\n' "$PKR/SUMS" > "$PKR/shim_fail/curl"
-    printf '#!/bin/sh\ncase "$*" in *--list-secret-keys*) exit 0 ;; esac\necho "gpg shim: cannot sign" >&2; exit 1\n' > "$PKR/shim_fail/gpg"
-    chmod +x "$PKR/shim_fail/curl" "$PKR/shim_fail/gpg"
-    pkr_bad=""
-    for leg in bad_deb sign_fails; do
-        r="$PKR/repo_live_$leg"; pkr_fixture "live_$leg"
-        for f in Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc; do printf 'live %s\n' "$f" > "$r/$f"; done
-        [ $leg = bad_deb ] && { cp "$PKR_L_amd64" "$r/debs/"; pkr_index "$r"; }
-        m0=$(cd "$r" && sha256sum Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc)
-        out=$(PATH="$PKR/shim_fail:$PATH" timeout -k 5 120 bash "$PKR_APT" --key=PKRTESTKEY "$r" 2>&1); rc=$?
-        m1=$(cd "$r" && sha256sum Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc)
-        st=$(ls -a "$r" | grep '^\.staging' | tr '\n' ' ')
-        case $leg in
-            bad_deb) want="a local build" ;;
-            sign_fails) want="gpg could not sign Release"
-                        command -v dpkg-scanpackages > /dev/null 2>&1 || want="dpkg-scanpackages (dpkg-dev) is required" ;;
-        esac
-        if [ "$rc" != 1 ] || ! printf '%s' "$out" | grep -qF "$want" || [ "$m0" != "$m1" ] || [ -n "$st" ]; then
-            pkr_bad="$leg: rc=$rc (want 1, '$want'); metadata $([ "$m0" = "$m1" ] && echo same || echo CHANGED); staging left: '$st'; $(printf '%s' "$out" | tail -1)"; break
-        fi
+# ---- signing runs (need gpg): two throwaway keys, A in the fixture's LIVE keyring, B not ----
+# Every signing run gets GNUPGHOME=$PKR/gnupg and a curl shim serving the fixture SHA256SUMS and kr.sh; the
+# real gpg signs. The key check, the kr.sh check and three failures after staging are pinned; each failure
+# leaves every live metadata file byte-identical and no staging directory.
+PKR_GWHY=""
+for t in gpg gpgv gpgconf; do command -v "$t" > /dev/null 2>&1 || PKR_GWHY="${PKR_GWHY:-no $t on this host}"; done
+PKR_GH="$PKR/gnupg"; PKR_FA=""; PKR_FB=""
+if [ -z "$PKR_WHY$PKR_FWHY$PKR_GWHY" ]; then
+    mkdir -m 700 -p "$PKR_GH"
+    for k in A B; do
+        GNUPGHOME="$PKR_GH" timeout -k 5 60 gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-gen-key "KR Test $k <$k@kr-test.invalid>" ed25519 sign never > /dev/null 2>&1
     done
-    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_failure_leaves_live_metadata: PASS (bad .deb, and a signing failure after staging: live metadata byte-identical, staging removed)"
+    PKR_FA=$(GNUPGHOME="$PKR_GH" gpg --batch --with-colons --list-secret-keys a@kr-test.invalid 2> /dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    PKR_FB=$(GNUPGHOME="$PKR_GH" gpg --batch --with-colons --list-secret-keys b@kr-test.invalid 2> /dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    if [ ${#PKR_FA} = 40 ] && [ ${#PKR_FB} = 40 ]; then
+        PKR_S="$PKR/repo_sign"; pkr_fixture sign
+        GNUPGHOME="$PKR_GH" gpg --batch --export "$PKR_FA" > "$PKR_S/kernrift-archive-keyring.gpg"
+        # with an armor Comment line, as a hand-placed file can have: a run that re-exported it would differ
+        GNUPGHOME="$PKR_GH" gpg --batch --armor --export "$PKR_FA" | sed '1a Comment: the live repository key' > "$PKR_S/kernrift-repo-public.asc"
+        for f in Release.gpg InRelease; do printf 'live %s\n' "$f" > "$PKR_S/$f"; done
+        cp "$PKR_ROOT/packaging/kr.sh" "$PKR/krsh_serve"
+        mkdir -p "$PKR/shim_sign"
+        printf '#!/bin/sh\no=""; u=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; http*) u="$1" ;; esac; shift; done\ncase "$u" in\n  */SHA256SUMS) cp "%s" "$o" ;;\n  */packaging/kr.sh) cp "%s" "$o" ;;\n  *) exit 22 ;;\nesac\n' \
+            "$PKR/SUMS" "$PKR/krsh_serve" > "$PKR/shim_sign/curl"
+        chmod +x "$PKR/shim_sign/curl"
+    else PKR_GWHY="FIXTURE: gpg could not make the two throwaway keys (got '$PKR_FA' / '$PKR_FB')"; fi
+fi
+PKR_META="Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc"
+pkr_meta() { (cd "$1" && sha256sum $PKR_META 2>&1); }
+pkr_sign() {   # <repo> <KEY> [extra shim dir]: a signing run -> PKR_RC, PKR_OUT
+    PKR_OUT=$(GNUPGHOME="$PKR_GH" PATH="${3:+$3:}$PKR/shim_sign:$PATH" timeout -k 5 120 bash "$PKR_APT" --key="$2" "$1" 2>&1); PKR_RC=$?
+}
+pkr_gate() {   # <row>: 0 when the signing fixtures exist, else counts the row as a skip / fail and returns 1
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PKR_WHY" ]; then skip_row "$1" "$PKR_WHY"; return 1; fi
+    if [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($PKR_FWHY)"; return 1; fi
+    case "$PKR_GWHY" in "") return 0 ;; FIXTURE:*) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($PKR_GWHY)"; return 1 ;; esac
+    skip_row "$1" "$PKR_GWHY"; return 1
+}
+# a refused signing run: <repo> <KEY> <shim dir or ""> <the refusal> -> "" or what went wrong
+pkr_sign_refused() {
+    local m0 m1 st
+    m0=$(pkr_meta "$1"); pkr_sign "$1" "$2" "$3"; m1=$(pkr_meta "$1")
+    st=$(ls -a "$1" | grep '^\.staging' | tr '\n' ' ')
+    if [ "$PKR_RC" != 1 ] || ! printf '%s' "$PKR_OUT" | grep -qF -- "$4" || [ "$m0" != "$m1" ] || [ -n "$st" ]; then
+        echo "--key=$2: rc=$PKR_RC (want 1, '$4'); metadata $([ "$m0" = "$m1" ] && echo same || echo CHANGED); staging left: '$st'; $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    fi
+}
+
+if pkr_gate apt_repo_sign_run_ok; then
+    # --key=A: signs; both signatures verify against the LIVE keyring; the public-key files are not written
+    r="$PKR/repo_sign_ok"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    k0=$(cd "$r" && sha256sum kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+    pkr_sign "$r" "$PKR_FA"
+    k1=$(cd "$r" && sha256sum kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+    pkr_bad=""
+    [ "$PKR_RC" = 0 ] && printf '%s' "$PKR_OUT" | grep -qF "signing key $PKR_FA is the live keyring's" \
+        || pkr_bad="rc=$PKR_RC: $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    [ -n "$pkr_bad" ] || { gpgv --keyring "$r/kernrift-archive-keyring.gpg" "$r/InRelease" > /dev/null 2>&1 \
+        && gpgv --keyring "$r/kernrift-archive-keyring.gpg" "$r/Release.gpg" "$r/Release" > /dev/null 2>&1; } \
+        || pkr_bad="the installed signatures do not verify against the live keyring"
+    [ -n "$pkr_bad" ] || [ "$k0" = "$k1" ] || pkr_bad="a public-key file was rewritten"
+    [ -n "$pkr_bad" ] || gzip -cd "$r/Packages.gz" | cmp -s - "$r/Packages" || pkr_bad="the installed Packages.gz is not Packages"
+    [ -n "$pkr_bad" ] || [ -z "$(ls -a "$r" | grep '^\.staging')" ] || pkr_bad="a staging directory was left"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_run_ok: PASS (signed with the live keyring's key; gpgv against the live keyring; public-key files untouched)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_run_ok ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_signing_key_must_match_live; then
+    # a secret key other than the live keyring's, a KEY that matches two keys, and one that matches none:
+    # each refused before staging, nothing written
+    r="$PKR/repo_sign_key"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FB" "" "--key=$PKR_FB is $PKR_FB, but the live keyring's key is $PKR_FA")
+    [ -n "$pkr_bad" ] || pkr_bad=$(pkr_sign_refused "$r" "kr-test.invalid" "" "--key=kr-test.invalid matches 2 secret keys")
+    [ -n "$pkr_bad" ] || pkr_bad=$(pkr_sign_refused "$r" "nobody@kr-test.invalid" "" "no secret key 'nobody@kr-test.invalid'")
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_signing_key_must_match_live: PASS (another key, an ambiguous key, an unknown key: refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_signing_key_must_match_live ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_sign_refuses_krsh_mismatch; then
+    # the tag's packaging/kr.sh differs from the packages' usr/bin/kr: refused
+    r="$PKR/repo_sign_krsh"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    { cat "$PKR_ROOT/packaging/kr.sh"; echo '# not the packaged one'; } > "$PKR/krsh_serve"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "usr/bin/kr is not packaging/kr.sh of the v$PKR_VER tag")
+    cp "$PKR_ROOT/packaging/kr.sh" "$PKR/krsh_serve"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_krsh_mismatch: PASS (a usr/bin/kr that is not the tag's kr.sh refused)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_krsh_mismatch ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_failure_leaves_live_metadata; then
+    # Failing signing runs on a repo with live signed metadata: a bad .deb (refused before anything is built);
+    # a corrupt Packages.gz, a live Release whose header differs from the one a run writes (Origin), a gpg that
+    # cannot sign, and one whose InRelease does not verify (all four after the staging directory is built).
+    mkdir -p "$PKR/shim_gz" "$PKR/shim_nosign"
+    printf '#!/bin/sh\ncase "$1" in -9cn) printf "not gzip"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(command -v gzip)" > "$PKR/shim_gz/gzip"
+    printf '#!/bin/sh\ncase " $* " in *" -abs "*|*" --clearsign "*) echo "gpg shim: cannot sign" >&2; exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v gpg)" > "$PKR/shim_nosign/gpg"
+    mkdir -p "$PKR/shim_badsig"
+    printf '#!/bin/sh\ncase " $* " in *" --clearsign "*) o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; echo "not a signature" > "$o"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(command -v gpg)" > "$PKR/shim_badsig/gpg"
+    chmod +x "$PKR/shim_gz/gzip" "$PKR/shim_nosign/gpg" "$PKR/shim_badsig/gpg"
+    pkr_bad=""
+    for leg in bad_deb gz_corrupt header_differs sign_fails bad_signature; do
+        r="$PKR/repo_live_$leg"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+        case $leg in
+            bad_deb) cp "$PKR_L_amd64" "$r/debs/"; pkr_index "$r"
+                     pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "a local build") ;;
+            gz_corrupt) pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_gz" "Packages.gz is not a valid gzip file") ;;
+            header_differs) sed -i 's/^Origin: KernRift$/Origin: Elsewhere/' "$r/Release"
+                            pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "the new Release header differs from the live one") ;;
+            sign_fails) want="gpg could not sign Release"
+                        command -v dpkg-scanpackages > /dev/null 2>&1 || want="dpkg-scanpackages (dpkg-dev) is required"
+                        pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_nosign" "$want") ;;
+            bad_signature) pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_badsig" "InRelease does not verify against the live keyring") ;;
+        esac
+        [ -z "$pkr_bad" ] || { pkr_bad="$leg: $pkr_bad"; break; }
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_failure_leaves_live_metadata: PASS (bad .deb; corrupt Packages.gz, a changed Release header, a signing failure, an unverifiable InRelease: live metadata byte-identical, staging removed)"
     else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_failure_leaves_live_metadata ($pkr_bad)"; fi
 fi
+[ -d "$PKR_GH" ] && { GNUPGHOME="$PKR_GH" gpgconf --kill all > /dev/null 2>&1; GNUPGHOME="$PKR_GH" gpgconf --remove-socketdir > /dev/null 2>&1; }
 
 TOTAL=$((TOTAL + 1))
 # The option parser accepts exactly --check-only, --key=, --sums= (and rejects any other -option); the only

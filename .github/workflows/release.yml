@@ -190,14 +190,25 @@ jobs:
     # kr.sh wrapper finding kr-bin beside it). update-packaging needs this job, so a formula that does not
     # install never reaches main, the tap or the AUR. Current Homebrew refuses to install a formula from a
     # bare path, so it goes through a throwaway local tap.
-    name: Homebrew install + test of the generated formula
+    # Both macOS architectures: macos-latest is arm64 (the formula's on_arm branch), macos-26-intel x86_64
+    # (on_intel). The formula's on_linux branches are not installed here; the .deb / AUR rows and
+    # aur.yml cover the Linux packages.
+    name: Homebrew install + test of the generated formula (${{ matrix.runner }})
     needs: build-release
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    # read-only: this job only installs and tests; nothing it runs can push
+    permissions:
+      contents: read
     steps:
       - name: Checkout main
         uses: actions/checkout@v5
         with:
           ref: main
+          persist-credentials: false
       - name: Generate the formula from the published release
         run: |
           VERSION="${GITHUB_REF_NAME#v}"

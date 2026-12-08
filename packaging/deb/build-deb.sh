@@ -59,7 +59,8 @@ build_deb() {
     local arch="$1" asset_arch="$2" want_machine="$3"
     local name="kernrift_${VERSION}_${arch}"
     [ -n "$LOCAL" ] && name="${name}_local"
-    local PKG; PKG="$(mktemp -d)/$name"
+    # the package tree lives inside OUT, so the EXIT trap removes it on every path (a die included)
+    local PKG="$OUT/tree.$arch/$name"
     mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/kernrift/std" "$PKG/usr/share/doc/kernrift"
 
     fetch_asset "krc-linux-$asset_arch" "$PKG/usr/bin/krc"
@@ -111,12 +112,13 @@ Description: Self-hosted systems language compiler for kernel and bare-metal dev
  bitfield operations, signed comparisons, slice parameters, and a freestanding
  mode for targets with no operating system.
  .
- The compiler is a single static binary with zero dependencies.
+ krc is a single static binary with no dependencies; the kr launcher is a
+ bash script that runs the kr-bin runner.
 EOF
     } > "$PKG/DEBIAN/control"
 
     dpkg-deb --build --root-owner-group "$PKG" "$OUT/$name.deb" > /dev/null
-    rm -rf "$(dirname "$PKG")"
+    rm -rf "$OUT/tree.$arch"
     dpkg-deb -f "$OUT/$name.deb" Provides | grep -qx 'krc, kr' || die "$name.deb: no 'Provides: krc, kr'"
 }
 

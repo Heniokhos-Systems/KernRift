@@ -530,22 +530,28 @@ install `kr.exe`: the wrapper is a POSIX script.
 **The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
 script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
 (Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
-`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS`, the `Packages` index lists every `.deb` with its real
-Size and SHA256, and `Release` matches `Packages`. It builds and signs in a staging directory, verifies both
-signatures with `gpgv`, and only then renames the files into place: a failure leaves the published metadata as it
-was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
+`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS` and its `kr` the tag's `packaging/kr.sh`, the
+`Packages` index lists every `.deb` with its real Size and SHA256, `Packages.gz` is `Packages` gzipped, and
+`Release` matches them with the live `Release`'s header. The signing key must be exactly one secret key whose
+fingerprint is the one key of the live `kernrift-archive-keyring.gpg` -- a wrong or ambiguous `--key=` is refused,
+and the published public-key files are never rewritten. It builds and signs in a staging directory, verifies both
+signatures with `gpgv` against the live keyring, and only then renames the files into place: a failure leaves the
+published metadata as it was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
 builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
 refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
 with fewer than 30 stdlib modules -- both packages or neither.
 
-**The release installs and tests the Homebrew formula on macOS.** A release job installs the generated formula
-through a local tap and runs `brew test` (`krc` builds a program that imports `std/`; `krc --version`; `kr
+**The release installs and tests the Homebrew formula on macOS.** A release job (read-only; arm64 and Intel
+runners) installs the generated formula through a local tap and runs `brew test` (`krc` builds a program that imports `std/`; `krc --version`; `kr
 --version` through the wrapper). The manifests are committed and published only after it passes.
 
-Sixteen rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
-good fixture and on one fixture per refusal; a failed signing run leaving the live metadata byte-identical; no
-option or environment variable that skips a check; no key material under `packaging/`; and the generator's
-manifests (run offline) installing the wrapper.
+Nineteen rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
+against the live keyring, the other key, an ambiguous and an unknown one refused, a `kr` that is not the tag's
+`kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
+an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
+skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
+wrapper.
 
 ### Tests / infrastructure
 
