@@ -380,6 +380,15 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   suite_riscv32 hosted rows; no target_none, bare-metal, x86_64, PE, Mach-O or
 #   xtensa row. Against TN_PIN the nine not already listed are the last nine
 #   lines of the list.
+# kr-w32-affinity-imports: six kernel32 imports (GetCurrentThread,
+#   GetLogicalProcessorInformationEx, Set/GetThreadGroupAffinity,
+#   GetCurrentProcessorNumberEx, GetActiveProcessorCount) and 40-byte hint/name
+#   entries: every PE's .idata page and every IAT reference move. Measured
+#   against main before it (TN_BASE=f7e5d420, G1_MOVED_WANT=the 14 rows):
+#   exactly these 14 move, exit statuses unchanged -- debug_{arm64,x86_64}_windows,
+#   fat_krc, fat_probe, krc_{arm64,x86_64}_pe, krc_{arm64,x86_64}_windows_ir,
+#   probe_{arm64,x86_64}_pe, probe_{arm64,x86_64}_windows_{ir,legacy}; no ELF,
+#   Mach-O, COFF object, bare-metal, riscv32 or xtensa row.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
