@@ -12,9 +12,11 @@ All notable changes to `kernriftc` are documented in this file.
 `--legacy` (callable as `extern fn <Export>`, and declared in std/win32.kr as `_kr_w32_<Export>`); the threads
 library's Windows arms (#439, FT-K1) use them. Hint/name entries are now 40 bytes, so an import name may have up to
 37 characters (`GetLogicalProcessorInformationEx` has 32), and every PE's import table is checked at emit time (each
-DLL's run of slots contiguous and closed by its terminator). Every PE image therefore changes byte for byte against
-an older compiler's -- its .idata and every IAT reference (the IAT starts 48 bytes later) -- with no change in
-behaviour. `--minimal-imports` is unaffected: the six are kernel32 imports.
+DLL's run of slots contiguous and closed by its terminator, and every `IAT_<Export>` constant naming its own slot).
+Every PE image therefore changes byte for byte against an older compiler's, with no change in behaviour: the whole
+.idata page, and every IAT reference in the code -- a kernel32 reference moves +48 bytes (the IAT region starts
+6 slots later), a ws2_32 / bcrypt reference +96 (those slots also shift by 6). `--minimal-imports` is unaffected:
+the six are kernel32 imports.
 
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
