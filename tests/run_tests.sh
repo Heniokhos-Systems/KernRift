@@ -38675,6 +38675,10 @@ wfe_win win_alloc_wrap_windows_wine_legacy legacy win_alloc_wrap "$WFE_FX/win_al
 # pe-unwind's unwind tables changed every PE; 233af31's md5s held before that.
 # A change here that is intended -- a later codegen change -- re-pins the file
 # with its reason in the commit.
+# Re-pinned by kr-w32-affinity-imports (six kernel32 imports, 40-byte hint/name
+# entries): every PE's .idata and IAT references moved; the four old/new pairs
+# were checked import-reference by import-reference (each moved reference names
+# the same import), so print's code itself did not change.
 TOTAL=$((TOTAL + 1))
 WFE_PB=""
 for WFE_V in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy"; do
