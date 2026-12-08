@@ -3726,7 +3726,10 @@ Windows build that produces an executable (`--target=windows --emit=pe`, and
 the two Windows slices of a fat build), an `extern fn` whose name is one of the
 imports every KernRift PE carries — the kernel32 set (`ExitProcess`,
 `GetStdHandle`, `WriteFile`, `CreateFileA`, `ReadFile`, `CloseHandle`,
-`VirtualAlloc`, `VirtualFree`, ...), the ws2_32 set (`WSAStartup`, `socket`,
+`VirtualAlloc`, `VirtualFree`, ..., and for threads `GetCurrentThread`,
+`GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`,
+`GetThreadGroupAffinity`, `GetCurrentProcessorNumberEx`,
+`GetActiveProcessorCount`), the ws2_32 set (`WSAStartup`, `socket`,
 `connect`, `send`, `recv`, `bind`, `listen`, `accept`, `select`, ...) and
 `BCryptGenRandom` — is bound by the Windows loader: each call is an indirect
 call through that import's IAT slot, using the Windows calling convention

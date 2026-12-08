@@ -6,6 +6,16 @@ All notable changes to `kernriftc` are documented in this file.
 
 ### Added
 
+**Six kernel32 imports for threads (kr-w32-affinity-imports).** `GetCurrentThread`,
+`GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`, `GetThreadGroupAffinity`,
+`GetCurrentProcessorNumberEx` and `GetActiveProcessorCount` are built-in PE imports on x86_64 and arm64, IR and
+`--legacy` (callable as `extern fn <Export>`, and declared in std/win32.kr as `_kr_w32_<Export>`); the threads
+library's Windows arms (#439, FT-K1) use them. Hint/name entries are now 40 bytes, so an import name may have up to
+37 characters (`GetLogicalProcessorInformationEx` has 32), and every PE's import table is checked at emit time (each
+DLL's run of slots contiguous and closed by its terminator). Every PE image therefore changes byte for byte against
+an older compiler's -- its .idata and every IAT reference (the IAT starts 48 bytes later) -- with no change in
+behaviour. `--minimal-imports` is unaffected: the six are kernel32 imports.
+
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
 `clflush [reg+disp]` (`0F AE /7`) takes any 64-bit base register and a 0..0x7FFFFFFF displacement

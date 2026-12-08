@@ -18853,9 +18853,10 @@ fi
 # non-NUL-terminated prefix of a longer buffer, and the sentinel for an
 # unknown name, a strict prefix ("sen") and an extension ("sendx"). The
 # kernel32 tail (VirtualProtect 19, Sleep 20, GetCPInfo 21, GetLastError
-# 22), ws2_32's getsockname (37) and the four datagram/connect imports
-# (sendto 41, recvfrom 42, ioctlsocket 43, getsockopt 44) and sys_net_ifaces'
-# WSAIoctl (45, also through `_kr_w32_`; "WSAIoct" does not match) resolve;
+# 22, LoadLibraryA 23, GetProcAddress 24, and kr-w32-affinity-imports' six at
+# 25..30), ws2_32's getsockname (45) and the four datagram/connect imports
+# (sendto 49, recvfrom 50, ioctlsocket 51, getsockopt 52) and sys_net_ifaces'
+# WSAIoctl (53, also through `_kr_w32_`; "WSAIoct" does not match) resolve;
 # the three slot-16..18 kernel32 names std now calls resolve unchanged. The reserved
 # `_kr_w32_` prefix (std's Win32 externs) strips to the
 # real export: `_kr_w32_send` -> send's slot. NOT stripped, each its own
@@ -18874,6 +18875,9 @@ sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DI
 cat >> "$PIS_SRC" <<'KREOF'
 // argv[1] picks the check set (kr-w32-affinity-imports, plan review Minor 2): `lookup` = the name -> slot table,
 // `selfcheck` = pe_idata_layout_ok on test layouts -- separate runs, so neither can mask the other.
+// The compiler fills these at entry (as std/args.kr declares them).
+@shared static u64 cli_argc
+@shared static u64 cli_argv
 static u64[24] pis_names       // a test slot-name table: one C-string pointer (or 0, a terminator) per slot
 static u64[8] pis_first
 static u64[8] pis_term
