@@ -609,6 +609,69 @@ fn ir_emit_arm32_insn(uint64 ii) {
         return
     }
 
+    // ----- VFPv3 f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        emit_u32_le(0xEE000A90 | ((b_reg & 0xF) << 12)) // vmov s1, b_reg
+        if op == 20 { emit_u32_le(0xEE300A20) }         // vadd.f32 s0, s0, s1
+        if op == 21 { emit_u32_le(0xEE300A60) }         // vsub.f32 s0, s0, s1
+        if op == 22 { emit_u32_le(0xEE200A20) }         // vmul.f32 s0, s0, s1
+        if op == 23 { emit_u32_le(0xEE800A20) }         // vdiv.f32 s0, s0, s1
+        emit_u32_le(0xEE100A10 | ((d & 0xF) << 12))     // vmov d, s0
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- VFPv3 f32 comparisons: EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        emit_u32_le(0xEE000A90 | ((b_reg & 0xF) << 12)) // vmov s1, b_reg
+        emit_u32_le(0xEEB40A60)                         // vcmp.f32 s0, s1
+        emit_u32_le(0xEEF1FA10)                         // vmrs APSR_nzcv, fpscr
+        uint64 cond = A32_COND_EQ
+        if op == 99  { cond = A32_COND_NE }
+        if op == 25  { cond = 4 }                       // MI (ordered <)
+        if op == 100 { cond = A32_COND_LS }             // LS (ordered <=)
+        if op == 101 { cond = A32_COND_GT }             // GT (ordered >)
+        if op == 102 { cond = A32_COND_GE }             // GE (ordered >=)
+        a32_mov_cond_imm8(A32_COND_AL, d, 0)
+        a32_mov_cond_imm8(cond, d, 1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- F32TOF64(103) / F64TOF32(104): 32-bit float representation passthrough -----
+    if op == 103 || op == 104 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, a_reg)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- VFPv3 f32 conversions & sqrt: ITOF(26)/ITOF32(107), FTOI(27)/FTOI32(108), FSQRT32(118) -----
+    if op == 26 || op == 27 || op == 107 || op == 108 || op == 118 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        if op == 26 || op == 107 { emit_u32_le(0xEEB80AC0) } // vcvt.f32.s32 s0, s0
+        if op == 27 || op == 108 { emit_u32_le(0xEEBD0AC0) } // vcvt.s32.f32 s0, s0
+        if op == 118 { emit_u32_le(0xEEB10AC0) }             // vsqrt.f32 s0, s0
+        emit_u32_le(0xEE100A10 | ((d & 0xF) << 12))          // vmov d, s0
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
     // ----- IR_LOAD (30) & IR_VLOAD (95) -----
     if op == 30 || op == 95 {
         uint64 width = imm
@@ -818,6 +881,107 @@ fn ir_emit_arm32_insn(uint64 ii) {
         if d == 0xFFFFFFFF { d = A32_T0 }
         a32_sub_reg(d, A32_R0, A32_R1)
         if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_STR_EQ (75): NUL-terminated string equality -----
+    if op == 75 {
+        uint64 se_a = a32_resolve_src(s1_v, A32_T0)
+        uint64 se_b = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, se_a)
+        a32_mov(A32_R1, se_b)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        uint64 se_loop = out_len
+        a32_ldrb_u12(A32_R2, A32_R0, 0)
+        a32_ldrb_u12(A32_R3, A32_R1, 0)
+        a32_cmp_reg(A32_R2, A32_R3)
+        uint64 se_ne = out_len
+        a32_bcond(A32_COND_NE, 8)
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 se_eq = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_add_imm8(A32_R1, A32_R1, 1)
+        a32_b(se_loop - out_len)
+        patch_u32(se_ne, a32_b_word(A32_COND_NE, out_len - se_ne))
+        a32_li(d, 0)
+        uint64 se_done = out_len
+        a32_b(8)
+        patch_u32(se_eq, a32_b_word(A32_COND_EQ, out_len - se_eq))
+        a32_li(d, 1)
+        patch_u32(se_done, a32_b_word(A32_COND_AL, out_len - se_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMCMP (88): fixed-length byte compare (imm = literal byte len) -----
+    if op == 88 {
+        uint64 mc_a = a32_resolve_src(s1_v, A32_T0)
+        uint64 mc_b = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, mc_a)
+        a32_mov(A32_R1, mc_b)
+        a32_li(A32_R2, imm)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 1)
+        uint64 cmp_loop = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 cmp_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_ldrb_u12(A32_R3, A32_R0, 0)
+        a32_ldrb_u12(A32_T1, A32_R1, 0)
+        a32_cmp_reg(A32_R3, A32_T1)
+        uint64 cmp_ne = out_len
+        a32_bcond(A32_COND_NE, 8)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_add_imm8(A32_R1, A32_R1, 1)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_b(cmp_loop - out_len)
+        patch_u32(cmp_ne, a32_b_word(A32_COND_NE, out_len - cmp_ne))
+        a32_li(d, 0)
+        patch_u32(cmp_done, a32_b_word(A32_COND_EQ, out_len - cmp_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_UINT (74): format unsigned u32 (s2) into buf (s1), return len -----
+    if op == 74 {
+        uint64 fu_buf = a32_resolve_src(s1_v, A32_T0)
+        uint64 fu_val = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, fu_buf)            // r0 = out buf cursor
+        a32_mov(A32_R1, fu_val)            // r1 = remaining val
+        a32_li(A32_R2, 0)                  // r2 = digit count
+        a32_add_sp_off(A32_R3, ir_a32_scratch_off) // r3 = scratch base
+        a32_li(A32_T1, 10)                 // r7 = 10
+        uint64 fu_loop = out_len
+        a32_udiv(A32_T0, A32_R1, A32_T1)   // r12 = val / 10
+        a32_mls(A32_T1, A32_T0, A32_T1, A32_R1) // r7 = val % 10
+        a32_add_imm8(A32_T1, A32_T1, 48)   // r7 += '0'
+        a32_add_reg(A32_R1, A32_R3, A32_R2) // r1 = scratch + count
+        a32_strb_u12(A32_T1, A32_R1, 0)
+        a32_add_imm8(A32_R2, A32_R2, 1)
+        a32_mov(A32_R1, A32_T0)            // val = quotient
+        a32_li(A32_T1, 10)                 // restore r7 = 10
+        a32_cmp_imm8(A32_R1, 0)
+        a32_bcond(A32_COND_NE, fu_loop - out_len)
+        // Save digit count in r7 (T1), copy reversed digits to buf
+        a32_mov(A32_T1, A32_R2)
+        uint64 fu_copy = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 fu_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_add_reg(A32_R1, A32_R3, A32_R2)
+        a32_ldrb_u12(A32_T0, A32_R1, 0)
+        a32_strb_u12(A32_T0, A32_R0, 0)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_b(fu_copy - out_len)
+        patch_u32(fu_done, a32_b_word(A32_COND_EQ, out_len - fu_done))
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, A32_T1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
         return
     }
 
@@ -1041,6 +1205,33 @@ fn ir_arm32_gen(uint64 fn_node) {
                 sslot = sslot + 1
             }
             sc = sc + 1
+        }
+        // Hosted main() entry trampoline: capture argc/argv/envp from process stack (ILP32, 4-byte slots)
+        uint32 fn_name_tok_tr = ast_data1(fn_node)
+        uint64 wnt_tr = fn_name_tok_tr
+        if tok_matches(wnt_tr, "main", 4) != 0 && freestanding == 0 {
+            uint64 argc_off = static_lookup_by_name("cli_argc", 8)
+            if argc_off != 0xFFFFFFFF {
+                a32_ldr_sp(A32_R0, total_frame)
+                a32_emit_pcrel_triple(A32_T1, 1, argc_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
+            uint64 argv_off = static_lookup_by_name("cli_argv", 8)
+            if argv_off != 0xFFFFFFFF {
+                a32_add_sp_off(A32_R0, total_frame + 4)
+                a32_emit_pcrel_triple(A32_T1, 1, argv_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
+            uint64 envp_off = static_lookup_by_name("cli_envp", 8)
+            if envp_off != 0xFFFFFFFF {
+                a32_add_sp_off(A32_R0, total_frame + 4)
+                a32_ldr_sp(A32_R1, total_frame)
+                a32_add_imm8(A32_R1, A32_R1, 1)
+                a32_lsl_imm(A32_R1, A32_R1, 2)
+                a32_add_reg(A32_R0, A32_R0, A32_R1)
+                a32_emit_pcrel_triple(A32_T1, 1, envp_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
         }
     }
 

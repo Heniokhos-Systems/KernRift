@@ -279,5 +279,95 @@ else
     fail "06_armeabi_v7a_apk (compile failed: $(cat "$TMP/06_apk.err"))"
 fi
 
+# 7. str_eq, memcpy, memset, fmt_uint, cli_argc/cli_argv
+cat > "$TMP/07_builtins_cli.kr" << 'EOF'
+static u32 cli_argc = 0
+static u32 cli_argv = 0
+static u32 cli_envp = 0
+
+fn main() -> u32 {
+    if str_eq("kernrift", "kernrift") != 1 { return 1 }
+    if str_eq("kernrift", "kernrifx") != 0 { return 2 }
+
+    u8[32] buf
+    memset(buf, 65, 16)
+    u8 b0 = 0
+    u8 b15 = 0
+    unsafe { *(buf as u8) -> b0 }
+    unsafe { *((buf + 15) as u8) -> b15 }
+    if b0 != 65 || b15 != 65 { return 3 }
+
+    u8[32] dst
+    memcpy(dst, "hello!", 7)
+    if str_eq(dst, "hello!") != 1 { return 4 }
+
+    u8[32] num
+    u32 n0 = fmt_uint(num, 0)
+    unsafe { *((num + n0) as u8) = 0 }
+    if n0 != 1 || str_eq(num, "0") != 1 { return 5 }
+
+    u32 n1 = fmt_uint(num, 123456789)
+    unsafe { *((num + n1) as u8) = 0 }
+    if n1 != 9 || str_eq(num, "123456789") != 1 { return 6 }
+
+    // Verify cli_argc / cli_argv trampoline (called with: prog alpha beta)
+    if cli_argc != 3 { return 7 }
+    u32 a1 = 0; u32 a2 = 0
+    unsafe { *((cli_argv + 4) as u32) -> a1 }
+    unsafe { *((cli_argv + 8) as u32) -> a2 }
+    if str_eq(a1, "alpha") != 1 { return 8 }
+    if str_eq(a2, "beta") != 1 { return 9 }
+
+    write(1, num, n1)
+    return 42
+}
+EOF
+if "$KRC" --arch=arm32 --target=linux "$TMP/07_builtins_cli.kr" -o "$TMP/07_builtins_cli" >/dev/null 2>"$TMP/07.err"; then
+    set +e
+    OUT7="$(qemu-arm "$TMP/07_builtins_cli" alpha beta 2>&1)"
+    RC7=$?
+    set -e
+    if [ "$RC7" -eq 42 ] && [ "$OUT7" = "123456789" ]; then
+        ok "07_builtins_cli (str_eq, memcpy, memset, fmt_uint, cli_argc/argv, rc=42)"
+    else
+        fail "07_builtins_cli (rc=$RC7 out='$OUT7')"
+    fi
+else
+    fail "07_builtins_cli (compile failed: $(cat "$TMP/07.err"))"
+fi
+
+# 8. VFPv3 hardware f32 arithmetic, conversions, and IEEE-754 comparisons
+cat > "$TMP/08_vfp3_f32.kr" << 'EOF'
+fn main() -> u32 {
+    f32 a = 10.5f
+    f32 b = 2.5f
+    f32 s = a + b       // 13.0
+    f32 d = a - b       // 8.0
+    f32 p = d * b       // 20.0
+    f32 q = p / 4.0f    // 5.0
+    if s != 13.0f { return 1 }
+    if d != 8.0f { return 2 }
+    if p != 20.0f { return 3 }
+    if q != 5.0f { return 4 }
+
+    if !(b < a) { return 5 }
+    if !(a > b) { return 6 }
+    if !(b <= 2.5f) { return 7 }
+    if !(a >= 10.5f) { return 8 }
+    if a < b { return 9 }
+
+    f32 neg = 0.0f - 3.5f
+    if !(neg < 0.0f) { return 10 }
+
+    i32 iv = f32_to_int(s + p + 9.0f) // 13 + 20 + 9 = 42
+    if iv != 42 { return 11 }
+    f32 back = int_to_f32(iv)
+    if back != 42.0f { return 12 }
+
+    return iv
+}
+EOF
+run_qemu_test "08_vfp3_f32" "$TMP/08_vfp3_f32.kr" 42
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
