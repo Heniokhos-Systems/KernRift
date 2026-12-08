@@ -371,6 +371,15 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   the only row that was not already listed is probe_arm64_macho (measured
 #   with main 6440165a's own compiler: it, and nothing else, differed unlisted;
 #   krc_arm64_macho was listed by an earlier change).
+# #440: exit(), main()'s epilogue and the --debug traps of Linux / Android arm64
+#   and riscv32 use exit_group (94), not exit (93) -- one immediate per site, no
+#   size change. Measured against main before #440 (TN_BASE=50d7eedb,
+#   G1_MOVED_WANT=the 28 rows): exactly these 28 move, exit statuses unchanged --
+#   every arm64 linux / android row (ir, legacy, obj, asm), debug_arm64_{linux,
+#   android}, fat_krc, fat_probe, rv32_hosted_{arith,bmarr} and the six
+#   suite_riscv32 hosted rows; no target_none, bare-metal, x86_64, PE, Mach-O or
+#   xtensa row. Against TN_PIN the nine not already listed are the last nine
+#   lines of the list.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -464,7 +473,16 @@ probe_arm64_android_ir
 probe_arm64_pe
 probe_x86_64_android_ir
 probe_x86_64_pe
-probe_arm64_macho"
+probe_arm64_macho
+probe_arm64_android_asm
+probe_arm64_linux_asm
+probe_arm64_linux_ir
+suite_riscv32_emit_asm_examples_riscv_hosted_asm_sample_kr
+suite_riscv32_emit_asm_examples_riscv_hosted_asm_sysfence_sample_kr
+suite_riscv32_examples_riscv_hosted_echo_argv_kr
+suite_riscv32_examples_riscv_hosted_exit_code_kr
+suite_riscv32_examples_riscv_hosted_heap_kr
+suite_riscv32_examples_riscv_hosted_hello_kr"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 

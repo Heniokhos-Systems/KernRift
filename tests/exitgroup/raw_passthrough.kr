@@ -1,0 +1,8 @@
+// #440 row exit_group_syscall_raw_passthrough_<arch>_<be>: syscall_raw passes its number through unchanged, so
+// THR_EXIT (Linux's thread-only exit) ends only main's thread; the other thread then ends the process with
+// exit_group(42). Status 42; were syscall_raw remapped to exit_group, the status would be 5.
+fn main() {
+    spawn_late_exit42()
+    syscall_raw(THR_EXIT, 5, 0, 0, 0, 0, 0)
+    exit(6)
+}

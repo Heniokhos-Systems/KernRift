@@ -939,7 +939,7 @@ fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
         return abstract_nr
     }
     // Linux (0) and Android (3): ARM64 Linux syscall numbers
-    if abstract_nr == 231 { return 93 }    // exit_group -> exit (93)
+    if abstract_nr == 231 { return A64_LINUX_EXIT_GROUP }    // exit_group (94), the whole process (#440)
     if abstract_nr == 1 { return 64 }      // write -> 64
     if abstract_nr == 0 { return 63 }      // read -> 63
     if abstract_nr == 2 { return 56 }      // open -> openat (56)
@@ -1378,7 +1378,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             uint64 dz_cbnz = out_len
             emit_a64(0xB5000000 | (b_reg & 0x1F))   // CBNZ xB, skip — patched below
             emit_a64_mov_imm(0, 1)
-            emit_a64_mov_imm(8, 93)                  // exit syscall
+            emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)   // exit_group syscall
             emit_a64_svc("/ divide-by-zero check (--debug)")
             uint64 dz_delta = out_len - dz_cbnz
             patch_u32(dz_cbnz, 0xB5000000 | (a64_check_b19(dz_delta) << 5) | (b_reg & 0x1F))
@@ -1400,7 +1400,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             uint64 dz_cbnz = out_len
             emit_a64(0xB5000000 | (b_reg & 0x1F))
             emit_a64_mov_imm(0, 1)
-            emit_a64_mov_imm(8, 93)
+            emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)
             emit_a64_svc("% divide-by-zero check (--debug)")
             uint64 dz_delta = out_len - dz_cbnz
             patch_u32(dz_cbnz, 0xB5000000 | (a64_check_b19(dz_delta) << 5) | (b_reg & 0x1F))
@@ -1425,7 +1425,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             uint64 dz_cbnz = out_len
             emit_a64(0xB5000000 | (b_reg & 0x1F))
             emit_a64_mov_imm(0, 1)
-            emit_a64_mov_imm(8, 93)
+            emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)
             emit_a64_svc("/ divide-by-zero check (--debug)")
             uint64 dz_delta = out_len - dz_cbnz
             patch_u32(dz_cbnz, 0xB5000000 | (a64_check_b19(dz_delta) << 5) | (b_reg & 0x1F))
@@ -1447,7 +1447,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             uint64 dz_cbnz = out_len
             emit_a64(0xB5000000 | (b_reg & 0x1F))
             emit_a64_mov_imm(0, 1)
-            emit_a64_mov_imm(8, 93)
+            emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)
             emit_a64_svc("% divide-by-zero check (--debug)")
             uint64 dz_delta = out_len - dz_cbnz
             patch_u32(dz_cbnz, 0xB5000000 | (a64_check_b19(dz_delta) << 5) | (b_reg & 0x1F))
@@ -3217,7 +3217,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
         if target_os == 1 {
             emit_a64_mov_imm(16, 1)                        // macOS: exit = 1 via x16
         } else {
-            emit_a64_mov_imm(8, 93)                        // Linux/Android: exit = 93 via x8
+            emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)      // Linux/Android: exit_group = 94 via x8
         }
         emit_a64_svc_word(0xD4000001, "array bounds check (--debug)")                               // SVC #0
         return
@@ -4280,7 +4280,7 @@ fn ir_emit_arm64_function(uint64 fn_node) {
             if target_os == 2 {
                 emit_a64_win_call_iat(0)
             } else {
-                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }
+                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }
                 emit_a64_svc("main() epilogue auto-exit")
             }
         }

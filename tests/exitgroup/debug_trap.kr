@@ -1,0 +1,13 @@
+// #440 row exit_group_debug_trap_<arch>_<be> (built with --debug): an array index out of range (a runtime 5 into
+// a 4-element array) with another thread blocked -> the bounds trap's status 1 at once. (The bounds check is the
+// --debug trap every arm64 and x86_64 backend emits; x86_64 IR has no divide-by-zero check -- the hardware #DE
+// kills the process there -- so the division sites are covered by the scan rows.)
+static u64[4] arr
+static u64 idx = 5
+static u64 sink = 0
+
+fn main() {
+    spawn_blocker()
+    sink = arr[idx]
+    exit(5)
+}

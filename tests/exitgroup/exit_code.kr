@@ -1,0 +1,5 @@
+// #440 row exit_group_exit_code_<arch>_<be>: exit(7) with another thread blocked -> status 7 at once.
+fn main() {
+    spawn_blocker()
+    exit(7)
+}

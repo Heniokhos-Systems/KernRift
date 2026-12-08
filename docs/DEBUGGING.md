@@ -108,7 +108,7 @@ mov  x11, #4          // the declared element count
 cmp  x0, x11          // SUBS XZR, X0, X11 — unsigned
 b.lo <after>          // in range (0..3): skip the trap
 mov  x0, #1           // exit code 1
-mov  x8, #93          // Linux __NR_exit; x16 / #1 on macOS
+mov  x8, #94          // Linux exit_group; x16 / #1 on macOS
 svc  #0               // Windows: BLR through the IAT to ExitProcess
 <after>:
 ```
