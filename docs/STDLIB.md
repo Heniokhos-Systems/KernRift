@@ -1,14 +1,14 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **55 modules, 731 functions**. This
-document covers the **19 general-purpose modules** in the index below (307 of
-those functions). The other **36 modules (423 functions) are not documented
-here** — read their source directly. They fall into four groups:
+The standard library lives in `std/*.kr` — **56 modules, 781 functions**. This
+document covers the **19 general-purpose modules** in the index below (315 of
+those functions). The other **37 modules (466 functions) are not documented
+here** — read their source directly. They fall into five groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
   `fw_cfg_mmio`, `gzip`, `heap_bump`, `idt`, `mouse`, `pci`, `pci_core`,
   `pci_ecam`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `uart_pl011`,
-  `vga_text`, `x86` (19 modules, 265 functions);
+  `vga_text`, `x86` (19 modules, 267 functions);
 - the AMD GPU bring-up modules — `gc_init`, `gmc`, `gmc_constants`,
   `gpu_activate`, `gpu_cp_load`, `gpu_imu_load`, `gpu_mes_load`,
   `gpu_mes_queue`, `gpu_navi32`, `gpu_pm4`, `gpu_portable`, `gpu_queue`,
@@ -17,8 +17,10 @@ here** — read their source directly. They fall into four groups:
   stdio, exit, time; a Unix and a Windows backend), `args` (`sys_argc`/`sys_arg`)
   and `win32` (the `_kr_w32_`-prefixed Win32 imports, the Winsock lifecycle,
   the WSAGetLastError → errno map and the Win64 `fd_set`/`timeval` builders)
-  (3 modules, 33 functions);
-- `apexrift` (18 functions).
+  (3 modules, 54 functions);
+- `apexrift` (18 functions);
+- `android` (19 functions): NativeActivity, ANativeWindow, AInputQueue, EGL / GLESv3
+  and AAudio bindings for programs built with `--emit=apk`.
 
 **Three of those modules define no functions at all** — `gmc_constants`,
 `gpu_navi32` and `pci` are register and constant tables that other modules

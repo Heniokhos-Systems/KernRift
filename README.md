@@ -72,7 +72,7 @@ QEMU.
 | ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. |
 | Xtensa LX6 | 🟢 Real hardware | The backend behind the ESP32 row. Freestanding blobs flashed to real boards have carried downstream projects — including **CarRift**, an ESP32 CAN interface whose KernRift firmware drives a real TI VP230 transceiver, putting actual CANH/CANL on the wire at 500 kbit/s and round-tripping frames, verified 9 resets out of 9 on an ESP32-D0WD-V3. (Bench-validated at the target vehicle's bit rate; it has not yet been attached to a live vehicle bus.) Hosted ELF emission and `-c` relocatables are refused (`not yet implemented`), and neither is on the path to an MCU: you flash a blob, you do not link objects against an OS that isn't there. |
 | riscv32 (RV32IMC) | 🟠 **Unfinished — scaffolding** | Built as a stepping stone to the Xtensa backend, not as a target in its own right: a simpler 32-bit ISA to get the shared 32-bit code paths right before tackling Xtensa and the ESP32. It works as far as it goes — hosted ELF32 and `--freestanding` blobs build, `.o` emission works, verified under `qemu-riscv32-static` — but it is **not finished and nobody should build on it**. Its job was to make the target below possible. |
-| **The standard library on riscv32 / xtensa** | ⚪ **Out of scope by design** | `std/` targets 64-bit hosts: it is written in `u64` throughout, and on a 4-byte-word target the compiler refuses that outright — `error: 64-bit integers not supported on riscv32; use uint32`. So none of the 55 modules import on these targets, and that is the type system doing its job rather than a missing port. Embedded programs are written against the builtins and fixed-size types, which is what the ESP32 example does. |
+| **The standard library on riscv32 / xtensa** | ⚪ **Out of scope by design** | `std/` targets 64-bit hosts: it is written in `u64` throughout, and on a 4-byte-word target the compiler refuses that outright — `error: 64-bit integers not supported on riscv32; use uint32`. So none of the 56 modules import on these targets, and that is the type system doing its job rather than a missing port. Embedded programs are written against the builtins and fixed-size types, which is what the ESP32 example does. |
 
 So the general-purpose, library-backed coverage of this compiler is **x86_64 and
 ARM64**. The 32-bit backends exist for one reason: to put KernRift on an ESP32.
@@ -407,15 +407,16 @@ Compiler intrinsics — no imports needed.
 
 ## Standard Library
 
-55 modules, 731 functions, 12 176 lines in `std/`. The table below covers the
-19 general-purpose ones; the other 36 are the bare-metal drivers added for the
+56 modules, 781 functions, 13 026 lines in `std/`. The table below covers the
+19 general-purpose ones; the other 37 are the bare-metal drivers added for the
 boot work (`vga_text`, `serial`, `uart_16550`, `uart_pl011`, `ps2`, `mouse`,
 `pci`, `pci_core`, `pci_ecam`, `pci_port`, `idt`, `x86`, `ramfb`, `fw_cfg`,
 `fw_cfg_mmio`, `console`, `cstr`, `heap_bump`, `gzip`), the thirteen AMD GPU
 bring-up modules (`gc_init`, `gmc`, `gmc_constants`, `gpu_activate`,
 `gpu_cp_load`, `gpu_imu_load`, `gpu_mes_load`, `gpu_mes_queue`, `gpu_navi32`,
 `gpu_pm4`, `gpu_portable`, `gpu_queue`, `gpu_rlc_load`), the portable system
-layer (`sys`, `args`, `win32`) and `apexrift`, and are
+layer (`sys`, `args`, `win32`), `apexrift` and `android` (the NDK / EGL / AAudio
+bindings `--emit=apk` programs use), and are
 **not yet written up** in
 [docs/STDLIB.md](docs/STDLIB.md) — read the source for those.
 
@@ -476,7 +477,7 @@ About 96 000 lines of KernRift across the 33 source files the compiler is built 
 | `bcj.kr` | BCJ filters (x86_64 + AArch64) for compression |
 | `format_*.kr` | ELF, Mach-O, PE, AR, KRBO, KrboFat, esp-image, ARX |
 | `runner.kr` | `kr` — fat-binary slice extractor / launcher |
-| `std/*.kr` | Standard library (55 modules, 731 functions, 12 176 lines) |
+| `std/*.kr` | Standard library (56 modules, 781 functions, 13 026 lines) |
 
 ## Bootstrap
 
@@ -523,7 +524,7 @@ established by compiling a program that exercises the feature.
 | `f16` / `f32` / `f64` | Yes | **No** | **No** | **No** |
 | 64-bit integers (`u64` / `i64`) | Yes | **No** | **No** | **No** |
 | `exit()`, syscalls | Yes | Yes | **No** | **No** |
-| **Anything from `std/`** | Yes (55 modules) | **No** — `std/` is `u64` throughout, see the row above | **No** — same reason | **No** — same reason |
+| **Anything from `std/`** | Yes (56 modules) | **No** — `std/` is `u64` throughout, see the row above | **No** — same reason | **No** — same reason |
 | `.o` relocatable (`-c`) | Yes | Yes | Yes | **No** (`xtensa fixup resolution not yet implemented`) |
 
 The limitations are hard compile errors, not silent miscompiles:
