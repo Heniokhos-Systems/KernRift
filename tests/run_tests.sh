@@ -18759,7 +18759,7 @@ echo "--- PE import table: kernel32 + ws2_32 + bcrypt (fixed slots) ---"
 # it checks, and a bug in that arithmetic could cancel a bug in the
 # compiler's. A second literal golden checks the arm64 bytes as emitted.
 # What keeps the two from drifting apart when one is regenerated: everything
-# from the hint/name table on (offset 864 = golden line 55 onward) holds no
+# from the hint/name table on (offset 992 = golden line 63 onward) holds no
 # RVA, so it must be byte-identical between them -- checked below.
 # Regenerate (only for a DELIBERATE table change, after checking it with
 # `llvm-objdump -p`): build the fixture as below, then
@@ -18821,23 +18821,24 @@ pei_check() {
     fi
     rm -f "$PEI_OUT"
 }
-#                                                  .idata  SizeOf  FirstThunks (IAT region +488, then +0/+208/+392)
+#                                                  .idata  SizeOf  FirstThunks (IAT region +536, then +0/+256/+440:
+#                                                  kernel32 slot 0, ws2_32 32, bcrypt 55 -- kr-w32-affinity-imports)
 # x86_64 SizeOfImage includes the .pdata and .xdata pages after .idata (#143:
 # the x86_64 backends write unwind tables, split per the phase-2 review's M1);
 # .idata itself is unchanged.
 pei_check pe_imports_three_dlls x86_64 "$DIR/golden/pe_imports_x86_64.idata.hex" \
-    8192  20480  8680  8888  9072     # 0x2000 0x5000  0x21E8 0x22B8 0x2370
+    8192  20480  8728  8984  9168     # 0x2000 0x5000  0x2218 0x2318 0x23D0
 # arm64 SizeOfImage likewise includes the .pdata and .xdata pages (#143 A9b);
 # .idata is unchanged (the 0x400 arm64 headers move file offsets only).
 pei_check pe_imports_three_dlls_arm64 arm64 "$DIR/golden/pe_imports_arm64.idata.hex" \
-    12288 24576  12776 12984 13168    # 0x3000 0x6000  0x31E8 0x32B8 0x3370
+    12288 24576  12824 13080 13264    # 0x3000 0x6000  0x3218 0x3318 0x33D0
 # The RVA-free tail (hint/name table + DLL names) must match across the two
 # goldens, so regenerating one cannot quietly leave the other describing a
 # different table. Counted: it is the cross-arch half of the pin.
 TOTAL=$((TOTAL + 1))
 if [ -s "$DIR/golden/pe_imports_x86_64.idata.hex" ] && [ -s "$DIR/golden/pe_imports_arm64.idata.hex" ] \
-   && [ "$(sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "200" ] \
-   && sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '57,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
+   && [ "$(sed -n '63,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "194" ] \
+   && sed -n '63,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '63,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
     PASS=$((PASS + 1))
     echo "  pe_imports_goldens_agree: PASS"
 else
@@ -18871,23 +18872,30 @@ PIS_SRC=$SUITE_TMP/krc_pe_slot_$$.kr
 PIS_BIN=$SUITE_TMP/krc_pe_slot_$$
 sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DIR/../src/format_pe.kr" > "$PIS_SRC"
 cat >> "$PIS_SRC" <<'KREOF'
-fn main() {
+// argv[1] picks the check set (kr-w32-affinity-imports, plan review Minor 2): `lookup` = the name -> slot table,
+// `selfcheck` = pe_idata_layout_ok on test layouts -- separate runs, so neither can mask the other.
+static u64[24] pis_names       // a test slot-name table: one C-string pointer (or 0, a terminator) per slot
+static u64[8] pis_first
+static u64[8] pis_term
+static u64[2] pis_guard        // pis_guard + 8 is used as a table whose slot -1 holds a non-zero word
+
+fn pis_lookup() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 30 { exit(2) }
-    if pe_import_slot("recv", 4) != 31 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 49 { exit(4) }
+    if pe_import_slot("send", 4) != 36 { exit(2) }
+    if pe_import_slot("recv", 4) != 37 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 55 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 30 { exit(6) }
+    if pe_import_slot("sendto", 4) != 36 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 39 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 42 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 30 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 49 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 45 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 48 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 36 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 55 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -18902,18 +18910,108 @@ fn main() {
     if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
     if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
     if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
-    if pe_import_slot("sendto", 6) != 43 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 44 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 45 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 46 { exit(30) }
+    if pe_import_slot("sendto", 6) != 49 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 50 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 51 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 52 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 47 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 47 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 53 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 53 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
+    // kr-w32-affinity-imports: the six kernel32 appends and their _kr_w32_ forms
+    if pe_import_slot("GetCurrentThread", 16) != 25 { exit(42) }
+    if pe_import_slot("GetLogicalProcessorInformationEx", 32) != 26 { exit(43) }
+    if pe_import_slot("SetThreadGroupAffinity", 22) != 27 { exit(44) }
+    if pe_import_slot("GetThreadGroupAffinity", 22) != 28 { exit(45) }
+    if pe_import_slot("GetCurrentProcessorNumberEx", 27) != 29 { exit(46) }
+    if pe_import_slot("GetActiveProcessorCount", 23) != 30 { exit(47) }
+    if pe_import_slot("_kr_w32_GetCurrentThread", 24) != 25 { exit(48) }
+    if pe_import_slot("_kr_w32_GetLogicalProcessorInformationEx", 40) != 26 { exit(49) }
+    if pe_import_slot("_kr_w32_SetThreadGroupAffinity", 30) != 27 { exit(50) }
+    if pe_import_slot("_kr_w32_GetThreadGroupAffinity", 30) != 28 { exit(51) }
+    if pe_import_slot("_kr_w32_GetCurrentProcessorNumberEx", 35) != 29 { exit(52) }
+    if pe_import_slot("_kr_w32_GetActiveProcessorCount", 31) != 30 { exit(53) }
+    if pe_import_slot("WSAStartup", 10) != 32 { exit(54) }
+    // the named DLL runs: kernel32 0..30 (terminator 31), ws2_32 32..53 (54), bcrypt 55 (56)
+    if IAT_KERNEL32_FIRST != 0 || IAT_KERNEL32_TERM != 31 { exit(55) }
+    if IAT_WS2_32_FIRST != 32 || IAT_WS2_32_TERM != 54 { exit(56) }
+    if IAT_BCRYPT_FIRST != 55 || IAT_BCRYPT_TERM != 56 { exit(57) }
+    if IAT_SLOT_COUNT != 57 { exit(58) }
+    if pe_import_name_at_slot(31) != 0 || pe_import_name_at_slot(54) != 0 || pe_import_name_at_slot(56) != 0 { exit(59) }
+    // the 40-byte hint/name entry: a name of at most 37 bytes fits (a TEST table, not the real one) ...
+    if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk") == 0 { exit(60) }
+    if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl") != 0 { exit(61) }
+    if pe_import_name_fits("") != 0 { exit(62) }
+    // ... and every name of the REAL table fits
+    u64 sl = 0
+    while sl < IAT_SLOT_COUNT {
+        u64 nm = pe_import_name_at_slot(sl)
+        if nm != 0 && pe_import_name_fits(nm) == 0 { exit(63) }
+        sl = sl + 1
+    }
     exit(0)
+}
+
+// pe_idata_layout_ok(names, count, first, term, ndll) on test layouts: 0 = accepted, else the reason
+// (1 coverage, 2 a named terminator, 3 a named slot before a FIRST, 4 an unnamed slot inside a run).
+fn pis_set(u64 t, u64 n) {
+    u64 i = 0
+    while i < n {
+        store64(t + i * 8, "x")
+        i = i + 1
+    }
+}
+
+fn pis_selfcheck() {
+    // the REAL layout (the very arrays emit_pe_idata builds) is accepted
+    if pe_idata_layout_real() != 0 { exit(70) }
+    // a valid two-DLL test layout: A at 0..2 (terminator 3), B at 4..5 (terminator 6), 7 slots
+    pis_set(pis_names, 7)
+    store64(pis_names + 3 * 8, 0)
+    store64(pis_names + 6 * 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 3)
+    store64(pis_first + 8, 4)
+    store64(pis_term + 8, 6)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 0 { exit(71) }
+    // a gap: B starts at 5, so slot 4 belongs to no run
+    store64(pis_first + 8, 5)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 1 { exit(72) }
+    store64(pis_first + 8, 4)
+    // a named terminator
+    store64(pis_names + 3 * 8, "x")
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 2 { exit(73) }
+    store64(pis_names + 3 * 8, 0)
+    // an unnamed slot inside a run
+    store64(pis_names + 1 * 8, 0)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 4 { exit(74) }
+    store64(pis_names + 1 * 8, "x")
+    // the last terminator is not count - 1
+    if pe_idata_layout_ok(pis_names, 8, pis_first, pis_term, 2) != 1 { exit(75) }
+    // a first DLL that does not start at slot 0
+    store64(pis_first, 1)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 1 { exit(76) }
+    store64(pis_first, 0)
+    // FIRST 0: slot -1 is never read -- the table sits right after a non-zero guard word
+    store64(pis_guard, 0xDEADBEEF)
+    u64 t = pis_guard + 8
+    store64(t, "x")
+    store64(t + 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 1)
+    if pe_idata_layout_ok(t, 2, pis_first, pis_term, 1) != 0 { exit(77) }
+    exit(0)
+}
+
+fn main() {
+    if cli_argc < 2 { exit(90) }
+    u64 a = load64(cli_argv + 8)
+    if load8(a) == 108 { pis_lookup() }
+    if load8(a) == 115 { pis_selfcheck() }
+    exit(91)
 }
 KREOF
 if ! grep -q '^fn pe_import_slot(' "$PIS_SRC"; then
@@ -18924,7 +19022,7 @@ elif ! $KRC $KRC_FLAGS "$PIS_SRC" -o "$PIS_BIN" > /dev/null 2>&1; then
     echo "  pe_import_slot_lookup: FAIL (extracted block does not compile on its own)"
 else
     chmod +x "$PIS_BIN"
-    "$PIS_BIN" > /dev/null 2>&1; PIS_RC=$?
+    "$PIS_BIN" lookup > /dev/null 2>&1; PIS_RC=$?
     if [ "$PIS_RC" = "0" ]; then
         PASS=$((PASS + 1))
         echo "  pe_import_slot_lookup: PASS"
@@ -18932,6 +19030,19 @@ else
         FAIL=$((FAIL + 1))
         echo "  pe_import_slot_lookup: FAIL (check #$PIS_RC failed)"
     fi
+fi
+# kr-w32-affinity-imports: the .idata layout self-check (pe_idata_layout_ok, inside the same block; emit_pe_idata
+# calls it on the real table) refuses a gap between two DLLs' runs, a named terminator, an unnamed slot inside a run,
+# a last terminator short of the table's end and a first run not at slot 0, and accepts a run at slot 0 without
+# reading slot -1 (the test table follows a non-zero guard word). Its own argv mode of the extracted program.
+TOTAL=$((TOTAL + 1))
+if [ ! -x "$PIS_BIN" ]; then
+    FAIL=$((FAIL + 1))
+    echo "  pe_idata_self_check_refuses: FAIL (the extracted @@pe-known-imports block did not build)"
+else
+    "$PIS_BIN" selfcheck > /dev/null 2>&1; PIS_RC=$?
+    if [ "$PIS_RC" = "0" ]; then PASS=$((PASS + 1)); echo "  pe_idata_self_check_refuses: PASS"
+    else FAIL=$((FAIL + 1)); echo "  pe_idata_self_check_refuses: FAIL (check #$PIS_RC failed)"; fi
 fi
 rm -f "$PIS_SRC" "$PIS_BIN"
 
@@ -19956,7 +20067,7 @@ fi
 rm -rf "$WSR_DIR"
 
 # #424: --minimal-imports keeps an optional DLL's import descriptor exactly when the image uses one of its IAT
-# slots (format_pe.kr pe_note_iat_slot: ws2_32 = slots 26..47, bcrypt = slot 49), on BOTH arches. The arm64
+# slots (format_pe.kr pe_note_iat_slot: ws2_32 = IAT_WS2_32_FIRST..TERM-1 = 32..53, bcrypt = 55), on BOTH arches. The arm64
 # fixup recorder (codegen_aarch64.kr) never recorded a slot, so an arm64 image dropped ws2_32 / bcrypt while calling through their
 # (then unbound) slots. mi_dlls decodes the image's import descriptors (data directory 1, 20-byte entries up to
 # the null one, each Name) with od only, so the rows run on every host.
@@ -19972,10 +20083,13 @@ mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separ
     done
     echo "${out# }"
 }
-for MI_R in "ws2_32_kept mi_ws2|kernel32.dll ws2_32.dll" "unused_dropped mi_none|kernel32.dll" "bcrypt_kept mi_bcrypt|kernel32.dll bcrypt.dll"; do
+for MI_R in "ws2_32_kept mi_ws2|kernel32.dll ws2_32.dll" "unused_dropped mi_none|kernel32.dll" "bcrypt_kept mi_bcrypt|kernel32.dll bcrypt.dll" \
+            "ws2_32_upper_kept mi_ws2_upper|kernel32.dll ws2_32.dll"; do
     MI_W=${MI_R#*|}; set -- ${MI_R%%|*}
     for MI_A in x86_64 arm64; do
         for MI_M in "" --legacy; do
+            # kr-w32-affinity-imports: the upper-range pin is IR only (2 rows)
+            [ $1 = ws2_32_upper_kept ] && [ -n "$MI_M" ] && continue
             MI_N=min_imports_$1_$MI_A${MI_M:+_legacy}
             TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
             if ! krc_raw --arch=$MI_A --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
@@ -20027,6 +20141,81 @@ for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
         if [ "$MI_RC" = 7 ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (exit 7)"
         else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (exit $MI_RC, want 7)"; fi
     done
+done
+# kr-w32-affinity-imports: six kernel32 imports for #439 / FT-K1 (GetCurrentThread, GetLogicalProcessorInformationEx,
+# SetThreadGroupAffinity, GetThreadGroupAffinity, GetCurrentProcessorNumberEx, GetActiveProcessorCount), declared in
+# std/win32.kr. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
+# of its descriptor, hint/name read back by NAME -- never a slot number).
+mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
+    local f="$1" want="$2" idt d nm o oft k e out=""
+    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
+    for ((d = idt; ; d += 20)); do
+        nm=$(pe_u "$f" $((d + 12)) 4)
+        { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
+        o=$(pe_rva_off "$f" "$nm") || return
+        [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)" = "$want" ] || continue
+        oft=$(pe_u "$f" "$d" 4)
+        for ((k = 0; k < 64; k++)); do
+            e=$(pe_u "$f" $(( $(pe_rva_off "$f" "$oft") + k * 8 )) 4)
+            [ "$e" = 0 ] && break
+            o=$(pe_rva_off "$f" $((e + 2))) || return
+            out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | head -1)"
+        done
+    done
+    echo "${out# }"
+}
+MI_SIX="GetCurrentThread GetLogicalProcessorInformationEx SetThreadGroupAffinity GetThreadGroupAffinity GetCurrentProcessorNumberEx GetActiveProcessorCount"
+for MI_A in x86_64 arm64; do
+    for MI_M in "" --legacy; do
+        MI_N=w32_affinity_imports_bound_${MI_A}_$( [ -n "$MI_M" ] && echo legacy || echo ir )
+        TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+        if ! krc_raw --arch=$MI_A --target=windows --emit=pe $MI_M "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_K=" $(mi_names "$MI_DIR/o.exe" kernel32.dll) "; MI_MISS=""
+        for MI_F in $MI_SIX; do case "$MI_K" in *" $MI_F "*) ;; *) MI_MISS="$MI_MISS $MI_F" ;; esac; done
+        if [ -z "$MI_MISS" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (all six imported from kernel32.dll by name)"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (kernel32.dll does not import:$MI_MISS)"; fi
+    done
+    MI_N=w32_affinity_imports_minimal_$MI_A
+    TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+    if ! krc_raw --arch=$MI_A --target=windows --emit=pe --minimal-imports "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+    fi
+    MI_G=$(mi_dlls "$MI_DIR/o.exe")
+    if [ "$MI_G" = "kernel32.dll" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (--minimal-imports: kernel32.dll only)"
+    else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (imports '$MI_G', want 'kernel32.dll': the six are kernel32 slots)"; fi
+done
+# The six RUN (x86_64; natively under G-WIN, else Wine; the arm64 image runs on CI's windows-11-arm). The line
+#   cpus=<n> cur=<p> group=<g> lpi=<records|nosys> lcpus=<k|nosys> affinity=<ok|nosys>
+# must show n >= 1, p < n and exit 0 always; and records >= 1, k == n, affinity=ok -- except that `nosys` (the
+# call returned 0 with GetLastError 120, ERROR_CALL_NOT_IMPLEMENTED) is accepted ONLY under Wine, never natively.
+for MI_M in "" --legacy; do
+    MI_N=w32_affinity_imports_run${MI_M:+_legacy}_windows_wine
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$MI_WINE" ]; then wine_na "$MI_N"; continue; fi
+    rm -rf "$MI_DIR/w"; mkdir -p "$MI_DIR/w"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe $MI_M "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+    fi
+    MI_O=$( cd "$MI_DIR/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null 2> /dev/null; echo "rc=$?" )
+    MI_RC=${MI_O##*rc=}; MI_L=$(printf '%s\n' "$MI_O" | tr -d '\r' | grep -m1 '^cpus=')
+    MI_WHY=""
+    [ "$MI_RC" = 0 ] || MI_WHY="$MI_WHY exit $MI_RC (3 LPI, 4 Get, 5 Set, 6 Get again, 7 masks differ; else the image did not load)"
+    MI_CPUS=$(printf '%s' "$MI_L" | sed -n 's/^cpus=\([0-9]*\) .*/\1/p'); MI_CUR=$(printf '%s' "$MI_L" | sed -n 's/.* cur=\([0-9]*\) .*/\1/p')
+    MI_LPI=$(printf '%s' "$MI_L" | sed -n 's/.* lpi=\([0-9a-z]*\) .*/\1/p'); MI_LC=$(printf '%s' "$MI_L" | sed -n 's/.* lcpus=\([0-9a-z]*\) .*/\1/p')
+    MI_AF=$(printf '%s' "$MI_L" | sed -n 's/.* affinity=\([a-z]*\)$/\1/p')
+    if [ -z "$MI_CPUS" ] || [ "$MI_CPUS" -lt 1 ] || [ -z "$MI_CUR" ] || [ "$MI_CUR" -ge "$MI_CPUS" ]; then MI_WHY="$MI_WHY cpus/cur wrong in '$MI_L'"; fi
+    MI_NOSYS_OK=0; [ "$WINE_RUNNER_IS" != native ] && MI_NOSYS_OK=1
+    if [ "$MI_LPI" = nosys ] || [ "$MI_AF" = nosys ]; then
+        [ $MI_NOSYS_OK = 1 ] || MI_WHY="$MI_WHY a call is unimplemented natively ('$MI_L')"
+    fi
+    if [ "$MI_LPI" != nosys ]; then
+        { [ -n "$MI_LPI" ] && [ "$MI_LPI" -ge 1 ] && [ "$MI_LC" = "$MI_CPUS" ]; } || MI_WHY="$MI_WHY lpi/lcpus wrong in '$MI_L'"
+    fi
+    [ "$MI_AF" = ok ] || [ "$MI_AF" = nosys ] || MI_WHY="$MI_WHY affinity not ok in '$MI_L'"
+    if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS ($MI_L)"
+    else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
 done
 rm -rf "$MI_DIR"
 
