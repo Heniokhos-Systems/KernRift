@@ -33027,6 +33027,46 @@ if pkr_gate apt_repo_signing_key_must_match_live; then
     else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_signing_key_must_match_live ($pkr_bad)"; fi
 fi
 
+if pkr_gate apt_repo_sign_refuses_two_key_keyring; then
+    # a live keyring holding two primary keys (A and B): which one clients trust is unclear -> refused
+    r="$PKR/repo_sign_twokeys"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    GNUPGHOME="$PKR_GH" gpg --batch --export "$PKR_FA" "$PKR_FB" > "$r/kernrift-archive-keyring.gpg"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "the live keyring holds 2 primary keys")
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_two_key_keyring: PASS (a two-key live keyring refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_two_key_keyring ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_sign_refuses_missing_keyring; then
+    # no live kernrift-archive-keyring.gpg: nothing to check the key against -> refused
+    r="$PKR/repo_sign_nokeyring"; rm -rf "$r"; cp -a "$PKR_S" "$r"; rm "$r/kernrift-archive-keyring.gpg"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "no live $r/kernrift-archive-keyring.gpg")
+    [ -n "$pkr_bad" ] || [ ! -e "$r/kernrift-archive-keyring.gpg" ] || pkr_bad="a keyring was written"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_missing_keyring: PASS (no live keyring: refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_missing_keyring ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_gz_not_packages_refused; then
+    # a Packages.gz that is VALID gzip of something else: refused in staging (a signing run) and by --check-only
+    mkdir -p "$PKR/shim_gzother"
+    printf '#!/bin/sh
+case "$1" in -9cn) printf "Package: other\n" | "%s" -9cn; exit 0 ;; esac
+exec "%s" "$@"
+' "$(command -v gzip)" "$(command -v gzip)" > "$PKR/shim_gzother/gzip"
+    chmod +x "$PKR/shim_gzother/gzip"
+    r="$PKR/repo_gz_other"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_gzother" "Packages.gz does not decompress to Packages")
+    [ -z "$pkr_bad" ] || pkr_bad="staging: $pkr_bad"
+    if [ -z "$pkr_bad" ]; then
+        r="$PKR/repo_gz_other_co"; pkr_fixture gz_other_co
+        { cat "$r/Packages"; echo "Package: extra"; } | gzip -9cn > "$r/Packages.gz"
+        pkr_check "$r"
+        { [ "$PKR_RC" = 1 ] && printf '%s' "$PKR_OUT" | grep -qF "Packages.gz does not decompress to Packages"; } \
+            || pkr_bad="--check-only: rc=$PKR_RC; $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_gz_not_packages_refused: PASS (valid gzip of other content: refused in staging and by --check-only)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_gz_not_packages_refused ($pkr_bad)"; fi
+fi
+
 if pkr_gate apt_repo_sign_refuses_krsh_mismatch; then
     # the tag's packaging/kr.sh differs from the packages' usr/bin/kr: refused
     r="$PKR/repo_sign_krsh"; rm -rf "$r"; cp -a "$PKR_S" "$r"

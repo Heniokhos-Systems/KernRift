@@ -552,10 +552,11 @@ with fewer than 30 stdlib modules -- both packages or neither.
 runners) installs the generated formula through a local tap and runs `brew test` (`krc` builds a program that imports `std/`; `krc --version`; `kr
 --version` through the wrapper). The manifests are committed and published only after it passes.
 
-Nineteen rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+Twenty-two rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
 good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
-against the live keyring, the other key, an ambiguous and an unknown one refused, a `kr` that is not the tag's
-`kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
+against the live keyring, the other key, an ambiguous and an unknown one refused, a live keyring holding two keys
+or none refused, a `Packages.gz` of other content refused (in staging and by `--check-only`), a `kr` that is not
+the tag's `kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
 an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
 skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
 wrapper.
