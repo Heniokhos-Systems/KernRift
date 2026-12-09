@@ -790,6 +790,19 @@ fn ir_emit_arm32_insn(uint64 ii) {
     // ----- IR_CALL (50) -----
     if op == 50 {
         uint64 call_patch = out_len
+        uint64 ext_idx_a32 = extern_fn_lookup(imm)
+        if ext_idx_a32 != 0xFFFFFFFF && cg_emit_mode == 3 {
+            // Relocatable .o: ARM REL R_ARM_CALL (28) addend = -8 -> 0xEBFFFFFE
+            emit_u32_le(0xEBFFFFFE)
+            extern_call_record(call_patch, ext_idx_a32)
+            ir_overflow_arg_count = 0
+            if dst_r != 0xFFFFFFFF {
+                if dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+            } else {
+                a32_store_spill(A32_R0, dest_v)
+            }
+            return
+        }
         a32_bl(8) // placeholder, patched by resolve_fixups_arm32
         fixup_table_ensure()
         uint64 fentry = fixup_table + fixup_count * 8
@@ -1090,6 +1103,132 @@ fn ir_emit_arm32_insn(uint64 ii) {
         a32_li(A32_T1, 91)                 // r7 = SYS_munmap
         a32_svc0()
         patch_u32(beq_site, a32_b_word(A32_COND_EQ, out_len - beq_site))
+        return
+    }
+
+    // ----- Atomics (ARMv7-A ldrex/strex + dmb ish) -----
+    // IR_ATOMIC_STORE (90): *(s1) = s2
+    if op == 90 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 val_r = a32_resolve_src(s2_v, A32_T1)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        a32_str_u12(val_r, ptr_r, 0)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        return
+    }
+
+    // IR_ATOMIC_LOAD (91): d = *(s1)
+    if op == 91 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_ldr_u12(d, ptr_r, 0)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // IR_ATOMIC_ADD(92) SUB(109) AND(110) OR(111) XOR(112): returns OLD value
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 val_r = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, ptr_r)                  // r0 = ptr
+        a32_mov(A32_R1, val_r)                  // r1 = val
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 rmw_retry = out_len
+        emit_u32_le(0xE1902F9F)                 // ldrex r2, [r0]
+        if op == 92  { a32_add_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 109 { a32_sub_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 110 { a32_and_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 111 { a32_orr_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 112 { a32_eor_reg(A32_R3, A32_R2, A32_R1) }
+        emit_u32_le(0xE180CF93)                 // strex r12, r3, [r0]
+        a32_cmp_imm8(A32_T0, 0)
+        a32_bcond(A32_COND_NE, rmw_retry - out_len)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, A32_R2)                      // return old value
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // IR_ATOMIC_CAS (93): ptr=s1, expected=s2, desired=imm(vreg) -> 1 if swapped else 0
+    if op == 93 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        a32_mov(A32_R0, ptr_r)                  // r0 = ptr
+        uint64 exp_r = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R1, exp_r)                  // r1 = expected
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 des_r = a32_resolve_src(imm, A32_T0)
+            a32_mov(A32_R2, des_r)              // r2 = desired
+        } else {
+            a32_li(A32_R2, 0)
+        }
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 cas_retry = out_len
+        emit_u32_le(0xE1903F9F)                 // ldrex r3, [r0]
+        a32_cmp_reg(A32_R3, A32_R1)
+        uint64 cas_fail = out_len
+        a32_bcond(A32_COND_NE, 8)
+        emit_u32_le(0xE180CF92)                 // strex r12, r2, [r0]
+        a32_cmp_imm8(A32_T0, 0)
+        a32_bcond(A32_COND_NE, cas_retry - out_len)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 1)
+        uint64 cas_done = out_len
+        a32_b(8)
+        patch_u32(cas_fail, a32_b_word(A32_COND_NE, out_len - cas_fail))
+        a32_li(d, 0)
+        patch_u32(cas_done, a32_b_word(A32_COND_AL, out_len - cas_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_BOOL (124): write "true"/"false" into s1, return len 4/5 -----
+    if op == 124 {
+        uint64 fb_buf = a32_resolve_src(s1_v, A32_T0)
+        uint64 fb_val = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, fb_buf)
+        a32_cmp_imm8(fb_val, 0)
+        uint64 fb_false = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_li(A32_R1, 0x65757274)              // "true"
+        a32_str_u12(A32_R1, A32_R0, 0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 4)
+        uint64 fb_done = out_len
+        a32_b(8)
+        patch_u32(fb_false, a32_b_word(A32_COND_EQ, out_len - fb_false))
+        a32_li(A32_R1, 0x736C6166)              // "fals"
+        a32_str_u12(A32_R1, A32_R0, 0)
+        a32_li(A32_R1, 101)                     // 'e'
+        a32_strb_u12(A32_R1, A32_R0, 4)
+        a32_li(d, 5)
+        patch_u32(fb_done, a32_b_word(A32_COND_AL, out_len - fb_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_TIME_NS (119): clock_gettime(CLOCK_MONOTONIC=1, &ts), low 32-bit ns -----
+    if op == 119 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        a32_li(A32_R0, 1)                       // CLOCK_MONOTONIC
+        a32_add_sp_off(A32_R1, ir_a32_scratch_off)
+        a32_li(A32_T1, 263)                     // SYS_clock_gettime (ARM32 EABI5)
+        a32_svc0()
+        a32_add_sp_off(A32_R2, ir_a32_scratch_off)
+        a32_ldr_u12(A32_R0, A32_R2, 0)          // tv_sec (32-bit)
+        a32_ldr_u12(A32_R1, A32_R2, 4)          // tv_nsec (32-bit)
+        a32_li(A32_T1, 1000000000)
+        a32_mul(A32_R0, A32_R0, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_add_reg(d, A32_R0, A32_R1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
         return
     }
 

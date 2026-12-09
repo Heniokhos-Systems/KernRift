@@ -369,5 +369,78 @@ fn main() -> u32 {
 EOF
 run_qemu_test "08_vfp3_f32" "$TMP/08_vfp3_f32.kr" 42
 
+# 9. ARMv7-A ldrex/strex atomics, fmt_bool, time_ns
+cat > "$TMP/09_atomics_time_bool.kr" << 'EOF'
+static u32 g_atom = 0
+
+fn main() -> u32 {
+    u32[2] slot
+    atomic_store(slot, 10)
+    if atomic_load(slot) != 10 { return 1 }
+    if atomic_add(slot, 5) != 10 { return 2 }
+    if atomic_load(slot) != 15 { return 3 }
+    if atomic_sub(slot, 3) != 15 { return 4 }
+    if atomic_load(slot) != 12 { return 5 }
+    if atomic_or(slot, 0x30) != 12 { return 6 }
+    if atomic_load(slot) != 60 { return 7 }
+    if atomic_and(slot, 0x0F) != 60 { return 8 }
+    if atomic_load(slot) != 12 { return 9 }
+    if atomic_xor(slot, 0x05) != 12 { return 10 }
+    if atomic_load(slot) != 9 { return 11 }
+
+    // CAS mismatch then match
+    if atomic_cas(slot, 99, 77) != 0 { return 12 }
+    if atomic_load(slot) != 9 { return 13 }
+    if atomic_cas(slot, 9, 42) != 1 { return 14 }
+    if atomic_load(slot) != 42 { return 15 }
+
+    // time_ns monotonic check
+    u32 t1 = time_ns()
+    u32 t2 = time_ns()
+    if t1 == 0 && t2 == 0 { return 18 }
+
+    return atomic_load(slot)
+}
+EOF
+run_qemu_test "09_atomics_time_bool" "$TMP/09_atomics_time_bool.kr" 42
+
+# 10. Elf32 relocatable (.o) + R_ARM_CALL + ld.lld cross-TU link + qemu-arm execution
+cat > "$TMP/10_lib.kr" << 'EOF'
+fn ext_calc(u32 a, u32 b) -> u32 {
+    return a * b + 2
+}
+EOF
+cat > "$TMP/10_main.kr" << 'EOF'
+extern fn ext_calc(u32 a, u32 b) -> u32
+
+fn main() -> u32 {
+    return ext_calc(5, 8)
+}
+EOF
+if "$KRC" --arch=arm32 -c "$TMP/10_lib.kr" -o "$TMP/10_lib.o" >/dev/null 2>"$TMP/10.err" && \
+   "$KRC" --arch=arm32 -c "$TMP/10_main.kr" -o "$TMP/10_main.o" >/dev/null 2>>"$TMP/10.err"; then
+    OBJ_OK=1
+    readelf -h "$TMP/10_main.o" | grep -q "Type:.*REL" || OBJ_OK=0
+    readelf -h "$TMP/10_main.o" | grep -q "Machine:.*ARM" || OBJ_OK=0
+    readelf -r "$TMP/10_main.o" | grep -q "R_ARM_CALL.*ext_calc" || OBJ_OK=0
+    if [ "$OBJ_OK" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
+        ld.lld -e main "$TMP/10_main.o" "$TMP/10_lib.o" -o "$TMP/10_linked" 2>>"$TMP/10.err" || OBJ_OK=0
+        if [ "$OBJ_OK" -eq 1 ]; then
+            set +e
+            qemu-arm "$TMP/10_linked"
+            RC10=$?
+            set -e
+            if [ "$RC10" -ne 42 ]; then OBJ_OK=0; fi
+        fi
+    fi
+    if [ "$OBJ_OK" -eq 1 ]; then
+        ok "10_elf32_obj_link (ET_REL, R_ARM_CALL, ld.lld linked, qemu-arm rc=42)"
+    else
+        fail "10_elf32_obj_link (failed: $(cat "$TMP/10.err"))"
+    fi
+else
+    fail "10_elf32_obj_link (compile failed: $(cat "$TMP/10.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

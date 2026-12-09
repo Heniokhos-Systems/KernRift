@@ -6216,6 +6216,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if arch == 2 {
             // riscv is Linux-ELF only — bypass the target_os Mach-O/COFF split.
             emit_elf_relocatable_rv32(data_start, total_code - data_start)
+        } else if arch == 4 {
+            emit_elf_relocatable_arm32(data_start, total_code - data_start)
         } else if arch == 3 {
             xtensa_nyi("relocatable (.o) emission")
         } else if target_os == 1 {
