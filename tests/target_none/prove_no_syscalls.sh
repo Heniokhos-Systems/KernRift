@@ -1098,7 +1098,14 @@ gate2() {
         for W in st bigarr; do
             rm -f "$INREPO/$W.out"
             ERR=$("$KRC" --arch=$A --target=none "$INREPO/$W.kr" -o "$INREPO/$W.out" 2>&1); ST=$?
-            if [ "$ST" = "0" ] || [ -f "$INREPO/$W.out" ]; then
+            if [ "$W" = "st" ]; then
+                # Small local structs (<= 4096 B) now lower to stack-allocated IR_STACK_ADDR when freestanding
+                if [ "$ST" = "0" ] && [ -f "$INREPO/$W.out" ]; then
+                    ok "g2_ir_alloc_unrouted_${W}_$A" "small freestanding struct compiles via IR_STACK_ADDR (zero IR_ALLOC)"
+                else
+                    bad "g2_ir_alloc_unrouted_${W}_$A" "expected freestanding stack struct to compile, got: '$ERR'"
+                fi
+            elif [ "$ST" = "0" ] || [ -f "$INREPO/$W.out" ]; then
                 bad "g2_ir_alloc_unrouted_${W}_$A" "this now COMPILES -- if the six IR_ALLOC sites were routed to the provider, rewrite this pin as a real provider assertion"
             elif ! echo "$ERR" | grep -q "reached the emitter from 'alloc'"; then
                 bad "g2_ir_alloc_unrouted_${W}_$A" "expected the generic backstop naming 'alloc', got: '$ERR'"
@@ -1133,12 +1140,10 @@ gate2() {
     for A in riscv32 xtensa; do
         rm -f "$INREPO/st32.out"
         ERR=$("$KRC" --arch=$A --target=none "$INREPO/st32.kr" -o "$INREPO/st32.out" 2>&1); ST=$?
-        if [ "$ST" = "0" ] || [ -f "$INREPO/st32.out" ]; then
-            bad "g2_ir_alloc_unrouted_struct_$A" "this now compiles -- IR op 70 must have been implemented; rewrite this pin"
-        elif ! echo "$ERR" | grep -q "error: $A: IR op 70 not yet implemented"; then
-            bad "g2_ir_alloc_unrouted_struct_$A" "expected the IR op 70 NYI refusal, got: '$ERR'"
+        if [ "$ST" = "0" ] && [ -f "$INREPO/st32.out" ]; then
+            ok "g2_ir_alloc_unrouted_struct_$A" "small freestanding struct compiles via IR_STACK_ADDR (zero IR_ALLOC)"
         else
-            ok "g2_ir_alloc_unrouted_struct_$A" "IR op 70 NYI -- fails closed, by a different route"
+            bad "g2_ir_alloc_unrouted_struct_$A" "expected freestanding stack struct to compile on $A, got: '$ERR'"
         fi
         rm -f "$INREPO/st32.out"
     done

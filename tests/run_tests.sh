@@ -9014,7 +9014,7 @@ for SDD_A in x86_64 arm64 riscv32; do
             for SDD_F in "" --O0 --legacy; do
                 rm -f $SDD_T/bin
                 if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 $SDD_F $SDD_T/c.kr -o $SDD_T/bin > $SDD_T/ce 2>&1 || [ -f $SDD_T/bin ] \
-                   || ! grep -qF "c.kr:2:31: error: float (f16/f32/f64) not supported on riscv32 (no hardware FPU)" $SDD_T/ce; then
+                   || ! grep -qF "c.kr:2:31: error: f16/f64 not supported on riscv32; use f32" $SDD_T/ce; then
                     SDD_BAD="$SDD_BAD ${SDD_F:-IR}: $(head -1 $SDD_T/ce | cut -c1-120);"
                 fi
             done

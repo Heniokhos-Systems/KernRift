@@ -696,9 +696,9 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     str_fixup_count = 0
     str_fixup_cap = 4096
     a64_var_base = 32
-    win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     win_iat_fixup_count = 0
-    a64_win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    a64_win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     a64_win_iat_fixup_count = 0
     a64_digit_buf = cg_alloc_or_die(32, "a compiler table")
     type_alias_table = cg_alloc_or_die(64 * 8, "a compiler table")
@@ -5457,8 +5457,8 @@ fn emit_mov_rdx_rax() {
 
 fn win_fixup_add(uint64 patch_off, uint64 slot) {
     pe_note_iat_slot(slot)
-    if win_iat_fixup_count >= 4096 {
-        cap_overflow("too many Windows import fixups", 4096, 0)
+    if win_iat_fixup_count >= 16384 {
+        cap_overflow("too many Windows import fixups", 16384, 0)
         fatal_exit()
     }
     uint64 entry = win_iat_fixups + win_iat_fixup_count * 8
@@ -22926,7 +22926,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
-// main.kr:5927 (esp32 image) call this directly and bypass
+// main.kr:5993 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
