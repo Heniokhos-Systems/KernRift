@@ -1,0 +1,246 @@
+// codegen_x86.kr — 32-bit IA-32 (i386/i686) ELF32 emission for target_arch == 5:
+// Elf32 executable headers (vaddr 0x08048000, EM_386 = 3) and Elf32
+// relocatable (.o) writer (R_386_PC32 = 2).
+
+static uint64 X86_LOAD_BASE = 0x08048000
+
+fn emit_elf_header_x86() {
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)  // \x7F E L F
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)        // ELFCLASS32, LSB, EV_CURRENT, SYSV
+    uint64 i = 0
+    while i < 8 { emit_byte(0); i = i + 1 }
+    emit_u16_le(2)          // e_type = ET_EXEC
+    emit_u16_le(3)          // e_machine = EM_386
+    emit_u32_le(1)          // e_version
+    emit_u32_le(0)          // e_entry (u32; patched at offset 24)
+    emit_u32_le(52)         // e_phoff = 52
+    emit_u32_le(0)          // e_shoff = 0
+    emit_u32_le(0)          // e_flags = 0
+    emit_u16_le(52)         // e_ehsize
+    emit_u16_le(32)         // e_phentsize
+    emit_u16_le(1)          // e_phnum
+    emit_u16_le(0)          // e_shentsize
+    emit_u16_le(0)          // e_shnum
+    emit_u16_le(0)          // e_shstrndx
+}
+
+fn emit_program_header_x86(uint64 text_size) {
+    uint64 total = 84 + text_size
+    emit_u32_le(1)               // p_type = PT_LOAD
+    emit_u32_le(0)               // p_offset = 0
+    emit_u32_le(X86_LOAD_BASE)   // p_vaddr = 0x08048000
+    emit_u32_le(X86_LOAD_BASE)   // p_paddr
+    emit_u32_le(total)           // p_filesz (offset 68; patched)
+    emit_u32_le(total)           // p_memsz  (offset 72; patched)
+    emit_u32_le(7)               // p_flags = PF_R | PF_W | PF_X
+    emit_u32_le(0x1000)          // p_align
+}
+
+// Elf32 relocatable (.o) writer for i386 (EM_386 = 3).
+// Relocations use SHT_REL (8-byte Elf32_Rel) with R_386_PC32 (2).
+fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
+    uint64 blob_len = out_len
+    uint64 blob = cg_alloc(blob_len + 16)
+    memcpy(blob, out_buf, blob_len)
+    out_len = 0
+
+    uint64 has_relocs = 0
+    if extern_call_count > 0 { has_relocs = 1 }
+
+    uint64 shstrtab_size = 55
+    if has_relocs != 0 { shstrtab_size = 65 }
+
+    uint64 strtab_buf = cg_alloc(16384)
+    uint64 strtab_len = 1
+    store8(strtab_buf, 0)
+
+    uint64 name_offsets = cg_alloc((fn_count + 1) * 8)
+    uint64 fi = 0
+    while fi < fn_count {
+        uint64 fe = fn_table + fi * 8
+        uint32 tok32 = 0
+        unsafe { *(fe as uint32) -> tok32 }
+        uint64 ws = tok32
+        store64(name_offsets + fi * 8, strtab_len)
+        uint64 nstart = tok_text_start(ws)
+        uint64 nlen = tok_text_len(ws)
+        memcpy(strtab_buf + strtab_len, cg_source + nstart, nlen)
+        strtab_len = strtab_len + nlen
+        store8(strtab_buf + strtab_len, 0)
+        strtab_len = strtab_len + 1
+        fi = fi + 1
+    }
+
+    uint64 ext_name_offsets = 0
+    if extern_fn_count > 0 {
+        ext_name_offsets = cg_alloc(extern_fn_count * 8)
+        uint64 ei = 0
+        while ei < extern_fn_count {
+            uint64 xe = extern_fn_table + ei * 8
+            uint32 xtok = 0
+            unsafe { *(xe as uint32) -> xtok }
+            uint64 wx = xtok
+            store64(ext_name_offsets + ei * 8, strtab_len)
+            uint64 xstart = tok_text_start(wx)
+            uint64 xlen = tok_text_len(wx)
+            memcpy(strtab_buf + strtab_len, cg_source + xstart, xlen)
+            strtab_len = strtab_len + xlen
+            store8(strtab_buf + strtab_len, 0)
+            strtab_len = strtab_len + 1
+            ei = ei + 1
+        }
+    }
+
+    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 symtab_size = sym_count * 16
+    uint64 rel_size = extern_call_count * 8
+    uint64 shnum = 7
+    if has_relocs != 0 { shnum = 8 }
+
+    uint64 text_off = 52
+    uint64 data_off = (text_off + text_len + 3) & ~3
+    uint64 symtab_off = (data_off + data_len + 3) & ~3
+    uint64 strtab_off = symtab_off + symtab_size
+    uint64 shstrtab_off = (strtab_off + strtab_len + 3) & ~3
+    uint64 rel_off = (shstrtab_off + shstrtab_size + 3) & ~3
+    uint64 shdr_off = rel_off
+    if has_relocs != 0 { shdr_off = (rel_off + rel_size + 3) & ~3 }
+
+    // 1. Elf32_Ehdr (52 bytes)
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)
+    uint64 zi = 0
+    while zi < 8 { emit_byte(0); zi = zi + 1 }
+    emit_u16_le(1)          // ET_REL
+    emit_u16_le(3)          // EM_386
+    emit_u32_le(1)          // EV_CURRENT
+    emit_u32_le(0)          // e_entry
+    emit_u32_le(0)          // e_phoff
+    emit_u32_le(shdr_off)   // e_shoff
+    emit_u32_le(0)          // e_flags
+    emit_u16_le(52)         // e_ehsize
+    emit_u16_le(0)          // e_phentsize
+    emit_u16_le(0)          // e_phnum
+    emit_u16_le(40)         // e_shentsize
+    emit_u16_le(shnum)      // e_shnum
+    emit_u16_le(5)          // e_shstrndx = .shstrtab
+
+    // 2. .text
+    uint64 bi = 0
+    while bi < text_len {
+        uint8 b = 0
+        unsafe { *((blob + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < data_off { emit_byte(0) }
+
+    // 3. .data
+    bi = 0
+    while bi < data_len {
+        uint8 b = 0
+        unsafe { *((blob + text_len + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < symtab_off { emit_byte(0) }
+
+    // 4. .symtab (Elf32_Sym = 16 bytes)
+    zi = 0
+    while zi < 16 { emit_byte(0); zi = zi + 1 }
+    fi = 0
+    while fi < fn_count {
+        uint64 fe = fn_table + fi * 8
+        uint32 foff = 0
+        unsafe { *((fe + 4) as uint32) -> foff }
+        emit_u32_le(load64(name_offsets + fi * 8))
+        emit_u32_le(foff)
+        emit_u32_le(0)
+        emit_byte(0x12)     // STB_GLOBAL | STT_FUNC
+        emit_byte(0)
+        emit_u16_le(1)      // .text
+        fi = fi + 1
+    }
+    uint64 xi = 0
+    while xi < extern_fn_count {
+        emit_u32_le(load64(ext_name_offsets + xi * 8))
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_byte(0x10)     // STB_GLOBAL | STT_NOTYPE
+        emit_byte(0)
+        emit_u16_le(0)      // SHN_UNDEF
+        xi = xi + 1
+    }
+
+    // 5. .strtab
+    bi = 0
+    while bi < strtab_len {
+        uint8 b = 0
+        unsafe { *((strtab_buf + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < shstrtab_off { emit_byte(0) }
+
+    // 6. .shstrtab
+    emit_byte(0)
+    so_emit_cstr(".text")
+    so_emit_cstr(".data")
+    so_emit_cstr(".symtab")
+    so_emit_cstr(".strtab")
+    so_emit_cstr(".shstrtab")
+    so_emit_cstr(".note.GNU-stack")
+    if has_relocs != 0 { so_emit_cstr(".rel.text") }
+    while out_len < rel_off { emit_byte(0) }
+
+    // 7. .rel.text (Elf32_Rel = 8 bytes: r_offset, r_info = (sym << 8) | R_386_PC32(2))
+    if has_relocs != 0 {
+        uint64 ri = 0
+        while ri < extern_call_count {
+            uint64 re = extern_call_sites + ri * 8
+            uint32 roff = 0
+            uint32 eidx = 0
+            unsafe { *(re as uint32) -> roff }
+            unsafe { *((re + 4) as uint32) -> eidx }
+            uint64 sym_idx = 1 + fn_count + eidx
+            emit_u32_le(roff)
+            emit_u32_le((sym_idx << 8) | 2) // R_386_PC32 = 2
+            ri = ri + 1
+        }
+        while out_len < shdr_off { emit_byte(0) }
+    }
+
+    // 8. Section Headers (Elf32_Shdr = 40 bytes each)
+    zi = 0
+    while zi < 40 { emit_byte(0); zi = zi + 1 }
+    // 1: .text
+    emit_u32_le(1); emit_u32_le(1); emit_u32_le(6); emit_u32_le(0)
+    emit_u32_le(text_off); emit_u32_le(text_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(16); emit_u32_le(0)
+    // 2: .data
+    emit_u32_le(7); emit_u32_le(1); emit_u32_le(3); emit_u32_le(0)
+    emit_u32_le(data_off); emit_u32_le(data_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(4); emit_u32_le(0)
+    // 3: .symtab
+    emit_u32_le(13); emit_u32_le(2); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(symtab_off); emit_u32_le(symtab_size); emit_u32_le(4); emit_u32_le(1)
+    emit_u32_le(4); emit_u32_le(16)
+    // 4: .strtab
+    emit_u32_le(21); emit_u32_le(3); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(strtab_off); emit_u32_le(strtab_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 5: .shstrtab
+    emit_u32_le(29); emit_u32_le(3); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(shstrtab_off); emit_u32_le(shstrtab_size); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 6: .note.GNU-stack
+    emit_u32_le(39); emit_u32_le(1); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(shdr_off); emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 7: .rel.text
+    if has_relocs != 0 {
+        emit_u32_le(55); emit_u32_le(9); emit_u32_le(0x40); emit_u32_le(0)
+        emit_u32_le(rel_off); emit_u32_le(rel_size); emit_u32_le(3); emit_u32_le(1)
+        emit_u32_le(4); emit_u32_le(8)
+    }
+}

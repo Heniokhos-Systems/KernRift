@@ -302,7 +302,7 @@ fn set_target_arch(uint64 v) { target_arch = v }
 // every parse_module (single-arch and each compile_fat slice alike).
 @export
 fn target_word_size() -> uint64 {
-    if target_arch == 2 || target_arch == 4 { return 4 }
+    if target_arch == 2 || target_arch == 4 || target_arch == 5 { return 4 }
     return 8
 }
 
@@ -1253,6 +1253,13 @@ fn emit_u16_le(uint64 val) {
     uint8 b1 = (val >> 8) & 0xFF
     emit_byte(b0)
     emit_byte(b1)
+}
+
+fn patch_u8(uint64 offset, uint64 val) {
+    if offset + 1 > out_len { codegen_flush_zeros() }
+    uint64 p = out_buf + offset
+    uint8 b0 = val & 0xFF
+    unsafe { *(p as uint8) = b0 }
 }
 
 fn patch_u32(uint64 offset, uint64 val) {
@@ -5044,6 +5051,7 @@ fn asm_reg_try(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 2 { return rv_reg_try(name_tok) }
     if arch == 3 { return xt_reg_try(name_tok) }
     if arch == 4 { return a32_reg_try(name_tok) }
+    if arch == 5 { return x86_32_reg_try(name_tok) }
     return x86_reg_try(name_tok)
 }
 
@@ -5054,6 +5062,7 @@ fn asm_sp_code(uint64 arch) -> uint64 {
     if arch == 2 { return 2 }
     if arch == 3 { return 1 }
     if arch == 4 { return 13 }
+    if arch == 5 { return 4 }
     return 0xFFFF
 }
 
@@ -17589,6 +17598,9 @@ fn target_arch_id() -> uint64 {
         if target_arch == 2 { arch_id = 11 }
         if target_arch == 3 { arch_id = 12 }
         if target_arch == 4 { arch_id = 13 }
+        if target_arch == 5 { arch_id = 15 }
+    } else if target_arch == 5 {
+        arch_id = 15
     } else if target_arch == 4 {
         arch_id = 13
         if target_os == 3 { arch_id = 14 }
@@ -23582,6 +23594,7 @@ fn asm_arch_name(uint64 arch) -> uint64 {
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
     if arch == 4 { return "arm32" }
+    if arch == 5 { return "x86" }
     return "xtensa"
 }
 

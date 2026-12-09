@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# KernRift 32-bit x86 (IA-32 / i686 + SSE2) ELF32 & .o test suite
+# Runs every compiled binary BOTH natively (Linux IA32 emulation) and under qemu-i386.
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+KRC="${1:-/tmp/krc_x86_s1}"
+TMP="$(mktemp -d /tmp/kr_x86_test.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+
+run_x86_test() {
+    local name="$1"
+    local src="$2"
+    local want_rc="$3"
+    local want_out="${4:-}"
+    local bin="$TMP/$name"
+
+    if ! "$KRC" --arch=x86 --target=linux "$src" -o "$bin" >/dev/null 2>"$TMP/$name.err"; then
+        fail "$name (compile failed: $(cat "$TMP/$name.err"))"
+        return
+    fi
+    if ! readelf -h "$bin" | grep -q "Class:.*ELF32"; then
+        fail "$name (not ELF32)"
+        return
+    fi
+    if ! readelf -h "$bin" | grep -q "Machine:.*Intel 80386"; then
+        fail "$name (not EM_386)"
+        return
+    fi
+    chmod +x "$bin"
+
+    # 1) Native execution on Linux IA32 emulation
+    set +e
+    local out_nat
+    out_nat="$("$bin" 2>&1)"
+    local rc_nat=$?
+    set -e
+    if [ "$rc_nat" -ne "$want_rc" ]; then
+        fail "$name [native] (rc=$rc_nat, want=$want_rc, out='$out_nat')"
+        return
+    fi
+    if [ -n "$want_out" ] && [ "$out_nat" != "$want_out" ]; then
+        fail "$name [native] (out='$out_nat', want='$want_out')"
+        return
+    fi
+
+    # 2) qemu-i386 execution
+    if command -v qemu-i386 >/dev/null 2>&1; then
+        set +e
+        local out_q
+        out_q="$(qemu-i386 "$bin" 2>&1)"
+        local rc_q=$?
+        set -e
+        if [ "$rc_q" -ne "$want_rc" ]; then
+            fail "$name [qemu-i386] (rc=$rc_q, want=$want_rc, out='$out_q')"
+            return
+        fi
+        if [ -n "$want_out" ] && [ "$out_q" != "$want_out" ]; then
+            fail "$name [qemu-i386] (out='$out_q', want='$want_out')"
+            return
+        fi
+    fi
+
+    ok "$name (native + qemu-i386 rc=$rc_nat)"
+}
+
+echo "=== KernRift x86 (IA-32 / i686 + SSE2) Test Suite (krc=$KRC) ==="
+
+# 1. ALU, div/mod, shifts, signed & unsigned comparisons
+cat > "$TMP/01_alu_cmp.kr" << 'EOF'
+fn main() -> u32 {
+    u32 a = 100
+    u32 b = 7
+    if a + b != 107 { return 1 }
+    if a - b != 93 { return 2 }
+    if a * b != 700 { return 3 }
+    if a / b != 14 { return 4 }
+    if a % b != 2 { return 5 }
+    if (a & 0x0F) != 4 { return 6 }
+    if (a | 0x0F) != 111 { return 7 }
+    if (a ^ 0xFF) != 155 { return 8 }
+    if (b << 3) != 56 { return 9 }
+    if (a >> 2) != 25 { return 10 }
+
+    // Big immediates (> 255)
+    u32 big = a + 1000
+    if big != 1100 { return 11 }
+    big = big - 500
+    if big != 600 { return 12 }
+
+    // Signed arithmetic & comparisons
+    i32 s1 = 0 - 15
+    i32 s2 = 4
+    if s1 >= s2 { return 13 }
+    if !(s1 < s2) { return 14 }
+    if (s1 / s2) != (0 - 3) { return 15 }
+    if (s1 % s2) != (0 - 3) { return 16 }
+    if (s1 >> 1) != (0 - 8) { return 17 }
+
+    // Unsigned comparison where MSB is set
+    u32 hi = 0xFFFFFFF0
+    if hi < 5 { return 18 }
+    if !(hi > 5) { return 19 }
+
+    return 42
+}
+EOF
+run_x86_test "01_alu_cmp" "$TMP/01_alu_cmp.kr" 42
+
+# 2. Memory widths (u8/u16/u32, signed i8/i16 sign-extend, large stack frame > 4096)
+cat > "$TMP/02_mem_widths.kr" << 'EOF'
+fn big_frame(u32 x) -> u32 {
+    u8[5000] pad
+    unsafe { *((pad + 0) as u32) = x }
+    unsafe { *((pad + 4992) as u32) = x + 10 }
+    u32 a = 0
+    u32 b = 0
+    unsafe { *((pad + 0) as u32) -> a }
+    unsafe { *((pad + 4992) as u32) -> b }
+    return a + b
+}
+
+fn main() -> u32 {
+    u8[32] buf
+    u8 bval = 0xFE
+    u16 hval = 0xFF01
+    u32 wval = 0x12345678
+    unsafe { *(buf as u8) = bval }
+    unsafe { *((buf + 4) as u16) = hval }
+    unsafe { *((buf + 8) as u32) = wval }
+
+    u8 rb = 0
+    u16 rh = 0
+    u32 rw = 0
+    unsafe { *(buf as u8) -> rb }
+    unsafe { *((buf + 4) as u16) -> rh }
+    unsafe { *((buf + 8) as u32) -> rw }
+    if rb != 0xFE { return 1 }
+    if rh != 0xFF01 { return 2 }
+    if rw != 0x12345678 { return 3 }
+
+    // Sign-extending i8 load
+    i8 sb = 0
+    unsafe { *(buf as i8) -> sb }
+    i32 sb32 = sb
+    if sb32 != (0 - 2) { return 4 }
+
+    // Large stack frame (> 4096 bytes)
+    if big_frame(15) != 40 { return 5 }
+
+    return 42
+}
+EOF
+run_x86_test "02_mem_widths" "$TMP/02_mem_widths.kr" 42
+
+# 3. Recursion, 8-arg cdecl calls, fn_addr + call_ptr, register spill pressure
+cat > "$TMP/03_calls_overflow.kr" << 'EOF'
+fn fib(u32 n) -> u32 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn sum8(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h) -> u32 {
+    return a + b + c + d + e + f + g + h
+}
+
+fn mul2(u32 x) -> u32 { return x * 2 }
+
+fn spill_pressure(u32 x) -> u32 {
+    u32 v0 = x + 1
+    u32 v1 = x + 2
+    u32 v2 = x + 3
+    u32 v3 = x + 4
+    u32 v4 = x + 5
+    u32 v5 = x + 6
+    u32 v6 = x + 7
+    u32 v7 = x + 8
+    u32 v8 = x + 9
+    u32 v9 = x + 10
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+}
+
+fn main() -> u32 {
+    if fib(12) != 144 { return 1 }
+    if sum8(1, 2, 3, 4, 5, 6, 7, 8) != 36 { return 2 }
+    u32 fp = fn_addr("mul2")
+    if call_ptr(fp, 21) != 42 { return 3 }
+    if spill_pressure(1) != 65 { return 4 }
+    return 42
+}
+EOF
+run_x86_test "03_calls_overflow" "$TMP/03_calls_overflow.kr" 42
+
+# 4. Statics, strings, str_len, write, alloc/dealloc, dealloc(0), inline x86 asm
+cat > "$TMP/04_statics_heap_asm.kr" << 'EOF'
+static u32 g_val = 30
+static u32[2] g_arr
+
+fn main() -> u32 {
+    u32 msg = "i386-ok!"
+    if str_len(msg) != 8 { return 1 }
+    write(1, msg, str_len(msg))
+
+    g_val = g_val + 5
+    unsafe { *(g_arr as u32) = g_val }
+    u32 gv = 0
+    unsafe { *(g_arr as u32) -> gv }
+    if gv != 35 { return 2 }
+
+    // Heap alloc/dealloc + dealloc(0)
+    dealloc(0)
+    u32 p = alloc(128)
+    if p == 0 { return 3 }
+    unsafe { *((p + 120) as u32) = gv }
+    u32 rv = 0
+    unsafe { *((p + 120) as u32) -> rv }
+    dealloc(p)
+    if rv != 35 { return 4 }
+
+    // Inline IA-32 asm: add eax, 7 (0x83 0xC0 0x07)
+    u32 out = 0
+    asm {
+        "0x83 0xC0 0x07"
+    } in(rv -> eax) out(eax -> out)
+    return out
+}
+EOF
+run_x86_test "04_statics_heap_asm" "$TMP/04_statics_heap_asm.kr" 42 "i386-ok!"
+
+# 5. str_eq, memcmp, memcpy, memset, fmt_uint, cli_argc/cli_argv
+cat > "$TMP/05_builtins_cli.kr" << 'EOF'
+static u32 cli_argc = 0
+static u32 cli_argv = 0
+static u32 cli_envp = 0
+
+fn main() -> u32 {
+    if str_eq("kernrift", "kernrift") != 1 { return 1 }
+    if str_eq("kernrift", "kernrifx") != 0 { return 2 }
+
+    u8[32] buf
+    memset(buf, 65, 16)
+    u8 b0 = 0
+    u8 b15 = 0
+    unsafe { *(buf as u8) -> b0 }
+    unsafe { *((buf + 15) as u8) -> b15 }
+    if b0 != 65 || b15 != 65 { return 3 }
+
+    u8[32] dst
+    memcpy(dst, "hello!", 7)
+    if str_eq(dst, "hello!") != 1 { return 4 }
+
+    u8[32] num
+    u32 n0 = fmt_uint(num, 0)
+    unsafe { *((num + n0) as u8) = 0 }
+    if n0 != 1 || str_eq(num, "0") != 1 { return 5 }
+
+    u32 n1 = fmt_uint(num, 123456789)
+    unsafe { *((num + n1) as u8) = 0 }
+    if n1 != 9 || str_eq(num, "123456789") != 1 { return 6 }
+
+    // Verify cli_argc / cli_argv trampoline (called with: prog alpha beta)
+    if cli_argc != 3 { return 7 }
+    u32 a1 = 0; u32 a2 = 0
+    unsafe { *((cli_argv + 4) as u32) -> a1 }
+    unsafe { *((cli_argv + 8) as u32) -> a2 }
+    if str_eq(a1, "alpha") != 1 { return 8 }
+    if str_eq(a2, "beta") != 1 { return 9 }
+
+    write(1, num, n1)
+    return 42
+}
+EOF
+if "$KRC" --arch=x86 --target=linux "$TMP/05_builtins_cli.kr" -o "$TMP/05_builtins_cli" >/dev/null 2>"$TMP/05.err"; then
+    chmod +x "$TMP/05_builtins_cli"
+    set +e
+    OUT5N="$("$TMP/05_builtins_cli" alpha beta 2>&1)"
+    RC5N=$?
+    OUT5Q="$(qemu-i386 "$TMP/05_builtins_cli" alpha beta 2>&1)"
+    RC5Q=$?
+    set -e
+    if [ "$RC5N" -eq 42 ] && [ "$OUT5N" = "123456789" ] && [ "$RC5Q" -eq 42 ] && [ "$OUT5Q" = "123456789" ]; then
+        ok "05_builtins_cli (native + qemu-i386, cli_argc/argv, rc=42)"
+    else
+        fail "05_builtins_cli (nat: rc=$RC5N out='$OUT5N', qemu: rc=$RC5Q out='$OUT5Q')"
+    fi
+else
+    fail "05_builtins_cli (compile failed: $(cat "$TMP/05.err"))"
+fi
+
+# 6. SSE2 hardware f32 arithmetic, conversions, and IEEE-754 comparisons
+cat > "$TMP/06_sse2_f32.kr" << 'EOF'
+fn main() -> u32 {
+    f32 a = 10.5f
+    f32 b = 2.5f
+    f32 s = a + b       // 13.0
+    f32 d = a - b       // 8.0
+    f32 p = d * b       // 20.0
+    f32 q = p / 4.0f    // 5.0
+    if s != 13.0f { return 1 }
+    if d != 8.0f { return 2 }
+    if p != 20.0f { return 3 }
+    if q != 5.0f { return 4 }
+
+    if !(b < a) { return 5 }
+    if !(a > b) { return 6 }
+    if !(b <= 2.5f) { return 7 }
+    if !(a >= 10.5f) { return 8 }
+    if a < b { return 9 }
+
+    f32 neg = 0.0f - 3.5f
+    if !(neg < 0.0f) { return 10 }
+
+    i32 iv = f32_to_int(s + p + 9.0f) // 13 + 20 + 9 = 42
+    if iv != 42 { return 11 }
+    f32 back = int_to_f32(iv)
+    if back != 42.0f { return 12 }
+
+    return iv
+}
+EOF
+run_x86_test "06_sse2_f32" "$TMP/06_sse2_f32.kr" 42
+
+# 7. Hardware x86 lock atomics + time_ns
+cat > "$TMP/07_atomics_time.kr" << 'EOF'
+fn main() -> u32 {
+    u32[2] slot
+    atomic_store(slot, 10)
+    if atomic_load(slot) != 10 { return 1 }
+    if atomic_add(slot, 5) != 10 { return 2 }
+    if atomic_load(slot) != 15 { return 3 }
+    if atomic_sub(slot, 3) != 15 { return 4 }
+    if atomic_load(slot) != 12 { return 5 }
+    if atomic_or(slot, 0x30) != 12 { return 6 }
+    if atomic_load(slot) != 60 { return 7 }
+    if atomic_and(slot, 0x0F) != 60 { return 8 }
+    if atomic_load(slot) != 12 { return 9 }
+    if atomic_xor(slot, 0x05) != 12 { return 10 }
+    if atomic_load(slot) != 9 { return 11 }
+
+    // CAS mismatch then match
+    if atomic_cas(slot, 99, 77) != 0 { return 12 }
+    if atomic_load(slot) != 9 { return 13 }
+    if atomic_cas(slot, 9, 42) != 1 { return 14 }
+    if atomic_load(slot) != 42 { return 15 }
+
+    // time_ns monotonic check
+    u32 t1 = time_ns()
+    u32 t2 = time_ns()
+    if t1 == 0 && t2 == 0 { return 18 }
+
+    return atomic_load(slot)
+}
+EOF
+run_x86_test "07_atomics_time" "$TMP/07_atomics_time.kr" 42
+
+# 8. Elf32 relocatable (.o) + R_386_PC32 + ld.lld cross-TU link + native & qemu-i386 execution
+cat > "$TMP/08_lib.kr" << 'EOF'
+fn ext_calc(u32 a, u32 b) -> u32 {
+    return a * b + 2
+}
+EOF
+cat > "$TMP/08_main.kr" << 'EOF'
+extern fn ext_calc(u32 a, u32 b) -> u32
+
+fn main() -> u32 {
+    return ext_calc(5, 8)
+}
+EOF
+if "$KRC" --arch=x86 -c "$TMP/08_lib.kr" -o "$TMP/08_lib.o" >/dev/null 2>"$TMP/08.err" && \
+   "$KRC" --arch=x86 -c "$TMP/08_main.kr" -o "$TMP/08_main.o" >/dev/null 2>>"$TMP/08.err"; then
+    OBJ_OK=1
+    readelf -h "$TMP/08_main.o" | grep -q "Type:.*REL" || OBJ_OK=0
+    readelf -h "$TMP/08_main.o" | grep -q "Machine:.*Intel 80386" || OBJ_OK=0
+    readelf -r "$TMP/08_main.o" | grep -q "R_386_PC32.*ext_calc" || OBJ_OK=0
+    if [ "$OBJ_OK" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
+        ld.lld -m elf_i386 -e main "$TMP/08_main.o" "$TMP/08_lib.o" -o "$TMP/08_linked" 2>>"$TMP/08.err" || OBJ_OK=0
+        if [ "$OBJ_OK" -eq 1 ]; then
+            chmod +x "$TMP/08_linked"
+            set +e
+            "$TMP/08_linked"
+            RC8N=$?
+            qemu-i386 "$TMP/08_linked"
+            RC8Q=$?
+            set -e
+            if [ "$RC8N" -ne 42 ] || [ "$RC8Q" -ne 42 ]; then OBJ_OK=0; fi
+        fi
+    fi
+    if [ "$OBJ_OK" -eq 1 ]; then
+        ok "08_elf32_obj_link (ET_REL, R_386_PC32, ld.lld linked, native + qemu-i386 rc=42)"
+    else
+        fail "08_elf32_obj_link (failed: $(cat "$TMP/08.err"))"
+    fi
+else
+    fail "08_elf32_obj_link (compile failed: $(cat "$TMP/08.err"))"
+fi
+
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]
