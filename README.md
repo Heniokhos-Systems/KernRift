@@ -73,7 +73,7 @@ QEMU.
 |---|---|---|
 | ARM32 (`--arch=arm32`) | 🟢 Real hardware | ARMv7-A A32 EABI5 + VFPv3 (`f32`) + `ldrex`/`strex` atomics. Emits Linux ELF32 executables, `Elf32` `.o` (`R_ARM_CALL`), `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), and zero-Java `armeabi-v7a` APKs (standalone or via `--apk-fat-arm32` / `--apk-fat-all`). Verified 11/11 under `qemu-arm` + `ld.lld` + `apksigner`, AND live on a physical **Samsung Galaxy Watch 7 (`SM-L310`, Android 16 / SDK 36)**: static ELF32 binaries ran in the watch shell and a zero-Java `armeabi-v7a` `ANativeActivity` APK rendered `480×480` RGBA frames directly into `ANativeWindow` in 3 ms/frame with zero crashes. Not in CI yet; no `f64`, no `u64`. |
 | x86 (`--arch=x86`) | 🟡 Native Linux + QEMU (partial) | IA-32 / i686 + SSE2 (`f32`) + hardware `lock` atomics. Emits Linux ELF32 executables, `Elf32` `.o` (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`), zero-Java Android `lib/x86/libmain.so` APKs (`--apk-fat-all`), and Win32 `PE32` (`0x010B`, `KERNEL32.DLL` IAT). Verified 12/12 natively on Linux 7.0 (`CONFIG_IA32_EMULATION=y`) + `qemu-i386` + `ld.lld -m elf_i386` + live native `dlopen()` through `/lib/ld-linux.so.2` against `/lib32/libc.so.6`. Win32 `PE32` is structurally verified (`file` + `llvm-objdump -p`), **not yet run under Wine or Windows**. Android `x86` APK is verified with `readelf` + `apksigner`, **no x86 Android device**. |
-| ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. |
+| ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. Hardware LX6 FPU `f32` (`add.s`/`sub.s`/`mul.s`/`recip0.s` NR div/`rsqrt0.s` NR `sqrt_f32`/`oeq.s`/`olt.s`/`ole.s`/`float.s`/`trunc.s`) and freestanding stack-allocated `struct`s verified live on a physical `ESP32-D0WD-V3 (rev v3.1)` over UART0 (`2,112 B` flash image). |
 | Xtensa LX6 | 🟢 Real hardware | The backend behind the ESP32 row. Freestanding blobs flashed to real boards have carried downstream projects — including **CarRift**, an ESP32 CAN interface whose KernRift firmware drives a real TI VP230 transceiver, putting actual CANH/CANL on the wire at 500 kbit/s and round-tripping frames, verified 9 resets out of 9 on an ESP32-D0WD-V3. (Bench-validated at the target vehicle's bit rate; it has not yet been attached to a live vehicle bus.) Hosted ELF emission and `-c` relocatables are refused (`not yet implemented`), and neither is on the path to an MCU: you flash a blob, you do not link objects against an OS that isn't there. |
 | riscv32 (RV32IMC) | 🟠 **Unfinished — scaffolding** | Built as a stepping stone to the Xtensa backend, not as a target in its own right: a simpler 32-bit ISA to get the shared 32-bit code paths right before tackling Xtensa and the ESP32. It works as far as it goes — hosted ELF32 and `--freestanding` blobs build, `.o` emission works, verified under `qemu-riscv32-static` — but it is **not finished and nobody should build on it**. Its job was to make the target below possible. |
 | **The standard library on 32-bit targets** | ⚪ **Out of scope by design** | `std/` targets 64-bit hosts: it is written in `u64` throughout, and on a 4-byte-word target the compiler refuses that outright — `error: 64-bit integers not supported on ...; use uint32`. So none of the 55 modules import on 32-bit targets, and that is the type system doing its job rather than a missing port. 32-bit programs are written against the builtins and fixed-size types. |
@@ -521,8 +521,8 @@ exercises the feature.
 | Static globals, MMIO `device` blocks | Yes | Yes | Yes | Yes | Yes |
 | Structs / struct arrays (hosted & `--freestanding` ≤ 4 KiB) | Yes | Yes | Yes | Yes | Yes |
 | `alloc()` / `dealloc()` (hosted) | Yes | Yes (`mmap2`) | Yes (`mmap2` / `VirtualAlloc`) | Yes (`mmap2`) | **No** |
-| Hardware atomics | Yes | Yes (`ldrex`/`strex`) | Yes (`lock xadd`/`cmpxchg`) | **No** | **No** |
-| `f32` (hardware FPU, incl. `sqrt_f32`) | Yes | Yes (VFPv3) | Yes (SSE2) | Yes (RV32F) | **No** |
+| Hardware atomics | Yes | Yes (`ldrex`/`strex`) | Yes (`lock xadd`/`cmpxchg`) | Yes (RV32A `amo*`/`lr.w`/`sc.w`) | Yes (`s32c1i`) |
+| `f32` (hardware FPU, incl. `sqrt_f32`) | Yes | Yes (VFPv3) | Yes (SSE2) | Yes (RV32F) | Yes (LX6 FPU, ESP32 HW verified) |
 | `f64` / `f16` | Yes | **No** | **No** | **No** | **No** |
 | 64-bit integers (`u64` / `i64`) | Yes | **No** | **No** | **No** | **No** |
 | `ET_DYN` `.so` + Android APK | Yes | Yes (`armeabi-v7a`) | Yes (`x86`, native `dlopen` verified) | **No** | **No** |
@@ -532,11 +532,10 @@ exercises the feature.
 
 The limitations are hard compile errors, not silent miscompiles:
 
-- **Floating point is `f32`-only on 32-bit targets (and absent on Xtensa).**
-  `arm32` (VFPv3), `x86` (SSE2), and `riscv32` (RV32F) support hardware `f32`
-  arithmetic, comparisons, `int_to_f32`/`f32_to_int`, and `sqrt_f32`, while
-  `f64`/`f16` remain unsupported. `xtensa` rejects all floating-point types
-  (`f16`/`f32`/`f64`).
+- **Floating point is `f32`-only on all four 32-bit targets.** `arm32` (VFPv3),
+  `x86` (SSE2), `riscv32` (RV32F), and `xtensa`/ESP32 (LX6 FPU) all support
+  hardware `f32` arithmetic, comparisons, `int_to_f32`/`f32_to_int`, and
+  `sqrt_f32`, while `f64`/`f16` remain unsupported.
 - **No 64-bit integers.** The word size is 4 bytes; `u64`/`i64` are rejected on
   32-bit targets. Use `u32`. This is the limitation that bites first when
   porting existing KernRift code, because `u64` is the language's integer

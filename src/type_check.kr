@@ -278,12 +278,12 @@ fn tc_riscv32_reject_kind(uint64 kind, uint64 tok) {
         diag_fatal_at(tok, "64-bit integers not supported on xtensa; use uint32")
     }
     if kind >= 94 && kind <= 96 {
+        // RV32F (arch 2) and Xtensa LX6 / ESP32 (arch 3) support hardware f32 (kind == 95).
+        if kind == 95 { return }
         if target_arch == 2 {
-            // RV32F supports hardware f32 (kind == 95); f16 (94) and f64 (96) remain refused.
-            if kind == 95 { return }
             diag_fatal_at(tok, "f16/f64 not supported on riscv32; use f32")
         }
-        diag_fatal_at(tok, "float (f16/f32/f64) not supported on xtensa (no hardware FPU)")
+        diag_fatal_at(tok, "f16/f64 not supported on xtensa; use f32")
     }
 }
 

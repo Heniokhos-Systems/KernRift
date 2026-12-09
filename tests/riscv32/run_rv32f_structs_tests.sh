@@ -107,5 +107,58 @@ else
     fail "04_xtensa_freestanding_structs (compile failed: $(cat "$TMP/03_xt.err"))"
 fi
 
+# 5. RV32A hardware atomics (amoswap/amoadd/amoand/amoor/amoxor + lr.w/sc.w CAS)
+cat > "$TMP/05_rv32a.kr" << 'EOF'
+fn main() -> u32 {
+    u32[2] slot
+    atomic_store(slot, 10)
+    if atomic_load(slot) != 10 { return 1 }
+    if atomic_add(slot, 5) != 10 { return 2 }
+    if atomic_load(slot) != 15 { return 3 }
+    if atomic_sub(slot, 3) != 15 { return 4 }
+    if atomic_load(slot) != 12 { return 5 }
+    if atomic_or(slot, 0x30) != 12 { return 6 }
+    if atomic_load(slot) != 60 { return 7 }
+    if atomic_and(slot, 0x0F) != 60 { return 8 }
+    if atomic_load(slot) != 12 { return 9 }
+    if atomic_xor(slot, 0x05) != 12 { return 10 }
+    if atomic_load(slot) != 9 { return 11 }
+    if atomic_cas(slot, 99, 77) != 0 { return 12 }
+    if atomic_load(slot) != 9 { return 13 }
+    if atomic_cas(slot, 9, 42) != 1 { return 14 }
+    return atomic_load(slot)
+}
+EOF
+if "$KRC" --arch=riscv32 --target=linux "$TMP/05_rv32a.kr" -o "$TMP/05_rv32a" >/dev/null 2>"$TMP/05.err"; then
+    set +e
+    qemu-riscv32 "$TMP/05_rv32a"
+    RC5=$?
+    set -e
+    if [ "$RC5" -eq 42 ]; then
+        ok "05_rv32a_atomics (amoswap/amoadd/amoand/amoor/amoxor/lr.w/sc.w, qemu-riscv32 rc=42)"
+    else
+        fail "05_rv32a_atomics (rc=$RC5, want=42)"
+    fi
+else
+    fail "05_rv32a_atomics (compile failed: $(cat "$TMP/05.err"))"
+fi
+
+# 6. Xtensa LX6 / ESP32 hardware f32 + freestanding structs esp-image build
+cat > "$TMP/06_esp32_f32.kr" << 'EOF'
+struct Vec2 { u32 x; u32 y }
+fn main() -> u32 {
+    Vec2 v = Vec2 { 10, 20 }
+    f32 a = 10.5f + 2.5f
+    f32 b = 20.0f / 4.0f
+    f32 r = sqrt_f32(81.0f)
+    return v.x + v.y + f32_to_int(a + b + r)
+}
+EOF
+if "$KRC" --arch=xtensa --freestanding --target=esp32 "$TMP/06_esp32_f32.kr" -o "$TMP/06_esp32_f32.bin" >/dev/null 2>"$TMP/06.err"; then
+    ok "06_xtensa_esp32_f32_image (ESP32 esp-image with LX6 FPU f32 + freestanding structs)"
+else
+    fail "06_xtensa_esp32_f32_image (compile failed: $(cat "$TMP/06.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

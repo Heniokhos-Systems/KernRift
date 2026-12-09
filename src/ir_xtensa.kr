@@ -1349,6 +1349,9 @@ fn xt_emit_esp32_wdt_ps() {
     xt_movi(XT_A8, XT_ESP32_PS)                     // movi a8, 0x2F
     xt_wsr(XT_SR_PS, XT_A8)                          // wsr.ps a8
     xt_rsync()                                       // PS visible before use
+    xt_movi(XT_A8, 1)                                // enable CP0 (ESP32 LX6 single-precision FPU)
+    xt_wsr(224, XT_A8)                               // wsr.cpenable a8 (SR 224 = 0xE0)
+    xt_rsync()                                       // CPENABLE visible before any FP op
 }
 
 // Freestanding boot SP preamble (Task 8, --arch=xtensa --freestanding only),
@@ -1926,6 +1929,108 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         if op == 132 { xt_quos(d, a_reg, b_reg) }
         if op == 133 { xt_rems(d, a_reg, b_reg) }
         if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+
+    // ----- Xtensa LX6 / ESP32 single-precision hardware FPU (f32) -----
+    // Uses f0/f1 (+ f2..f7 for div/sqrt Newton-Raphson). CPENABLE bit 0 is enabled
+    // in xt_emit_esp32_wdt_ps() at ESP32 boot.
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 b_reg = xt_resolve_src(s2_v, XT_A9)
+        xt_rrr(0, 0x5, a_reg, 0, 0xA, 0xF) // wfr f0, a_reg
+        xt_rrr(0, 0x5, b_reg, 1, 0xA, 0xF) // wfr f1, b_reg
+        if op == 20 { xt_rrr(0, 1, 0, 0, 0xA, 0x0) } // add.s f0, f0, f1
+        if op == 21 { xt_rrr(0, 1, 0, 0, 0xA, 0x1) } // sub.s f0, f0, f1
+        if op == 22 { xt_rrr(0, 1, 0, 0, 0xA, 0x2) } // mul.s f0, f0, f1
+        if op == 23 {
+            // Xtensa LX6 hardware recip0.s + 2x Newton-Raphson (f0 = f0 / f1, full 24-bit precision):
+            xt_rrr(0, 0x8, 1, 2, 0xA, 0xF) // recip0.s f2, f1 (~8-bit 1/b with exact sign+exp)
+            xt_rrr(0, 0x3, 1, 3, 0xA, 0xF) // const.s f3, 1 (1.0)
+            xt_rrr(0, 2, 1, 3, 0xA, 0x5)   // msub.s f3, f1, f2 (1 - b*y0)
+            xt_rrr(0, 3, 2, 2, 0xA, 0x4)   // madd.s f2, f2, f3 (y1 = y0 + y0*(1 - b*y0), ~16-bit)
+            xt_rrr(0, 0x3, 1, 3, 0xA, 0xF) // const.s f3, 1 (1.0)
+            xt_rrr(0, 2, 1, 3, 0xA, 0x5)   // msub.s f3, f1, f2 (1 - b*y1)
+            xt_rrr(0, 3, 2, 2, 0xA, 0x4)   // madd.s f2, f2, f3 (y2, ~24-bit)
+            xt_rrr(0, 2, 0, 0, 0xA, 0x2)   // mul.s f0, f0, f2 (a * (1/b))
+        }
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF) // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 b_reg = xt_resolve_src(s2_v, XT_A9)
+        xt_rrr(0, 0x5, a_reg, 0, 0xA, 0xF) // wfr f0, a_reg
+        xt_rrr(0, 0x5, b_reg, 1, 0xA, 0xF) // wfr f1, b_reg
+        if op == 24 || op == 99 { xt_rrr(0, 1, 0, 0, 0xB, 0x2) } // oeq.s b0, f0, f1
+        if op == 25             { xt_rrr(0, 1, 0, 0, 0xB, 0x4) } // olt.s b0, f0, f1
+        if op == 100            { xt_rrr(0, 1, 0, 0, 0xB, 0x6) } // ole.s b0, f0, f1
+        if op == 101            { xt_rrr(0, 0, 1, 0, 0xB, 0x4) } // olt.s b0, f1, f0 (a > b)
+        if op == 102            { xt_rrr(0, 0, 1, 0, 0xB, 0x6) } // ole.s b0, f1, f0 (a >= b)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_movi(d, 0)
+        xt_movi(XT_A9, 1)
+        if op == 99 {
+            xt_rrr(0, 0, XT_A9, d, 0x3, 0xC) // movf d, a9, b0
+        } else {
+            xt_rrr(0, 0, XT_A9, d, 0x3, 0xD) // movt d, a9, b0
+        }
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 26 || op == 107 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0, s_reg, 0, 0xA, 0xC) // float.s f0, s_reg, 0
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF)   // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 27 || op == 108 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x5, s_reg, 0, 0xA, 0xF) // wfr f0, s_reg
+        xt_rrr(0, 0, 0, d, 0xA, 0x9)       // trunc.s d, f0, 0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 118 {
+        // Xtensa LX6 hardware rsqrt0.s + 2x Newton-Raphson (f0 = sqrt(f0), full 24-bit precision):
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x5, s_reg, 0, 0xA, 0xF) // wfr f0, s_reg
+        xt_rrr(0, 0xA, 0, 2, 0xA, 0xF)     // rsqrt0.s f2, f0 (~8-bit 1/sqrt(x))
+        xt_rrr(0, 0x3, 3, 4, 0xA, 0xF)     // const.s f4, 3 (0.5)
+        xt_rrr(0, 0x3, 1, 6, 0xA, 0xF)     // const.s f6, 1 (1.0)
+        xt_rrr(0, 4, 6, 6, 0xA, 0x0)       // add.s f6, f6, f4 (1.5)
+        xt_rrr(0, 0, 4, 4, 0xA, 0x2)       // mul.s f4, f4, f0 (0.5 * x)
+        // Iter 1: f2 = f2 * (1.5 - (0.5*x)*(f2*f2))
+        xt_rrr(0, 0x0, 6, 3, 0xA, 0xF)     // mov.s f3, f6 (1.5)
+        xt_rrr(0, 2, 2, 5, 0xA, 0x2)       // mul.s f5, f2, f2
+        xt_rrr(0, 5, 4, 3, 0xA, 0x5)       // msub.s f3, f4, f5
+        xt_rrr(0, 3, 2, 2, 0xA, 0x2)       // mul.s f2, f2, f3
+        // Iter 2:
+        xt_rrr(0, 0x0, 6, 3, 0xA, 0xF)     // mov.s f3, f6 (1.5)
+        xt_rrr(0, 2, 2, 5, 0xA, 0x2)       // mul.s f5, f2, f2
+        xt_rrr(0, 5, 4, 3, 0xA, 0x5)       // msub.s f3, f4, f5
+        xt_rrr(0, 3, 2, 2, 0xA, 0x2)       // mul.s f2, f2, f3
+        // sqrt(x) = x * (1/sqrt(x))
+        xt_rrr(0, 2, 0, 0, 0xA, 0x2)       // mul.s f0, f0, f2
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF)     // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 103 || op == 104 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        if dst_r != 0xFFFFFFFF { xt_mv(dst_r, s_reg) }
+        else { xt_store_spill(s_reg, dest_v) }
         return
     }
 

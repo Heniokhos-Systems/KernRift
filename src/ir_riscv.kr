@@ -1292,6 +1292,74 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- RV32A hardware atomics (90..93, 109..112) -----
+    if op == 90 {
+        // atomic_store(ptr, val): amoswap.w.aqrl zero, t6, (t5)
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 v_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        if v_reg != RV_T6 { rv_mv(RV_T6, v_reg) }
+        emit_u32_le(0x0FFF202F) // amoswap.w.aqrl zero, t6, (t5)
+        return
+    }
+    if op == 91 {
+        // atomic_load(ptr): fence rw, rw; lw d, 0(p_reg); fence rw, rw
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        emit_u32_le(0x0330000F) // fence rw, rw
+        rv_i(0, p_reg, 2, d, 0x03) // lw d, 0(p_reg)
+        emit_u32_le(0x0330000F) // fence rw, rw
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        // atomic_add/sub/and/or/xor(ptr, val) -> returns old value
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 v_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        if v_reg != RV_T6 { rv_mv(RV_T6, v_reg) }
+        if op == 109 { rv_r(0x20, RV_T6, 0, 0, RV_T6, 0x33) } // sub t6, zero, t6 (neg)
+        if op == 92 || op == 109 { emit_u32_le(0x07FF2F2F) }  // amoadd.w.aqrl t5, t6, (t5)
+        if op == 110 { emit_u32_le(0x67FF2F2F) }              // amoand.w.aqrl t5, t6, (t5)
+        if op == 111 { emit_u32_le(0x47FF2F2F) }              // amoor.w.aqrl  t5, t6, (t5)
+        if op == 112 { emit_u32_le(0x27FF2F2F) }              // amoxor.w.aqrl t5, t6, (t5)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 93 {
+        // atomic_cas(ptr, expected, desired) -> 1 if swapped else 0
+        // Uses lr.w.aqrl / sc.w.aqrl loop with t5=ptr, t6=cur/status, a0=exp, a1=des (saved on stack? No: a0/a1 are caller-saved!)
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 e_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        rv_mv(10, e_reg) // a0 = expected
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 d_reg = rv_resolve_src(imm, RV_T6)
+            rv_mv(11, d_reg) // a1 = desired
+        } else {
+            rv_mv(11, 0)
+        }
+        // Loop (fixed 5 instructions = 20 bytes):
+        //   0: lr.w.aqrl t6, (t5)        (0x160F2FAF)
+        //   4: bne t6, a0, +16 (-> fail) (branch to +16 from here = offset 20)
+        //   8: sc.w.aqrl t6, a1, (t5)    (0x1EBF2FAF)
+        //  12: bne t6, zero, -12 (-> 0)
+        //  16: addi t5, zero, 1; jal zero, +8 (-> done)
+        //  24: addi t5, zero, 0
+        emit_u32_le(0x160F2FAF)        // lr.w.aqrl t6, (t5)  (rd=t6=31)
+        emit_u32_le(0x00AF9A63)        // bne t6, a0, +20 (rs1=31, rs2=10, imm=20 -> fail @ +24)
+        emit_u32_le(0x1EBF2FAF)        // sc.w.aqrl t6, a1, (t5)
+        emit_u32_le(0xFE0F9AE3)        // bne t6, zero, -12 (rs1=31, rs2=0, imm=-12 -> retry @ 0)
+        rv_i(1, 0, 6, RV_T5, 0x13)     // ori t5, zero, 1 (4B, non-compressible!)
+        emit_u32_le(0x0080006F)        // jal zero, +8 (skip fail -> done @ +28)
+        rv_i(0, 0, 6, RV_T5, 0x13)     // ori t5, zero, 0 (4B, non-compressible!)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
