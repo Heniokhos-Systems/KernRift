@@ -142,28 +142,22 @@ fn rv_nyi_op(uint64 op) {
 }
 
 fn rv_float_trap() {
-    rv_err("error: float not supported on riscv32 (no hardware FPU)\n")
+    rv_err("error: f64/f16 not supported on riscv32; use f32 (RV32F)\n")
 }
 
-// Float IR opcodes (see ir.kr's opcode list). Includes the int<->float
-// conversions (IR_ITOF/IR_FTOI and 32-bit variants) — they produce or
-// consume float bit patterns, which RV32IMC has no hardware for.
+// Float IR opcodes that remain unsupported on RV32F (f64/f16 only).
 fn rv_op_is_float(uint64 op) -> uint64 {
-    if op >= 20 && op <= 27 { return 1 }    // FADD..FCMP_LT, ITOF, FTOI
-    if op >= 97 && op <= 108 { return 1 }   // FSQRT..FTOI32 (FFMA, FCMPs, cvts)
-    if op == 118 { return 1 }               // FSQRT32
+    if op == 97 || op == 98 { return 1 }    // FSQRT(f64), FFMA(f64)
+    if op == 105 || op == 106 { return 1 }  // F32TOF16, F16TOF32
     if op == 125 { return 1 }               // FMT_F64
     return 0
 }
 
-// fkind 1 = f64, 2 = f32 (see ir.kr FKIND_*). fkind 3 (bool) and 4 (char)
-// are integer classes — must NOT trap, so this is deliberately not a
-// blanket fkind != 0 test.
+// fkind 1 = f64 (trapped), fkind 2 = f32 (RV32F hardware supported).
 fn rv_vreg_is_float(uint64 vreg) -> uint64 {
     if vreg == 0 { return 0 }
     uint64 fk = ir_vreg_fkind_get(vreg)
     if fk == 1 { return 1 }
-    if fk == 2 { return 1 }
     return 0
 }
 
@@ -1133,15 +1127,6 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // builtin, came from) — also not a vreg (a low count could alias a
     // real vreg id), so skip its s1 probe too.
     if rv_op_is_float(op) != 0 { rv_float_trap() }
-    if op != 31 && op != 94 {
-        if rv_vreg_is_float(dest_v) != 0 { rv_float_trap() }
-    }
-    if op != 50 {
-        if rv_vreg_is_float(s1_v) != 0 { rv_float_trap() }
-    }
-    if op != 30 {
-        if rv_vreg_is_float(s2_v) != 0 { rv_float_trap() }
-    }
 
     // T1.2-review Minor (carried to this task): dest_v is a width field
     // (1/2/4/8), NOT a vreg, for IR_STORE (31) and IR_VSTORE (94) — do not
@@ -1228,6 +1213,82 @@ fn ir_emit_riscv_insn(uint64 ii) {
         if op == 133 { f3 = 6 }                    // rem (signed)
         rv_r(0x01, b_reg, a_reg, f3, d, 0x33)
         if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F hardware f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 b_reg = rv_resolve_src(s2_v, RV_T6)
+        if a_reg != RV_T5 { rv_mv(RV_T5, a_reg) }
+        if b_reg != RV_T6 { rv_mv(RV_T6, b_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xF00F80D3) // fmv.w.x ft1, t6
+        if op == 20 { emit_u32_le(0x00107053) } // fadd.s ft0, ft0, ft1
+        if op == 21 { emit_u32_le(0x08107053) } // fsub.s ft0, ft0, ft1
+        if op == 22 { emit_u32_le(0x10107053) } // fmul.s ft0, ft0, ft1
+        if op == 23 { emit_u32_le(0x18107053) } // fdiv.s ft0, ft0, ft1
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F hardware f32 comparisons: EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 b_reg = rv_resolve_src(s2_v, RV_T6)
+        if a_reg != RV_T5 { rv_mv(RV_T5, a_reg) }
+        if b_reg != RV_T6 { rv_mv(RV_T6, b_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xF00F80D3) // fmv.w.x ft1, t6
+        if op == 24  { emit_u32_le(0xA0102F53) } // feq.s t5, ft0, ft1
+        if op == 25  { emit_u32_le(0xA0101F53) } // flt.s t5, ft0, ft1
+        if op == 100 { emit_u32_le(0xA0100F53) } // fle.s t5, ft0, ft1
+        if op == 101 { emit_u32_le(0xA0009F53) } // flt.s t5, ft1, ft0 (a > b)
+        if op == 102 { emit_u32_le(0xA0008F53) } // fle.s t5, ft1, ft0 (a >= b)
+        if op == 99  {
+            emit_u32_le(0xA0102F53)              // feq.s t5, ft0, ft1
+            rv_i(1, RV_T5, 4, RV_T5, 0x13)       // xori t5, t5, 1
+        }
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F conversions & sqrt: ITOF(26/107), FTOI(27/108), FSQRT32(118) -----
+    if op == 26 || op == 107 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xD00F7053) // fcvt.s.w ft0, t5
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 27 || op == 108 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xC0001F53) // fcvt.w.s t5, ft0, rtz
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 118 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0x58007053) // fsqrt.s ft0, ft0
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 103 || op == 104 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, s_reg) }
+        else { rv_store_spill(s_reg, dest_v) }
         return
     }
 

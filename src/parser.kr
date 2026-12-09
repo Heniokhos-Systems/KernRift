@@ -1613,8 +1613,17 @@ fn parse_primary() -> uint64 {
     // Float literal
     if kind == 5 {
         uint64 tok = advance_tok()
-        // riscv32: no FPU — a float literal is rejected at the source.
-        tc_riscv32_reject_kind(96, tok)
+        // riscv32 supports RV32F f32 literals (trailing 'f'/'F'); f64 literals
+        // remain rejected on riscv32 and all float literals remain rejected on xtensa.
+        uint64 fl_kind = 96
+        uint64 fl_len = tok_text_len(tok)
+        if fl_len > 1 {
+            uint8 fl_last = 0
+            uint64 fl_end = cg_source + tok_text_start(tok) + fl_len - 1
+            unsafe { *(fl_end as uint8) -> fl_last }
+            if fl_last == 102 || fl_last == 70 { fl_kind = 95 }
+        }
+        tc_riscv32_reject_kind(fl_kind, tok)
         uint64 node = ast_alloc(46)
         uint32 t32 = tok
         ast_set_data1(node, t32)

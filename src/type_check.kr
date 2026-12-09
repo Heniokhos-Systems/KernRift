@@ -279,7 +279,9 @@ fn tc_riscv32_reject_kind(uint64 kind, uint64 tok) {
     }
     if kind >= 94 && kind <= 96 {
         if target_arch == 2 {
-            diag_fatal_at(tok, "float (f16/f32/f64) not supported on riscv32 (no hardware FPU)")
+            // RV32F supports hardware f32 (kind == 95); f16 (94) and f64 (96) remain refused.
+            if kind == 95 { return }
+            diag_fatal_at(tok, "f16/f64 not supported on riscv32; use f32")
         }
         diag_fatal_at(tok, "float (f16/f32/f64) not supported on xtensa (no hardware FPU)")
     }

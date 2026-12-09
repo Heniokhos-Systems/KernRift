@@ -4305,9 +4305,17 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 wsn = sname_tok
         uint64 si = struct_lookup(wsn)
         uint64 ssize = struct_total_size(si)
-        // Allocate struct on heap
+        // Allocate struct (stack-allocated when freestanding and <= 4096 bytes)
         uint64 buf_v = ir_new_vreg()
-        ir_emit(IR_ALLOC, buf_v, 0, 0, ssize, ir_current_bb)
+        if freestanding != 0 && ssize > 0 && ssize <= 4096 {
+            uint64 rel_off = ir_stack_array_bytes
+            uint64 padded = ssize
+            if (padded & 7) != 0 { padded = padded + 8 - (padded & 7) }
+            ir_stack_array_bytes = ir_stack_array_bytes + padded
+            ir_emit(IR_STACK_ADDR, buf_v, 0, 0, rel_off, ir_current_bb)
+        } else {
+            ir_emit(IR_ALLOC, buf_v, 0, 0, ssize, ir_current_bb)
+        }
         // Zero-initialize
         uint64 zero_v = ir_new_vreg()
         ir_emit(IR_CONST, zero_v, 0, 0, 0, ir_current_bb)
@@ -4599,9 +4607,17 @@ fn ir_lower_stmt(uint64 node) {
             if wstruct_init != 0 && wsarr_check == 0 {
                 // Evaluate init expression (returns ptr to struct data)
                 uint64 src_v = ir_lower_expr(wstruct_init)
-                // Allocate our own copy and memcpy
+                // Allocate our own copy and memcpy (stack-allocated when freestanding)
                 uint64 buf_v = ir_new_vreg()
-                ir_emit(IR_ALLOC, buf_v, 0, 0, struct_size, ir_current_bb)
+                if freestanding != 0 && struct_size > 0 && struct_size <= 4096 {
+                    uint64 rel_off = ir_stack_array_bytes
+                    uint64 padded = struct_size
+                    if (padded & 7) != 0 { padded = padded + 8 - (padded & 7) }
+                    ir_stack_array_bytes = ir_stack_array_bytes + padded
+                    ir_emit(IR_STACK_ADDR, buf_v, 0, 0, rel_off, ir_current_bb)
+                } else {
+                    ir_emit(IR_ALLOC, buf_v, 0, 0, struct_size, ir_current_bb)
+                }
                 uint64 sz_v = ir_new_vreg()
                 ir_emit(IR_CONST, sz_v, 0, 0, struct_size, ir_current_bb)
                 ir_emit(IR_MEMCPY, 0, buf_v, src_v, sz_v, ir_current_bb)
@@ -4618,7 +4634,15 @@ fn ir_lower_stmt(uint64 node) {
                 alloc_size = struct_size * arr_count
             }
             uint64 buf_v = ir_new_vreg()
-            ir_emit(IR_ALLOC, buf_v, 0, 0, alloc_size, ir_current_bb)
+            if freestanding != 0 && alloc_size > 0 && alloc_size <= 4096 {
+                uint64 rel_off = ir_stack_array_bytes
+                uint64 padded = alloc_size
+                if (padded & 7) != 0 { padded = padded + 8 - (padded & 7) }
+                ir_stack_array_bytes = ir_stack_array_bytes + padded
+                ir_emit(IR_STACK_ADDR, buf_v, 0, 0, rel_off, ir_current_bb)
+            } else {
+                ir_emit(IR_ALLOC, buf_v, 0, 0, alloc_size, ir_current_bb)
+            }
             uint64 zero_v = ir_new_vreg()
             ir_emit(IR_CONST, zero_v, 0, 0, 0, ir_current_bb)
             uint64 asz_v = ir_new_vreg()

@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# KernRift RV32F (hardware f32) + freestanding structs test suite (riscv32 & xtensa)
+KRC="${1:?usage: $0 <path-to-krc>}"
+TMP="$(mktemp -d /tmp/kr_rv32f_test.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+
+echo "=== KernRift RV32F & Freestanding Structs Suite (krc=$KRC) ==="
+
+# 1. RV32F hardware f32 arithmetic, comparisons, conversions, and fsqrt.s
+cat > "$TMP/01_rv32f.kr" << 'EOF'
+fn main() -> u32 {
+    f32 a = 10.5f
+    f32 b = 2.5f
+    f32 s = a + b       // 13.0
+    f32 d = a - b       // 8.0
+    f32 p = d * b       // 20.0
+    f32 q = p / 4.0f    // 5.0
+    if s != 13.0f { return 1 }
+    if d != 8.0f { return 2 }
+    if p != 20.0f { return 3 }
+    if q != 5.0f { return 4 }
+
+    if !(b < a) { return 5 }
+    if !(a > b) { return 6 }
+    if !(b <= 2.5f) { return 7 }
+    if !(a >= 10.5f) { return 8 }
+    if a < b { return 9 }
+
+    f32 r = sqrt_f32(81.0f) // 9.0
+    if r != 9.0f { return 10 }
+
+    i32 iv = f32_to_int(s + p + r) // 13 + 20 + 9 = 42
+    if iv != 42 { return 11 }
+    f32 back = int_to_f32(iv)
+    if back != 42.0f { return 12 }
+    return iv
+}
+EOF
+if "$KRC" --arch=riscv32 --target=linux "$TMP/01_rv32f.kr" -o "$TMP/01_rv32f" >/dev/null 2>"$TMP/01.err"; then
+    set +e
+    qemu-riscv32 "$TMP/01_rv32f"
+    RC=$?
+    set -e
+    if [ "$RC" -eq 42 ]; then
+        ok "01_rv32f (fadd/fsub/fmul/fdiv/fsqrt/fcmp/fcvt, qemu-riscv32 rc=42)"
+    else
+        fail "01_rv32f (rc=$RC, want=42)"
+    fi
+else
+    fail "01_rv32f (compile failed: $(cat "$TMP/01.err"))"
+fi
+
+# 2. riscv32 structs, methods, struct arrays
+cat > "$TMP/02_rv32_structs.kr" << 'EOF'
+struct Vec2 { u32 x; u32 y }
+fn Vec2.sum(Vec2 self) -> u32 { return self.x + self.y }
+
+fn main() -> u32 {
+    Vec2 v = Vec2 { 15, 27 }
+    if v.sum() != 42 { return 1 }
+    Vec2[2] arr
+    arr[1].x = 20; arr[1].y = 22
+    return arr[1].x + arr[1].y
+}
+EOF
+if "$KRC" --arch=riscv32 --target=linux "$TMP/02_rv32_structs.kr" -o "$TMP/02_rv32_structs" >/dev/null 2>"$TMP/02.err"; then
+    set +e
+    qemu-riscv32 "$TMP/02_rv32_structs"
+    RC=$?
+    set -e
+    if [ "$RC" -eq 42 ]; then
+        ok "02_rv32_structs (qemu-riscv32 rc=42)"
+    else
+        fail "02_rv32_structs (rc=$RC, want=42)"
+    fi
+else
+    fail "02_rv32_structs (compile failed: $(cat "$TMP/02.err"))"
+fi
+
+# 3. Freestanding structs on riscv32 and xtensa (stack-allocated, zero IR_ALLOC)
+cat > "$TMP/03_fs_structs.kr" << 'EOF'
+struct Pair { u32 a; u32 b }
+fn main() -> u32 {
+    Pair p = Pair { 20, 22 }
+    Pair[2] arr
+    arr[1].a = p.a
+    arr[1].b = p.b
+    return arr[1].a + arr[1].b
+}
+EOF
+if "$KRC" --arch=riscv32 --freestanding "$TMP/03_fs_structs.kr" -o "$TMP/03_rv32_fs.bin" >/dev/null 2>"$TMP/03_rv.err"; then
+    ok "03_riscv32_freestanding_structs (compiled without IR_ALLOC)"
+else
+    fail "03_riscv32_freestanding_structs (compile failed: $(cat "$TMP/03_rv.err"))"
+fi
+
+if "$KRC" --arch=xtensa --freestanding "$TMP/03_fs_structs.kr" -o "$TMP/03_xt_fs.elf" >/dev/null 2>"$TMP/03_xt.err"; then
+    ok "04_xtensa_freestanding_structs (compiled without IR_ALLOC)"
+else
+    fail "04_xtensa_freestanding_structs (compile failed: $(cat "$TMP/03_xt.err"))"
+fi
+
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

@@ -460,5 +460,56 @@ else
     fail "11_tri_abi_fat_apk (compile failed: $(cat "$TMP/11.err"))"
 fi
 
+# 12. Structs, methods, struct arrays, vload/vstore, sqrt_f32, and freestanding structs
+cat > "$TMP/12_structs_vload.kr" << 'EOF'
+struct Vec2 {
+    u32 x
+    u32 y
+}
+
+fn Vec2.dot(Vec2 self, u32 scale) -> u32 {
+    return (self.x + self.y) * scale
+}
+
+fn main() -> u32 {
+    Vec2 v = Vec2 { 4, 6 }
+    if v.dot(2) != 20 { return 1 }
+
+    Vec2[3] pts
+    pts[0].x = 5;  pts[0].y = 7
+    pts[2].x = 10; pts[2].y = 12
+    u32 s = pts[0].x + pts[0].y + pts[2].x + pts[2].y // 34
+    if s != 34 { return 2 }
+
+    u32[2] mm
+    vstore32(mm, s)
+    u32 rd = vload32(mm)
+    if rd != 34 { return 3 }
+
+    // VFPv3 vsqrt.f32: sqrt(64.0) = 8.0 -> 34 + 8 = 42
+    f32 r = sqrt_f32(64.0f)
+    u32 ri = f32_to_int(r)
+    return rd + ri
+}
+EOF
+run_qemu_test "12_structs_vload" "$TMP/12_structs_vload.kr" 42
+
+# Verify --freestanding struct compilation (no IR_ALLOC)
+cat > "$TMP/12_fs_struct.kr" << 'EOF'
+struct Pair { u32 a; u32 b }
+fn main() -> u32 {
+    Pair p = Pair { 20, 22 }
+    Pair[2] arr
+    arr[1].a = p.a
+    arr[1].b = p.b
+    return arr[1].a + arr[1].b
+}
+EOF
+if "$KRC" --arch=arm32 --freestanding "$TMP/12_fs_struct.kr" -o "$TMP/12_fs_struct" >/dev/null 2>"$TMP/12_fs.err"; then
+    ok "12b_freestanding_structs (arm32 --freestanding struct + struct array)"
+else
+    fail "12b_freestanding_structs (compile failed: $(cat "$TMP/12_fs.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
