@@ -1044,21 +1044,26 @@ fn ir_emit_x86_32_insn(uint64 ii) {
             }
             if imm == 1 {
                 // write(fd, buf, len): [esp+0]=fd, [esp+4]=buf, [esp+8]=len
-                // GetStdHandle(fd == 2 ? -12 : -11), WriteFile(h, buf, len, &written, 0)
+                // If fd == 1 -> GetStdHandle(-11); fd == 2 -> GetStdHandle(-12); else fd is a Win32 HANDLE.
                 x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x83); emit_byte(0xF8); emit_byte(1) // cmp eax, 1
+                emit_byte(0x74); uint64 je_out = out_len; emit_byte(0)
                 emit_byte(0x83); emit_byte(0xF8); emit_byte(2) // cmp eax, 2
                 emit_byte(0x74); uint64 je_err = out_len; emit_byte(0)
+                emit_byte(0xEB); uint64 jd_h = out_len; emit_byte(0) // raw handle in eax
+                patch_u8(je_out, (out_len - (je_out + 1)) & 0xFF)
                 x86_mov_ri(X86_EAX, 0xFFFFFFF5) // STD_OUTPUT_HANDLE (-11)
-                emit_byte(0xEB); uint64 jd_h = out_len; emit_byte(0)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
+                emit_byte(0xEB); uint64 jd_h2 = out_len; emit_byte(0)
                 patch_u8(je_err, (out_len - (je_err + 1)) & 0xFF)
                 x86_mov_ri(X86_EAX, 0xFFFFFFF4) // STD_ERROR_HANDLE (-12)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
                 patch_u8(jd_h, (out_len - (jd_h + 1)) & 0xFF)
-                emit_byte(0x50)                 // push std_handle_id
-                x86_win_iat_call(1)             // GetStdHandle -> eax = handle
+                patch_u8(jd_h2, (out_len - (jd_h2 + 1)) & 0xFF)
                 x86_ldr_esp(X86_ECX, 4)         // buf
                 x86_ldr_esp(X86_EDX, 8)         // len
-                // Push stdcall args right-to-left without clobbering ebx/esi/edi:
-                // WriteFile(handle, buf, len, &written, NULL)
                 emit_byte(0x6A); emit_byte(0)   // lpOverlapped = 0
                 emit_byte(0x50)                 // save handle temporarily
                 x86_lea_ebp(X86_EAX, ir_x86_scratch_neg)
@@ -1068,6 +1073,76 @@ fn ir_emit_x86_32_insn(uint64 ii) {
                 emit_byte(0x50)                 // push handle
                 x86_win_iat_call(2)             // WriteFile
                 x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg) // return bytes written
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 0 {
+                // read(fd, buf, len): [esp+0]=fd, [esp+4]=buf, [esp+8]=len
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x85); emit_byte(0xC0) // test eax, eax (fd == 0?)
+                emit_byte(0x75); uint64 jne_raw = out_len; emit_byte(0)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF6) // STD_INPUT_HANDLE (-10)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
+                patch_u8(jne_raw, (out_len - (jne_raw + 1)) & 0xFF)
+                x86_ldr_esp(X86_ECX, 4)         // buf
+                x86_ldr_esp(X86_EDX, 8)         // len
+                emit_byte(0x6A); emit_byte(0)   // lpOverlapped = 0
+                emit_byte(0x50)                 // save handle
+                x86_lea_ebp(X86_EAX, ir_x86_scratch_neg)
+                emit_byte(0x87); emit_byte(0x04); emit_byte(0x24) // [esp]=&nread, eax=handle
+                emit_byte(0x52)                 // push len
+                emit_byte(0x51)                 // push buf
+                emit_byte(0x50)                 // push handle
+                x86_win_iat_call(6)             // ReadFile
+                x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg)
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 2 {
+                // open(path, flags, mode): [esp+0]=path, [esp+4]=flags
+                // CreateFileA(path, access, FILE_SHARE_READ|WRITE (3), NULL, disp, 0x80, NULL)
+                x86_ldr_esp(X86_ECX, 0)         // path
+                x86_ldr_esp(X86_EAX, 4)         // flags
+                emit_byte(0x85); emit_byte(0xC0) // test eax, eax
+                emit_byte(0x75); uint64 jne_wr = out_len; emit_byte(0)
+                x86_mov_ri(X86_EAX, 0x80000000) // GENERIC_READ
+                x86_mov_ri(X86_EDX, 3)          // OPEN_EXISTING
+                emit_byte(0xEB); uint64 j_cf = out_len; emit_byte(0)
+                patch_u8(jne_wr, (out_len - (jne_wr + 1)) & 0xFF)
+                x86_mov_ri(X86_EAX, 0x40000000) // GENERIC_WRITE
+                x86_mov_ri(X86_EDX, 2)          // CREATE_ALWAYS
+                patch_u8(j_cf, (out_len - (j_cf + 1)) & 0xFF)
+                emit_byte(0x6A); emit_byte(0)   // hTemplateFile = NULL
+                emit_byte(0x68); emit_u32_le(0x80) // FILE_ATTRIBUTE_NORMAL
+                emit_byte(0x52)                 // dwCreationDisposition
+                emit_byte(0x6A); emit_byte(0)   // lpSecurityAttributes = NULL
+                emit_byte(0x6A); emit_byte(3)   // dwShareMode = FILE_SHARE_READ|WRITE
+                emit_byte(0x50)                 // dwDesiredAccess
+                emit_byte(0x51)                 // lpFileName
+                x86_win_iat_call(5)             // CreateFileA -> eax = HANDLE
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 3 {
+                // close(fd): CloseHandle([esp+0])
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x50)
+                x86_win_iat_call(8)             // CloseHandle
+                x86_mov_ri(X86_EAX, 0)
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 8 {
+                // lseek / file_size(fd): GetFileSize([esp+0], NULL)
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x6A); emit_byte(0)   // lpFileSizeHigh = NULL
+                emit_byte(0x50)                 // hFile
+                x86_win_iat_call(7)             // GetFileSize
                 if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
                 else { x86_store_spill(X86_EAX, dest_v) }
                 return

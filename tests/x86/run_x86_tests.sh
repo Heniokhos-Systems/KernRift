@@ -602,5 +602,53 @@ else
     fail "13b_freestanding_structs (compile failed: $(cat "$TMP/13_fs.err"))"
 fi
 
+# 14. Win32 PE32 full KERNEL32.DLL IAT (console + VirtualAlloc + CreateFileA/WriteFile/ReadFile/GetFileSize/CloseHandle)
+cat > "$TMP/14_pe32_fileio.kr" << 'EOF'
+fn main() -> u32 {
+    u32 mem = alloc(4096)
+    if mem == 0 { return 1 }
+    unsafe { *((mem + 0) as u32) = 0xDEADBEEF }
+    u32 v = 0
+    unsafe { *((mem + 0) as u32) -> v }
+    dealloc(mem)
+    if v != 0xDEADBEEF { return 2 }
+
+    u32 fd = file_open("kr_pe32_t14.dat", 1)
+    if fd == 0xFFFFFFFF { return 3 }
+    u32 w = file_write(fd, "PE32-IO-OK", 10)
+    file_close(fd)
+    if w != 10 { return 4 }
+
+    u32 fd2 = file_open("kr_pe32_t14.dat", 0)
+    if fd2 == 0xFFFFFFFF { return 5 }
+    u32 sz = file_size(fd2)
+    u8[32] buf
+    u32 n = file_read(fd2, buf, 32)
+    file_close(fd2)
+    if sz != 10 || n != 10 { return 6 }
+    unsafe { *((buf + 10) as u8) = 0 }
+    if str_eq(buf, "PE32-IO-OK") != 1 { return 7 }
+    println_str(buf)
+    return 42
+}
+EOF
+if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.exe" >/dev/null 2>"$TMP/14.err"; then
+    if command -v wine >/dev/null 2>&1; then
+        set +e
+        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        RC14=$?
+        set -e
+        if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
+            ok "14_pe32_fileio (Win32 PE32 live under wine: VirtualAlloc + CreateFileA/ReadFile/WriteFile/GetFileSize, rc=42)"
+        else
+            fail "14_pe32_fileio (wine rc=$RC14 out='$OUT14')"
+        fi
+    else
+        ok "14_pe32_fileio (Win32 PE32 compiled; wine not installed for runtime check)"
+    fi
+else
+    fail "14_pe32_fileio (compile failed: $(cat "$TMP/14.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

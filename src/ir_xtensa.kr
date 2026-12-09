@@ -2298,6 +2298,54 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_ATOMIC_STORE (90): atomic_store(ptr, val) -----
+    if op == 90 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 val_reg  = xt_resolve_src(s2_v, XT_A9)
+        xt_memw()
+        xt_s32i(val_reg, addr_reg, 0)
+        xt_memw()
+        return
+    }
+
+    // ----- IR_ATOMIC_LOAD (91): atomic_load(ptr) -> val -----
+    if op == 91 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_memw()
+        xt_l32i(d, addr_reg, 0)
+        xt_memw()
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+
+    // ----- Atomic RMW via S32C1I CAS loop: ADD (92), SUB (109), AND (110), OR (111), XOR (112) -----
+    // All return the OLD memory word. Loop body is 21 bytes (fits bri8 -128..127).
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 val_reg  = xt_resolve_src(s2_v, XT_A9)
+        uint64 loop_pc = codegen_output_len()
+        xt_memw()
+        xt_l32i(XT_A10, addr_reg, 0)
+        xt_wsr(12, XT_A10)
+        xt_rsync()
+        if op == 92  { xt_add(XT_A11, XT_A10, val_reg) }
+        if op == 109 { xt_sub(XT_A11, XT_A10, val_reg) }
+        if op == 110 { xt_and(XT_A11, XT_A10, val_reg) }
+        if op == 111 { xt_or(XT_A11, XT_A10, val_reg) }
+        if op == 112 { xt_xor(XT_A11, XT_A10, val_reg) }
+        xt_s32c1i(XT_A11, addr_reg, 0)
+        xt_bne(XT_A11, XT_A10, loop_pc)
+        xt_memw()
+        if dst_r == 0xFFFFFFFF {
+            xt_store_spill(XT_A10, dest_v)
+        } else {
+            xt_mv(dst_r, XT_A10)
+        }
+        return
+    }
+
     // ----- IR_COPY (61): dst = src1, or param/phys-reg init -----
     // Mirror of ir_riscv.kr:1469. src1 != 0: plain mv (bind a named
     // local/temp to an existing vreg — what `uint32 x = expr` lowers to).

@@ -371,10 +371,11 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 text_pages = (text_vsize + 0xFFF) & ~0xFFF
     uint64 idata_rva = 0x1000 + text_pages
 
-    // ---- Emit .idata (KERNEL32.DLL: ExitProcess, GetStdHandle, WriteFile, VirtualAlloc, VirtualFree) ----
+    // ---- Emit .idata (KERNEL32.DLL: 9 imports: ExitProcess, GetStdHandle, WriteFile,
+    // VirtualAlloc, VirtualFree, CreateFileA, ReadFile, GetFileSize, CloseHandle) ----
     uint64 ilt_rva = idata_rva + 40
-    uint64 iat_rva = idata_rva + 64
-    uint64 dll_rva = idata_rva + 88
+    uint64 iat_rva = idata_rva + 80
+    uint64 dll_rva = idata_rva + 120
 
     // Import Descriptor 0 (KERNEL32.DLL) [0..20)
     emit_u32_le(ilt_rva)         // OriginalFirstThunk
@@ -386,17 +387,17 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 z = 0
     while z < 5 { emit_u32_le(0); z = z + 1 }
 
-    // Reserve ILT [40..64) and IAT [64..88) (6 x u32 each)
+    // Reserve ILT [40..80) and IAT [80..120) (10 x u32 each)
     uint64 ilt_file = out_len
-    z = 0; while z < 6 { emit_u32_le(0); z = z + 1 }
+    z = 0; while z < 10 { emit_u32_le(0); z = z + 1 }
     uint64 iat_file = out_len
-    z = 0; while z < 6 { emit_u32_le(0); z = z + 1 }
+    z = 0; while z < 10 { emit_u32_le(0); z = z + 1 }
 
-    // DLL Name [88..104)
+    // DLL Name [120..136)
     x86_pe_emit_cstr("KERNEL32.DLL")
-    while out_len < idata_file_off + 104 { emit_byte(0) }
+    while out_len < idata_file_off + 136 { emit_byte(0) }
 
-    // Hint/Name entries for slots 0..4
+    // Hint/Name entries for slots 0..8
     uint64 hn0 = idata_rva + (out_len - idata_file_off)
     emit_u16_le(0); x86_pe_emit_cstr("ExitProcess")
     if (out_len & 1) != 0 { emit_byte(0) }
@@ -412,12 +413,28 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 hn4 = idata_rva + (out_len - idata_file_off)
     emit_u16_le(0); x86_pe_emit_cstr("VirtualFree")
     if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn5 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("CreateFileA")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn6 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("ReadFile")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn7 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetFileSize")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn8 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("CloseHandle")
+    if (out_len & 1) != 0 { emit_byte(0) }
 
     patch_u32(ilt_file + 0,  hn0); patch_u32(iat_file + 0,  hn0)
     patch_u32(ilt_file + 4,  hn1); patch_u32(iat_file + 4,  hn1)
     patch_u32(ilt_file + 8,  hn2); patch_u32(iat_file + 8,  hn2)
     patch_u32(ilt_file + 12, hn3); patch_u32(iat_file + 12, hn3)
     patch_u32(ilt_file + 16, hn4); patch_u32(iat_file + 16, hn4)
+    patch_u32(ilt_file + 20, hn5); patch_u32(iat_file + 20, hn5)
+    patch_u32(ilt_file + 24, hn6); patch_u32(iat_file + 24, hn6)
+    patch_u32(ilt_file + 28, hn7); patch_u32(iat_file + 28, hn7)
+    patch_u32(ilt_file + 32, hn8); patch_u32(iat_file + 32, hn8)
 
     uint64 idata_vsize = out_len - idata_file_off
     while (out_len & 0x1FF) != 0 { emit_byte(0) }
@@ -446,7 +463,7 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     patch_u32(192, idata_rva)        // DataDir[1] Import RVA
     patch_u32(196, idata_vsize)      // DataDir[1] Import Size
     patch_u32(280, iat_rva)          // DataDir[12] IAT RVA
-    patch_u32(284, 24)               // DataDir[12] IAT Size (6 * 4)
+    patch_u32(284, 40)               // DataDir[12] IAT Size (10 * 4)
 
     patch_u32(320, text_vsize)       // .text VirtualSize
     patch_u32(328, text_raw)         // .text SizeOfRawData

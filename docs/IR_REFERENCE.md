@@ -905,7 +905,7 @@ document. It runs once per function, after lowering and before liveness.
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:13563`, written only at
 `src/main.kr:11400`) and each backend skips the whole call
 (`src/ir.kr:15739`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2594`,
-`src/ir_xtensa.kr:2976`). Note the spelling: **`--O0`**, two dashes. There is
+`src/ir_xtensa.kr:3024`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
 **What `--O0` does *not* disable**, because these live outside

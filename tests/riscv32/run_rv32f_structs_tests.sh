@@ -164,5 +164,27 @@ else
     fail "06_xtensa_esp32_f32_image (compile failed: $(cat "$TMP/06.err"))"
 fi
 
+# 7. Xtensa LX6 / ESP32 full S32C1I hardware atomics esp-image build
+cat > "$TMP/07_esp32_atomics.kr" << 'EOF'
+static u32[1] cell
+fn main() -> u32 {
+    u32 p = cell
+    atomic_store(p, 100)
+    u32 a = atomic_load(p)
+    u32 b = atomic_add(p, 25)
+    u32 c = atomic_sub(p, 5)
+    u32 d = atomic_or(p, 0x0F)
+    u32 e = atomic_and(p, 0x3C)
+    u32 f = atomic_xor(p, 0x0F)
+    u32 g = atomic_cas(p, 0x33, 42)
+    return a + b + c + d + e + f + g
+}
+EOF
+if "$KRC" --arch=xtensa --freestanding --target=esp32 "$TMP/07_esp32_atomics.kr" -o "$TMP/07_esp32_atomics.bin" >/dev/null 2>"$TMP/07.err"; then
+    ok "07_xtensa_s32c1i_atomics (ESP32 esp-image with atomic_store/load/add/sub/and/or/xor/cas)"
+else
+    fail "07_xtensa_s32c1i_atomics (compile failed: $(cat "$TMP/07.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
