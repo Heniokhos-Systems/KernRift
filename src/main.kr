@@ -1984,6 +1984,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         write(fd, "; Architecture: ARM64\n", 22)
     } else if arch == 2 {
         write(fd, "; Architecture: RV32IMC\n", 24)
+    } else if arch == 4 {
+        write(fd, "; Architecture: ARM32 (ARMv7-A A32)\n", 36)
+    } else if arch == 5 {
+        write(fd, "; Architecture: x86 (IA-32 / i686)\n", 35)
     } else {
         riscv32_nyi("asm listing")
     }
@@ -2014,6 +2018,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
             } else if arch == 1 {
                 write(fd, ",\"ax\",%progbits\n", 16)
             } else if arch == 2 {
+                write(fd, ",\"ax\",@progbits\n", 16)
+            } else if arch == 4 {
+                write(fd, ",\"ax\",%progbits\n", 16)
+            } else if arch == 5 {
                 write(fd, ",\"ax\",@progbits\n", 16)
             } else {
                 riscv32_nyi("asm listing")
@@ -3543,6 +3551,16 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
             // rv_disasm_at reports (2 compressed, 4 full), never a fixed 4.
             while pos < fn_end {
                 uint64 step = rv_disasm_at(fd, pos, text_start)
+                pos = pos + step
+            }
+        } else if arch == 4 {
+            while pos + 4 <= fn_end {
+                uint64 step = a32_disasm_at(fd, pos, text_start)
+                pos = pos + step
+            }
+        } else if arch == 5 {
+            while pos < fn_end {
+                uint64 step = x86_32_disasm_at(fd, pos, text_start)
                 pos = pos + step
             }
         } else {

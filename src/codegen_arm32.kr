@@ -262,3 +262,102 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
         emit_u32_le(4); emit_u32_le(8)
     }
 }
+
+// ============================================================================
+// ARM32 (ARMv7-A A32) Disassembler for --emit=asm
+// ============================================================================
+
+fn a32_write_hex(uint64 fd, uint64 v, uint64 digits) {
+    uint8[16] buf
+    uint64 i = digits
+    while i > 0 {
+        i = i - 1
+        uint64 nib = v & 0xF
+        uint8 ch = 48 + nib
+        if nib >= 10 { ch = 87 + nib }
+        unsafe { *((buf + i) as uint8) = ch }
+        v = v >> 4
+    }
+    write(fd, buf, digits)
+}
+
+fn a32_write_reg(uint64 fd, uint64 r) {
+    if r == 13 { write(fd, "sp", 2); return }
+    if r == 14 { write(fd, "lr", 2); return }
+    if r == 15 { write(fd, "pc", 2); return }
+    if r == 12 { write(fd, "ip", 2); return }
+    write(fd, "r", 1)
+    uint8[8] nb
+    uint64 n = fmt_uint(nb, r)
+    write(fd, nb, n)
+}
+
+fn a32_disasm_at(uint64 fd, uint64 pos, uint64 text_start) -> uint64 {
+    uint64 rel = pos - text_start
+    write(fd, "  ", 2)
+    a32_write_hex(fd, rel, 6)
+    write(fd, ": ", 2)
+    uint32 w32 = 0
+    unsafe { *((out_buf + pos) as uint32) -> w32 }
+    uint64 w = w32
+    a32_write_hex(fd, w, 8)
+    write(fd, "  ", 2)
+
+    uint64 cond = (w >> 28) & 0xF
+    uint64 rd = (w >> 12) & 0xF
+    uint64 rn = (w >> 16) & 0xF
+    uint64 rm = w & 0xF
+
+    if w == 0xEF000000 { write(fd, "svc #0\n", 7); return 4 }
+    if w == 0xF57FF05B { write(fd, "dmb ish\n", 8); return 4 }
+    if (w & 0x0FFFFFF0) == 0x012FFF10 {
+        write(fd, "bx ", 3); a32_write_reg(fd, rm); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0FFFFFF0) == 0x012FFF30 {
+        write(fd, "blx ", 4); a32_write_reg(fd, rm); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0E000000) == 0x0A000000 {
+        if ((w >> 24) & 1) != 0 { write(fd, "bl ", 3) } else { write(fd, "b ", 2) }
+        a32_write_hex(fd, w & 0xFFFFFF, 6)
+        write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0FF00000) == 0x03000000 {
+        uint64 imm16 = ((w >> 4) & 0xF000) | (w & 0xFFF)
+        write(fd, "movw ", 5); a32_write_reg(fd, rd); write(fd, ", #0x", 5); a32_write_hex(fd, imm16, 4); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0FF00000) == 0x03400000 {
+        uint64 imm16 = ((w >> 4) & 0xF000) | (w & 0xFFF)
+        write(fd, "movt ", 5); a32_write_reg(fd, rd); write(fd, ", #0x", 5); a32_write_hex(fd, imm16, 4); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0FF00FF0) == 0x01A00000 {
+        write(fd, "mov ", 4); a32_write_reg(fd, rd); write(fd, ", ", 2); a32_write_reg(fd, rm); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0E500000) == 0x04100000 {
+        write(fd, "ldr ", 4); a32_write_reg(fd, rd); write(fd, ", [", 3); a32_write_reg(fd, rn); write(fd, ", #", 3)
+        uint8[8] nb; uint64 nl = fmt_uint(nb, w & 0xFFF); write(fd, nb, nl); write(fd, "]\n", 2); return 4
+    }
+    if (w & 0x0E500000) == 0x04000000 {
+        write(fd, "str ", 4); a32_write_reg(fd, rd); write(fd, ", [", 3); a32_write_reg(fd, rn); write(fd, ", #", 3)
+        uint8[8] nb; uint64 nl = fmt_uint(nb, w & 0xFFF); write(fd, nb, nl); write(fd, "]\n", 2); return 4
+    }
+    if (w & 0x0FE00000) == 0x00800000 || (w & 0x0FE00000) == 0x02800000 {
+        write(fd, "add ", 4); a32_write_reg(fd, rd); write(fd, ", ", 2); a32_write_reg(fd, rn); write(fd, ", ...\n", 6); return 4
+    }
+    if (w & 0x0FE00000) == 0x00400000 || (w & 0x0FE00000) == 0x02400000 {
+        write(fd, "sub ", 4); a32_write_reg(fd, rd); write(fd, ", ", 2); a32_write_reg(fd, rn); write(fd, ", ...\n", 6); return 4
+    }
+    if (w & 0x0FE000F0) == 0x00000090 {
+        write(fd, "mul ", 4); a32_write_reg(fd, rn); write(fd, ", ", 2); a32_write_reg(fd, rm); write(fd, "\n", 1); return 4
+    }
+    if (w & 0x0FF00FFF) == 0x01900F9F {
+        write(fd, "ldrex ", 6); a32_write_reg(fd, rd); write(fd, ", [", 3); a32_write_reg(fd, rn); write(fd, "]\n", 2); return 4
+    }
+    if (w & 0x0FF00FF0) == 0x01800F90 {
+        write(fd, "strex ", 6); a32_write_reg(fd, rd); write(fd, ", ", 2); a32_write_reg(fd, rm); write(fd, ", [", 3); a32_write_reg(fd, rn); write(fd, "]\n", 2); return 4
+    }
+    if cond == 0xE && (w & 0x0F000F00) == 0x0E000A00 {
+        write(fd, "vfp3.f32\n", 9); return 4
+    }
+    write(fd, ".word 0x", 8); a32_write_hex(fd, w, 8); write(fd, "\n", 1)
+    return 4
+}

@@ -455,3 +455,79 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     patch_u32(368, idata_raw)        // .idata SizeOfRawData
     patch_u32(372, idata_file_off)   // .idata PointerToRawData
 }
+
+// ============================================================================
+// x86 (IA-32 / i686) Disassembler for --emit=asm
+// ============================================================================
+
+fn x86_32_write_hex(uint64 fd, uint64 v, uint64 digits) {
+    uint8[16] buf
+    uint64 i = digits
+    while i > 0 {
+        i = i - 1
+        uint64 nib = v & 0xF
+        uint8 ch = 48 + nib
+        if nib >= 10 { ch = 87 + nib }
+        unsafe { *((buf + i) as uint8) = ch }
+        v = v >> 4
+    }
+    write(fd, buf, digits)
+}
+
+fn x86_32_reg_name(uint64 fd, uint64 r) {
+    if r == 0 { write(fd, "eax", 3); return }
+    if r == 1 { write(fd, "ecx", 3); return }
+    if r == 2 { write(fd, "edx", 3); return }
+    if r == 3 { write(fd, "ebx", 3); return }
+    if r == 4 { write(fd, "esp", 3); return }
+    if r == 5 { write(fd, "ebp", 3); return }
+    if r == 6 { write(fd, "esi", 3); return }
+    write(fd, "edi", 3)
+}
+
+fn x86_32_disasm_at(uint64 fd, uint64 pos, uint64 text_start) -> uint64 {
+    uint64 rel = pos - text_start
+    write(fd, "  ", 2)
+    x86_32_write_hex(fd, rel, 6)
+    write(fd, ": ", 2)
+    uint8 b0 = 0
+    unsafe { *((out_buf + pos) as uint8) -> b0 }
+    x86_32_write_hex(fd, b0, 2)
+    write(fd, "  ", 2)
+
+    if b0 == 0xC3 { write(fd, "ret\n", 4); return 1 }
+    if b0 == 0x90 { write(fd, "nop\n", 4); return 1 }
+    if b0 >= 0x50 && b0 <= 0x57 {
+        write(fd, "push ", 5); x86_32_reg_name(fd, b0 - 0x50); write(fd, "\n", 1); return 1
+    }
+    if b0 >= 0x58 && b0 <= 0x5F {
+        write(fd, "pop ", 4); x86_32_reg_name(fd, b0 - 0x58); write(fd, "\n", 1); return 1
+    }
+    if b0 >= 0xB8 && b0 <= 0xBF {
+        uint32 imm = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> imm }
+        write(fd, "mov ", 4); x86_32_reg_name(fd, b0 - 0xB8); write(fd, ", 0x", 4); x86_32_write_hex(fd, imm, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xE8 {
+        uint32 d = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> d }
+        write(fd, "call rel32 0x", 13); x86_32_write_hex(fd, d, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xE9 {
+        uint32 d = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> d }
+        write(fd, "jmp rel32 0x", 12); x86_32_write_hex(fd, d, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xCD {
+        uint8 iv = 0
+        unsafe { *((out_buf + pos + 1) as uint8) -> iv }
+        write(fd, "int 0x", 6); x86_32_write_hex(fd, iv, 2); write(fd, "\n", 1); return 2
+    }
+    if b0 == 0xEB {
+        uint8 d = 0
+        unsafe { *((out_buf + pos + 1) as uint8) -> d }
+        write(fd, "jmp short 0x", 12); x86_32_write_hex(fd, d, 2); write(fd, "\n", 1); return 2
+    }
+    write(fd, ".byte 0x", 8); x86_32_write_hex(fd, b0, 2); write(fd, "\n", 1)
+    return 1
+}

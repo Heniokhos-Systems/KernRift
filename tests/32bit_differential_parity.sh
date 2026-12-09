@@ -191,9 +191,35 @@ fn main() -> u32 {
 }
 EOF
 
+# 5. LIFO defer + f-strings + struct-by-value return
+cat > "$TMP/diff_05_defer_fstr_sret.kr" << 'EOF'
+static u32 g_d = 0
+struct Vec2 { u32 x; u32 y }
+
+fn make_vec(u32 a, u32 b) -> Vec2 {
+    Vec2 v = Vec2 { a, b }
+    return v
+}
+
+fn with_defer() -> u32 {
+    defer { g_d = g_d + 20 }
+    defer { g_d = g_d + 10 }
+    g_d = 12
+    return g_d
+}
+
+fn main() -> u32 {
+    u32 r = with_defer()
+    Vec2 v = make_vec(15, 27)
+    println(f"r={r} d={g_d} v={v.x + v.y}")
+    if r != 12 || g_d != 42 || v.x + v.y != 42 { return 1 }
+    return 42
+}
+EOF
+
 echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
 
-for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec; do
+for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret; do
     SRC="$TMP/$TEST.kr"
     # Build x86_64 reference oracle
     if ! "$KRC" --arch=x86_64 --target=linux "$SRC" -o "$TMP/${TEST}_oracle" >/dev/null 2>"$TMP/${TEST}_oracle.err"; then
@@ -245,5 +271,21 @@ for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_alg
 done
 
 rm -f /tmp/kr_diff_io_test.dat
+
+# 6. --emit=asm disassembler verification on arm32 and x86
+if "$KRC" --arch=arm32 --emit=asm "$TMP/diff_01_multiret.kr" -o "$TMP/arm32.s" >/dev/null 2>"$TMP/arm32_asm.err" && \
+   grep -q "Architecture: ARM32" "$TMP/arm32.s" && grep -q "divmod:" "$TMP/arm32.s" && grep -q "bx lr" "$TMP/arm32.s"; then
+    ok "emit_asm [arm32] (labeled A32 disassembly)"
+else
+    fail "emit_asm [arm32] ($(cat "$TMP/arm32_asm.err"))"
+fi
+
+if "$KRC" --arch=x86 --emit=asm "$TMP/diff_01_multiret.kr" -o "$TMP/x86.s" >/dev/null 2>"$TMP/x86_asm.err" && \
+   grep -q "Architecture: x86" "$TMP/x86.s" && grep -q "divmod:" "$TMP/x86.s" && grep -q "ret" "$TMP/x86.s"; then
+    ok "emit_asm [x86] (labeled IA-32 disassembly)"
+else
+    fail "emit_asm [x86] ($(cat "$TMP/x86_asm.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
