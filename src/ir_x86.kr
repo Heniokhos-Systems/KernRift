@@ -1001,6 +1001,14 @@ fn ir_emit_x86_32_insn(uint64 ii) {
     // ----- IR_TIME_NS (119): SYS_clock_gettime (265) -----
     if op == 119 {
         if freestanding != 0 { x86_32_nyi_op(op); return }
+        if target_os == 2 {
+            // Win32: GetTickCount() -> ms; multiply by 1,000,000 for 32-bit ns
+            x86_win_iat_call(9) // GetTickCount
+            emit_byte(0x69); emit_byte(0xC0); emit_u32_le(1000000) // imul eax, eax, 1000000
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
         emit_byte(0x53) // push ebx
         x86_mov_ri(X86_EBX, 1) // CLOCK_MONOTONIC
         x86_lea_ebp(X86_ECX, ir_x86_scratch_neg)

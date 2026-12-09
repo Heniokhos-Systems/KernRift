@@ -219,9 +219,56 @@ fn main() -> u32 {
 }
 EOF
 
+# 6. 10-arg overflow + 16-var spill + f32 IEEE-754 edges + heap stress + time_ns
+cat > "$TMP/diff_06_mega_edges.kr" << 'EOF'
+static u32[1] g_atom
+
+fn sum10(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) -> u32 {
+    return a0*1 + a1*2 + a2*3 + a3*4 + a4*5 + a5*6 + a6*7 + a7*8 + a8*9 + a9*10
+}
+
+fn spill16(u32 b) -> u32 {
+    u32 v0=b+1;  u32 v1=b+2;  u32 v2=b+3;  u32 v3=b+4
+    u32 v4=b+5;  u32 v5=b+6;  u32 v6=b+7;  u32 v7=b+8
+    u32 v8=b+9;  u32 v9=b+10; u32 v10=b+11; u32 v11=b+12
+    u32 v12=b+13; u32 v13=b+14; u32 v14=b+15; u32 v15=b+16
+    u32 m = sum10(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9)
+    return v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14+v15 + m
+}
+
+fn main() -> u32 {
+    if sum10(1,2,3,4,5,6,7,8,9,10) != 385 { return 1 }
+    if spill16(0) != 521 { return 2 }
+    f32 z = 0.0f
+    f32 pinf = 1.0f / z
+    f32 ninf = (0.0f - 1.0f) / z
+    f32 nan  = z / z
+    if !(pinf > 1000000.0f) || !(ninf < (0.0f - 1000000.0f)) || pinf == ninf { return 3 }
+    if !((0.0f - z) == z) || !(sqrt_f32(0.0f) == 0.0f) { return 4 }
+    if nan == nan || !(nan != nan) || nan < 1.0f || nan > 1.0f { return 5 }
+    if f32_to_int(0.0f - 7.9f) != (0 - 7) { return 6 }
+    u32 i = 0
+    while i < 64 {
+        u32 p = alloc(4096)
+        if p == 0 { return 7 }
+        unsafe { *((p + 0) as u32) = i ^ 0xA5A55A5A }
+        u32 v = 0
+        unsafe { *((p + 0) as u32) -> v }
+        dealloc(p)
+        if v != (i ^ 0xA5A55A5A) { return 8 }
+        i = i + 1
+    }
+    atomic_store(g_atom, 50)
+    if atomic_add(g_atom, 10) != 50 || atomic_cas(g_atom, 60, 99) != 1 { return 9 }
+    if time_ns() == 0 { return 10 }
+    println(spill16(0))
+    return 42
+}
+EOF
+
 echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
 
-for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret; do
+for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges; do
     SRC="$TMP/$TEST.kr"
     # Build x86_64 reference oracle
     if ! "$KRC" --arch=x86_64 --target=linux "$SRC" -o "$TMP/${TEST}_oracle" >/dev/null 2>"$TMP/${TEST}_oracle.err"; then
