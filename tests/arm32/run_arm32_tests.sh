@@ -442,5 +442,23 @@ else
     fail "10_elf32_obj_link (compile failed: $(cat "$TMP/10.err"))"
 fi
 
+# 11. Tri-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64, v2 signed)
+if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-name="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
+    TRI_OK=1
+    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/arm64-v8a/libmain.so" || TRI_OK=0
+    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/armeabi-v7a/libmain.so" || TRI_OK=0
+    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/x86_64/libmain.so" || TRI_OK=0
+    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
+        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_tri.apk" >/dev/null 2>&1 || TRI_OK=0
+    fi
+    if [ "$TRI_OK" -eq 1 ]; then
+        ok "11_tri_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64, v2 signed)"
+    else
+        fail "11_tri_abi_fat_apk (verification failed)"
+    fi
+else
+    fail "11_tri_abi_fat_apk (compile failed: $(cat "$TMP/11.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
