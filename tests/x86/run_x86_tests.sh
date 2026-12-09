@@ -430,10 +430,41 @@ if "$KRC" --arch=x86 --emit=so "$TMP/09_so.kr" -o "$TMP/libkrx86.so" >/dev/null 
     readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_add" || SO_OK=0
     readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_ext_len" || SO_OK=0
     readelf -r --use-dynamic "$TMP/libkrx86.so" | grep -q "R_386_GLOB_DAT.*strlen" || SO_OK=0
+    DL_TAG="readelf"
+    if [ "$SO_OK" -eq 1 ] && [ -e /lib32/libc.so.6 ] && command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+        cat > "$TMP/09_dl_host.c" << EOFC
+extern void *dlopen(const char *path, int flags);
+extern void *dlsym(void *h, const char *sym);
+extern int dlclose(void *h);
+extern void _exit(int code);
+void _start(void) {
+    void *h = dlopen("$TMP/libkrx86.so", 2);
+    if (!h) _exit(1);
+    unsigned (*kr_add)(unsigned, unsigned) = (unsigned (*)(unsigned, unsigned))dlsym(h, "kr_add");
+    unsigned (*kr_ext_len)(const char *) = (unsigned (*)(const char *))dlsym(h, "kr_ext_len");
+    if (!kr_add || !kr_ext_len) _exit(2);
+    unsigned a1 = kr_add(12, 20);
+    unsigned a2 = kr_add(0, 8);
+    unsigned l  = kr_ext_len("kernrift-i386");
+    dlclose(h);
+    _exit((a1 == 42 && a2 == 50 && l == 13) ? 42 : 3);
+}
+EOFC
+        clang -m32 -fno-stack-protector -c "$TMP/09_dl_host.c" -o "$TMP/09_dl_host.o" 2>>"$TMP/09_so.err" || SO_OK=0
+        ld.lld -m elf_i386 -dynamic-linker /lib/ld-linux.so.2 "$TMP/09_dl_host.o" /lib32/libc.so.6 -o "$TMP/09_dl_host" 2>>"$TMP/09_so.err" || SO_OK=0
+        if [ "$SO_OK" -eq 1 ]; then
+            set +e
+            "$TMP/09_dl_host"
+            DL_RC=$?
+            set -e
+            if [ "$DL_RC" -ne 42 ]; then SO_OK=0; fi
+            DL_TAG="native dlopen() rc=42"
+        fi
+    fi
     if [ "$SO_OK" -eq 1 ]; then
-        ok "09_elf32_so (ET_DYN, EM_386, R_386_GLOB_DAT, .dynsym, BIND_NOW)"
+        ok "09_elf32_so (ET_DYN, EM_386, R_386_GLOB_DAT, $DL_TAG)"
     else
-        fail "09_elf32_so (readelf verification failed)"
+        fail "09_elf32_so (verification failed: $(cat "$TMP/09_so.err"))"
     fi
 else
     fail "09_elf32_so (compile failed: $(cat "$TMP/09_so.err"))"
@@ -484,6 +515,38 @@ if "$KRC" --emit=apk --apk-fat-all --apk-pkg=org.heniokhos.krquad --apk-name="KR
     fi
 else
     fail "11_quad_abi_fat_apk (compile failed: $(cat "$TMP/11_quad.err"))"
+fi
+
+# 12. Win32 PE32 executable (--arch=x86 --emit=pe, IMAGE_FILE_MACHINE_I386, PE32 0x010B, KERNEL32.DLL)
+cat > "$TMP/12_win32.kr" << 'EOF'
+static u32 g_wval = 40
+
+fn main() -> u32 {
+    write(1, "win32-ok\n", 9)
+    u32 p = alloc(64)
+    if p != 0 { dealloc(p) }
+    return g_wval + 2
+}
+EOF
+if "$KRC" --arch=x86 --emit=pe "$TMP/12_win32.kr" -o "$TMP/12_win32.exe" >/dev/null 2>"$TMP/12_pe.err"; then
+    PE_OK=1
+    file "$TMP/12_win32.exe" | grep -q "PE32 executable.*Intel.*386" || PE_OK=0
+    if command -v llvm-objdump >/dev/null 2>&1; then
+        llvm-objdump -p "$TMP/12_win32.exe" > "$TMP/12_pe.dump" 2>>"$TMP/12_pe.err" || PE_OK=0
+        grep -q "DLL Name: KERNEL32.DLL" "$TMP/12_pe.dump" || PE_OK=0
+        grep -q "ExitProcess" "$TMP/12_pe.dump" || PE_OK=0
+        grep -q "GetStdHandle" "$TMP/12_pe.dump" || PE_OK=0
+        grep -q "WriteFile" "$TMP/12_pe.dump" || PE_OK=0
+        grep -q "VirtualAlloc" "$TMP/12_pe.dump" || PE_OK=0
+        grep -q "VirtualFree" "$TMP/12_pe.dump" || PE_OK=0
+    fi
+    if [ "$PE_OK" -eq 1 ]; then
+        ok "12_win32_pe32 (PE32 0x010B, i386, KERNEL32.DLL IAT verified)"
+    else
+        fail "12_win32_pe32 (PE32 verification failed: $(cat "$TMP/12_pe.err"))"
+    fi
+else
+    fail "12_win32_pe32 (compile failed: $(cat "$TMP/12_pe.err"))"
 fi
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="

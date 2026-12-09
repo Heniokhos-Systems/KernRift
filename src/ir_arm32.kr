@@ -1327,7 +1327,7 @@ fn ir_arm32_gen(uint64 fn_node) {
     }
     ir_a32_scratch_off = A32_OVERFLOW_RESERVE + spill_size + ir_stack_array_bytes
     uint64 cs_base = ir_a32_scratch_off + A32_SCRATCH_SIZE
-    uint64 total_frame = cs_base + nsaved * 4 + 4
+    uint64 total_frame = cs_base + nsaved * 4 + 8   // +8 for r7 (A32_T1, AAPCS callee-saved) + lr
     if (total_frame & 7) != 0 { total_frame = total_frame + 8 - (total_frame & 7) }
     if is_naked != 0 { total_frame = 0 }
     ir_frame_size = total_frame
@@ -1336,6 +1336,7 @@ fn ir_arm32_gen(uint64 fn_node) {
     if is_naked == 0 {
         a32_sp_sub(total_frame)
         a32_str_sp(A32_LR, total_frame - 4)
+        a32_str_sp(A32_T1, total_frame - 8)
         uint64 sc = 0
         uint64 sslot = 0
         while sc < 7 {
@@ -1507,6 +1508,7 @@ fn ir_arm32_gen(uint64 fn_node) {
             }
             ec = ec + 1
         }
+        a32_ldr_sp(A32_T1, total_frame - 8)
         a32_ldr_sp(A32_LR, total_frame - 4)
         a32_sp_add(total_frame)
         a32_bx(A32_LR)

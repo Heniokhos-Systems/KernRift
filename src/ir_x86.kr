@@ -801,7 +801,7 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_ALLOC (70): Linux i386 SYS_mmap2 (192) -----
+    // ----- IR_ALLOC (70): Linux i386 SYS_mmap2 (192) / Win32 VirtualAlloc -----
     if op == 70 {
         if freestanding != 0 { x86_32_nyi_op(op); return }
         if s1_v != 0 {
@@ -809,6 +809,25 @@ fn ir_emit_x86_32_insn(uint64 ii) {
             x86_mov_rr(X86_EAX, sr)
         } else {
             x86_mov_ri(X86_EAX, imm)
+        }
+        if target_os == 2 {
+            // Win32 stdcall: VirtualAlloc(NULL, size + 8, MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4))
+            emit_byte(0x50)                  // push eax (save size)
+            emit_byte(0x83); emit_byte(0xC0); emit_byte(8) // eax = size + 8
+            emit_byte(0x6A); emit_byte(4)                  // push PAGE_READWRITE
+            emit_byte(0x68); emit_u32_le(0x3000)           // push MEM_COMMIT|MEM_RESERVE
+            emit_byte(0x50)                                // push size + 8
+            emit_byte(0x6A); emit_byte(0)                  // push NULL
+            x86_win_iat_call(3)                            // VirtualAlloc
+            emit_byte(0x59)                                // pop ecx (orig size)
+            emit_byte(0x85); emit_byte(0xC0)               // test eax, eax
+            emit_byte(0x74); uint64 jz_w = out_len; emit_byte(0)
+            emit_byte(0x89); emit_byte(0x08)               // mov [eax], ecx
+            emit_byte(0x83); emit_byte(0xC0); emit_byte(8) // add eax, 8
+            patch_u8(jz_w, (out_len - (jz_w + 1)) & 0xFF)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
         }
         emit_byte(0x53); emit_byte(0x56); emit_byte(0x57); emit_byte(0x55) // push ebx,esi,edi,ebp
         emit_byte(0x50)                  // push eax (save size)
@@ -836,13 +855,23 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_DEALLOC (71): Linux i386 SYS_munmap (91) -----
+    // ----- IR_DEALLOC (71): Linux i386 SYS_munmap (91) / Win32 VirtualFree -----
     if op == 71 {
         if freestanding != 0 { x86_32_nyi_op(op); return }
         uint64 p_r = x86_resolve_src(s1_v, X86_EAX)
         x86_mov_rr(X86_EAX, p_r)
         emit_byte(0x85); emit_byte(0xC0) // test eax, eax
         emit_byte(0x74); uint64 jz_off = out_len; emit_byte(0)
+        if target_os == 2 {
+            // Win32 stdcall: VirtualFree(ptr - 8, 0, MEM_RELEASE (0x8000))
+            emit_byte(0x83); emit_byte(0xE8); emit_byte(8) // sub eax, 8
+            emit_byte(0x68); emit_u32_le(0x8000)           // push MEM_RELEASE
+            emit_byte(0x6A); emit_byte(0)                  // push 0
+            emit_byte(0x50)                                // push ptr - 8
+            x86_win_iat_call(4)                            // VirtualFree
+            patch_u8(jz_off, (out_len - (jz_off + 1)) & 0xFF)
+            return
+        }
         emit_byte(0x53)                  // push ebx
         x86_mov_rr(X86_EBX, X86_EAX)
         emit_byte(0x83); emit_byte(0xEB); emit_byte(8) // sub ebx, 8
@@ -953,9 +982,52 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_SYSCALL (52) & IR_SYSCALL_RAW (85): Linux i386 int 0x80 -----
+    // ----- IR_SYSCALL (52) & IR_SYSCALL_RAW (85): Linux i386 int 0x80 / Win32 IAT -----
     if op == 52 || op == 85 {
         if freestanding != 0 { x86_32_nyi_op(op); return }
+        if target_os == 2 && op == 52 {
+            if imm == 60 || imm == 231 {
+                // exit(code): arg0 at [esp+0]
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x50)
+                x86_win_iat_call(0) // ExitProcess
+                return
+            }
+            if imm == 1 {
+                // write(fd, buf, len): [esp+0]=fd, [esp+4]=buf, [esp+8]=len
+                // GetStdHandle(fd == 2 ? -12 : -11), WriteFile(h, buf, len, &written, 0)
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x83); emit_byte(0xF8); emit_byte(2) // cmp eax, 2
+                emit_byte(0x74); uint64 je_err = out_len; emit_byte(0)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF5) // STD_OUTPUT_HANDLE (-11)
+                emit_byte(0xEB); uint64 jd_h = out_len; emit_byte(0)
+                patch_u8(je_err, (out_len - (je_err + 1)) & 0xFF)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF4) // STD_ERROR_HANDLE (-12)
+                patch_u8(jd_h, (out_len - (jd_h + 1)) & 0xFF)
+                emit_byte(0x50)                 // push std_handle_id
+                x86_win_iat_call(1)             // GetStdHandle -> eax = handle
+                x86_ldr_esp(X86_ECX, 4)         // buf
+                x86_ldr_esp(X86_EDX, 8)         // len
+                // Push stdcall args right-to-left without clobbering ebx/esi/edi:
+                // WriteFile(handle, buf, len, &written, NULL)
+                emit_byte(0x6A); emit_byte(0)   // lpOverlapped = 0
+                emit_byte(0x50)                 // save handle temporarily
+                x86_lea_ebp(X86_EAX, ir_x86_scratch_neg)
+                emit_byte(0x87); emit_byte(0x04); emit_byte(0x24) // xchg [esp], eax -> [esp]=&written, eax=handle
+                emit_byte(0x52)                 // push len
+                emit_byte(0x51)                 // push buf
+                emit_byte(0x50)                 // push handle
+                x86_win_iat_call(2)             // WriteFile
+                x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg) // return bytes written
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            x86_mov_ri(X86_EAX, 0)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
         if op == 52 {
             x86_mov_ri(X86_EAX, ir_x86_32_syscall_nr(imm))
         } else {
@@ -1156,13 +1228,18 @@ fn ir_x86_gen(uint64 fn_node) {
         ri = ri + 1
     }
 
-    // Epilogue (hosted main() auto-exits via SYS_exit_group = 252)
+    // Epilogue (hosted main() auto-exits via SYS_exit_group / Win32 ExitProcess)
     uint32 fn_name_tok_ep = ast_data1(fn_node)
     uint64 wnt_ep = fn_name_tok_ep
     if tok_matches(wnt_ep, "main", 4) != 0 && freestanding == 0 && is_naked == 0 && cg_emit_mode != 12 && cg_emit_mode != 13 {
-        x86_mov_rr(X86_EBX, X86_EAX)
-        x86_mov_ri(X86_EAX, X86_LINUX_EXIT_GROUP)
-        emit_byte(0xCD); emit_byte(0x80)
+        if target_os == 2 {
+            emit_byte(0x50)      // push eax (exit code)
+            x86_win_iat_call(0)  // ExitProcess
+        } else {
+            x86_mov_rr(X86_EBX, X86_EAX)
+            x86_mov_ri(X86_EAX, X86_LINUX_EXIT_GROUP)
+            emit_byte(0xCD); emit_byte(0x80)
+        }
     }
     if is_naked == 0 {
         x86_ldr_ebp(X86_EDI, (0 - 12) & 0xFFFFFFFF)
@@ -1194,9 +1271,15 @@ fn resolve_fixups_x86() {
     }
 }
 
+fn x86_va_base() -> uint64 {
+    if target_os == 2 { return 0x00400E00 } // PE32: ImageBase 0x400000 + RVA 0x1000 - FileOff 0x200
+    return X86_LOAD_BASE
+}
+
 fn resolve_string_fixups_x86(uint64 str_start) {
     uint64 pic = 0
     if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < str_fixup_count {
         uint64 ep = str_fixups + i * 8
@@ -1206,7 +1289,7 @@ fn resolve_string_fixups_x86(uint64 str_start) {
         if pic != 0 {
             patch_u32(site, ((str_start + soff) - (site - 3)) & 0xFFFFFFFF)
         } else {
-            patch_u32(site, (X86_LOAD_BASE + str_start + soff) & 0xFFFFFFFF)
+            patch_u32(site, (vbase + str_start + soff) & 0xFFFFFFFF)
         }
         i = i + 1
     }
@@ -1215,6 +1298,7 @@ fn resolve_string_fixups_x86(uint64 str_start) {
 fn resolve_static_fixups_x86(uint64 data_start) {
     uint64 pic = 0
     if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < static_fixup_count {
         uint64 ep = static_fixups + i * 8
@@ -1224,7 +1308,7 @@ fn resolve_static_fixups_x86(uint64 data_start) {
         if pic != 0 {
             patch_u32(site, ((data_start + doff) - (site - 3)) & 0xFFFFFFFF)
         } else {
-            patch_u32(site, (X86_LOAD_BASE + data_start + doff) & 0xFFFFFFFF)
+            patch_u32(site, (vbase + data_start + doff) & 0xFFFFFFFF)
         }
         i = i + 1
     }
@@ -1233,6 +1317,7 @@ fn resolve_static_fixups_x86(uint64 data_start) {
 fn resolve_fnaddr_fixups_x86() {
     uint64 pic = 0
     if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < fnaddr_fixup_count {
         uint64 ep = fnaddr_fixup_table + i * 8
@@ -1272,7 +1357,7 @@ fn resolve_fnaddr_fixups_x86() {
         if pic != 0 {
             patch_u32(site, (target - (site - 3)) & 0xFFFFFFFF)
         } else {
-            patch_u32(site, (X86_LOAD_BASE + target) & 0xFFFFFFFF)
+            patch_u32(site, (vbase + target) & 0xFFFFFFFF)
         }
         i = i + 1
     }

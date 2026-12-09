@@ -4668,7 +4668,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // collects for every target_os == 2 build.
     uw_reset()
     uw_emit_tables = 0
-    if target_os == 2 && (emit_mode == 2 || emit_mode == 3) && uw_test_no_unwind == 0 { uw_emit_tables = 1 }
+    if target_os == 2 && (emit_mode == 2 || emit_mode == 3) && arch != 5 && uw_test_no_unwind == 0 { uw_emit_tables = 1 }
     import_init()
     import_check_file(input_path)
     import_process(input_path)
@@ -4942,6 +4942,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             header_size = emit_pe_headers_x64(0)
         } else if arch == 1 {
             header_size = emit_pe_headers_a64(0)
+        } else if arch == 5 {
+            header_size = emit_pe_headers_x86()
         } else {
             riscv32_nyi("PE image emission")
         }
@@ -7112,6 +7114,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 0 {
             pe_finalize_x64(header_size, text_start, text_size)
             uw_maybe_write_listing(uw_test_listing_path, arch, text_start, source)
+        } else if arch == 5 {
+            pe_finalize_x86(entry_off, text_start, text_size)
         } else {
             // arch==2 unreachable (PE header site already refused).
             riscv32_nyi("PE image emission")
@@ -9248,8 +9252,9 @@ fn arch_os_pair_supported(uint64 arch, uint64 os) -> uint64 {
         return 0
     }
     if arch == 5 {
-        // x86 (IA-32 / i686 + SSE2) — hosted Linux ELF32, Android x86, bare metal.
+        // x86 (IA-32 / i686 + SSE2) — hosted Linux ELF32, Win32 PE32, Android x86, bare metal.
         if os == 0 { return 1 }
+        if os == 2 { return 1 }
         if os == 3 { return 1 }
         if os == 4 { return 1 }
         return 0
