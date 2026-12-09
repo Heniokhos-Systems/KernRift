@@ -4196,7 +4196,9 @@ fn parse_module() -> uint64 {
                 // 8-byte slot on every arch (byte-identity with the old literal 8);
                 // only pointer/unknown field types scale with the target word size.
                 uint64 fsize = 0
-                if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 } else { fsize = target_word_size() }
+                if wftk == 95 && target_word_size() == 4 { fsize = 4 }
+                else if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 }
+                else { fsize = target_word_size() }
                 if wftk == 80 { fsize = 1 }
                 if wftk == 81 { fsize = 2 }
                 if wftk == 82 { fsize = 4 }
@@ -4387,7 +4389,9 @@ fn parse_module() -> uint64 {
                 // scales with the target word size (same rule as struct/
                 // static/alias field defaults above).
                 uint64 fsize = 0
-                if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 } else { fsize = target_word_size() }
+                if wftk == 95 && target_word_size() == 4 { fsize = 4 }
+                else if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 }
+                else { fsize = target_word_size() }
                 if wftk == 80 || wftk == 84 || wftk == 98 || wftk == 99 { fsize = 1 }
                 if wftk == 81 || wftk == 85 { fsize = 2 }
                 if wftk == 82 || wftk == 86 { fsize = 4 }
