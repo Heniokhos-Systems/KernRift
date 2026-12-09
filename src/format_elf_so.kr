@@ -124,6 +124,12 @@ fn so_emit_extern_stub(uint64 arch, uint64 fn_name) {
         emit_u32_le(0xE340C000)
         emit_u32_le(0xE08FC00C)
         emit_u32_le(0xE59CF000)
+    } else if arch == 5 {
+        // x86 (IA-32 PIC): call +0; pop eax; mov eax, [eax + disp32]; jmp eax (14 bytes)
+        emit_byte(0xE8); emit_u32_le(0)
+        emit_byte(0x58)
+        emit_byte(0x8B); emit_byte(0x80); emit_u32_le(0)
+        emit_byte(0xFF); emit_byte(0xE0)
     }
 }
 
@@ -206,7 +212,7 @@ fn so_basename(uint64 path) -> uint64 {
 
 @export
 fn finalize_elf_so(uint64 arch, uint64 target_os, uint64 output_path) {
-    if arch == 4 {
+    if arch == 4 || arch == 5 {
         finalize_elf32_so(arch, target_os, output_path)
         return
     }
@@ -824,16 +830,18 @@ fn finalize_elf32_so(uint64 arch, uint64 target_os, uint64 output_path) {
         k = k + 1
     }
 
-    // ---- 4. .rel.dyn (Elf32_Rel = 8 bytes: r_offset, r_info = (sym<<8)|R_ARM_GLOB_DAT(21)) ----
+    // ---- 4. .rel.dyn (Elf32_Rel = 8 bytes: r_offset, r_info = (sym<<8)|GLOB_DAT) ----
     uint64 rel_off = 0
     uint64 rel_sz  = 0
     if so_imp_count > 0 {
         while (codegen_output_len() & 3) != 0 { emit_byte(0) }
         rel_off = codegen_output_len()
+        uint64 r_type = 21  // R_ARM_GLOB_DAT = 21
+        if arch == 5 { r_type = 6 }  // R_386_GLOB_DAT = 6
         k = 0
         while k < so_imp_count {
             uint64 sym_idx = 1 + k
-            uint64 r_info  = (sym_idx << 8) | 21  // R_ARM_GLOB_DAT = 21
+            uint64 r_info  = (sym_idx << 8) | r_type
             emit_u32_le(0)       // r_offset (patched once got_va is known)
             emit_u32_le(r_info)  // r_info
             k = k + 1
@@ -894,7 +902,11 @@ fn finalize_elf32_so(uint64 arch, uint64 target_os, uint64 output_path) {
             patch_u32(rel_off + k * 8, slot_va)
             uint64 stub_va = 0
             unsafe { *((so_imp_stubs + k * 8) as uint64) -> stub_va }
-            a32_patch_pcrel_triple(stub_va, slot_va)
+            if arch == 5 {
+                patch_u32(stub_va + 8, (slot_va - (stub_va + 5)) & 0xFFFFFFFF)
+            } else {
+                a32_patch_pcrel_triple(stub_va, slot_va)
+            }
             k = k + 1
         }
     }
@@ -904,7 +916,11 @@ fn finalize_elf32_so(uint64 arch, uint64 target_os, uint64 output_path) {
     if rw_al == 0 { rw_al = 0x10000 }
     while codegen_output_len() < rw_off + rw_al { emit_byte(0) }
 
-    resolve_static_fixups_arm32(rw_off)
+    if arch == 5 {
+        resolve_static_fixups_x86(rw_off)
+    } else {
+        resolve_static_fixups_arm32(rw_off)
+    }
 
     patch_u32(152, rw_off)
     patch_u32(156, rw_off)

@@ -143,10 +143,23 @@ fn x86_store_spill(uint64 reg, uint64 vreg) {
 }
 
 fn x86_emit_addr_fixup(uint64 rd, uint64 table_sel, uint64 payload) {
-    // mov rd, imm32 (imm32 site is out_len + 1)
-    emit_byte(0xB8 | (rd & 7))
-    uint64 site = out_len
-    emit_u32_le(0)
+    uint64 site = 0
+    if cg_emit_mode == 12 || cg_emit_mode == 13 {
+        // Position-independent (ET_DYN .so / .apk):
+        //   call +0            (E8 00 00 00 00) -> pushes call_end = site - 3
+        //   pop rd             (58 | rd)
+        //   add rd, disp32     (81 (C0|rd) disp32) where disp32 = target - (site - 3)
+        emit_byte(0xE8); emit_u32_le(0)
+        emit_byte(0x58 | (rd & 7))
+        emit_byte(0x81); emit_byte(0xC0 | (rd & 7))
+        site = out_len
+        emit_u32_le(0)
+    } else {
+        // Fixed-base ELF32: mov rd, imm32 (imm32 site is out_len)
+        emit_byte(0xB8 | (rd & 7))
+        site = out_len
+        emit_u32_le(0)
+    }
     if table_sel == 0 {
         str_fixups_ensure()
         uint64 ep = str_fixups + str_fixup_count * 8
@@ -1146,7 +1159,7 @@ fn ir_x86_gen(uint64 fn_node) {
     // Epilogue (hosted main() auto-exits via SYS_exit_group = 252)
     uint32 fn_name_tok_ep = ast_data1(fn_node)
     uint64 wnt_ep = fn_name_tok_ep
-    if tok_matches(wnt_ep, "main", 4) != 0 && freestanding == 0 && is_naked == 0 {
+    if tok_matches(wnt_ep, "main", 4) != 0 && freestanding == 0 && is_naked == 0 && cg_emit_mode != 12 && cg_emit_mode != 13 {
         x86_mov_rr(X86_EBX, X86_EAX)
         x86_mov_ri(X86_EAX, X86_LINUX_EXIT_GROUP)
         emit_byte(0xCD); emit_byte(0x80)
@@ -1182,30 +1195,44 @@ fn resolve_fixups_x86() {
 }
 
 fn resolve_string_fixups_x86(uint64 str_start) {
+    uint64 pic = 0
+    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 i = 0
     while i < str_fixup_count {
         uint64 ep = str_fixups + i * 8
         uint32 site = 0; uint32 soff = 0
         unsafe { *(ep as uint32) -> site }
         unsafe { *((ep + 4) as uint32) -> soff }
-        patch_u32(site, (X86_LOAD_BASE + str_start + soff) & 0xFFFFFFFF)
+        if pic != 0 {
+            patch_u32(site, ((str_start + soff) - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (X86_LOAD_BASE + str_start + soff) & 0xFFFFFFFF)
+        }
         i = i + 1
     }
 }
 
 fn resolve_static_fixups_x86(uint64 data_start) {
+    uint64 pic = 0
+    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 i = 0
     while i < static_fixup_count {
         uint64 ep = static_fixups + i * 8
         uint32 site = 0; uint32 doff = 0
         unsafe { *(ep as uint32) -> site }
         unsafe { *((ep + 4) as uint32) -> doff }
-        patch_u32(site, (X86_LOAD_BASE + data_start + doff) & 0xFFFFFFFF)
+        if pic != 0 {
+            patch_u32(site, ((data_start + doff) - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (X86_LOAD_BASE + data_start + doff) & 0xFFFFFFFF)
+        }
         i = i + 1
     }
 }
 
 fn resolve_fnaddr_fixups_x86() {
+    uint64 pic = 0
+    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 i = 0
     while i < fnaddr_fixup_count {
         uint64 ep = fnaddr_fixup_table + i * 8
@@ -1242,7 +1269,11 @@ fn resolve_fnaddr_fixups_x86() {
             fi = fi + 1
         }
         if target == 0xFFFFFFFF { x86_err("error: x86: fn_addr target not found\n") }
-        patch_u32(site, (X86_LOAD_BASE + target) & 0xFFFFFFFF)
+        if pic != 0 {
+            patch_u32(site, (target - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (X86_LOAD_BASE + target) & 0xFFFFFFFF)
+        }
         i = i + 1
     }
 }

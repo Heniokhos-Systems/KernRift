@@ -401,5 +401,90 @@ else
     fail "08_elf32_obj_link (compile failed: $(cat "$TMP/08.err"))"
 fi
 
+# 9. ELF32 Shared Library (.so, ET_DYN, EM_386, R_386_GLOB_DAT, PIC)
+cat > "$TMP/09_so.kr" << 'EOF'
+extern fn strlen(u32 s) -> u32
+
+static u32 g_acc = 10
+
+@export
+fn kr_add(u32 a, u32 b) -> u32 {
+    g_acc = g_acc + a + b
+    return g_acc
+}
+
+@export
+fn kr_ext_len(u32 s) -> u32 {
+    return strlen(s)
+}
+EOF
+if "$KRC" --arch=x86 --emit=so "$TMP/09_so.kr" -o "$TMP/libkrx86.so" >/dev/null 2>"$TMP/09_so.err"; then
+    SO_OK=1
+    readelf -h "$TMP/libkrx86.so" | grep -q "Class:.*ELF32" || SO_OK=0
+    readelf -h "$TMP/libkrx86.so" | grep -q "Type:.*DYN" || SO_OK=0
+    readelf -h "$TMP/libkrx86.so" | grep -q "Machine:.*Intel 80386" || SO_OK=0
+    readelf -l "$TMP/libkrx86.so" | grep -q "GNU_STACK.*RW" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | grep -q "SYMENT.*16" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | grep -q "RELENT.*8" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | grep -q "BIND_NOW" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_add" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_ext_len" || SO_OK=0
+    readelf -r --use-dynamic "$TMP/libkrx86.so" | grep -q "R_386_GLOB_DAT.*strlen" || SO_OK=0
+    if [ "$SO_OK" -eq 1 ]; then
+        ok "09_elf32_so (ET_DYN, EM_386, R_386_GLOB_DAT, .dynsym, BIND_NOW)"
+    else
+        fail "09_elf32_so (readelf verification failed)"
+    fi
+else
+    fail "09_elf32_so (compile failed: $(cat "$TMP/09_so.err"))"
+fi
+
+# 10. Zero-Java x86 Android APK (lib/x86/libmain.so, v2 signed)
+cat > "$TMP/10_apk.kr" << 'EOF'
+extern fn __android_log_write(u32 prio, u32 tag, u32 msg) -> u32
+
+@export
+fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
+    __android_log_write(4, "KernRiftX86", "x86 NativeActivity")
+}
+EOF
+if "$KRC" --arch=x86 --emit=apk --apk-pkg=org.heniokhos.krx86test --apk-name="KRX86" "$TMP/10_apk.kr" -o "$TMP/krx86.apk" >/dev/null 2>"$TMP/10_apk.err"; then
+    APK_OK=1
+    unzip -l "$TMP/krx86.apk" | grep -q "lib/x86/libmain.so" || APK_OK=0
+    unzip -p "$TMP/krx86.apk" "lib/x86/libmain.so" > "$TMP/extracted_x86_libmain.so"
+    readelf -h "$TMP/extracted_x86_libmain.so" | grep -q "Machine:.*Intel 80386" || APK_OK=0
+    readelf -d "$TMP/extracted_x86_libmain.so" | grep -q "liblog.so" || APK_OK=0
+    readelf -W --dyn-syms "$TMP/extracted_x86_libmain.so" | grep -q "ANativeActivity_onCreate" || APK_OK=0
+    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
+        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/krx86.apk" >/dev/null 2>&1 || APK_OK=0
+    fi
+    if [ "$APK_OK" -eq 1 ]; then
+        ok "10_x86_apk (lib/x86/libmain.so, liblog.so, v2 signed)"
+    else
+        fail "10_x86_apk (verification failed)"
+    fi
+else
+    fail "10_x86_apk (compile failed: $(cat "$TMP/10_apk.err"))"
+fi
+
+# 11. Quad-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64 + x86, v2 signed)
+if "$KRC" --emit=apk --apk-fat-all --apk-pkg=org.heniokhos.krquad --apk-name="KR QuadABI" "$TMP/10_apk.kr" -o "$TMP/kr_quad.apk" >/dev/null 2>"$TMP/11_quad.err"; then
+    QUAD_OK=1
+    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/arm64-v8a/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/armeabi-v7a/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86_64/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86/libmain.so" || QUAD_OK=0
+    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
+        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_quad.apk" >/dev/null 2>&1 || QUAD_OK=0
+    fi
+    if [ "$QUAD_OK" -eq 1 ]; then
+        ok "11_quad_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64 + x86, v2 signed)"
+    else
+        fail "11_quad_abi_fat_apk (verification failed)"
+    fi
+else
+    fail "11_quad_abi_fat_apk (compile failed: $(cat "$TMP/11_quad.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
