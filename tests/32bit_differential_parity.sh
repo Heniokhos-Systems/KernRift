@@ -5,8 +5,10 @@ set -euo pipefail
 # Compiles identical programs for x86_64 (oracle), arm32, x86 (native + qemu-i386), and riscv32
 # across -O1 (default), -O0, and --no-coalesce, asserting byte-identical stdout & exit codes.
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/helpers/test_tmp.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
-TMP="$(mktemp -d /tmp/kr_32bit_diff.XXXXXX)"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_diff.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
@@ -36,9 +38,9 @@ fn main() -> u32 {
 EOF
 
 # 2. File I/O builtins: file_open, file_write, file_read, file_size, file_close
-cat > "$TMP/diff_02_fileio.kr" << 'EOF'
+cat > "$TMP/diff_02_fileio.kr" << EOF
 fn main() -> u32 {
-    u32 path = "/tmp/kr_diff_io_test.dat"
+    u32 path = "$TMP/kr_diff_io_test.dat"
     u32 fd = file_open(path, 1)
     if fd > 0xFFFF0000 { return 1 }
     u32 w = file_write(fd, "KernRift-32bit-IO!", 18)
@@ -269,8 +271,6 @@ for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_alg
         done
     done
 done
-
-rm -f /tmp/kr_diff_io_test.dat
 
 # 6. --emit=asm disassembler verification on arm32 and x86
 if "$KRC" --arch=arm32 --emit=asm "$TMP/diff_01_multiret.kr" -o "$TMP/arm32.s" >/dev/null 2>"$TMP/arm32_asm.err" && \

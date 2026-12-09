@@ -2,8 +2,12 @@
 set -euo pipefail
 
 # KernRift RV32F (hardware f32) + freestanding structs test suite (riscv32 & xtensa)
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
-TMP="$(mktemp -d /tmp/kr_rv32f_test.XXXXXX)"
+QEMU_RV32="$(qemu_bin riscv32)"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_rv32f_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0

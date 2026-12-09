@@ -5,8 +5,11 @@ set -euo pipefail
 # Runs every compiled binary BOTH natively (Linux IA32 emulation) and under qemu-i386.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-KRC="${1:-/tmp/krc_x86_s1}"
-TMP="$(mktemp -d /tmp/kr_x86_test.XXXXXX)"
+. "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
+KRC="${1:?usage: $0 <path-to-krc>}"
+QEMU_I386="$(qemu_bin i386 || true)"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
@@ -52,10 +55,10 @@ run_x86_test() {
     fi
 
     # 2) qemu-i386 execution
-    if command -v qemu-i386 >/dev/null 2>&1; then
+    if [ -n "$QEMU_I386" ]; then
         set +e
         local out_q
-        out_q="$(qemu-i386 "$bin" 2>&1)"
+        out_q="$("$QEMU_I386" "$bin" 2>&1)"
         local rc_q=$?
         set -e
         if [ "$rc_q" -ne "$want_rc" ]; then

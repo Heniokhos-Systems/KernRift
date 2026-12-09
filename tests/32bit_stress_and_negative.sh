@@ -5,8 +5,10 @@ set -euo pipefail
 # Tests hard compile-error rejections across all 4 32-bit arches (arm32, x86, riscv32, xtensa)
 # plus IEEE-754 NaN, integer boundary, bitfield, match/for, and mutual-recursion stress tests.
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/helpers/test_tmp.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
-TMP="$(mktemp -d /tmp/kr_32bit_neg_stress.XXXXXX)"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_neg_stress.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0

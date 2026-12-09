@@ -5,8 +5,11 @@ set -euo pipefail
 # Runs every compiled binary under qemu-arm and verifies ELF32/.so/APK structure.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-KRC="${1:-/tmp/krc_arm32_dev}"
-TMP="$(mktemp -d /tmp/kr_arm32_test.XXXXXX)"
+. "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
+KRC="${1:?usage: $0 <path-to-krc>}"
+QEMU_ARM="$(qemu_bin arm)"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_arm32_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
