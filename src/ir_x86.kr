@@ -569,6 +569,36 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (eax, edx[, ecx]) -----
+    if op == 82 || op == 83 {
+        uint64 r1 = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x50 + r1) // push v1
+        uint64 r2 = x86_resolve_src(s2_v, X86_EAX)
+        emit_byte(0x50 + r2) // push v2
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r3 = x86_resolve_src(imm, X86_EAX)
+            x86_mov_rr(X86_ECX, r3)
+        }
+        emit_byte(0x5A) // pop edx (= v2)
+        emit_byte(0x58) // pop eax (= v1)
+        emit_byte(0xE9)
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        emit_u32_le(0)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in edx/ecx -----
+    if op == 80 || op == 81 {
+        uint64 src_r = X86_EDX
+        if op == 81 { src_r = X86_ECX }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, src_r) }
+        else if dest_v != 0 { x86_store_spill(src_r, dest_v) }
+        return
+    }
+
     // ----- IR_ARG (51): store outgoing cdecl/syscall arg at [esp + imm*4] -----
     if op == 51 {
         if imm >= 100 {

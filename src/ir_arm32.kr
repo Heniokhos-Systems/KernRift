@@ -758,6 +758,33 @@ fn ir_emit_arm32_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (r0, r1[, r2]) -----
+    if op == 82 || op == 83 {
+        uint64 r0_src = a32_resolve_src(s1_v, A32_R0)
+        if r0_src != A32_R0 { a32_mov(A32_R0, r0_src) }
+        uint64 r1_src = a32_resolve_src(s2_v, A32_R1)
+        if r1_src != A32_R1 { a32_mov(A32_R1, r1_src) }
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r2_src = a32_resolve_src(imm, A32_R2)
+            if r2_src != A32_R2 { a32_mov(A32_R2, r2_src) }
+        }
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        a32_b(8)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in r1/r2 -----
+    if op == 80 || op == 81 {
+        uint64 src_r = A32_R1
+        if op == 81 { src_r = A32_R2 }
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, src_r) }
+        else if dest_v != 0 { a32_store_spill(src_r, dest_v) }
+        return
+    }
+
     // ----- IR_RET_VOID (43) -----
     if op == 43 {
         a32_li(A32_R0, 0)

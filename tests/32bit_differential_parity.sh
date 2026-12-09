@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# KernRift 32-bit Differential & Parity Test Suite
+# Compiles identical programs for x86_64 (oracle), arm32, x86 (native + qemu-i386), and riscv32
+# across -O1 (default), -O0, and --no-coalesce, asserting byte-identical stdout & exit codes.
+
+KRC="${1:?usage: $0 <path-to-krc>}"
+TMP="$(mktemp -d /tmp/kr_32bit_diff.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+
+# 1. 2-tuple and 3-tuple multi-return functions
+cat > "$TMP/diff_01_multiret.kr" << 'EOF'
+fn divmod(u32 a, u32 b) -> u32 {
+    return (a / b, a % b)
+}
+
+fn triple(u32 x) -> u32 {
+    return (x + 1, x * 2, x * 3)
+}
+
+fn main() -> u32 {
+    (u32 q, u32 r) = divmod(47, 5)
+    (u32 a, u32 b, u32 c) = triple(q)
+    println(q)
+    println(r)
+    println(a + b + c)
+    if q != 9 || r != 2 || a != 10 || b != 18 || c != 27 { return 1 }
+    return 42
+}
+EOF
+
+# 2. File I/O builtins: file_open, file_write, file_read, file_size, file_close
+cat > "$TMP/diff_02_fileio.kr" << 'EOF'
+fn main() -> u32 {
+    u32 path = "/tmp/kr_diff_io_test.dat"
+    u32 fd = file_open(path, 1)
+    if fd > 0xFFFF0000 { return 1 }
+    u32 w = file_write(fd, "KernRift-32bit-IO!", 18)
+    file_close(fd)
+    if w != 18 { return 2 }
+
+    u32 fd2 = file_open(path, 0)
+    if fd2 > 0xFFFF0000 { return 3 }
+    u32 sz = file_size(fd2)
+    u8[32] buf
+    u32 n = file_read(fd2, buf, 32)
+    file_close(fd2)
+    if sz != 18 { return 4 }
+    if n != 18 { return 5 }
+    unsafe { *((buf + 18) as u8) = 0 }
+    if str_eq(buf, "KernRift-32bit-IO!") != 1 { return 6 }
+    println_str(buf)
+    println(sz)
+    return 42
+}
+EOF
+
+# 3. Slices, enums, for..in, 16 KiB static BSS, function-pointer table
+cat > "$TMP/diff_03_slices_bss_fntab.kr" << 'EOF'
+enum Op { Add = 1, Sub = 2, Mul = 3 }
+static u8[16384] g_bss
+
+fn op_add(u32 a, u32 b) -> u32 { return a + b }
+fn op_sub(u32 a, u32 b) -> u32 { return a - b }
+fn op_mul(u32 a, u32 b) -> u32 { return a * b }
+
+fn sum_slice([u8] data) -> u32 {
+    u32 s = 0
+    for i in 0..data.len {
+        u8 b = 0
+        unsafe { *((data + i) as u8) -> b }
+        s = s + b
+    }
+    return s
+}
+
+fn main() -> u32 {
+    // Verify BSS starts zeroed and survives writes at tail
+    u32 z = 0
+    unsafe { *((g_bss + 16380) as u32) -> z }
+    if z != 0 { return 1 }
+    for i in 0..8 {
+        unsafe { *((g_bss + 16000 + i) as u8) = i + 1 }
+    }
+    u32 sl = sum_slice(g_bss + 16000, 8) // 1..8 = 36
+    if sl != 36 { return 2 }
+
+    u32[4] ftab
+    unsafe { *((ftab + 0) as u32) = fn_addr("op_add") }
+    unsafe { *((ftab + 4) as u32) = fn_addr("op_sub") }
+    unsafe { *((ftab + 8) as u32) = fn_addr("op_mul") }
+
+    u32 f0 = 0; u32 f1 = 0; u32 f2 = 0
+    unsafe { *((ftab + 0) as u32) -> f0 }
+    unsafe { *((ftab + 4) as u32) -> f1 }
+    unsafe { *((ftab + 8) as u32) -> f2 }
+
+    u32 r0 = call_ptr(f0, 10, 5) // 15
+    u32 r1 = call_ptr(f1, 10, 5) // 5
+    u32 r2 = call_ptr(f2, 3, 2)  // 6
+    println(sl)
+    println(r0 + r1 + r2)
+    if r0 + r1 + r2 != 26 { return 3 }
+    return sl + r2 // 36 + 6 = 42
+}
+EOF
+
+# 4. Real algorithms: IEEE CRC-32 + signed insertion sort + f32 3D vector norm
+cat > "$TMP/diff_04_algo_crc_sort_vec.kr" << 'EOF'
+fn crc32_buf(u32 buf, u32 len) -> u32 {
+    u32 crc = 0xFFFFFFFF
+    u32 i = 0
+    while i < len {
+        u8 b = 0
+        unsafe { *((buf + i) as u8) -> b }
+        crc = crc ^ b
+        u32 bit = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+fn isort(u32 arr, u32 n) {
+    u32 i = 1
+    while i < n {
+        i32 key = 0
+        unsafe { *((arr + i * 4) as i32) -> key }
+        i32 j = i - 1
+        while j >= 0 {
+            i32 cur = 0
+            unsafe { *((arr + j * 4) as i32) -> cur }
+            if cur <= key { break }
+            unsafe { *((arr + (j + 1) * 4) as i32) = cur }
+            j = j - 1
+        }
+        unsafe { *((arr + (j + 1) * 4) as i32) = key }
+        i = i + 1
+    }
+}
+
+fn main() -> u32 {
+    // 1. CRC-32 of "123456789" must be 0xCBF43926 (3421780262)
+    u32 c = crc32_buf("123456789", 9)
+    println(c)
+    if c != 0xCBF43926 { return 1 }
+
+    // 2. Signed insertion sort of 16 integers (positive & negative)
+    i32[16] a
+    u32 k = 0
+    while k < 16 {
+        i32 v = (k * 7 + 3) % 16 - 8
+        unsafe { *((a + k * 4) as i32) = v }
+        k = k + 1
+    }
+    isort(a, 16)
+    k = 0
+    while k < 15 {
+        i32 x = 0; i32 y = 0
+        unsafe { *((a + k * 4) as i32) -> x }
+        unsafe { *((a + (k + 1) * 4) as i32) -> y }
+        if x > y { return 2 }
+        k = k + 1
+    }
+    i32 amin = 0; i32 amax = 0
+    unsafe { *((a + 0) as i32) -> amin }
+    unsafe { *((a + 60) as i32) -> amax }
+    println(amax - amin) // 7 - (-8) = 15
+
+    // 3. f32 3D vector norm: sqrt(3^2 + 4^2 + 12^2) = sqrt(169) = 13.0
+    f32 vx = 3.0f; f32 vy = 4.0f; f32 vz = 12.0f
+    f32 norm = sqrt_f32(vx * vx + vy * vy + vz * vz)
+    u32 ni = f32_to_int(norm)
+    println(ni)
+    if ni != 13 { return 3 }
+
+    return (amax - amin) + ni + 14 // 15 + 13 + 14 = 42
+}
+EOF
+
+echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
+
+for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec; do
+    SRC="$TMP/$TEST.kr"
+    # Build x86_64 reference oracle
+    if ! "$KRC" --arch=x86_64 --target=linux "$SRC" -o "$TMP/${TEST}_oracle" >/dev/null 2>"$TMP/${TEST}_oracle.err"; then
+        fail "$TEST [x86_64 oracle compile failed: $(cat "$TMP/${TEST}_oracle.err")]"
+        continue
+    fi
+    chmod +x "$TMP/${TEST}_oracle"
+    set +e
+    ORACLE_OUT="$("$TMP/${TEST}_oracle" 2>&1)"
+    ORACLE_RC=$?
+    set -e
+    if [ "$ORACLE_RC" -ne 42 ]; then
+        fail "$TEST [x86_64 oracle rc=$ORACLE_RC, want=42]"
+        continue
+    fi
+
+    for OPT_NAME in O1 O0 nocoal; do
+        OPT_FLAG=""
+        if [ "$OPT_NAME" = "O0" ]; then OPT_FLAG="-O0"; fi
+        if [ "$OPT_NAME" = "nocoal" ]; then OPT_FLAG="--no-coalesce"; fi
+
+        for ARCH in arm32 x86 riscv32; do
+            EMU="qemu-arm"
+            if [ "$ARCH" = "x86" ]; then EMU="native"; fi
+            if [ "$ARCH" = "riscv32" ]; then EMU="qemu-riscv32"; fi
+
+            BIN="$TMP/${TEST}_${ARCH}_${OPT_NAME}"
+            # shellcheck disable=SC2086
+            if ! "$KRC" --arch="$ARCH" --target=linux $OPT_FLAG "$SRC" -o "$BIN" >/dev/null 2>"$BIN.err"; then
+                fail "$TEST [$ARCH $OPT_NAME] (compile failed: $(tr '\n' ' ' < "$BIN.err"))"
+                continue
+            fi
+            chmod +x "$BIN"
+            set +e
+            if [ "$EMU" = "native" ]; then
+                GOT_OUT="$("$BIN" 2>&1)"
+            else
+                GOT_OUT="$("$EMU" "$BIN" 2>&1)"
+            fi
+            GOT_RC=$?
+            set -e
+            if [ "$GOT_RC" -ne "$ORACLE_RC" ] || [ "$GOT_OUT" != "$ORACLE_OUT" ]; then
+                fail "$TEST [$ARCH $OPT_NAME] (rc=$GOT_RC want=$ORACLE_RC, out='$(echo "$GOT_OUT" | tr '\n' ' ')' want='$(echo "$ORACLE_OUT" | tr '\n' ' ')')"
+                continue
+            fi
+            ok "$TEST [$ARCH $OPT_NAME == x86_64 oracle, rc=42]"
+        done
+    done
+done
+
+rm -f /tmp/kr_diff_io_test.dat
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

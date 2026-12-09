@@ -1650,6 +1650,33 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (a0, a1[, a2]) -----
+    if op == 82 || op == 83 {
+        uint64 r0_src = rv_resolve_src(s1_v, RV_A0)
+        if r0_src != RV_A0 { rv_mv(RV_A0, r0_src) }
+        uint64 r1_src = rv_resolve_src(s2_v, 11)
+        if r1_src != 11 { rv_mv(11, r1_src) }
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r2_src = rv_resolve_src(imm, 12)
+            if r2_src != 12 { rv_mv(12, r2_src) }
+        }
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        rv_j(0, RV_ZERO, 0x6F)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in a1/a2 -----
+    if op == 80 || op == 81 {
+        uint64 src_r = 11
+        if op == 81 { src_r = 12 }
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, src_r) }
+        else if dest_v != 0 { rv_store_spill(src_r, dest_v) }
+        return
+    }
+
     // ----- IR_RET_VOID (43): a0 = 0, branch to epilogue -----
     if op == 43 {
         // Default a0 to 0 so void main() exits with status 0 once the
@@ -2477,6 +2504,22 @@ fn ir_emit_riscv_insn(uint64 ii) {
             rv_mv(12, 11)                  // a2 = flags (was a1)
             rv_mv(11, 10)                  // a1 = path (was a0)
             rv_li(10, 0xFFFFFF9C)          // a0 = AT_FDCWD (-100)
+        }
+        if imm == 8 {
+            // riscv32 Linux has no 32-bit lseek: translate lseek(fd, off, whence)
+            // to SYS__llseek(62)(fd, off_hi, off_lo, &res64, whence) and return low 32 bits.
+            rv_mv(14, 12)                  // a4 = whence
+            rv_mv(12, 11)                  // a2 = off_lo
+            rv_i(0x41F, 12, 5, 11, 0x13)   // srai a1, a2, 31 (sign-extend off_hi)
+            rv_i(0xFF0, 2, 0, 2, 0x13)     // addi sp, sp, -16
+            rv_mv(13, 2)                   // a3 = &res64
+            rv_li(17, 62)                  // a7 = SYS__llseek (62)
+            rv_ecall("file_size")
+            rv_i(0, 2, 2, 10, 0x03)        // lw a0, 0(sp)
+            rv_i(16, 2, 0, 2, 0x13)        // addi sp, sp, 16
+            if dst_r != 0xFFFFFFFF && dst_r != RV_A0 { rv_mv(dst_r, RV_A0) }
+            if dst_r == 0xFFFFFFFF { rv_store_spill(RV_A0, dest_v) }
+            return
         }
         uint64 real_nr = ir_rv32_syscall_nr(imm)
         rv_li(17, real_nr)                 // a7 = syscall number
