@@ -410,21 +410,40 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
-    // ----- SSE2 f32 comparisons: EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    // ----- SSE2 f32 comparisons (IEEE-754 NaN-exact): EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
     if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
         uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
         uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
         emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7))
         emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC8 | (b_reg & 7))
-        emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1) // ucomiss xmm0, xmm1
-        uint64 cc = 0x94
-        if op == 99  { cc = 0x95 }
-        if op == 25  { cc = 0x92 } // setb
-        if op == 100 { cc = 0x96 } // setbe
-        if op == 101 { cc = 0x97 } // seta
-        if op == 102 { cc = 0x93 } // setae
-        emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0)
-        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
+        if op == 25 || op == 100 {
+            // Swap: ucomiss xmm1, xmm0 -> seta (b > a => a < b) / setae (b >= a => a <= b) are FALSE on NaN
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)
+            uint64 cc = 0x97
+            if op == 100 { cc = 0x93 }
+            emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0)
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
+        } else if op == 101 || op == 102 {
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1) // ucomiss xmm0, xmm1
+            uint64 cc = 0x97
+            if op == 102 { cc = 0x93 }
+            emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0)
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
+        } else if op == 24 {
+            // EQ: ZF==1 && PF==0 (FALSE on NaN)
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
+            emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0) // sete al
+            emit_byte(0x0F); emit_byte(0x9B); emit_byte(0xC2) // setnp dl
+            emit_byte(0x20); emit_byte(0xD0)                  // and al, dl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        } else {
+            // NE (99): ZF==0 || PF==1 (TRUE on NaN)
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
+            emit_byte(0x0F); emit_byte(0x95); emit_byte(0xC0) // setne al
+            emit_byte(0x0F); emit_byte(0x9A); emit_byte(0xC2) // setp dl
+            emit_byte(0x08); emit_byte(0xD0)                  // or al, dl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        }
         if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
         else { x86_store_spill(X86_EAX, dest_v) }
         return
