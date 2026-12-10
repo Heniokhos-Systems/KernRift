@@ -144,7 +144,7 @@ fn x86_store_spill(uint64 reg, uint64 vreg) {
 
 fn x86_emit_addr_fixup(uint64 rd, uint64 table_sel, uint64 payload) {
     uint64 site = 0
-    if cg_emit_mode == 12 || cg_emit_mode == 13 {
+    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 {
         // Position-independent (ET_DYN .so / .apk):
         //   call +0            (E8 00 00 00 00) -> pushes call_end = site - 3
         //   pop rd             (58 | rd)
@@ -1424,7 +1424,7 @@ fn x86_va_base() -> uint64 {
 
 fn resolve_string_fixups_x86(uint64 str_start) {
     uint64 pic = 0
-    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < str_fixup_count {
@@ -1443,7 +1443,7 @@ fn resolve_string_fixups_x86(uint64 str_start) {
 
 fn resolve_static_fixups_x86(uint64 data_start) {
     uint64 pic = 0
-    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < static_fixup_count {
@@ -1462,7 +1462,7 @@ fn resolve_static_fixups_x86(uint64 data_start) {
 
 fn resolve_fnaddr_fixups_x86() {
     uint64 pic = 0
-    if cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < fnaddr_fixup_count {

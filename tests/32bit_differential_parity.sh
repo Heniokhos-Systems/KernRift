@@ -462,6 +462,16 @@ extern fn c_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) -> S20
     Outer o_v = Outer { S4 { 10 }, S8 { 12, 20 } }
     if c_sum_outer(o_v) != 42 { return 17 }
     if c_sum_mix5(Mix5 { 5, 37 }) != 42 { return 18 }
+
+    // Indirect call_ptr with by-value structs (value semantics + multi-word) & u64 scalar
+    S8 p8 = S8 { 1, 2 }
+    u32 fp_s8 = fn_addr("kr_sum_s8")
+    if call_ptr(fp_s8, 4, p8) != 16 { return 19 }
+    u32 fp_s12 = fn_addr("kr_sum_s12")
+    if call_ptr(fp_s12, 1, S12 { 10, 20, 30 }) != 141 { return 20 }
+    u64 v64 = 0x0000000500000009
+    u32 fp_u64 = fn_addr("kr_take_u64")
+    if call_ptr(fp_u64, 10, v64) != 24 { return 21 }
     S3 r3 = c_mk_s3(9, 8, 7)
     if r3.a != 9 || r3.b != 8 || r3.c != 7 { return 7 }
     S4 r4 = c_mk_s4(0x12345678)

@@ -3679,6 +3679,11 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                         coff = coff + 4
                     }
                 } else {
+                    uint64 cp_is_64 = 0
+                    if target_word_size() == 4 && ir_vreg_i64_get(av) != 0 { cp_is_64 = 1 }
+                    if target_arch == 4 && cp_is_64 != 0 && (cp_slot & 1) != 0 {
+                        cp_slot = cp_slot + 1
+                    }
                     uint64 arg_idx = cp_slot
                     if cp_win64 != 0 { arg_idx = cp_slot + 200 }
                     if cp_flat_n < 64 {
@@ -3687,6 +3692,15 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                         cp_flat_n = cp_flat_n + 1
                     }
                     cp_slot = cp_slot + 1
+                    if cp_is_64 != 0 {
+                        uint64 av_hi = ir_i64_hi(av)
+                        if cp_flat_n < 64 {
+                            unsafe { *((cp_flat_vregs + cp_flat_n * 8) as uint64) = av_hi }
+                            unsafe { *((cp_flat_slots + cp_flat_n * 8) as uint64) = cp_slot }
+                            cp_flat_n = cp_flat_n + 1
+                        }
+                        cp_slot = cp_slot + 1
+                    }
                 }
                 cpi = cpi + 1
             }
