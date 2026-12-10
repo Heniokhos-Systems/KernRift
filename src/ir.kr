@@ -4559,17 +4559,19 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 fidx = 0
         while wfchild != 0 {
             uint64 fval_v = ir_lower_expr(wfchild)
-            // Determine field offset and size
+            // Determine field offset, size, and type kind
             uint64 foff = 0
             uint64 fsize = 8
+            uint64 ftk = 0
             if wnamed != 0 {
                 // Named: field name stored in tok_idx of the child expression
                 uint32 fname = ast_tok(wfchild)
                 uint64 wfn = fname
                 foff = struct_field_offset(si, wfn)
                 fsize = struct_field_size(si, wfn)
+                ftk = struct_field_type_kind_by_tok(si, wfn)
             } else {
-                // Positional: use field index to get offset/size from struct table
+                // Positional: use field index to get offset/size/kind from struct table
                 uint64 fbase = struct_table + si * struct_entry_size + 16 + fidx * 16
                 uint64 foff_addr = fbase + 4
                 uint32 fo32 = 0
@@ -4579,8 +4581,11 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 uint32 fs32 = 0
                 unsafe { *(fs_addr as uint32) -> fs32 }
                 fsize = fs32
+                uint32 ftk32 = 0
+                unsafe { *((fbase + 12) as uint32) -> ftk32 }
+                ftk = ftk32
             }
-            // Store field value at base + offset
+            // Store field value at base + offset (nested struct fields >= 256 copy by value)
             uint64 field_addr_v = buf_v
             if foff != 0 {
                 uint64 off_v = ir_new_vreg()
@@ -4588,7 +4593,13 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 field_addr_v = ir_new_vreg()
                 ir_emit(IR_ADD, field_addr_v, buf_v, off_v, 0, ir_current_bb)
             }
-            ir_emit(IR_STORE, fsize, field_addr_v, fval_v, 0, ir_current_bb)
+            if ftk >= 256 {
+                uint64 nsz_v = ir_new_vreg()
+                ir_emit(IR_CONST, nsz_v, 0, 0, fsize, ir_current_bb)
+                ir_emit(IR_MEMCPY, 0, field_addr_v, fval_v, nsz_v, ir_current_bb)
+            } else {
+                ir_emit(IR_STORE, fsize, field_addr_v, fval_v, 0, ir_current_bb)
+            }
             fidx = fidx + 1
             uint32 fnxt = ast_next(wfchild)
             wfchild = fnxt

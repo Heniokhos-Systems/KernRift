@@ -12,6 +12,23 @@ QEMU_I386="$(qemu_bin i386 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
+# Probe once whether this host kernel supports native 32-bit IA-32 execution.
+CAN_NATIVE_X86=0
+cat > "$TMP/_probe32.kr" << 'EOF'
+fn main() -> u32 { return 7 }
+EOF
+if "$KRC" --arch=x86 --target=linux "$TMP/_probe32.kr" -o "$TMP/_probe32" >/dev/null 2>&1; then
+    chmod +x "$TMP/_probe32"
+    set +e
+    "$TMP/_probe32" >/dev/null 2>&1
+    [ $? -eq 7 ] && CAN_NATIVE_X86=1
+    set -e
+fi
+if [ "$CAN_NATIVE_X86" -eq 0 ] && [ -z "$QEMU_I386" ]; then
+    echo "error: neither native IA-32 execution nor qemu-i386 is available" >&2
+    exit 1
+fi
+
 PASS=0
 FAIL=0
 
@@ -39,19 +56,23 @@ run_x86_test() {
     fi
     chmod +x "$bin"
 
-    # 1) Native execution on Linux IA32 emulation
-    set +e
-    local out_nat
-    out_nat="$("$bin" 2>&1)"
-    local rc_nat=$?
-    set -e
-    if [ "$rc_nat" -ne "$want_rc" ]; then
-        fail "$name [native] (rc=$rc_nat, want=$want_rc, out='$out_nat')"
-        return
-    fi
-    if [ -n "$want_out" ] && [ "$out_nat" != "$want_out" ]; then
-        fail "$name [native] (out='$out_nat', want='$want_out')"
-        return
+    local ran=""
+    # 1) Native execution on Linux IA32 emulation (if host supports it)
+    if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+        set +e
+        local out_nat
+        out_nat="$("$bin" 2>&1)"
+        local rc_nat=$?
+        set -e
+        if [ "$rc_nat" -ne "$want_rc" ]; then
+            fail "$name [native] (rc=$rc_nat, want=$want_rc, out='$out_nat')"
+            return
+        fi
+        if [ -n "$want_out" ] && [ "$out_nat" != "$want_out" ]; then
+            fail "$name [native] (out='$out_nat', want='$want_out')"
+            return
+        fi
+        ran="native"
     fi
 
     # 2) qemu-i386 execution
@@ -69,9 +90,10 @@ run_x86_test() {
             fail "$name [qemu-i386] (out='$out_q', want='$want_out')"
             return
         fi
+        ran="${ran:+$ran + }qemu-i386"
     fi
 
-    ok "$name (native + qemu-i386 rc=$rc_nat)"
+    ok "$name ($ran rc=$want_rc)"
 }
 
 echo "=== KernRift x86 (IA-32 / i686 + SSE2) Test Suite (krc=$KRC) ==="
@@ -382,21 +404,27 @@ if "$KRC" --arch=x86 -c "$TMP/08_lib.kr" -o "$TMP/08_lib.o" >/dev/null 2>"$TMP/0
     readelf -h "$TMP/08_main.o" | grep -q "Type:.*REL" || OBJ_OK=0
     readelf -h "$TMP/08_main.o" | grep -q "Machine:.*Intel 80386" || OBJ_OK=0
     readelf -r "$TMP/08_main.o" | grep -q "R_386_PC32.*ext_calc" || OBJ_OK=0
+    OBJ_DESC="ET_REL, R_386_PC32 (no ld.lld)"
     if [ "$OBJ_OK" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
         ld.lld -m elf_i386 -e main "$TMP/08_main.o" "$TMP/08_lib.o" -o "$TMP/08_linked" 2>>"$TMP/08.err" || OBJ_OK=0
         if [ "$OBJ_OK" -eq 1 ]; then
             chmod +x "$TMP/08_linked"
-            set +e
-            "$TMP/08_linked"
-            RC8N=$?
-            qemu-i386 "$TMP/08_linked"
-            RC8Q=$?
-            set -e
-            if [ "$RC8N" -ne 42 ] || [ "$RC8Q" -ne 42 ]; then OBJ_OK=0; fi
+            OBJ_RAN=""
+            if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+                set +e; "$TMP/08_linked"; RC8N=$?; set -e
+                if [ "$RC8N" -ne 42 ]; then OBJ_OK=0; fi
+                OBJ_RAN="native"
+            fi
+            if [ -n "$QEMU_I386" ]; then
+                set +e; "$QEMU_I386" "$TMP/08_linked"; RC8Q=$?; set -e
+                if [ "$RC8Q" -ne 42 ]; then OBJ_OK=0; fi
+                OBJ_RAN="${OBJ_RAN:+$OBJ_RAN + }qemu-i386"
+            fi
+            OBJ_DESC="ET_REL, R_386_PC32, ld.lld linked, $OBJ_RAN rc=42"
         fi
     fi
     if [ "$OBJ_OK" -eq 1 ]; then
-        ok "08_elf32_obj_link (ET_REL, R_386_PC32, ld.lld linked, native + qemu-i386 rc=42)"
+        ok "08_elf32_obj_link ($OBJ_DESC)"
     else
         fail "08_elf32_obj_link (failed: $(cat "$TMP/08.err"))"
     fi

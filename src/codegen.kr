@@ -4424,40 +4424,6 @@ fn decl_struct_abi_tok(uint64 fn_node) -> uint64 {
     return 0
 }
 
-// #307: a riscv32 object (`-c` / `--emit=obj`, IR backend) passes structs by
-// KernRift's own convention (a pointer to a copy), not the ILP32 C ABI. Refuse
-// the functions C reaches on purpose -- an `extern fn` and an `@export` fn --
-// when one takes or returns a struct, instead of miscompiling the C side.
-// Planned for v2.11.2 (full ILP32 struct lowering).
-fn refuse_rv32_obj_struct_abi(uint64 mod_node) {
-    uint32 rc = ast_child(mod_node)
-    uint64 wrc = rc
-    while wrc != 0 {
-        if ast_kind(wrc) == 2 {
-            uint32 rfl = ast_data4(wrc)
-            if (rfl & 12) != 0 {
-                uint64 rtok = decl_struct_abi_tok(wrc)
-                if rtok != 0 {
-                    uint32 rname = ast_data1(wrc)
-                    uint64 wrname = rname
-                    diag_loc_head(rtok, 0)
-                    uint64 rm1 = "fn '"
-                    if (rfl & 8) != 0 { rm1 = "extern fn '" }
-                    write(2, rm1, str_len(rm1))
-                    write(2, cg_source + tok_text_start(wrname), tok_text_len(wrname))
-                    uint64 rm2 = "' takes or returns a struct by value; riscv32 objects do not follow the\n  ILP32 C ABI for struct arguments and returns yet (#307, planned for v2.11.2).\n  Pass a pointer to the struct instead.\n"
-                    if (rfl & 8) == 0 { rm2 = "' is @export and takes or returns a struct by value; riscv32 objects do not\n  follow the ILP32 C ABI for struct arguments and returns yet (#307, planned for\n  v2.11.2). Pass a pointer to the struct instead.\n" }
-                    write(2, rm2, str_len(rm2))
-                    diag_span_of(rtok)
-                    fatal_exit()
-                }
-            }
-        }
-        uint32 rnx = ast_next(wrc)
-        wrc = rnx
-    }
-}
-
 // Record an extern call site for later relocation emission.
 // code_off is the byte offset inside the .text section:
 //   x86_64: the start of the 4-byte disp32 (call site + 1)
