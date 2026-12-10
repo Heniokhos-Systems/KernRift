@@ -396,5 +396,136 @@ else
     fail "emit_asm [x86] ($(cat "$TMP/x86_asm.err"))"
 fi
 
+# 7. Bidirectional C <-> KernRift struct-by-value ABI (#307 ILP32, AAPCS32 softfp, i386 SysV)
+if command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+    cat > "$TMP/c32_kr.kr" << 'EOF'
+struct S3   { u8 a; u8 b; u8 c }
+struct S4   { u32 a }
+struct S8   { u32 a; u32 b }
+struct S12  { u32 a; u32 b; u32 c }
+struct S20  { u32 a; u32 b; u32 c; u32 d; u32 e }
+struct S8A8 { u64 a }
+
+extern fn c_sum_s3(S3 x) -> u32
+extern fn c_sum_s4(S4 x) -> u32
+extern fn c_sum_s8(u32 k, S8 x) -> u32
+extern fn c_sum_s12(u32 k, S12 x) -> u32
+extern fn c_sum_s20(u32 k, S20 x) -> u32
+extern fn c_take_a8(u32 k, S8A8 x) -> u32
+extern fn c_mk_s3(u8 a, u8 b, u8 c) -> S3
+extern fn c_mk_s4(u32 a) -> S4
+extern fn c_mk_s8(u32 a, u32 b) -> S8
+extern fn c_mk_s12(u32 a, u32 b, u32 c) -> S12
+extern fn c_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) -> S20
+
+@export fn kr_sum_s3(S3 x) -> u32 { return x.a + x.b * 2 + x.c * 3 }
+@export fn kr_sum_s4(S4 x) -> u32 { return x.a + 7 }
+@export fn kr_sum_s8(u32 k, S8 x) -> u32 { return k + x.a * 10 + x.b }
+@export fn kr_sum_s12(u32 k, S12 x) -> u32 { return k + x.a + x.b * 2 + x.c * 3 }
+@export fn kr_sum_s20(u32 k, S20 x) -> u32 { return k + x.a + x.b + x.c + x.d + x.e }
+@export fn kr_take_a8(u32 k, S8A8 x) -> u32 { return k + (x.a & 0xFFFFFFFF) + (x.a >> 32) }
+@export fn kr_mk_s3(u8 a, u8 b, u8 c) -> S3 { return S3 { a, b, c } }
+@export fn kr_mk_s4(u32 a) -> S4 { return S4 { a } }
+@export fn kr_mk_s8(u32 a, u32 b) -> S8 { return S8 { a, b } }
+@export fn kr_mk_s12(u32 a, u32 b, u32 c) -> S12 { return S12 { a, b, c } }
+@export fn kr_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) -> S20 { return S20 { a, b, c, d, e } }
+
+@export fn kr_run_checks() -> u32 {
+    if c_sum_s3(S3 { 3, 5, 7 }) != 34 { return 1 }
+    if c_sum_s4(S4 { 100 }) != 107 { return 2 }
+    if c_sum_s8(4, S8 { 11, 22 }) != 136 { return 3 }
+    if c_sum_s12(1, S12 { 10, 20, 30 }) != 141 { return 4 }
+    if c_sum_s20(2, S20 { 1, 2, 3, 4, 5 }) != 17 { return 5 }
+    if c_take_a8(10, S8A8 { 0x0000000500000009 }) != 24 { return 6 }
+    S3 r3 = c_mk_s3(9, 8, 7)
+    if r3.a != 9 || r3.b != 8 || r3.c != 7 { return 7 }
+    S4 r4 = c_mk_s4(0x12345678)
+    if r4.a != 0x12345678 { return 8 }
+    S8 r8 = c_mk_s8(111, 222)
+    if r8.a != 111 || r8.b != 222 { return 9 }
+    S12 r12 = c_mk_s12(10, 20, 30)
+    if r12.a != 10 || r12.b != 20 || r12.c != 30 { return 10 }
+    S20 r20 = c_mk_s20(5, 6, 7, 8, 9)
+    if r20.a != 5 || r20.b != 6 || r20.c != 7 || r20.d != 8 || r20.e != 9 { return 11 }
+    return 0
+}
+EOF
+    cat > "$TMP/c32_c.c" << 'EOF'
+typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long long u64;
+typedef struct { u8 a, b, c; } S3;
+typedef struct { u32 a; } S4;
+typedef struct { u32 a, b; } S8;
+typedef struct { u32 a, b, c; } S12;
+typedef struct { u32 a, b, c, d, e; } S20;
+typedef struct { u64 a; } S8A8;
+u32 kr_sum_s3(S3); u32 kr_sum_s4(S4); u32 kr_sum_s8(u32, S8);
+u32 kr_sum_s12(u32, S12); u32 kr_sum_s20(u32, S20); u32 kr_take_a8(u32, S8A8);
+S3 kr_mk_s3(u8, u8, u8); S4 kr_mk_s4(u32); S8 kr_mk_s8(u32, u32);
+S12 kr_mk_s12(u32, u32, u32); S20 kr_mk_s20(u32, u32, u32, u32, u32);
+u32 kr_run_checks(void);
+u32 c_sum_s3(S3 x) { return (u32)x.a + (u32)x.b*2u + (u32)x.c*3u; }
+u32 c_sum_s4(S4 x) { return x.a + 7u; }
+u32 c_sum_s8(u32 k, S8 x) { return k + x.a*10u + x.b; }
+u32 c_sum_s12(u32 k, S12 x) { return k + x.a + x.b*2u + x.c*3u; }
+u32 c_sum_s20(u32 k, S20 x) { return k + x.a + x.b + x.c + x.d + x.e; }
+u32 c_take_a8(u32 k, S8A8 x) { return k + (u32)(x.a & 0xFFFFFFFFULL) + (u32)(x.a >> 32); }
+S3  c_mk_s3(u8 a, u8 b, u8 c) { S3 r = { a, b, c }; return r; }
+S4  c_mk_s4(u32 a) { S4 r = { a }; return r; }
+S8  c_mk_s8(u32 a, u32 b) { S8 r = { a, b }; return r; }
+S12 c_mk_s12(u32 a, u32 b, u32 c) { S12 r = { a, b, c }; return r; }
+S20 c_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) { S20 r = { a, b, c, d, e }; return r; }
+static void sys_exit(u32 code) {
+#if defined(__riscv)
+    register u32 a0 __asm__("a0") = code; register u32 a7 __asm__("a7") = 94;
+    __asm__ volatile("ecall" :: "r"(a0), "r"(a7));
+#elif defined(__arm__)
+    register u32 r0 __asm__("r0") = code; register u32 r7 __asm__("r7") = 248;
+    __asm__ volatile("svc #0" :: "r"(r0), "r"(r7));
+#elif defined(__i386__)
+    __asm__ volatile("int $0x80" :: "a"(252), "b"(code));
+#endif
+    for (;;) {}
+}
+void _start(void) {
+    u32 rc = kr_run_checks(); if (rc != 0) sys_exit(rc);
+    if (kr_sum_s3((S3){3,5,7}) != 34) sys_exit(21);
+    if (kr_sum_s4((S4){100}) != 107) sys_exit(22);
+    if (kr_sum_s8(4, (S8){11,22}) != 136) sys_exit(23);
+    if (kr_sum_s12(1, (S12){10,20,30}) != 141) sys_exit(24);
+    if (kr_sum_s20(2, (S20){1,2,3,4,5}) != 17) sys_exit(25);
+    if (kr_take_a8(10, (S8A8){0x0000000500000009ULL}) != 24) sys_exit(26);
+    struct { S3 v; u8 guard; } g3; g3.guard = 0xA5; g3.v = kr_mk_s3(11, 22, 33);
+    if (g3.v.a != 11 || g3.v.b != 22 || g3.v.c != 33 || g3.guard != 0xA5) sys_exit(27);
+    if (kr_mk_s4(0xDEADBEEF).a != 0xDEADBEEF) sys_exit(28);
+    S8 r8 = kr_mk_s8(777, 888); if (r8.a != 777 || r8.b != 888) sys_exit(29);
+    S12 r12 = kr_mk_s12(3, 4, 5); if (r12.a != 3 || r12.b != 4 || r12.c != 5) sys_exit(30);
+    S20 r20 = kr_mk_s20(10, 20, 30, 40, 50);
+    if (r20.a != 10 || r20.b != 20 || r20.c != 30 || r20.d != 40 || r20.e != 50) sys_exit(31);
+    sys_exit(42);
+}
+EOF
+    for SPEC in \
+        "riscv32:--target=riscv32-unknown-linux-gnu -march=rv32imac -mabi=ilp32:qemu-riscv32" \
+        "arm32:--target=armv7a-linux-gnueabi -mfloat-abi=softfp:qemu-arm" \
+        "x86:--target=i686-linux-gnu -m32:native"; do
+        A="${SPEC%%:*}"; REST="${SPEC#*:}"; CFLAGS="${REST%%:*}"; RUNNER="${REST#*:}"
+        if "$KRC" --arch="$A" -c "$TMP/c32_kr.kr" -o "$TMP/kr_${A}.o" >/dev/null 2>"$TMP/abi_${A}.err" && \
+           clang -ffreestanding -O1 $CFLAGS -c "$TMP/c32_c.c" -o "$TMP/c_${A}.o" 2>>"$TMP/abi_${A}.err" && \
+           ld.lld -static -e _start "$TMP/c_${A}.o" "$TMP/kr_${A}.o" -o "$TMP/bin_${A}" 2>>"$TMP/abi_${A}.err"; then
+            set +e
+            if [ "$RUNNER" = "native" ]; then timeout 5 "$TMP/bin_${A}"; else timeout 5 "$RUNNER" "$TMP/bin_${A}"; fi
+            ARC=$?
+            set -e
+            if [ "$ARC" -eq 42 ]; then
+                ok "c_struct_abi [$A: S3+guard/S4/S8/S12/S20/S8A8 KR<->C, rc=42]"
+            else
+                fail "c_struct_abi [$A] (rc=$ARC, want=42)"
+            fi
+        else
+            fail "c_struct_abi [$A] (build/link failed: $(cat "$TMP/abi_${A}.err"))"
+        fi
+    done
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

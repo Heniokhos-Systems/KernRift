@@ -11572,19 +11572,16 @@ for L1_S in x86_64: x86_64:--legacy arm64: arm64:--legacy; do
         l1_bad $L1_N "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
-# riscv32 objects: an extern fn or an @export fn taking or returning a struct
-# by value is refused (the IR's struct convention is not ILP32 yet). Red:
-# built (and miscompiled).
-for L1_S in extern:rv32_extern_struct:5:17:"extern fn 'c_arg' takes or returns a struct by value; riscv32 objects do not follow the" export:rv32_export_struct:6:20:"fn 'mk' is @export and takes or returns a struct by value; riscv32 objects do not"; do
-    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}; L1_P=${L1_F#*:}; L1_F=${L1_F%%:*}; L1_M=${L1_P#*:*:}; L1_P=${L1_P%:"$L1_M"}
+# #307 closed: riscv32 objects now lower extern/@export struct-by-value params
+# and returns using the ILP32 C ABI (<=8B in a0/a1, >8B by-ref / hidden sret).
+for L1_S in extern:rv32_extern_struct export:rv32_export_struct; do
+    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/rv.o
-    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 || [ -f $L1_D/rv.o ]; then
-        l1_bad refuse_rv32_obj_${L1_N}_struct "built (want the riscv32 object struct refusal)"
-    elif grep -qF "$L1_F.kr:$L1_P: error: $L1_M" $L1_D/err && grep -q 'Pass a pointer to the struct instead.' $L1_D/err; then
-        l1_ok refuse_rv32_obj_${L1_N}_struct "refused at $L1_P"
+    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 && [ -f $L1_D/rv.o ]; then
+        l1_ok rv32_obj_${L1_N}_struct_ilp32 "builds (ILP32 C ABI #307)"
     else
-        l1_bad refuse_rv32_obj_${L1_N}_struct "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
+        l1_bad rv32_obj_${L1_N}_struct_ilp32 "not built: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
 # Control: a non-@export function with a struct parameter still builds.

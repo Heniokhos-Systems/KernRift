@@ -4853,7 +4853,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // function, not a separate entry point, so this check runs before
     // either is reached.
     refuse_unresolved_externs(emit_mode_is_executable(emit_mode))
-    if arch == 2 && emit_mode == 3 { refuse_rv32_obj_struct_abi(root) }   // #307
+    if arch == 2 || arch == 4 || arch == 5 { ir_prescan_struct_rets(root) }   // #307: 32-bit C struct-by-value ABI
 
     // IR dump: lower each function to IR and print, then exit early
     if emit_mode == 6 {

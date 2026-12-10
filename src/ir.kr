@@ -303,6 +303,10 @@ static uint64 ir_vreg_signed_cap = 0
 static uint64 ir_vreg_i64_buf = 0
 static uint64 ir_vreg_hi_buf = 0
 static uint64 ir_cur_fn_ret_i64 = 0
+// 32-bit C struct-by-value ABI state (target_arch == 2/4/5 only):
+static uint64 ir_cur_fn_ret_struct = 0xFFFFFFFF
+static uint64 ir_cur_fn_sret_vreg = 0
+static uint64 ir_cur_fn_sret_pop4 = 0
 
 // Per-vreg use count (saturates at 255). Populated in ir_compute_use_count.
 // Used by the CMP+JCC fusion peephole to prove a cmp result is single-use
@@ -414,6 +418,9 @@ fn ir_reset() {
         memset(ir_vreg_hi_buf, 0, 65536 * 4)
     }
     ir_cur_fn_ret_i64 = 0
+    ir_cur_fn_ret_struct = 0xFFFFFFFF
+    ir_cur_fn_sret_vreg = 0
+    ir_cur_fn_sret_pop4 = 0
     if ir_use_count_buf != 0 {
         memset(ir_use_count_buf, 0, ir_use_count_cap)
     }
@@ -3863,12 +3870,14 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // IR fields are u32, this frame goes 256 B -> 512 B, and the legacy
         // backends' two per-call flag frames go 512 B -> 1 KB.
         uint64[64] call_arg_vregs
+        uint64[64] call_arg_si
         uint32 arg = ast_child(node)
         uint64 warg = arg
         uint64 arg_count = 0
         // Method call: `self` (argument 0) is BY REFERENCE (LANGUAGE.md §7)
         // — pass the receiver's real address, never a copy.
         uint64 callee_is_method = fn_method_lookup(callee_tok)
+        uint64 c32_active = ir_c32_abi_active()
         while warg != 0 && arg_count < 64 {
             // Reset the struct-expression tracker so a stale value left by
             // an earlier lowering can never be mistaken for this argument.
@@ -3895,22 +3904,45 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 // av is then the struct's address in the caller's storage.
                 s_si = ir_fa_struct_idx
             }
+            if c32_active != 0 && ak == 48 {
+                uint32 sl_tok = ast_data1(warg)
+                s_si = struct_lookup(sl_tok)
+            }
+            if c32_active != 0 && ak == 35 {
+                uint32 sc_tok = ast_data1(warg)
+                s_si = fn_ret_struct_lookup(sc_tok)
+            }
             if callee_is_method != 0 && arg_count == 0 {
                 // Receiver stays a pointer to the caller's storage.
                 s_si = 0xFFFFFFFF
             }
+            uint64 arg_unpack_si = 0xFFFFFFFF
             if s_si != 0xFFFFFFFF {
                 uint64 ssize = struct_total_size(s_si)
-                uint64 copy_v = ir_new_vreg()
-                ir_emit(IR_ALLOC, copy_v, 0, 0, ssize, ir_current_bb)
-                uint64 sz_v = ir_new_vreg()
-                ir_emit(IR_CONST, sz_v, 0, 0, ssize, ir_current_bb)
-                ir_emit(IR_MEMCPY, 0, copy_v, av, sz_v, ir_current_bb)
-                av = copy_v
+                if c32_active != 0 && ir_c32_struct_param_by_val(s_si) != 0 {
+                    // 32-bit C ABI: split into 32-bit words before IR_ARG emission
+                    arg_unpack_si = s_si
+                } else if c32_active != 0 {
+                    // riscv32 ILP32 > 8B: copy to caller stack slot, pass pointer
+                    uint64 copy_v = ir_c32_alloc_struct(ssize)
+                    uint64 sz_v = ir_new_vreg()
+                    ir_emit(IR_CONST, sz_v, 0, 0, ssize, ir_current_bb)
+                    ir_emit(IR_MEMCPY, 0, copy_v, av, sz_v, ir_current_bb)
+                    av = copy_v
+                } else {
+                    uint64 copy_v = ir_new_vreg()
+                    ir_emit(IR_ALLOC, copy_v, 0, 0, ssize, ir_current_bb)
+                    uint64 sz_v = ir_new_vreg()
+                    ir_emit(IR_CONST, sz_v, 0, 0, ssize, ir_current_bb)
+                    ir_emit(IR_MEMCPY, 0, copy_v, av, sz_v, ir_current_bb)
+                    av = copy_v
+                }
             }
             ir_fa_struct_idx = 0xFFFFFFFF
             uint64 avp = call_arg_vregs + arg_count * 8
             unsafe { *(avp as uint64) = av }
+            uint64 sip = call_arg_si + arg_count * 8
+            unsafe { *(sip as uint64) = arg_unpack_si }
             arg_count = arg_count + 1
             uint32 anxt = ast_next(warg)
             warg = anxt
@@ -3937,33 +3969,88 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         }
         uint64 ca_pmask = 0
         if target_word_size() == 4 { ca_pmask = fn_param_i64_mask_lookup(callee_tok) }
-        uint64 ai = 0
+        uint64 ret_si = fn_ret_struct_lookup(callee_tok)
+        uint64 c32_sret_buf = 0
+        uint64 c32_rmode = 0
+        if c32_active != 0 && ret_si != 0xFFFFFFFF {
+            c32_rmode = ir_c32_struct_ret_mode(ret_si)
+            if c32_rmode == 3 {
+                c32_sret_buf = ir_c32_alloc_struct(struct_total_size(ret_si))
+            }
+        }
+        uint64[64] flat_arg_vregs
+        uint64[64] flat_arg_slots
+        uint64 flat_n = 0
         uint64 ca_slot = 0
+        if c32_sret_buf != 0 {
+            unsafe { *((flat_arg_vregs + flat_n * 8) as uint64) = c32_sret_buf }
+            unsafe { *((flat_arg_slots + flat_n * 8) as uint64) = 0 }
+            flat_n = flat_n + 1
+            ca_slot = 1
+        }
+        uint64 ai = 0
         while ai < arg_count {
             uint64 avp = call_arg_vregs + ai * 8
             uint64 av = 0
             unsafe { *(avp as uint64) -> av }
-            uint64 ca_idx = ca_slot
-            if ca_win64 != 0 { ca_idx = ca_slot + 200 }
-            ir_emit(IR_ARG, 0, av, 0, ca_idx, ir_current_bb)
-            ca_slot = ca_slot + 1
-            if target_word_size() == 4 && ai < 64 && ((ca_pmask >> ai) & 1) != 0 {
-                uint64 av_hi = 0
-                if ir_vreg_i64_get(av) != 0 {
-                    av_hi = ir_i64_hi(av)
-                } else if ir_vreg_signed_get(av) != 0 {
-                    uint64 sh31 = ir_new_vreg()
-                    ir_emit(IR_CONST, sh31, 0, 0, 31, ir_current_bb)
-                    av_hi = ir_new_vreg()
-                    ir_emit(IR_SAR, av_hi, av, sh31, 0, ir_current_bb)
-                } else {
-                    av_hi = ir_new_vreg()
-                    ir_emit(IR_CONST, av_hi, 0, 0, 0, ir_current_bb)
+            uint64 sip = call_arg_si + ai * 8
+            uint64 asi = 0
+            unsafe { *(sip as uint64) -> asi }
+            if asi != 0xFFFFFFFF {
+                if ir_c32_struct_align8(asi) != 0 && (ca_slot & 1) != 0 {
+                    ca_slot = ca_slot + 1
                 }
-                ir_emit(IR_ARG, 0, av_hi, 0, ca_slot, ir_current_bb)
+                uint64 asz = struct_total_size(asi)
+                uint64 aoff = 0
+                while aoff < asz && flat_n < 64 {
+                    uint64 arem = asz - aoff
+                    uint64 awv = ir_c32_load_word(av, aoff, arem)
+                    unsafe { *((flat_arg_vregs + flat_n * 8) as uint64) = awv }
+                    unsafe { *((flat_arg_slots + flat_n * 8) as uint64) = ca_slot }
+                    flat_n = flat_n + 1
+                    ca_slot = ca_slot + 1
+                    aoff = aoff + 4
+                }
+            } else {
+                uint64 ca_idx = ca_slot
+                if ca_win64 != 0 { ca_idx = ca_slot + 200 }
+                if flat_n < 64 {
+                    unsafe { *((flat_arg_vregs + flat_n * 8) as uint64) = av }
+                    unsafe { *((flat_arg_slots + flat_n * 8) as uint64) = ca_idx }
+                    flat_n = flat_n + 1
+                }
                 ca_slot = ca_slot + 1
+                if target_word_size() == 4 && ai < 64 && ((ca_pmask >> ai) & 1) != 0 {
+                    uint64 av_hi = 0
+                    if ir_vreg_i64_get(av) != 0 {
+                        av_hi = ir_i64_hi(av)
+                    } else if ir_vreg_signed_get(av) != 0 {
+                        uint64 sh31 = ir_new_vreg()
+                        ir_emit(IR_CONST, sh31, 0, 0, 31, ir_current_bb)
+                        av_hi = ir_new_vreg()
+                        ir_emit(IR_SAR, av_hi, av, sh31, 0, ir_current_bb)
+                    } else {
+                        av_hi = ir_new_vreg()
+                        ir_emit(IR_CONST, av_hi, 0, 0, 0, ir_current_bb)
+                    }
+                    if flat_n < 64 {
+                        unsafe { *((flat_arg_vregs + flat_n * 8) as uint64) = av_hi }
+                        unsafe { *((flat_arg_slots + flat_n * 8) as uint64) = ca_slot }
+                        flat_n = flat_n + 1
+                    }
+                    ca_slot = ca_slot + 1
+                }
             }
             ai = ai + 1
+        }
+        uint64 fi_arg = 0
+        while fi_arg < flat_n {
+            uint64 fv = 0
+            uint64 fs = 0
+            unsafe { *((flat_arg_vregs + fi_arg * 8) as uint64) -> fv }
+            unsafe { *((flat_arg_slots + fi_arg * 8) as uint64) -> fs }
+            ir_emit(IR_ARG, 0, fv, 0, fs, ir_current_bb)
+            fi_arg = fi_arg + 1
         }
         uint64 dest = ir_new_vreg()
         ir_emit(IR_CALL, dest, ca_slot, 0, callee_tok, ir_current_bb)
@@ -3986,10 +4073,25 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // so `neg() >> 1`, `neg() / 3` and `neg() % 3` were silently wrong
         // for negative values (while `i32 c = neg(); c >> 1` was correct).
         if fn_ret_signed_lookup(callee_tok) != 0 { ir_vreg_signed_set(dest, 1) }
-        // Check if callee returns a struct (small, <=16 bytes, via rax/rdx)
-        uint64 ret_si = fn_ret_struct_lookup(callee_tok)
+        // Check if callee returns a struct
         if ret_si != 0xFFFFFFFF {
             uint64 ret_ssize = struct_total_size(ret_si)
+            if c32_active != 0 {
+                if c32_rmode == 3 {
+                    return c32_sret_buf
+                }
+                uint64 rbuf_v = ir_c32_alloc_struct(ret_ssize)
+                if c32_rmode == 1 {
+                    ir_c32_store_word(rbuf_v, 0, ret_ssize, dest)
+                } else {
+                    uint64 rw1_v = ir_new_vreg()
+                    ir_emit(IR_EXTRACT_RDX, rw1_v, 0, 0, 0, ir_current_bb)
+                    ir_c32_store_word(rbuf_v, 0, 4, dest)
+                    ir_c32_store_word(rbuf_v, 4, ret_ssize - 4, rw1_v)
+                }
+                return rbuf_v
+            }
+            // 64-bit path: small (<=16 bytes) via rax/rdx
             // Allocate buffer and store rax into first 8 bytes
             uint64 buf_v = ir_new_vreg()
             ir_emit(IR_ALLOC, buf_v, 0, 0, ret_ssize, ir_current_bb)
@@ -5022,6 +5124,27 @@ fn ir_lower_stmt(uint64 node) {
             ir_emit(IR_RET2, 0, v1, v2, 0, ir_current_bb)
         } else if wexpr != 0 {
             uint64 val = ir_lower_expr(wexpr)
+            if ir_c32_abi_active() != 0 && ir_cur_fn_ret_struct != 0xFFFFFFFF {
+                uint64 rsz = struct_total_size(ir_cur_fn_ret_struct)
+                uint64 rmode = ir_c32_struct_ret_mode(ir_cur_fn_ret_struct)
+                if rmode == 3 {
+                    uint64 rsz_v = ir_new_vreg()
+                    ir_emit(IR_CONST, rsz_v, 0, 0, rsz, ir_current_bb)
+                    ir_emit(IR_MEMCPY, 0, ir_cur_fn_sret_vreg, val, rsz_v, ir_current_bb)
+                    ir_defer_emit_all()
+                    ir_emit(IR_RET, 0, ir_cur_fn_sret_vreg, 0, 0, ir_current_bb)
+                } else if rmode == 1 {
+                    uint64 rw0 = ir_c32_load_word(val, 0, rsz)
+                    ir_defer_emit_all()
+                    ir_emit(IR_RET, 0, rw0, 0, 0, ir_current_bb)
+                } else {
+                    uint64 rw0 = ir_c32_load_word(val, 0, 4)
+                    uint64 rw1 = ir_c32_load_word(val, 4, rsz - 4)
+                    ir_defer_emit_all()
+                    ir_emit(IR_RET2, 0, rw0, rw1, 0, ir_current_bb)
+                }
+                return
+            }
             ir_defer_emit_all()
             ir_emit(IR_RET, 0, val, 0, 0, ir_current_bb)
         } else {
@@ -6722,6 +6845,167 @@ fn ir_legalize_i64() {
 }
 
 // ---------------------------------------------------------------------------
+// 32-bit C struct-by-value ABI helpers (riscv32 ILP32 #307, arm32 AAPCS32, x86 i386 SysV)
+// ---------------------------------------------------------------------------
+
+fn ir_c32_abi_active() -> uint64 {
+    if target_arch == 2 || target_arch == 4 || target_arch == 5 { return 1 }
+    return 0
+}
+
+// Return convention for struct `si` on 32-bit C ABI targets:
+//   1 = single 32-bit reg (a0 / r0)
+//   2 = pair of 32-bit regs (a0, a1 — riscv32 ILP32 for 5..8 B)
+//   3 = hidden sret pointer in arg slot 0 (shifts explicit args by +1;
+//       on x86 i386 SysV, callee pops 4 bytes via `ret 4` and returns sret in eax)
+fn ir_c32_struct_ret_mode(uint64 si) -> uint64 {
+    uint64 sz = struct_total_size(si)
+    if target_arch == 2 {
+        if sz <= 4 { return 1 }
+        if sz <= 8 { return 2 }
+        return 3
+    }
+    if target_arch == 4 {
+        if sz <= 4 { return 1 }
+        return 3
+    }
+    // target_arch == 5 (i386 SysV): all structs returned via hidden sret + ret 4
+    return 3
+}
+
+// 1 if struct param is split into consecutive 32-bit arg words;
+// 0 if passed as a pointer to a caller-allocated copy (riscv32 ILP32 > 8 B).
+fn ir_c32_struct_param_by_val(uint64 si) -> uint64 {
+    if target_arch == 2 {
+        if struct_total_size(si) <= 8 { return 1 }
+        return 0
+    }
+    return 1
+}
+
+// 1 if struct requires even-slot alignment on arm32 AAPCS32 (8-byte aligned aggregate).
+fn ir_c32_struct_align8(uint64 si) -> uint64 {
+    if target_arch != 4 { return 0 }
+    uint64 base = struct_table + si * struct_entry_size
+    uint32 fc = 0
+    unsafe { *((base + 4) as uint32) -> fc }
+    uint64 wfc = fc
+    uint64 fi = 0
+    while fi < wfc {
+        uint64 fentry = base + 16 + fi * 16
+        uint32 fsz = 0
+        unsafe { *((fentry + 8) as uint32) -> fsz }
+        uint32 ftk = 0
+        unsafe { *((fentry + 12) as uint32) -> ftk }
+        if fsz >= 8 || ftk == 83 || ftk == 87 || ftk == 96 { return 1 }
+        fi = fi + 1
+    }
+    return 0
+}
+
+// Allocate `sz` bytes on the current function's stack frame (works in both hosted and freestanding).
+fn ir_c32_alloc_struct(uint64 sz) -> uint64 {
+    uint64 rel_off = ir_stack_array_bytes
+    uint64 padded = sz
+    if padded == 0 { padded = 8 }
+    if (padded & 7) != 0 { padded = padded + 8 - (padded & 7) }
+    ir_stack_array_bytes = ir_stack_array_bytes + padded
+    uint64 buf_v = ir_new_vreg()
+    ir_emit(IR_STACK_ADDR, buf_v, 0, 0, rel_off, ir_current_bb)
+    return buf_v
+}
+
+// Load up to 4 bytes (exact `rem` bytes, zero-extended to 32 bits) from `base_v + off`.
+fn ir_c32_load_word(uint64 base_v, uint64 off, uint64 rem) -> uint64 {
+    uint64 addr_v = base_v
+    if off != 0 {
+        uint64 off_v = ir_new_vreg()
+        ir_emit(IR_CONST, off_v, 0, 0, off, ir_current_bb)
+        addr_v = ir_new_vreg()
+        ir_emit(IR_ADD, addr_v, base_v, off_v, 0, ir_current_bb)
+    }
+    if rem >= 4 {
+        uint64 wv = ir_new_vreg()
+        ir_emit(IR_LOAD, wv, addr_v, 0, 4, ir_current_bb)
+        return wv
+    }
+    uint64 acc = ir_new_vreg()
+    ir_emit(IR_LOAD, acc, addr_v, 0, 1, ir_current_bb)
+    uint64 bi = 1
+    while bi < rem {
+        uint64 boff_v = ir_new_vreg()
+        ir_emit(IR_CONST, boff_v, 0, 0, off + bi, ir_current_bb)
+        uint64 baddr = ir_new_vreg()
+        ir_emit(IR_ADD, baddr, base_v, boff_v, 0, ir_current_bb)
+        uint64 bv = ir_new_vreg()
+        ir_emit(IR_LOAD, bv, baddr, 0, 1, ir_current_bb)
+        uint64 sh_v = ir_new_vreg()
+        ir_emit(IR_CONST, sh_v, 0, 0, bi * 8, ir_current_bb)
+        uint64 bsh = ir_new_vreg()
+        ir_emit(IR_SHL, bsh, bv, sh_v, 0, ir_current_bb)
+        uint64 nacc = ir_new_vreg()
+        ir_emit(IR_OR, nacc, acc, bsh, 0, ir_current_bb)
+        acc = nacc
+        bi = bi + 1
+    }
+    return acc
+}
+
+// Store up to 4 bytes (exact `rem` bytes, never writing past end) of `wv` into `base_v + off`.
+fn ir_c32_store_word(uint64 base_v, uint64 off, uint64 rem, uint64 wv) {
+    uint64 addr_v = base_v
+    if off != 0 {
+        uint64 off_v = ir_new_vreg()
+        ir_emit(IR_CONST, off_v, 0, 0, off, ir_current_bb)
+        addr_v = ir_new_vreg()
+        ir_emit(IR_ADD, addr_v, base_v, off_v, 0, ir_current_bb)
+    }
+    if rem >= 4 {
+        ir_emit(IR_STORE, 4, addr_v, wv, 0, ir_current_bb)
+        return
+    }
+    ir_emit(IR_STORE, 1, addr_v, wv, 0, ir_current_bb)
+    uint64 bi = 1
+    while bi < rem {
+        uint64 sh_v = ir_new_vreg()
+        ir_emit(IR_CONST, sh_v, 0, 0, bi * 8, ir_current_bb)
+        uint64 bval = ir_new_vreg()
+        ir_emit(IR_SHR, bval, wv, sh_v, 0, ir_current_bb)
+        uint64 boff_v = ir_new_vreg()
+        ir_emit(IR_CONST, boff_v, 0, 0, off + bi, ir_current_bb)
+        uint64 baddr = ir_new_vreg()
+        ir_emit(IR_ADD, baddr, base_v, boff_v, 0, ir_current_bb)
+        ir_emit(IR_STORE, 1, baddr, bval, 0, ir_current_bb)
+        bi = bi + 1
+    }
+}
+
+// Pre-scan all fn / extern fn declarations so forward-declared struct returns
+// are registered in fn_ret_struct_table before any IR function is lowered.
+fn ir_prescan_struct_rets(uint64 mod_node) {
+    uint32 ch = ast_child(mod_node)
+    uint64 wch = ch
+    while wch != 0 {
+        if ast_kind(wch) == 2 {
+            uint32 rt = ast_data2(wch)
+            uint64 wrt = rt
+            if wrt != 0 {
+                uint64 rsi = struct_lookup(wrt)
+                if rsi != 0xFFFFFFFF {
+                    uint32 fnt = ast_data1(wch)
+                    uint64 wfnt = fnt
+                    if fn_ret_struct_lookup(wfnt) == 0xFFFFFFFF {
+                        fn_ret_struct_register(wfnt, rsi)
+                    }
+                }
+            }
+        }
+        uint32 nxt = ast_next(wch)
+        wch = nxt
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Function lowering
 // ---------------------------------------------------------------------------
 
@@ -6760,21 +7044,63 @@ fn ir_lower_function(uint64 fn_node) {
         }
     }
 
+    uint64 param_idx = 0
+    uint64 cur_fn_is_method = fn_method_lookup(ast_data1(fn_node))
+    if ir_c32_abi_active() != 0 {
+        uint32 fn_rt_s = ast_data2(fn_node)
+        uint64 wfn_rt_s = fn_rt_s
+        if wfn_rt_s != 0 {
+            uint64 ret_si_f = struct_lookup(wfn_rt_s)
+            if ret_si_f != 0xFFFFFFFF {
+                ir_cur_fn_ret_struct = ret_si_f
+                if ir_c32_struct_ret_mode(ret_si_f) == 3 {
+                    ir_cur_fn_sret_vreg = ir_new_vreg()
+                    ir_emit(IR_COPY, ir_cur_fn_sret_vreg, 0, 0, 0, ir_current_bb)
+                    param_idx = 1
+                    if target_arch == 5 { ir_cur_fn_sret_pop4 = 1 }
+                }
+            }
+        }
+    }
+
     // Register parameters
     uint32 param = ast_child(fn_node)
     uint64 wparam = param
-    uint64 param_idx = 0
+    uint64 param_ord = 0
     while wparam != 0 {
         uint32 pk = ast_kind(wparam)
         if pk == 3 {
             uint32 pname = ast_data2(wparam)
+            uint32 param_type = ast_data1(wparam)
+            uint64 wpt = param_type
+            uint64 psi = struct_lookup(wpt)
+            if ir_c32_abi_active() != 0 && psi != 0xFFFFFFFF && !(cur_fn_is_method != 0 && param_ord == 0) && ir_c32_struct_param_by_val(psi) != 0 {
+                if ir_c32_struct_align8(psi) != 0 && (param_idx & 1) != 0 {
+                    param_idx = param_idx + 1
+                }
+                uint64 psz = struct_total_size(psi)
+                uint64 pbuf = ir_c32_alloc_struct(psz)
+                uint64 poff = 0
+                while poff < psz {
+                    uint64 pwv = ir_new_vreg()
+                    ir_emit(IR_COPY, pwv, 0, 0, param_idx, ir_current_bb)
+                    param_idx = param_idx + 1
+                    uint64 prem = psz - poff
+                    ir_c32_store_word(pbuf, poff, prem, pwv)
+                    poff = poff + 4
+                }
+                ir_var_set(pname, pbuf)
+                struct_var_register(pname, psi)
+                param_ord = param_ord + 1
+                uint32 pnxt_s = ast_next(wparam)
+                wparam = pnxt_s
+                continue
+            }
             uint64 pvreg = ir_new_vreg()
             ir_emit(IR_COPY, pvreg, 0, 0, param_idx, ir_current_bb)
             ir_var_set(pname, pvreg)
             param_idx = param_idx + 1
             // If param type is float, set float kind
-            uint32 param_type = ast_data1(wparam)
-            uint64 wpt = param_type
             uint64 ptk = tok_kind_at_raw(wpt)
             if ptk == 96 { ir_vreg_fkind_set(pvreg, 1) }
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
@@ -6788,7 +7114,6 @@ fn ir_lower_function(uint64 fn_node) {
                 param_idx = param_idx + 1
             }
             // If param type is a struct, register it so field access works
-            uint64 psi = struct_lookup(wpt)
             if psi != 0xFFFFFFFF {
                 struct_var_register(pname, psi)
             }
@@ -6801,6 +7126,7 @@ fn ir_lower_function(uint64 fn_node) {
                 ir_slice_len_set(pname, len_vreg)
                 param_idx = param_idx + 1
             }
+            param_ord = param_ord + 1
         }
         uint32 pnxt = ast_next(wparam)
         wparam = pnxt

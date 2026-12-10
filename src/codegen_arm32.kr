@@ -214,7 +214,7 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
     if has_relocs != 0 {
         uint64 ri = 0
         while ri < extern_call_count {
-            uint64 re = extern_call_sites + ri * 8
+            uint64 re = extern_call_sites + ri * 16
             uint32 roff = 0
             uint32 eidx = 0
             unsafe { *(re as uint32) -> roff }

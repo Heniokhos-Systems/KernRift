@@ -638,6 +638,9 @@ fn ir_emit_x86_32_insn(uint64 ii) {
             fixup_count = fixup_count + 1
         }
         ir_overflow_arg_count = 0
+        if fn_ret_struct_lookup(imm) != 0xFFFFFFFF {
+            emit_byte(0x83); emit_byte(0xEC); emit_byte(0x04) // sub esp, 4 (i386 SysV callee ret 4)
+        }
         if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
         else { x86_store_spill(X86_EAX, dest_v) }
         return
@@ -1386,7 +1389,11 @@ fn ir_x86_gen(uint64 fn_node) {
         x86_ldr_ebp(X86_EBX, (0 - 4) & 0xFFFFFFFF)
         emit_byte(0x89); emit_byte(0xEC) // mov esp, ebp
         emit_byte(0x5D)                  // pop ebp
-        emit_byte(0xC3)                  // ret
+        if ir_cur_fn_sret_pop4 != 0 {
+            emit_byte(0xC2); emit_byte(0x04); emit_byte(0x00) // ret 4 (i386 SysV sret)
+        } else {
+            emit_byte(0xC3)                                   // ret
+        }
     }
 
     IR_NUM_REGS = saved_num_regs
