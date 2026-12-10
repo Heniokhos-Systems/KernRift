@@ -514,5 +514,60 @@ else
     fail "12b_freestanding_structs (compile failed: $(cat "$TMP/12_fs.err"))"
 fi
 
+# 13. Hardware VFPv3-D16 f64 (arithmetic, vsqrt.f64, vcmp.f64 + NaN, conversions, calls, static f64)
+cat > "$TMP/13_vfp_f64.kr" << 'EOF'
+static f64 g_pi = 3.141592653589793
+
+fn add_mul_f64(f64 a, f64 b, f64 c) -> f64 {
+    return (a + b) * c
+}
+
+fn main() -> u32 {
+    f64 a = 1.5
+    f64 b = 2.25
+    f64 s = a + b          // 3.75
+    f64 d = b - a          // 0.75
+    f64 p = s * d          // 2.8125
+    f64 q = p / 0.25       // 11.25
+    if q < 11.24 || q > 11.26 { return 1 }
+
+    // Precision beyond f32 (53-bit mantissa)
+    f64 big = 1000000000.0
+    f64 eps = 0.000125
+    f64 sum = (big + eps) - big
+    if sum < 0.000124 || sum > 0.000126 { return 2 }
+
+    // vsqrt.f64
+    f64 r2 = sqrt(2.0)
+    u32 r2_scaled = f64_to_int(r2 * 1000000000.0)
+    if r2_scaled != 1414213562 { return 3 }
+
+    // f64 params & return
+    f64 am = add_mul_f64(1.25, 2.75, 10.5)  // 42.0
+    if f64_to_int(am) != 42 { return 4 }
+
+    // static f64 + f32 <-> f64 conversions
+    if g_pi < 3.1415926535 || g_pi > 3.1415926536 { return 5 }
+    f32 f32v = g_pi
+    f64 f64v = f32v
+    if f64v < 3.14159 || f64v > 3.14160 { return 6 }
+
+    // 64-bit int -> f64 conversion
+    u64 big_u = 1000000000000
+    f64 big_f = int_to_f64(big_u)
+    if big_f < 999999999999.0 || big_f > 1000000000001.0 { return 7 }
+
+    // IEEE-754 NaN comparisons
+    f64 z = 0.0
+    f64 nan = z / z
+    if !(nan != nan) { return 8 }
+    if nan == nan { return 9 }
+    if nan < 1.0 || nan <= 1.0 || nan > 1.0 || nan >= 1.0 { return 10 }
+
+    return 42
+}
+EOF
+run_qemu_test "13_vfp_f64" "$TMP/13_vfp_f64.kr" 42
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

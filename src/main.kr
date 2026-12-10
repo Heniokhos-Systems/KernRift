@@ -9175,6 +9175,17 @@ fn c1_value_not_flag(uint64 flag, uint64 what, uint64 v, uint64 is_o) {
 // read past argv (exit 139) and `--promote` with nothing after it silently
 // ran the report -- or it may be a flag. Returns argv[i + 1]; the caller
 // steps over it.
+fn cli_argv_at(uint64 idx) -> uint64 {
+    if sizeof(word) == 4 {
+        uint32 p32 = 0
+        unsafe { *((cli_argv + idx * 4) as uint32) -> p32 }
+        return p32
+    }
+    uint64 p64 = 0
+    unsafe { *((cli_argv + idx * 8) as uint64) -> p64 }
+    return p64
+}
+
 fn next_arg_or_die(uint64 i, uint64 flag, uint64 what, uint64 is_o) -> uint64 {
     if i + 1 >= cli_argc {
         c1_w("error: ")
@@ -9184,9 +9195,7 @@ fn next_arg_or_die(uint64 i, uint64 flag, uint64 what, uint64 is_o) -> uint64 {
         c1_w("\n")
         fatal_exit()
     }
-    uint64 np = cli_argv + (i + 1) * 8
-    uint64 v = 0
-    unsafe { *(np as uint64) -> v }
+    uint64 v = cli_argv_at(i + 1)
     c1_value_not_flag(flag, what, v, is_o)
     return v
 }
@@ -10746,9 +10755,7 @@ fn main() {
     if cli_argc > 1 {
         uint64 i = 1
         while i < cli_argc {
-            uint64 arg_ptr = cli_argv + i * 8
-            uint64 arg = 0
-            unsafe { *(arg_ptr as uint64) -> arg }
+            uint64 arg = cli_argv_at(i)
             if str_starts_with(arg, "-o", 2) != 0 {
                 uint64 arg_len = str_len(arg)
                 if arg_len == 2 {

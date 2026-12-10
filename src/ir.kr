@@ -210,6 +210,12 @@ static uint64 IR_MODULE_PATH = 146
 static uint64 IR_LOAD_BIS = 147
 static uint64 IR_STORE_BIS = 148
 static uint64 IR_MULHU = 149         // dest = high 32 bits of unsigned 32x32 mul (32-bit targets)
+// ARM32 VFPv3-D16 hardware f64 staging ops (target_arch == 4 only):
+static uint64 IR_F64_PACK = 150      // vmov d<imm>, src1(lo), src2(hi) (no dest)
+static uint64 IR_F64_UNPACK_LO = 151 // dest = lo32 of d<imm>
+static uint64 IR_F64_UNPACK_HI = 152 // dest = hi32 of d<imm>
+static uint64 IR_F64_OP = 153        // VFPv3-D16 op on d0/d1 (imm = op code; no dest)
+static uint64 IR_F64_CMP = 154       // dest = vcmp.f64 d0, d1 result (imm = cmp op)
 
 // ---------------------------------------------------------------------------
 // Instruction arena
@@ -437,6 +443,9 @@ fn ir_vreg_fkind_set(uint64 vreg, uint64 fk) {
         uint64 p = ir_vreg_fkind_buf + vreg
         uint8 b = fk
         unsafe { *(p as uint8) = b }
+    }
+    if target_arch == 4 && fk == 1 {
+        ir_vreg_i64_set(vreg, 1)
     }
 }
 
@@ -1916,6 +1925,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // Convert integer part to f64
         uint64 int_c = ir_new_vreg()
         ir_emit(IR_CONST, int_c, 0, 0, int_val, ir_current_bb)
+        if target_word_size() == 4 && int_val > 0xFFFFFFFF { ir_vreg_i64_set(int_c, 1) }
         uint64 int_f = ir_new_vreg()
         ir_emit(IR_ITOF, int_f, int_c, 0, 0, ir_current_bb)
         ir_vreg_fkind_set(int_f, 1)
@@ -1924,12 +1934,14 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // Convert frac_val to f64
             uint64 frac_c = ir_new_vreg()
             ir_emit(IR_CONST, frac_c, 0, 0, frac_val, ir_current_bb)
+            if target_word_size() == 4 && frac_val > 0xFFFFFFFF { ir_vreg_i64_set(frac_c, 1) }
             uint64 frac_f = ir_new_vreg()
             ir_emit(IR_ITOF, frac_f, frac_c, 0, 0, ir_current_bb)
             ir_vreg_fkind_set(frac_f, 1)
             // Convert frac_divisor to f64
             uint64 div_c = ir_new_vreg()
             ir_emit(IR_CONST, div_c, 0, 0, frac_divisor, ir_current_bb)
+            if target_word_size() == 4 && frac_divisor > 0xFFFFFFFF { ir_vreg_i64_set(div_c, 1) }
             uint64 div_f = ir_new_vreg()
             ir_emit(IR_ITOF, div_f, div_c, 0, 0, ir_current_bb)
             ir_vreg_fkind_set(div_f, 1)
@@ -1960,6 +1972,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             }
             uint64 pow10_c = ir_new_vreg()
             ir_emit(IR_CONST, pow10_c, 0, 0, pow10_u, ir_current_bb)
+            if target_word_size() == 4 && pow10_u > 0xFFFFFFFF { ir_vreg_i64_set(pow10_c, 1) }
             uint64 pow10_f = ir_new_vreg()
             ir_emit(IR_ITOF, pow10_f, pow10_c, 0, 0, ir_current_bb)
             ir_vreg_fkind_set(pow10_f, 1)
@@ -2220,6 +2233,10 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_vreg_signed_set(dest, 1)
         }
         if target_word_size() == 4 && (ir_vreg_i64_get(lhs) != 0 || (ir_vreg_i64_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR)) {
+            ir_vreg_i64_set(dest, 1)
+        }
+        // `1 << u64_shift`: untyped IntLit LHS shifted by a 64-bit amount is 64-bit (e.g. 64-bit bitsets).
+        if target_word_size() == 4 && ir_op == IR_SHL && ir_vreg_i64_get(rhs) != 0 && ast_kind(lhs_node) == 30 {
             ir_vreg_i64_set(dest, 1)
         }
         return dest
@@ -5936,6 +5953,12 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 31 { return "store" }
     if op == 147 { return "load_bis" }
     if op == 148 { return "store_bis" }
+    if op == 149 { return "mulhu" }
+    if op == 150 { return "f64_pack" }
+    if op == 151 { return "f64_unpack_lo" }
+    if op == 152 { return "f64_unpack_hi" }
+    if op == 153 { return "f64_op" }
+    if op == 154 { return "f64_cmp" }
     if op == 32 { return "stack_addr" }
     if op == 40 { return "br" }
     if op == 41 { return "br_cond" }
@@ -6184,12 +6207,31 @@ fn ir_defer_emit_all() {
 // target_word_size() == 4 so 64-bit targets (x86_64/arm64) never run it.
 
 fn ir_l64_relink(uint64 bb, uint64 idx) {
-    uint64 base = ir_insn_base(idx)
-    uint32 bb32 = bb
-    unsafe { *((base + 24) as uint32) = bb32 }
-    uint32 sent = 0xFFFFFFFF
-    unsafe { *((base + 28) as uint32) = sent }
-    ir_bb_append_insn(bb, idx)
+    // Emit a fresh copy at the end of the instruction arena so every live
+    // instruction stays in strictly increasing index order (required by flat
+    // arena passes like ir_opt_const_fold and ir_opt_cse), preserving src_tok
+    // and origin, and tombstone the old slot.
+    uint64 op   = ir_insn_opcode(idx)
+    uint64 dest = ir_insn_dest(idx)
+    uint64 s1   = ir_insn_src1(idx)
+    uint64 s2   = ir_insn_src2(idx)
+    uint64 imm  = ir_insn_imm(idx)
+    uint64 stok = ir_insn_src_tok_at(idx)
+    uint64 orig = ir_insn_origin_at(idx)
+    uint64 nidx = ir_emit(op, dest, s1, s2, imm, bb)
+    if ir_insn_src_tok != 0 {
+        uint32 st32 = stok
+        unsafe { *((ir_insn_src_tok + nidx * 4) as uint32) = st32 }
+    }
+    if ir_insn_origin != 0 {
+        unsafe { *((ir_insn_origin + nidx * 8) as uint64) = orig }
+    }
+    uint64 dead_b = ir_insn_base(idx)
+    uint32 z32 = 0
+    unsafe { *(dead_b as uint32) = z32 }
+    unsafe { *((dead_b + 4) as uint32) = z32 }
+    unsafe { *((dead_b + 8) as uint32) = z32 }
+    unsafe { *((dead_b + 12) as uint32) = z32 }
 }
 
 fn ir_l64_get_hi(uint64 v, uint64 bb) -> uint64 {
@@ -6582,13 +6624,96 @@ fn ir_legalize_i64() {
                 uint64 sh = ir_i64_hi(s1)
                 ir_emit(IR_STATIC_STORE, 0, s1, 0, imm, cur_bb)
                 ir_emit(IR_STATIC_STORE, 0, sh, 0, imm + 4, cur_bb)
+            } else if target_arch == 4 && (op == 20 || op == 21 || op == 22 || op == 23) && (imm == 1 || d64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s2, b_hi, 1, cur_bb)
+                ir_emit(IR_F64_OP, 0, 0, 0, op, cur_bb)
+                ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
+                ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
+            } else if target_arch == 4 && op == 97 {
+                // IR_FSQRT (f64)
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_F64_OP, 0, 0, 0, 97, cur_bb)
+                ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
+                ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
+            } else if target_arch == 4 && (op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102) && (s1_64 != 0 || s2_64 != 0) {
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s2, b_hi, 1, cur_bb)
+                ir_emit(IR_F64_CMP, dest, 0, 0, op, cur_bb)
+            } else if target_arch == 4 && op == 26 {
+                // IR_ITOF: int -> f64
+                uint64 d_hi = ir_i64_hi(dest)
+                if s1_64 != 0 {
+                    uint64 a_hi = ir_i64_hi(s1)
+                    uint64 hi_op = 260 // unsigned u32->f64
+                    if ir_vreg_signed_get(s1) != 0 { hi_op = 26 } // signed s32->f64
+                    ir_emit(IR_F64_OP, 0, a_hi, 0, hi_op, cur_bb)
+                    uint64 c2p32_lo = ir_new_vreg(); ir_emit(IR_CONST, c2p32_lo, 0, 0, 0, cur_bb)
+                    uint64 c2p32_hi = ir_new_vreg(); ir_emit(IR_CONST, c2p32_hi, 0, 0, 0x41F00000, cur_bb)
+                    ir_emit(IR_F64_PACK, 0, c2p32_lo, c2p32_hi, 1, cur_bb)
+                    ir_emit(IR_F64_OP, 0, 0, 0, 22, cur_bb) // d0 = hi * 2^32
+                    uint64 hf_lo = ir_new_vreg(); ir_emit(IR_F64_UNPACK_LO, hf_lo, 0, 0, 0, cur_bb)
+                    uint64 hf_hi = ir_new_vreg(); ir_emit(IR_F64_UNPACK_HI, hf_hi, 0, 0, 0, cur_bb)
+                    ir_emit(IR_F64_OP, 0, s1, 0, 260, cur_bb) // d0 = (u32)lo
+                    uint64 lf_lo = ir_new_vreg(); ir_emit(IR_F64_UNPACK_LO, lf_lo, 0, 0, 0, cur_bb)
+                    uint64 lf_hi = ir_new_vreg(); ir_emit(IR_F64_UNPACK_HI, lf_hi, 0, 0, 0, cur_bb)
+                    ir_emit(IR_F64_PACK, 0, hf_lo, hf_hi, 0, cur_bb)
+                    ir_emit(IR_F64_PACK, 0, lf_lo, lf_hi, 1, cur_bb)
+                    ir_emit(IR_F64_OP, 0, 0, 0, 20, cur_bb)
+                    ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
+                    ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
+                } else {
+                    uint64 cvt_op = 260
+                    if ir_vreg_signed_get(s1) != 0 { cvt_op = 26 }
+                    ir_emit(IR_F64_OP, 0, s1, 0, cvt_op, cur_bb)
+                    ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
+                    ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
+                }
+            } else if target_arch == 4 && op == 27 && s1_64 != 0 {
+                // IR_FTOI: f64 -> int
+                uint64 a_hi = ir_i64_hi(s1)
+                ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_F64_CMP, dest, 0, 0, 27, cur_bb)
+                if d64 != 0 {
+                    uint64 d_hi = ir_i64_hi(dest)
+                    uint64 c31 = ir_new_vreg(); ir_emit(IR_CONST, c31, 0, 0, 31, cur_bb)
+                    ir_emit(IR_SAR, d_hi, dest, c31, 0, cur_bb)
+                }
+            } else if target_arch == 4 && op == 103 {
+                // IR_F32TOF64
+                uint64 d_hi = ir_i64_hi(dest)
+                ir_emit(IR_F64_OP, 0, s1, 0, 103, cur_bb)
+                ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
+                ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
+            } else if target_arch == 4 && op == 104 {
+                // IR_F64TOF32
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_F64_CMP, dest, 0, 0, 104, cur_bb)
             } else if op == IR_RET && ir_cur_fn_ret_i64 != 0 {
                 uint64 rh = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_RET2, 0, s1, rh, 0, cur_bb)
             } else {
                 ir_l64_relink(cur_bb, idx)
+                idx = next_idx
+                continue
             }
 
+            // Tombstone the replaced 64-bit instruction so flat arena scanners
+            // (const-fold, DCE, use-count) never see detached ghost defs/uses.
+            uint64 dead_b = ir_insn_base(idx)
+            uint32 z32 = 0
+            unsafe { *(dead_b as uint32) = z32 }
+            unsafe { *((dead_b + 4) as uint32) = z32 }
+            unsafe { *((dead_b + 8) as uint32) = z32 }
+            unsafe { *((dead_b + 12) as uint32) = z32 }
             idx = next_idx
         }
         ir_bb_set_succ(cur_bb, old_s0, old_s1)
@@ -6631,7 +6756,7 @@ fn ir_lower_function(uint64 fn_node) {
         uint32 fn_rt = ast_data2(fn_node)
         if fn_rt != 0 {
             uint64 fn_rtk = tok_kind_at_raw(fn_rt)
-            if fn_rtk == 83 || fn_rtk == 87 { ir_cur_fn_ret_i64 = 1 }
+            if fn_rtk == 83 || fn_rtk == 87 || (target_arch == 4 && fn_rtk == 96) { ir_cur_fn_ret_i64 = 1 }
         }
     }
 
@@ -6655,8 +6780,8 @@ fn ir_lower_function(uint64 fn_node) {
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
             if ptk == 84 || ptk == 85 || ptk == 86 || ptk == 87 { ir_vreg_signed_set(pvreg, 1) }
-            // 32-bit target: 64-bit integer param arrives in two consecutive arg slots (lo, hi).
-            if target_word_size() == 4 && (ptk == 83 || ptk == 87) {
+            // 32-bit target: 64-bit integer (and arm32 f64) param arrives in two consecutive arg slots (lo, hi).
+            if target_word_size() == 4 && (ptk == 83 || ptk == 87 || (target_arch == 4 && ptk == 96)) {
                 ir_vreg_i64_set(pvreg, 1)
                 uint64 pv_hi = ir_i64_hi(pvreg)
                 ir_emit(IR_COPY, pv_hi, 0, 0, param_idx, ir_current_bb)
@@ -6778,6 +6903,7 @@ fn ir_insn_has_def(uint64 ii) -> uint64 {
     if op == 43 { return 0 }   // ret_void
     if op == 31 { return 0 }   // store
     if op == 148 { return 0 }  // store_bis (dest holds the WIDTH, like store)
+    if op == 150 || op == 153 { return 0 }  // f64_pack, f64_op (write VFP d0/d1)
     if op == 51 { return 0 }   // arg (no value produced)
     if op == 71 { return 0 }   // dealloc (no value produced)
     // memset DOES produce a value (returns dst pointer); do NOT mark it as no-def
@@ -14372,6 +14498,7 @@ fn ir_opt_const_fold() {
         }
 
         if folded != 0 {
+            if target_word_size() == 4 { result = result & 0xFFFFFFFF }
             ir_insn_set_opcode(ii, 1)
             ir_insn_set_src1(ii, 0)
             ir_insn_set_src2(ii, 0)
@@ -14522,6 +14649,7 @@ fn ir_opt_const_fold() {
         // Fold unary NEG (op 12)
         if op == 12 && s1_known != 0 {
             uint64 nresult = 0 - v1
+            if target_word_size() == 4 { nresult = nresult & 0xFFFFFFFF }
             ir_insn_set_opcode(ii, 1)
             ir_insn_set_src1(ii, 0)
             ir_insn_set_imm(ii, nresult)
@@ -14538,8 +14666,9 @@ fn ir_opt_const_fold() {
 
         // Fold unary NOT (op 13) — two's complement ~x = x XOR ~0
         if op == 13 && s1_known != 0 {
-            uint64 all_ones = 0 - 1
+            uint64 all_ones = 0xFFFFFFFFFFFFFFFF
             uint64 nresult = v1 ^ all_ones
+            if target_word_size() == 4 { nresult = nresult & 0xFFFFFFFF }
             ir_insn_set_opcode(ii, 1)
             ir_insn_set_src1(ii, 0)
             ir_insn_set_imm(ii, nresult)
@@ -14612,7 +14741,7 @@ fn ir_opt_const_fold() {
         }
         // AND(x, ~0) -> COPY x
         if op == 7 && s2_known != 0 {
-            uint64 all_ones = 0 - 1
+            uint64 all_ones = 0xFFFFFFFFFFFFFFFF
             if v2 == all_ones {
                 ir_insn_set_opcode(ii, 61)
                 ir_insn_set_src2(ii, 0)
@@ -14629,7 +14758,7 @@ fn ir_opt_const_fold() {
             if v1 == 0 && (op == 2 || op == 8 || op == 9) { as_copy = 1 }
             if v1 == 1 && op == 4 { as_copy = 1 }
             if op == 7 {
-                uint64 all_ones1 = 0 - 1
+                uint64 all_ones1 = 0xFFFFFFFFFFFFFFFF
                 if v1 == all_ones1 { as_copy = 1 }
             }
             if as_copy != 0 {
@@ -14735,6 +14864,7 @@ fn ir_opt_is_side_effect(uint64 op) -> uint64 {
     if op == 88 { return 1 }   // MEMCMP
     if op == 31 { return 1 }   // STORE
     if op == 148 { return 1 }  // STORE_BIS (memory write, same as STORE)
+    if op >= 150 && op <= 154 { return 1 }  // ARM32 VFPv3-D16 staging ops (d0/d1 state)
     if op == 40 { return 1 }   // BR
     if op == 41 { return 1 }   // BR_COND
     if op == 42 { return 1 }   // RET

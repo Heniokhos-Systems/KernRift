@@ -289,9 +289,9 @@ fn a32_ldr_sp(uint64 rt, uint64 off) {
         a32_ldr_u12(rt, A32_SP, off)
         return
     }
-    a32_li(A32_T0, off)
-    a32_add_reg(A32_T0, A32_SP, A32_T0)
-    a32_ldr_u12(rt, A32_T0, 0)
+    a32_li(rt, off)
+    a32_add_reg(rt, A32_SP, rt)
+    a32_ldr_u12(rt, rt, 0)
 }
 
 fn a32_str_sp(uint64 rt, uint64 off) {
@@ -1316,6 +1316,87 @@ fn ir_emit_arm32_insn(uint64 ii) {
         a32_svc0()
         if dst_r != 0xFFFFFFFF && dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
         if dst_r == 0xFFFFFFFF { a32_store_spill(A32_R0, dest_v) }
+        return
+    }
+
+    // ----- IR_SET_EXEC (115): chmod(path, 0755) via Linux ARM EABI SYS_chmod (15) -----
+    if op == 115 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        uint64 path_r = a32_resolve_src(s1_v, A32_R0)
+        if path_r != A32_R0 { a32_mov(A32_R0, path_r) }
+        a32_movw(A32_R1, 493) // 0755
+        a32_movw(7, 15)       // SYS_chmod on ARM32 Linux EABI
+        a32_svc0()
+        return
+    }
+
+    // ----- Hardware VFPv3-D16 f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: vmov d<imm>, r_lo(s1), r_hi(s2)
+        uint64 lo_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 hi_r = a32_resolve_src(s2_v, A32_T1)
+        emit_u32_le(0xEC400B10 | ((hi_r & 15) << 16) | ((lo_r & 15) << 12) | (imm & 15))
+        return
+    }
+    if op == 151 || op == 152 {
+        // IR_F64_UNPACK_LO (151) / UNPACK_HI (152): vmov rt, rt2, d<imm>
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        uint64 dump = A32_R0
+        if d == A32_R0 { dump = A32_T1 }
+        if op == 151 {
+            emit_u32_le(0xEC500B10 | ((dump & 15) << 16) | ((d & 15) << 12) | (imm & 15))
+        } else {
+            emit_u32_le(0xEC500B10 | ((d & 15) << 16) | ((dump & 15) << 12) | (imm & 15))
+        }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: VFPv3-D16 op on d0/d1 (no GPR dest)
+        if imm == 20 { emit_u32_le(0xEE300B01); return } // vadd.f64 d0, d0, d1
+        if imm == 21 { emit_u32_le(0xEE300B41); return } // vsub.f64 d0, d0, d1
+        if imm == 22 { emit_u32_le(0xEE200B01); return } // vmul.f64 d0, d0, d1
+        if imm == 23 { emit_u32_le(0xEE800B01); return } // vdiv.f64 d0, d0, d1
+        if imm == 97 { emit_u32_le(0xEEB10BC0); return } // vsqrt.f64 d0, d0
+        if imm == 26 || imm == 260 || imm == 103 {
+            uint64 sr = a32_resolve_src(s1_v, A32_T0)
+            emit_u32_le(0xEE000A10 | ((sr & 15) << 12))  // vmov s0, sr
+            if imm == 26  { emit_u32_le(0xEEB80BC0) }    // vcvt.f64.s32 d0, s0
+            if imm == 260 { emit_u32_le(0xEEB80B40) }    // vcvt.f64.u32 d0, s0
+            if imm == 103 { emit_u32_le(0xEEB70AC0) }    // vcvt.f64.f32 d0, s0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP / FTOI (27) / F64TOF32 (104): result in GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if imm == 27 {
+            emit_u32_le(0xEEBD0BC0)                      // vcvt.s32.f64 s0, d0
+            emit_u32_le(0xEE100A10 | ((d & 15) << 12))   // vmov d, s0
+            if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+            return
+        }
+        if imm == 104 {
+            emit_u32_le(0xEEB70BC0)                      // vcvt.f32.f64 s0, d0
+            emit_u32_le(0xEE100A10 | ((d & 15) << 12))   // vmov d, s0
+            if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+            return
+        }
+        emit_u32_le(0xEEB40B41) // vcmp.f64 d0, d1
+        emit_u32_le(0xEEF1FA10) // vmrs APSR_nzcv, FPSCR
+        a32_movw(d, 0)
+        uint64 cc = 0x0
+        if imm == 24  { cc = 0x0 } // EQ
+        if imm == 99  { cc = 0x1 } // NE
+        if imm == 25  { cc = 0x4 } // MI (<)
+        if imm == 100 { cc = 0x9 } // LS (<=)
+        if imm == 101 { cc = 0xC } // GT (>)
+        if imm == 102 { cc = 0xA } // GE (>=)
+        emit_u32_le((cc << 28) | 0x03A00001 | ((d & 15) << 12))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
         return
     }
 
