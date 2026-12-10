@@ -3514,8 +3514,9 @@ RV_BAD=0
 for _std in "$DIR"/../std/*.kr; do
     RV_SEEN=$((RV_SEEN + 1))
 done
-rv_f64_out=$($KRC --arch=riscv32 -o $SUITE_TMP/krc_rv_$$ <(printf 'fn main() -> u32 { f64 x = 1.5; return 0 }\n') 2>&1)
-rm -f $SUITE_TMP/krc_rv_$$
+printf 'fn main() -> u32 { f64 x = 1.5; return 0 }\n' > "$SUITE_TMP/krc_rv_f64_$$.kr"
+rv_f64_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f64_$$.kr" 2>&1)
+rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f64_$$.kr"
 if ! printf '%s' "$rv_f64_out" | grep -q 'f16/f64 not supported on riscv32'; then
     RV_OK=0; RV_BAD=1
 fi
@@ -14146,7 +14147,7 @@ IR_FILE = "ir.kr"
 # reads has moved.
 WANT_SE = {30, 31, 40, 41, 42, 43, 50, 51, 52, 70, 71, 72, 73, 74, 75, 76, 78, 80, 81, 82, 83, 85, 87,
           88, 90, 91, 92, 93, 94, 95, 96, 109, 110, 111, 112, 113, 114, 115, 119,
-          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148}
+          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148, 150, 151, 152, 153, 154}
 WANT_EX = {30, 40, 41, 42, 43, 51, 70, 71, 73, 75, 80, 81, 82, 83, 88, 119, 131, 147}
 # The plain memory reads (#199): IR_LOAD 30, IR_STRLEN 73, IR_STR_EQ 75,
 # IR_MEMCMP 88 and IR_LOAD_BIS 147. Neither CSE-pure nor LICM-hoistable.
