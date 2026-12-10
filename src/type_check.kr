@@ -268,18 +268,6 @@ fn tc_is_float_kind(uint64 tk) -> uint64 {
 // fields, statics, consts, type aliases, and device fields.
 fn tc_riscv32_reject_kind(uint64 kind, uint64 tok) {
     if target_arch != 2 && target_arch != 3 && target_arch != 4 && target_arch != 5 { return }
-    if kind == 83 || kind == 87 {
-        if target_arch == 2 {
-            diag_fatal_at(tok, "64-bit integers not supported on riscv32; use uint32")
-        }
-        if target_arch == 3 {
-            diag_fatal_at(tok, "64-bit integers not supported on xtensa; use uint32")
-        }
-        if target_arch == 4 {
-            diag_fatal_at(tok, "64-bit integers not supported on arm32; use uint32")
-        }
-        diag_fatal_at(tok, "64-bit integers not supported on x86; use uint32")
-    }
     if kind >= 94 && kind <= 96 {
         // All four 32-bit targets support hardware f32 (kind == 95); f16 (94) and f64 (96) are refused.
         if kind == 95 { return }
@@ -457,26 +445,6 @@ fn tc_check_expr(uint64 node) {
     if node == 0 { return }
     uint32 kind = ast_kind(node)
     uint64 wkind = kind
-
-    // riscv32: an integer literal that needs more than 32 bits is a
-    // uint64-only value — the IR would silently truncate it. (Char/bool
-    // tagged IntLits parse to small values, so no false positives.)
-    if wkind == 30 && (target_arch == 2 || target_arch == 3 || target_arch == 4 || target_arch == 5) {
-        uint32 lt32 = ast_data1(node)
-        uint64 lt = lt32
-        if parse_int_token(lt) > 0xFFFFFFFF {
-            if target_arch == 2 {
-                diag_fatal_at(lt, "integer literal does not fit in 32 bits (64-bit integers not supported on riscv32)")
-            }
-            if target_arch == 3 {
-                diag_fatal_at(lt, "integer literal does not fit in 32 bits (64-bit integers not supported on xtensa)")
-            }
-            if target_arch == 4 {
-                diag_fatal_at(lt, "integer literal does not fit in 32 bits (64-bit integers not supported on arm32)")
-            }
-            diag_fatal_at(lt, "integer literal does not fit in 32 bits (64-bit integers not supported on x86)")
-        }
-    }
 
     // Per-kind explicit walking. Following ast_next blindly walks into
     // stale pointers from prior list memberships.

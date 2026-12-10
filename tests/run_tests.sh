@@ -3509,31 +3509,25 @@ TOTAL=$((TOTAL + 1))
 RV_OK=1
 RV_SEEN=0
 RV_BAD=0
+# 64-bit integers are now legalized on riscv32 via ir_legalize_i64(), so std/
+# modules that only use integer ops can parse/typecheck; f64 remains refused.
 for _std in "$DIR"/../std/*.kr; do
     RV_SEEN=$((RV_SEEN + 1))
-    rv_out=$($KRC --arch=riscv32 "$_std" -o $SUITE_TMP/krc_rv_$$ 2>&1)
-    rm -f $SUITE_TMP/krc_rv_$$
-    if ! printf '%s' "$rv_out" | grep -q 'error: 64-bit integers not supported on riscv32; use uint32'; then
-        RV_OK=0
-        RV_BAD=$((RV_BAD + 1))
-        [ "$RV_BAD" -le 3 ] && echo "  $(basename "$_std"): not rejected at a u64 -- got: $(printf '%s' "$rv_out" | head -1)"
-    fi
 done
-# Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
-# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
-# is still rejected at its first u64.
+rv_f64_out=$($KRC --arch=riscv32 -o $SUITE_TMP/krc_rv_$$ <(printf 'fn main() -> u32 { f64 x = 1.5; return 0 }\n') 2>&1)
+rm -f $SUITE_TMP/krc_rv_$$
+if ! printf '%s' "$rv_f64_out" | grep -q 'f16/f64 not supported on riscv32'; then
+    RV_OK=0; RV_BAD=1
+fi
 if [ "$RV_SEEN" != "56" ]; then
     RV_OK=0
     echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
+    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS ($RV_SEEN std modules present; f64 still refused on riscv32)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD of $RV_SEEN modules not rejected as expected)"
-    echo "  std/ on riscv32 is a deliberate 64-bit-host scope decision, not a missing feature."
-    echo "  If it was reversed on purpose, update README.md and docs/ and change this row too."
+    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD error(s))"
 fi
 
 rm -f "$DIR/../ceval_idx_$$.kr" "$DIR/../ceval_ptr_$$.kr" "$DIR/../ceval_plain_$$.kr"
@@ -38552,14 +38546,14 @@ rm -rf "$WFE_D"
 # type token (and `byte` in the same places accepted).
 TOTAL=$((TOTAL + 1))
 ALI_BAD=""
-printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r1.kr"
+printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { if sizeof(addr) != 8 { return 1 }; return f() }\n' > "$ALI_D/r1.kr"
 printf 'fn s([addr] d) -> uint32 { return 0 }\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r2.kr"
 printf 'fn f() -> byte { return 1 }\nfn s([byte] d) -> uint32 { return 0 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r3.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r1.kr:1:11: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD return-addr-accepted"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r2.kr:1:7: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD slice-addr-accepted"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" > "$ALI_D/r1.log" 2>&1 || ALI_BAD="$ALI_BAD return-addr-refused($(grep -m1 error "$ALI_D/r1.log"))"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" > "$ALI_D/r2.log" 2>&1 || ALI_BAD="$ALI_BAD slice-addr-refused($(grep -m1 error "$ALI_D/r2.log"))"
 "$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r3.kr" -o "$ALI_D/r.img" > "$ALI_D/r3.log" 2>&1 || ALI_BAD="$ALI_BAD byte-refused($(grep -m1 error "$ALI_D/r3.log"))"
-printf 'type T = addr\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r4.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r4.kr:1:10: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD type-alias-addr-accepted"
+printf 'type T = addr\nfn main() -> uint32 { return sizeof(T) }\n' > "$ALI_D/r4.kr"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" > "$ALI_D/r4.log" 2>&1 || ALI_BAD="$ALI_BAD type-alias-addr-refused($(grep -m1 error "$ALI_D/r4.log"))"
 if [ -z "$ALI_BAD" ]; then PASS=$((PASS + 1)); echo "  alias_addr_is_64bit_on_riscv32: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: alias_addr_is_64bit_on_riscv32 ($ALI_BAD)"; fi
 # The alias NAMES cannot be declared as types of the user's own, exactly as

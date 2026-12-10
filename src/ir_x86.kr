@@ -295,7 +295,7 @@ fn ir_emit_x86_32_insn(uint64 ii) {
     }
 
     // ----- MUL(4) UDIV(5) UMOD(6) SDIV(132) SMOD(133) -----
-    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 {
+    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 || op == 149 {
         uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
         uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
         x86_mov_rr(X86_EAX, a_reg)
@@ -305,6 +305,13 @@ fn ir_emit_x86_32_insn(uint64 ii) {
             emit_byte(0xC0 | (X86_EAX << 3) | (b_reg & 7))
             if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
             else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        if op == 149 {
+            // mul b_reg -> edx:eax (unsigned 32x32 high 32 bits in edx)
+            emit_byte(0xF7); emit_byte(0xE0 | (b_reg & 7))
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EDX) }
+            else { x86_store_spill(X86_EDX, dest_v) }
             return
         }
         x86_mov_rr(X86_ECX, b_reg)

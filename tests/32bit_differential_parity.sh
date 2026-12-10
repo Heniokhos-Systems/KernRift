@@ -266,9 +266,71 @@ fn main() -> u32 {
 }
 EOF
 
+# 7. 64-bit integers (u64/i64) legalized on 32-bit targets (add/sub/mul/div/mod/shifts/cmp/statics/structs/fib64)
+cat > "$TMP/diff_07_int64.kr" << 'EOF'
+static u64 g_init64 = 0x1122334455667788
+static u64 g_mut64 = 0
+
+struct Pair64 { u64 a; i64 b }
+
+fn add_mul64(u64 x, u64 y, u32 k) -> u64 { return (x + y) * k }
+
+fn fib64(u32 n) -> u64 {
+    u64 a = 0; u64 b = 1; u32 i = 0
+    while i < n { u64 t = a + b; a = b; b = t; i = i + 1 }
+    return a
+}
+
+fn check_arith64() -> u32 {
+    u64 a = 0xFFFFFFFF
+    u64 b = a + 1
+    if b != 0x100000000 || (b - 1) != 0xFFFFFFFF { return 1 }
+    if b { } else { return 2 }
+    u64 x = 0x1122334455667788
+    if (~x) != 0xEEDDCCBBAA998877 { return 3 }
+    u64 p = 1000000000
+    if (p * p) != 1000000000000000000 { return 4 }
+    u64 one = 1
+    if (one << 48) != 0x1000000000000 || (x >> 32) != 0x11223344 { return 5 }
+    i64 neg = 0 - 0x100000000
+    if (neg >> 1) != (0 - (one << 31)) || (neg >> 33) != (0 - one) { return 6 }
+    return 0
+}
+
+fn check_div_mem64() -> u32 {
+    u64 big = 1000000000000000
+    u64 dv  = 123456789
+    if (big / dv) != 8100000 || (big % dv) != 9100000 { return 7 }
+    i64 sbig = 0 - 1000000000000
+    i64 sdv  = 7
+    u64 one = 1
+    if (sbig / sdv) != (0 - 142857142857) || (sbig % sdv) != (0 - one) { return 8 }
+    if !(sbig < 0) || (sbig > 0) { return 9 }
+    if g_init64 != 0x1122334455667788 { return 10 }
+    g_mut64 = 0xCAFEBABE12345678
+    if g_mut64 != 0xCAFEBABE12345678 { return 11 }
+    Pair64 pr = Pair64 { 0xAABBCCDDEEFF0011, 0 - 999999999999 }
+    if pr.a != 0xAABBCCDDEEFF0011 || pr.b != (0 - 999999999999) { return 12 }
+    return 0
+}
+
+fn main() -> u32 {
+    u32 e1 = check_arith64()
+    if e1 != 0 { return e1 }
+    u32 e2 = check_div_mem64()
+    if e2 != 0 { return e2 }
+    if add_mul64(0x100000000, 0x200000000, 3) != 0x900000000 { return 13 }
+    u64 f50 = fib64(50)
+    if f50 != 12586269025 { return 14 }
+    println(f50 >> 32)
+    println(f50 & 0xFFFFFFFF)
+    return 42
+}
+EOF
+
 echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
 
-for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges; do
+for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges diff_07_int64; do
     SRC="$TMP/$TEST.kr"
     # Build x86_64 reference oracle
     if ! "$KRC" --arch=x86_64 --target=linux "$SRC" -o "$TMP/${TEST}_oracle" >/dev/null 2>"$TMP/${TEST}_oracle.err"; then

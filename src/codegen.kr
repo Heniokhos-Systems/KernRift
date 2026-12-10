@@ -431,6 +431,11 @@ static uint64 fn_ret_float_count = 0
 static uint64 fn_ret_signed_table = 0
 static uint64 fn_ret_signed_count = 0
 
+// 32-bit target i64 signature table: [name_tok u32, ret_i64 u32, param_mask u64] x 4096.
+// Lazily allocated only when target_word_size() == 4; zero cost on 64-bit targets.
+static uint64 fn_i64_sig_table = 0
+static uint64 fn_i64_sig_count = 0
+
 // Function return-type struct table: maps fn name_tok → struct index
 // [name_tok(4), struct_idx(4)] × 512
 static uint64 fn_ret_struct_table = 0
@@ -713,6 +718,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_ret_float_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_signed_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_float_count = 0
+    fn_i64_sig_count = 0
     fn_ret_struct_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_struct_count = 0
     line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
@@ -4823,6 +4829,59 @@ fn fn_ret_signed_lookup(uint64 name_tok) -> uint64 {
         uint64 wnt = nt
         if tok_text_eq(wnt, name_tok) != 0 {
             return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Register a function's 64-bit integer param bitmask + return flag (32-bit targets only).
+fn fn_i64_sig_register(uint64 name_tok, uint64 param_mask, uint64 ret_is_i64) {
+    if target_word_size() != 4 { return }
+    if param_mask == 0 && ret_is_i64 == 0 { return }
+    if fn_i64_sig_table == 0 {
+        fn_i64_sig_table = cg_alloc(4096 * 16)
+    }
+    if fn_i64_sig_count >= 4096 { return }
+    uint64 entry = fn_i64_sig_table + fn_i64_sig_count * 16
+    uint32 nt = name_tok
+    uint32 ri = ret_is_i64
+    unsafe { *(entry as uint32) = nt }
+    unsafe { *((entry + 4) as uint32) = ri }
+    unsafe { *((entry + 8) as uint64) = param_mask }
+    fn_i64_sig_count = fn_i64_sig_count + 1
+}
+
+fn fn_ret_i64_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint32 ri = 0
+            unsafe { *((entry + 4) as uint32) -> ri }
+            return ri
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fn_param_i64_mask_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint64 pm = 0
+            unsafe { *((entry + 8) as uint64) -> pm }
+            return pm
         }
         i = i + 1
     }

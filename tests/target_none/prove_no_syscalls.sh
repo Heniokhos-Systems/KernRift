@@ -1042,20 +1042,17 @@ gate2() {
     fi
 
     # riscv32/xtensa have NO provider path, and the reason is a language limit
-    # rather than a --target=none decision: the override's required signature
-    # is `fn write(uint64, uint64, uint64) -> uint64` and both arches reject
-    # uint64 in the type checker. Pinned with the exact diagnostic so that when
-    # riscv32 grows 64-bit integers, this fails and somebody revisits it
-    # instead of finding the providers quietly still unavailable.
+    # Both riscv32 and xtensa now support 64-bit integers via ir_legalize_i64(),
+    # so the @builtin_override `fn write(uint64, uint64, uint64) -> uint64`
+    # provider compiles cleanly under --target=none on both 32-bit arches.
     for A in riscv32 xtensa; do
         printf 'import "../std/uart_pl011.kr"\nfn main() {\n    println("hi")\n    loop { }\n}\n' > "$INREPO/p32.kr"
         rm -f "$INREPO/p32.out"
         ERR=$("$KRC" --arch=$A --target=none "$INREPO/p32.kr" -o "$INREPO/p32.out" 2>&1); ST=$?
-        if [ "$ST" != "0" ] && [ ! -f "$INREPO/p32.out" ] \
-           && echo "$ERR" | grep -q "64-bit integers not supported on $A"; then
-            ok "g2_no_provider_$A" "provider modules need uint64, which $A rejects"
+        if [ "$ST" = "0" ] && [ -f "$INREPO/p32.out" ]; then
+            ok "g2_provider_$A" "uart_pl011 uint64 provider compiles cleanly on $A --target=none"
         else
-            bad "g2_no_provider_$A" "expected the uint64 refusal, got exit $ST: '$ERR'"
+            bad "g2_provider_$A" "expected clean compile with legalized uint64, got exit $ST: '$ERR'"
         fi
         rm -f "$INREPO/p32.out"
     done

@@ -209,6 +209,7 @@ static uint64 IR_MODULE_PATH = 146
 //                 operand) for liveness/use-count/DCE/interference.
 static uint64 IR_LOAD_BIS = 147
 static uint64 IR_STORE_BIS = 148
+static uint64 IR_MULHU = 149         // dest = high 32 bits of unsigned 32x32 mul (32-bit targets)
 
 // ---------------------------------------------------------------------------
 // Instruction arena
@@ -292,6 +293,10 @@ static uint64 ir_vreg_fkind_cap = 0
 // always reads as huge-positive on x86 setb / aarch64 LO.
 static uint64 ir_vreg_signed_buf = 0
 static uint64 ir_vreg_signed_cap = 0
+// 32-bit target i64 legalization side-tables (allocated/used ONLY when target_word_size() == 4):
+static uint64 ir_vreg_i64_buf = 0
+static uint64 ir_vreg_hi_buf = 0
+static uint64 ir_cur_fn_ret_i64 = 0
 
 // Per-vreg use count (saturates at 255). Populated in ir_compute_use_count.
 // Used by the CMP+JCC fusion peephole to prove a cmp result is single-use
@@ -394,6 +399,15 @@ fn ir_reset() {
     if ir_vreg_signed_buf != 0 {
         memset(ir_vreg_signed_buf, 0, ir_vreg_signed_cap)
     }
+    if target_word_size() == 4 {
+        if ir_vreg_i64_buf == 0 {
+            ir_vreg_i64_buf = cg_alloc(65536)
+            ir_vreg_hi_buf = cg_alloc(65536 * 4)
+        }
+        memset(ir_vreg_i64_buf, 0, 65536)
+        memset(ir_vreg_hi_buf, 0, 65536 * 4)
+    }
+    ir_cur_fn_ret_i64 = 0
     if ir_use_count_buf != 0 {
         memset(ir_use_count_buf, 0, ir_use_count_cap)
     }
@@ -498,6 +512,33 @@ fn ir_vreg_signed_get(uint64 vreg) -> uint64 {
         return b
     }
     return 0
+}
+
+fn ir_vreg_i64_set(uint64 vreg, uint64 flag) {
+    if ir_vreg_i64_buf == 0 || vreg >= 65536 { return }
+    uint64 p = ir_vreg_i64_buf + vreg
+    uint8 f8 = flag
+    unsafe { *(p as uint8) = f8 }
+}
+
+fn ir_vreg_i64_get(uint64 vreg) -> uint64 {
+    if ir_vreg_i64_buf == 0 || vreg >= 65536 { return 0 }
+    uint64 p = ir_vreg_i64_buf + vreg
+    uint8 val = 0
+    unsafe { *(p as uint8) -> val }
+    return val
+}
+
+fn ir_i64_hi(uint64 vreg) -> uint64 {
+    if ir_vreg_hi_buf == 0 || vreg >= 65536 { return 0 }
+    uint64 p = ir_vreg_hi_buf + vreg * 4
+    uint32 h = 0
+    unsafe { *(p as uint32) -> h }
+    if h != 0 { return h }
+    uint64 nh = ir_new_vreg()
+    uint32 nh32 = nh
+    unsafe { *(p as uint32) = nh32 }
+    return nh
 }
 
 // #399: a value read from memory with a declared signed kind (84..87: int8..
@@ -738,6 +779,11 @@ fn ir_emit(uint64 opcode, uint64 dest, uint64 src1, uint64 src2, uint64 imm64, u
 
     // Append this instruction to the basic block's list
     ir_bb_append_insn(bb, idx)
+    if target_word_size() == 4 && opcode == IR_LOAD {
+        uint64 em_lw = imm64
+        if em_lw == 0 && src2 != 0 { em_lw = src2 }
+        if (em_lw & 0xFF) == 8 { ir_vreg_i64_set(dest, 1) }
+    }
 
     return idx
 }
@@ -1208,6 +1254,16 @@ fn ir_static_store_conv(uint64 name_tok, uint64 st_off, uint64 val_in) {
         ir_emit(IR_F32TOF64, st_wv, val, 0, 0, ir_current_bb)
         ir_vreg_fkind_set(st_wv, 1)
         val = st_wv
+    }
+    if target_word_size() == 4 {
+        uint64 st_k = static_kind_of(name_tok)
+        if (st_k == 83 || st_k == 87) && ir_vreg_i64_get(val) == 0 {
+            uint64 st_w64 = ir_new_vreg()
+            ir_emit(IR_COPY, st_w64, val, 0, 0, ir_current_bb)
+            ir_vreg_i64_set(st_w64, 1)
+            if ir_vreg_signed_get(val) != 0 { ir_vreg_signed_set(st_w64, 1) }
+            val = st_w64
+        }
     }
     ir_emit(IR_STATIC_STORE, 0, val, 0, st_off, ir_current_bb)
 }
@@ -1790,6 +1846,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 val = parse_int_token(tok)
         uint64 dest = ir_new_vreg()
         ir_emit(IR_CONST, dest, 0, 0, val, ir_current_bb)
+        if target_word_size() == 4 && val > 0xFFFFFFFF {
+            ir_vreg_i64_set(dest, 1)
+        }
         uint32 d4 = ast_data4(node)
         uint64 wd4 = d4
         if wd4 == 98 { ir_vreg_fkind_set(dest, 3) }
@@ -2009,6 +2068,10 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // rather than integer ops.
             uint64 sfk = ir_fkind_from_decl(static_fkind_of(wt))
             if sfk != 0 { ir_vreg_fkind_set(dest, sfk) }
+            if target_word_size() == 4 {
+                uint64 stk_id = static_kind_of(wt)
+                if stk_id == 83 || stk_id == 87 { ir_vreg_i64_set(dest, 1) }
+            }
             dest = ir_signed_load(dest, ssk, ssz)
             return dest
         }
@@ -2140,6 +2203,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                             ir_emit(IR_AND, dest, lhs, sr_mask, 0, ir_current_bb)
                         }
                     }
+                    if target_word_size() == 4 && ir_vreg_i64_get(lhs) != 0 {
+                        ir_vreg_i64_set(dest, 1)
+                    }
                     return dest
                 }
             }
@@ -2152,6 +2218,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // stays unsigned.
         if ir_vreg_signed_get(lhs) != 0 || (ir_vreg_signed_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR) {
             ir_vreg_signed_set(dest, 1)
+        }
+        if target_word_size() == 4 && (ir_vreg_i64_get(lhs) != 0 || (ir_vreg_i64_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR)) {
+            ir_vreg_i64_set(dest, 1)
         }
         return dest
     }
@@ -2283,6 +2352,10 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 ir_vreg_fkind_set(dest, src_fk)
             } else {
                 ir_emit(IR_NEG, dest, src, 0, 0, ir_current_bb)
+                if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
+                    ir_vreg_i64_set(dest, 1)
+                    ir_vreg_signed_set(dest, 1)
+                }
             }
         } else if op_kind == 27 {
             // ! (logical NOT) — compare src == 0
@@ -2292,8 +2365,14 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         } else if op_kind == 26 {
             // ~ (bitwise NOT)
             ir_emit(IR_NOT, dest, src, 0, 0, ir_current_bb)
+            if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
+                ir_vreg_i64_set(dest, 1)
+            }
         } else {
             ir_emit(IR_COPY, dest, src, 0, 0, ir_current_bb)
+            if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
+                ir_vreg_i64_set(dest, 1)
+            }
         }
         return dest
     }
@@ -3839,18 +3918,43 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         if target_arch == 0 && is_routed_win_import(callee_tok) != PE_IMPORT_NO_SLOT {
             ca_win64 = 1
         }
+        uint64 ca_pmask = 0
+        if target_word_size() == 4 { ca_pmask = fn_param_i64_mask_lookup(callee_tok) }
         uint64 ai = 0
+        uint64 ca_slot = 0
         while ai < arg_count {
             uint64 avp = call_arg_vregs + ai * 8
             uint64 av = 0
             unsafe { *(avp as uint64) -> av }
-            uint64 ca_idx = ai
-            if ca_win64 != 0 { ca_idx = ai + 200 }
+            uint64 ca_idx = ca_slot
+            if ca_win64 != 0 { ca_idx = ca_slot + 200 }
             ir_emit(IR_ARG, 0, av, 0, ca_idx, ir_current_bb)
+            ca_slot = ca_slot + 1
+            if target_word_size() == 4 && ai < 64 && ((ca_pmask >> ai) & 1) != 0 {
+                uint64 av_hi = 0
+                if ir_vreg_i64_get(av) != 0 {
+                    av_hi = ir_i64_hi(av)
+                } else if ir_vreg_signed_get(av) != 0 {
+                    uint64 sh31 = ir_new_vreg()
+                    ir_emit(IR_CONST, sh31, 0, 0, 31, ir_current_bb)
+                    av_hi = ir_new_vreg()
+                    ir_emit(IR_SAR, av_hi, av, sh31, 0, ir_current_bb)
+                } else {
+                    av_hi = ir_new_vreg()
+                    ir_emit(IR_CONST, av_hi, 0, 0, 0, ir_current_bb)
+                }
+                ir_emit(IR_ARG, 0, av_hi, 0, ca_slot, ir_current_bb)
+                ca_slot = ca_slot + 1
+            }
             ai = ai + 1
         }
         uint64 dest = ir_new_vreg()
-        ir_emit(IR_CALL, dest, arg_count, 0, callee_tok, ir_current_bb)
+        ir_emit(IR_CALL, dest, ca_slot, 0, callee_tok, ir_current_bb)
+        if target_word_size() == 4 && fn_ret_i64_lookup(callee_tok) != 0 {
+            ir_vreg_i64_set(dest, 1)
+            uint64 d_hi = ir_i64_hi(dest)
+            ir_emit(IR_EXTRACT_RDX, d_hi, 0, 0, 0, ir_current_bb)
+        }
         // Propagate the callee's declared float return kind onto the
         // result vreg. Without this, `some_f64_fn() * local_f64` sees
         // fkind=0 on the LHS and picks IR_MUL (integer) instead of
@@ -4741,12 +4845,22 @@ fn ir_lower_stmt(uint64 node) {
             } else if ir_vreg_signed_get(val) != 0 {
                 ir_vreg_signed_set(fresh_val, 1)
             }
+            if target_word_size() == 4 {
+                if vd_type_kind == 83 || vd_type_kind == 87 {
+                    ir_vreg_i64_set(fresh_val, 1)
+                } else if vd_type_kind == 0 && ir_vreg_i64_get(val) != 0 {
+                    ir_vreg_i64_set(fresh_val, 1)
+                }
+            }
             ir_var_set(name_tok, fresh_val)
         } else {
             uint64 zero = ir_new_vreg()
             ir_emit(IR_CONST, zero, 0, 0, 0, ir_current_bb)
             if vd_fk != 0 { ir_vreg_fkind_set(zero, vd_fk) }
             if vd_signed != 0 { ir_vreg_signed_set(zero, 1) }
+            if target_word_size() == 4 && (vd_type_kind == 83 || vd_type_kind == 87) {
+                ir_vreg_i64_set(zero, 1)
+            }
             ir_var_set(name_tok, zero)
         }
         return
@@ -4811,7 +4925,18 @@ fn ir_lower_stmt(uint64 node) {
                 uint64 src_fk = ir_vreg_fkind_get(val)
                 if src_fk != 0 { ir_vreg_fkind_set(fresh, src_fk) }
                 if ir_vreg_signed_get(val) != 0 { ir_vreg_signed_set(fresh, 1) }
+                if target_word_size() == 4 && ir_vreg_i64_get(val) != 0 { ir_vreg_i64_set(fresh, 1) }
                 val = fresh
+            }
+            if target_word_size() == 4 {
+                uint64 lhs_i64 = ir_vreg_i64_get(local_vreg)
+                uint64 val_i64 = ir_vreg_i64_get(val)
+                if lhs_i64 != val_i64 {
+                    uint64 conv = ir_new_vreg()
+                    ir_emit(IR_COPY, conv, val, 0, 0, ir_current_bb)
+                    ir_vreg_i64_set(conv, lhs_i64)
+                    val = conv
+                }
             }
             // The LHS local's signed flag is AUTHORITATIVE and overwrites the
             // rvalue's, in both directions. Setting it keeps `int64 x = ...;
@@ -5877,6 +6002,7 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 132 { return "sdiv" }
     if op == 133 { return "smod" }
     if op == 134 { return "sar" }
+    if op == 149 { return "mulhu" }
     if op == 120 { return "scmp_lt" }
     if op == 121 { return "scmp_le" }
     if op == 122 { return "scmp_gt" }
@@ -6051,6 +6177,426 @@ fn ir_defer_emit_all() {
 }
 
 // ---------------------------------------------------------------------------
+// 32-bit target 64-bit integer legalization pass (ir_legalize_i64)
+// ---------------------------------------------------------------------------
+// Splits every 64-bit integer vreg v into (v_lo = v, v_hi = ir_i64_hi(v)) and
+// lowers all 64-bit ops into pure 32-bit IR. Strictly gated on
+// target_word_size() == 4 so 64-bit targets (x86_64/arm64) never run it.
+
+fn ir_l64_relink(uint64 bb, uint64 idx) {
+    uint64 base = ir_insn_base(idx)
+    uint32 bb32 = bb
+    unsafe { *((base + 24) as uint32) = bb32 }
+    uint32 sent = 0xFFFFFFFF
+    unsafe { *((base + 28) as uint32) = sent }
+    ir_bb_append_insn(bb, idx)
+}
+
+fn ir_l64_get_hi(uint64 v, uint64 bb) -> uint64 {
+    if ir_vreg_i64_get(v) != 0 { return ir_i64_hi(v) }
+    if ir_vreg_signed_get(v) != 0 {
+        uint64 s31 = ir_new_vreg()
+        ir_emit(IR_CONST, s31, 0, 0, 31, bb)
+        uint64 h = ir_new_vreg()
+        ir_emit(IR_SAR, h, v, s31, 0, bb)
+        return h
+    }
+    uint64 z = ir_new_vreg()
+    ir_emit(IR_CONST, z, 0, 0, 0, bb)
+    return z
+}
+
+fn ir_l64_emit_add(uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a_hi, uint64 b_lo, uint64 b_hi, uint64 bb) {
+    uint64 t_lo = ir_new_vreg()
+    ir_emit(IR_ADD, t_lo, a_lo, b_lo, 0, bb)
+    uint64 cy = ir_new_vreg()
+    ir_emit(IR_CMP_LT, cy, t_lo, a_lo, 0, bb)
+    uint64 t_h1 = ir_new_vreg()
+    ir_emit(IR_ADD, t_h1, a_hi, b_hi, 0, bb)
+    uint64 t_hi = ir_new_vreg()
+    ir_emit(IR_ADD, t_hi, t_h1, cy, 0, bb)
+    ir_emit(IR_COPY, d_lo, t_lo, 0, 0, bb)
+    ir_emit(IR_COPY, d_hi, t_hi, 0, 0, bb)
+}
+
+fn ir_l64_emit_sub(uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a_hi, uint64 b_lo, uint64 b_hi, uint64 bb) {
+    uint64 bw = ir_new_vreg()
+    ir_emit(IR_CMP_LT, bw, a_lo, b_lo, 0, bb)
+    uint64 t_lo = ir_new_vreg()
+    ir_emit(IR_SUB, t_lo, a_lo, b_lo, 0, bb)
+    uint64 t_h1 = ir_new_vreg()
+    ir_emit(IR_SUB, t_h1, a_hi, b_hi, 0, bb)
+    uint64 t_hi = ir_new_vreg()
+    ir_emit(IR_SUB, t_hi, t_h1, bw, 0, bb)
+    ir_emit(IR_COPY, d_lo, t_lo, 0, 0, bb)
+    ir_emit(IR_COPY, d_hi, t_hi, 0, 0, bb)
+}
+
+fn ir_l64_emit_shift(uint64 op, uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a_hi, uint64 sh_v, uint64 cur_bb) -> uint64 {
+    uint64 c63 = ir_new_vreg(); ir_emit(IR_CONST, c63, 0, 0, 63, cur_bb)
+    uint64 n = ir_new_vreg();   ir_emit(IR_AND, n, sh_v, c63, 0, cur_bb)
+    uint64 c0 = ir_new_vreg();  ir_emit(IR_CONST, c0, 0, 0, 0, cur_bb)
+    uint64 c32 = ir_new_vreg(); ir_emit(IR_CONST, c32, 0, 0, 32, cur_bb)
+    uint64 is_z = ir_new_vreg(); ir_emit(IR_CMP_EQ, is_z, n, c0, 0, cur_bb)
+
+    uint64 bb_zero = ir_new_bb()
+    uint64 bb_nz   = ir_new_bb()
+    uint64 bb_lt32 = ir_new_bb()
+    uint64 bb_ge32 = ir_new_bb()
+    uint64 bb_done = ir_new_bb()
+
+    ir_emit(IR_BR_COND, 0, is_z, 0, bb_zero, cur_bb)
+    ir_bb_set_succ(cur_bb, bb_nz, bb_zero)
+
+    // n == 0
+    ir_emit(IR_COPY, d_lo, a_lo, 0, 0, bb_zero)
+    ir_emit(IR_COPY, d_hi, a_hi, 0, 0, bb_zero)
+    ir_emit(IR_BR, 0, 0, 0, bb_done, bb_zero)
+    ir_bb_set_succ(bb_zero, bb_done, 0xFFFFFFFF)
+
+    // n != 0: split n >= 32 vs 1..31
+    uint64 is_ge = ir_new_vreg(); ir_emit(IR_CMP_GE, is_ge, n, c32, 0, bb_nz)
+    ir_emit(IR_BR_COND, 0, is_ge, 0, bb_ge32, bb_nz)
+    ir_bb_set_succ(bb_nz, bb_lt32, bb_ge32)
+
+    // 1 <= n <= 31
+    uint64 inv = ir_new_vreg(); ir_emit(IR_SUB, inv, c32, n, 0, bb_lt32)
+    if op == IR_SHL {
+        uint64 h1 = ir_new_vreg(); ir_emit(IR_SHL, h1, a_hi, n, 0, bb_lt32)
+        uint64 h2 = ir_new_vreg(); ir_emit(IR_SHR, h2, a_lo, inv, 0, bb_lt32)
+        uint64 th = ir_new_vreg(); ir_emit(IR_OR, th, h1, h2, 0, bb_lt32)
+        uint64 tl = ir_new_vreg(); ir_emit(IR_SHL, tl, a_lo, n, 0, bb_lt32)
+        ir_emit(IR_COPY, d_lo, tl, 0, 0, bb_lt32)
+        ir_emit(IR_COPY, d_hi, th, 0, 0, bb_lt32)
+    } else {
+        uint64 l1 = ir_new_vreg(); ir_emit(IR_SHR, l1, a_lo, n, 0, bb_lt32)
+        uint64 l2 = ir_new_vreg(); ir_emit(IR_SHL, l2, a_hi, inv, 0, bb_lt32)
+        uint64 tl = ir_new_vreg(); ir_emit(IR_OR, tl, l1, l2, 0, bb_lt32)
+        uint64 th = ir_new_vreg()
+        if op == IR_SAR { ir_emit(IR_SAR, th, a_hi, n, 0, bb_lt32) }
+        else { ir_emit(IR_SHR, th, a_hi, n, 0, bb_lt32) }
+        ir_emit(IR_COPY, d_lo, tl, 0, 0, bb_lt32)
+        ir_emit(IR_COPY, d_hi, th, 0, 0, bb_lt32)
+    }
+    ir_emit(IR_BR, 0, 0, 0, bb_done, bb_lt32)
+    ir_bb_set_succ(bb_lt32, bb_done, 0xFFFFFFFF)
+
+    // 32 <= n <= 63
+    uint64 m = ir_new_vreg(); ir_emit(IR_SUB, m, n, c32, 0, bb_ge32)
+    if op == IR_SHL {
+        uint64 th = ir_new_vreg(); ir_emit(IR_SHL, th, a_lo, m, 0, bb_ge32)
+        uint64 tl = ir_new_vreg(); ir_emit(IR_CONST, tl, 0, 0, 0, bb_ge32)
+        ir_emit(IR_COPY, d_lo, tl, 0, 0, bb_ge32)
+        ir_emit(IR_COPY, d_hi, th, 0, 0, bb_ge32)
+    } else if op == IR_SHR {
+        uint64 tl = ir_new_vreg(); ir_emit(IR_SHR, tl, a_hi, m, 0, bb_ge32)
+        uint64 th = ir_new_vreg(); ir_emit(IR_CONST, th, 0, 0, 0, bb_ge32)
+        ir_emit(IR_COPY, d_lo, tl, 0, 0, bb_ge32)
+        ir_emit(IR_COPY, d_hi, th, 0, 0, bb_ge32)
+    } else {
+        uint64 c31 = ir_new_vreg(); ir_emit(IR_CONST, c31, 0, 0, 31, bb_ge32)
+        uint64 tl = ir_new_vreg(); ir_emit(IR_SAR, tl, a_hi, m, 0, bb_ge32)
+        uint64 th = ir_new_vreg(); ir_emit(IR_SAR, th, a_hi, c31, 0, bb_ge32)
+        ir_emit(IR_COPY, d_lo, tl, 0, 0, bb_ge32)
+        ir_emit(IR_COPY, d_hi, th, 0, 0, bb_ge32)
+    }
+    ir_emit(IR_BR, 0, 0, 0, bb_done, bb_ge32)
+    ir_bb_set_succ(bb_ge32, bb_done, 0xFFFFFFFF)
+    return bb_done
+}
+
+fn ir_l64_emit_divmod(uint64 op, uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a_hi, uint64 b_lo, uint64 b_hi, uint64 cur_bb) -> uint64 {
+    uint64 is_signed = 0
+    if op == IR_SDIV || op == IR_SMOD { is_signed = 1 }
+    uint64 is_mod = 0
+    if op == IR_MOD || op == IR_SMOD { is_mod = 1 }
+
+    uint64 c1  = ir_new_vreg(); ir_emit(IR_CONST, c1, 0, 0, 1, cur_bb)
+    uint64 c31 = ir_new_vreg(); ir_emit(IR_CONST, c31, 0, 0, 31, cur_bb)
+    uint64 n_lo = ir_new_vreg()
+    uint64 n_hi = ir_new_vreg()
+    uint64 ub_lo = ir_new_vreg()
+    uint64 ub_hi = ir_new_vreg()
+    uint64 m_a = 0
+    uint64 m_b = 0
+
+    if is_signed != 0 {
+        m_a = ir_new_vreg(); ir_emit(IR_SAR, m_a, a_hi, c31, 0, cur_bb)
+        uint64 xa_l = ir_new_vreg(); ir_emit(IR_XOR, xa_l, a_lo, m_a, 0, cur_bb)
+        uint64 xa_h = ir_new_vreg(); ir_emit(IR_XOR, xa_h, a_hi, m_a, 0, cur_bb)
+        ir_l64_emit_sub(n_lo, n_hi, xa_l, xa_h, m_a, m_a, cur_bb)
+
+        m_b = ir_new_vreg(); ir_emit(IR_SAR, m_b, b_hi, c31, 0, cur_bb)
+        uint64 xb_l = ir_new_vreg(); ir_emit(IR_XOR, xb_l, b_lo, m_b, 0, cur_bb)
+        uint64 xb_h = ir_new_vreg(); ir_emit(IR_XOR, xb_h, b_hi, m_b, 0, cur_bb)
+        ir_l64_emit_sub(ub_lo, ub_hi, xb_l, xb_h, m_b, m_b, cur_bb)
+    } else {
+        ir_emit(IR_COPY, n_lo, a_lo, 0, 0, cur_bb)
+        ir_emit(IR_COPY, n_hi, a_hi, 0, 0, cur_bb)
+        ir_emit(IR_COPY, ub_lo, b_lo, 0, 0, cur_bb)
+        ir_emit(IR_COPY, ub_hi, b_hi, 0, 0, cur_bb)
+    }
+
+    uint64 q_lo = ir_new_vreg(); ir_emit(IR_CONST, q_lo, 0, 0, 0, cur_bb)
+    uint64 q_hi = ir_new_vreg(); ir_emit(IR_CONST, q_hi, 0, 0, 0, cur_bb)
+    uint64 r_lo = ir_new_vreg(); ir_emit(IR_CONST, r_lo, 0, 0, 0, cur_bb)
+    uint64 r_hi = ir_new_vreg(); ir_emit(IR_CONST, r_hi, 0, 0, 0, cur_bb)
+    uint64 cnt  = ir_new_vreg(); ir_emit(IR_CONST, cnt, 0, 0, 64, cur_bb)
+
+    uint64 bb_loop = ir_new_bb()
+    uint64 bb_sub  = ir_new_bb()
+    uint64 bb_next = ir_new_bb()
+    uint64 bb_done = ir_new_bb()
+
+    ir_emit(IR_BR, 0, 0, 0, bb_loop, cur_bb)
+    ir_bb_set_succ(cur_bb, bb_loop, 0xFFFFFFFF)
+
+    // bb_loop: shift r<<1 | msb(n), n<<1, q<<1; compare r >= ub
+    uint64 r_sh = ir_new_vreg(); ir_emit(IR_SHL, r_sh, r_hi, c1, 0, bb_loop)
+    uint64 r_cr = ir_new_vreg(); ir_emit(IR_SHR, r_cr, r_lo, c31, 0, bb_loop)
+    ir_emit(IR_OR, r_hi, r_sh, r_cr, 0, bb_loop)
+    uint64 r_sl = ir_new_vreg(); ir_emit(IR_SHL, r_sl, r_lo, c1, 0, bb_loop)
+    uint64 n_ms = ir_new_vreg(); ir_emit(IR_SHR, n_ms, n_hi, c31, 0, bb_loop)
+    ir_emit(IR_OR, r_lo, r_sl, n_ms, 0, bb_loop)
+
+    uint64 n_sh = ir_new_vreg(); ir_emit(IR_SHL, n_sh, n_hi, c1, 0, bb_loop)
+    uint64 n_cr = ir_new_vreg(); ir_emit(IR_SHR, n_cr, n_lo, c31, 0, bb_loop)
+    ir_emit(IR_OR, n_hi, n_sh, n_cr, 0, bb_loop)
+    uint64 n_sl = ir_new_vreg(); ir_emit(IR_SHL, n_sl, n_lo, c1, 0, bb_loop)
+    ir_emit(IR_COPY, n_lo, n_sl, 0, 0, bb_loop)
+
+    uint64 q_sh = ir_new_vreg(); ir_emit(IR_SHL, q_sh, q_hi, c1, 0, bb_loop)
+    uint64 q_cr = ir_new_vreg(); ir_emit(IR_SHR, q_cr, q_lo, c31, 0, bb_loop)
+    ir_emit(IR_OR, q_hi, q_sh, q_cr, 0, bb_loop)
+    uint64 q_sl = ir_new_vreg(); ir_emit(IR_SHL, q_sl, q_lo, c1, 0, bb_loop)
+    ir_emit(IR_COPY, q_lo, q_sl, 0, 0, bb_loop)
+
+    uint64 h_gt = ir_new_vreg(); ir_emit(IR_CMP_GT, h_gt, r_hi, ub_hi, 0, bb_loop)
+    uint64 h_eq = ir_new_vreg(); ir_emit(IR_CMP_EQ, h_eq, r_hi, ub_hi, 0, bb_loop)
+    uint64 l_ge = ir_new_vreg(); ir_emit(IR_CMP_GE, l_ge, r_lo, ub_lo, 0, bb_loop)
+    uint64 eq_l = ir_new_vreg(); ir_emit(IR_AND, eq_l, h_eq, l_ge, 0, bb_loop)
+    uint64 ge   = ir_new_vreg(); ir_emit(IR_OR, ge, h_gt, eq_l, 0, bb_loop)
+    ir_emit(IR_BR_COND, 0, ge, 0, bb_sub, bb_loop)
+    ir_bb_set_succ(bb_loop, bb_next, bb_sub)
+
+    // bb_sub: r -= ub; q_lo |= 1
+    ir_l64_emit_sub(r_lo, r_hi, r_lo, r_hi, ub_lo, ub_hi, bb_sub)
+    uint64 q_o1 = ir_new_vreg(); ir_emit(IR_OR, q_o1, q_lo, c1, 0, bb_sub)
+    ir_emit(IR_COPY, q_lo, q_o1, 0, 0, bb_sub)
+    ir_emit(IR_BR, 0, 0, 0, bb_next, bb_sub)
+    ir_bb_set_succ(bb_sub, bb_next, 0xFFFFFFFF)
+
+    // bb_next: cnt -= 1; if cnt != 0 goto bb_loop
+    uint64 cnt2 = ir_new_vreg(); ir_emit(IR_SUB, cnt2, cnt, c1, 0, bb_next)
+    ir_emit(IR_COPY, cnt, cnt2, 0, 0, bb_next)
+    ir_emit(IR_BR_COND, 0, cnt, 0, bb_loop, bb_next)
+    ir_bb_set_succ(bb_next, bb_done, bb_loop)
+
+    // bb_done: pick q or r, apply sign if signed
+    uint64 res_lo = q_lo
+    uint64 res_hi = q_hi
+    if is_mod != 0 { res_lo = r_lo; res_hi = r_hi }
+    if is_signed != 0 {
+        uint64 ms = m_a
+        if is_mod == 0 {
+            ms = ir_new_vreg()
+            ir_emit(IR_XOR, ms, m_a, m_b, 0, bb_done)
+        }
+        uint64 xr_l = ir_new_vreg(); ir_emit(IR_XOR, xr_l, res_lo, ms, 0, bb_done)
+        uint64 xr_h = ir_new_vreg(); ir_emit(IR_XOR, xr_h, res_hi, ms, 0, bb_done)
+        ir_l64_emit_sub(d_lo, d_hi, xr_l, xr_h, ms, ms, bb_done)
+    } else {
+        ir_emit(IR_COPY, d_lo, res_lo, 0, 0, bb_done)
+        ir_emit(IR_COPY, d_hi, res_hi, 0, 0, bb_done)
+    }
+    return bb_done
+}
+
+fn ir_legalize_i64() {
+    if target_word_size() != 4 { return }
+    // Fast-path scan: skip completely if function has zero 64-bit vregs/stores/returns.
+    uint64 has_i64 = ir_cur_fn_ret_i64
+    if has_i64 == 0 {
+        uint64 vi = 1
+        while vi < ir_vreg_next {
+            if ir_vreg_i64_get(vi) != 0 { has_i64 = 1; break }
+            vi = vi + 1
+        }
+    }
+    if has_i64 == 0 {
+        uint64 ii = 0
+        while ii < ir_insn_count {
+            uint64 op0 = ir_insn_opcode(ii)
+            if op0 == IR_STORE && ir_insn_dest(ii) == 8 { has_i64 = 1; break }
+            if op0 == IR_LOAD {
+                uint64 lw0 = ir_insn_imm(ii)
+                if lw0 == 0 && ir_insn_src2(ii) != 0 { lw0 = ir_insn_src2(ii) }
+                if (lw0 & 0xFF) == 8 { has_i64 = 1; break }
+            }
+            ii = ii + 1
+        }
+    }
+    if has_i64 == 0 { return }
+
+    uint64 old_bb_count = ir_bb_count
+    uint64 bb = 0
+    while bb < old_bb_count {
+        uint64 head = ir_bb_first_insn(bb)
+        uint64 old_s0 = ir_bb_succ0(bb)
+        uint64 old_s1 = ir_bb_succ1(bb)
+
+        // Detach bb's instruction list and successors
+        uint64 bbase = ir_bb_base(bb)
+        uint32 sent = 0xFFFFFFFF
+        unsafe { *(bbase as uint32) = sent }
+        unsafe { *((bbase + 4) as uint32) = sent }
+        unsafe { *((bbase + 8) as uint32) = sent }
+        unsafe { *((bbase + 12) as uint32) = sent }
+
+        uint64 cur_bb = bb
+        uint64 idx = head
+        while idx != 0xFFFFFFFF {
+            uint64 next_idx = ir_insn_next(idx)
+            uint64 op   = ir_insn_opcode(idx)
+            uint64 dest = ir_insn_dest(idx)
+            uint64 s1   = ir_insn_src1(idx)
+            uint64 s2   = ir_insn_src2(idx)
+            uint64 imm  = ir_insn_imm(idx)
+            uint64 d64  = ir_vreg_i64_get(dest)
+            uint64 s1_64 = ir_vreg_i64_get(s1)
+            uint64 s2_64 = ir_vreg_i64_get(s2)
+
+            if op == IR_CONST && d64 != 0 {
+                uint64 d_hi = ir_i64_hi(dest)
+                ir_emit(IR_CONST, dest, 0, 0, imm & 0xFFFFFFFF, cur_bb)
+                ir_emit(IR_CONST, d_hi, 0, 0, (imm >> 32) & 0xFFFFFFFF, cur_bb)
+            } else if op == IR_COPY && s1 != 0 && d64 != 0 {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 sh = ir_l64_get_hi(s1, cur_bb)
+                ir_emit(IR_COPY, dest, s1, 0, 0, cur_bb)
+                ir_emit(IR_COPY, d_hi, sh, 0, 0, cur_bb)
+            } else if op == IR_ADD && (d64 != 0 || s1_64 != 0 || s2_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                ir_l64_emit_add(dest, d_hi, s1, a_hi, s2, b_hi, cur_bb)
+            } else if op == IR_SUB && (d64 != 0 || s1_64 != 0 || s2_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                ir_l64_emit_sub(dest, d_hi, s1, a_hi, s2, b_hi, cur_bb)
+            } else if op == IR_NEG && (d64 != 0 || s1_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 z0 = ir_new_vreg(); ir_emit(IR_CONST, z0, 0, 0, 0, cur_bb)
+                ir_l64_emit_sub(dest, d_hi, z0, z0, s1, a_hi, cur_bb)
+            } else if op == IR_NOT && (d64 != 0 || s1_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 tl = ir_new_vreg(); ir_emit(IR_NOT, tl, s1, 0, 0, cur_bb)
+                uint64 th = ir_new_vreg(); ir_emit(IR_NOT, th, a_hi, 0, 0, cur_bb)
+                ir_emit(IR_COPY, dest, tl, 0, 0, cur_bb)
+                ir_emit(IR_COPY, d_hi, th, 0, 0, cur_bb)
+            } else if (op == IR_AND || op == IR_OR || op == IR_XOR) && (d64 != 0 || s1_64 != 0 || s2_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                uint64 tl = ir_new_vreg(); ir_emit(op, tl, s1, s2, 0, cur_bb)
+                uint64 th = ir_new_vreg(); ir_emit(op, th, a_hi, b_hi, 0, cur_bb)
+                ir_emit(IR_COPY, dest, tl, 0, 0, cur_bb)
+                ir_emit(IR_COPY, d_hi, th, 0, 0, cur_bb)
+            } else if op == IR_MUL && (d64 != 0 || s1_64 != 0 || s2_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                uint64 tl = ir_new_vreg();  ir_emit(IR_MUL, tl, s1, s2, 0, cur_bb)
+                uint64 h0 = ir_new_vreg();  ir_emit(IR_MULHU, h0, s1, s2, 0, cur_bb)
+                uint64 h1 = ir_new_vreg();  ir_emit(IR_MUL, h1, s1, b_hi, 0, cur_bb)
+                uint64 h2 = ir_new_vreg();  ir_emit(IR_MUL, h2, a_hi, s2, 0, cur_bb)
+                uint64 h01 = ir_new_vreg(); ir_emit(IR_ADD, h01, h0, h1, 0, cur_bb)
+                uint64 th  = ir_new_vreg(); ir_emit(IR_ADD, th, h01, h2, 0, cur_bb)
+                ir_emit(IR_COPY, dest, tl, 0, 0, cur_bb)
+                ir_emit(IR_COPY, d_hi, th, 0, 0, cur_bb)
+            } else if (op == IR_SHL || op == IR_SHR || op == IR_SAR) && (d64 != 0 || s1_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                cur_bb = ir_l64_emit_shift(op, dest, d_hi, s1, a_hi, s2, cur_bb)
+            } else if (op == IR_DIV || op == IR_MOD || op == IR_SDIV || op == IR_SMOD) && (d64 != 0 || s1_64 != 0 || s2_64 != 0) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                cur_bb = ir_l64_emit_divmod(op, dest, d_hi, s1, a_hi, s2, b_hi, cur_bb)
+            } else if ((op >= 14 && op <= 19) || (op >= 120 && op <= 123)) && (s1_64 != 0 || s2_64 != 0) {
+                uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
+                uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
+                if op == IR_CMP_EQ {
+                    uint64 el = ir_new_vreg(); ir_emit(IR_CMP_EQ, el, s1, s2, 0, cur_bb)
+                    uint64 eh = ir_new_vreg(); ir_emit(IR_CMP_EQ, eh, a_hi, b_hi, 0, cur_bb)
+                    ir_emit(IR_AND, dest, el, eh, 0, cur_bb)
+                } else if op == IR_CMP_NE {
+                    uint64 nl = ir_new_vreg(); ir_emit(IR_CMP_NE, nl, s1, s2, 0, cur_bb)
+                    uint64 nh = ir_new_vreg(); ir_emit(IR_CMP_NE, nh, a_hi, b_hi, 0, cur_bb)
+                    ir_emit(IR_OR, dest, nl, nh, 0, cur_bb)
+                } else {
+                    // LT/LE/GT/GE (unsigned 16..19 or signed 120..123):
+                    // hi uses strict < / > (signed for 120..123), lo ALWAYS uses unsigned op!
+                    uint64 hi_op = IR_CMP_LT
+                    uint64 lo_op = IR_CMP_LT
+                    if op == 16  { hi_op = IR_CMP_LT;  lo_op = IR_CMP_LT }
+                    if op == 17  { hi_op = IR_CMP_LT;  lo_op = IR_CMP_LE }
+                    if op == 18  { hi_op = IR_CMP_GT;  lo_op = IR_CMP_GT }
+                    if op == 19  { hi_op = IR_CMP_GT;  lo_op = IR_CMP_GE }
+                    if op == 120 { hi_op = IR_SCMP_LT; lo_op = IR_CMP_LT }
+                    if op == 121 { hi_op = IR_SCMP_LT; lo_op = IR_CMP_LE }
+                    if op == 122 { hi_op = IR_SCMP_GT; lo_op = IR_CMP_GT }
+                    if op == 123 { hi_op = IR_SCMP_GT; lo_op = IR_CMP_GE }
+                    uint64 hc = ir_new_vreg(); ir_emit(hi_op, hc, a_hi, b_hi, 0, cur_bb)
+                    uint64 he = ir_new_vreg(); ir_emit(IR_CMP_EQ, he, a_hi, b_hi, 0, cur_bb)
+                    uint64 lc = ir_new_vreg(); ir_emit(lo_op, lc, s1, s2, 0, cur_bb)
+                    uint64 hm = ir_new_vreg(); ir_emit(IR_AND, hm, he, lc, 0, cur_bb)
+                    ir_emit(IR_OR, dest, hc, hm, 0, cur_bb)
+                }
+            } else if op == IR_BR_COND && s1_64 != 0 {
+                uint64 a_hi = ir_i64_hi(s1)
+                uint64 nz = ir_new_vreg(); ir_emit(IR_OR, nz, s1, a_hi, 0, cur_bb)
+                ir_emit(IR_BR_COND, 0, nz, 0, imm, cur_bb)
+            } else if op == IR_LOAD && ((imm & 0xFF) == 8 || (imm == 0 && (s2 & 0xFF) == 8)) {
+                uint64 d_hi = ir_i64_hi(dest)
+                uint64 tl = ir_new_vreg(); ir_emit(IR_LOAD, tl, s1, 0, 4, cur_bb)
+                uint64 c4 = ir_new_vreg(); ir_emit(IR_CONST, c4, 0, 0, 4, cur_bb)
+                uint64 a4 = ir_new_vreg(); ir_emit(IR_ADD, a4, s1, c4, 0, cur_bb)
+                uint64 th = ir_new_vreg(); ir_emit(IR_LOAD, th, a4, 0, 4, cur_bb)
+                ir_emit(IR_COPY, dest, tl, 0, 0, cur_bb)
+                ir_emit(IR_COPY, d_hi, th, 0, 0, cur_bb)
+            } else if op == IR_STORE && dest == 8 {
+                uint64 sh = ir_l64_get_hi(s2, cur_bb)
+                ir_emit(IR_STORE, 4, s1, s2, 0, cur_bb)
+                uint64 c4 = ir_new_vreg(); ir_emit(IR_CONST, c4, 0, 0, 4, cur_bb)
+                uint64 a4 = ir_new_vreg(); ir_emit(IR_ADD, a4, s1, c4, 0, cur_bb)
+                ir_emit(IR_STORE, 4, a4, sh, 0, cur_bb)
+            } else if op == IR_STATIC_LOAD && d64 != 0 {
+                uint64 d_hi = ir_i64_hi(dest)
+                ir_emit(IR_STATIC_LOAD, dest, 0, 0, imm, cur_bb)
+                ir_emit(IR_STATIC_LOAD, d_hi, 0, 0, imm + 4, cur_bb)
+            } else if op == IR_STATIC_STORE && s1_64 != 0 {
+                uint64 sh = ir_i64_hi(s1)
+                ir_emit(IR_STATIC_STORE, 0, s1, 0, imm, cur_bb)
+                ir_emit(IR_STATIC_STORE, 0, sh, 0, imm + 4, cur_bb)
+            } else if op == IR_RET && ir_cur_fn_ret_i64 != 0 {
+                uint64 rh = ir_l64_get_hi(s1, cur_bb)
+                ir_emit(IR_RET2, 0, s1, rh, 0, cur_bb)
+            } else {
+                ir_l64_relink(cur_bb, idx)
+            }
+
+            idx = next_idx
+        }
+        ir_bb_set_succ(cur_bb, old_s0, old_s1)
+        bb = bb + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Function lowering
 // ---------------------------------------------------------------------------
 
@@ -6081,6 +6627,13 @@ fn ir_lower_function(uint64 fn_node) {
     // frame -- a store into whatever that address lands on.
     ir_bm_scratch_off = 0xFFFFFFFF
     ir_current_bb = ir_new_bb()  // entry block
+    if target_word_size() == 4 {
+        uint32 fn_rt = ast_data2(fn_node)
+        if fn_rt != 0 {
+            uint64 fn_rtk = tok_kind_at_raw(fn_rt)
+            if fn_rtk == 83 || fn_rtk == 87 { ir_cur_fn_ret_i64 = 1 }
+        }
+    }
 
     // Register parameters
     uint32 param = ast_child(fn_node)
@@ -6102,6 +6655,13 @@ fn ir_lower_function(uint64 fn_node) {
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
             if ptk == 84 || ptk == 85 || ptk == 86 || ptk == 87 { ir_vreg_signed_set(pvreg, 1) }
+            // 32-bit target: 64-bit integer param arrives in two consecutive arg slots (lo, hi).
+            if target_word_size() == 4 && (ptk == 83 || ptk == 87) {
+                ir_vreg_i64_set(pvreg, 1)
+                uint64 pv_hi = ir_i64_hi(pvreg)
+                ir_emit(IR_COPY, pv_hi, 0, 0, param_idx, ir_current_bb)
+                param_idx = param_idx + 1
+            }
             // If param type is a struct, register it so field access works
             uint64 psi = struct_lookup(wpt)
             if psi != 0xFFFFFFFF {
@@ -6141,6 +6701,7 @@ fn ir_lower_function(uint64 fn_node) {
         ir_defer_emit_all()
         ir_emit(IR_RET_VOID, 0, 0, 0, 0, ir_current_bb)
     }
+    ir_legalize_i64()
 }
 
 // ---------------------------------------------------------------------------

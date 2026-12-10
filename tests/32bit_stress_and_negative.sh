@@ -84,12 +84,9 @@ EOF
 for ARCH in arm32 x86 riscv32 xtensa; do
     EXTRA=""
     if [ "$ARCH" = "xtensa" ]; then EXTRA="--freestanding"; fi
-    must_fail "${ARCH}_reject_u64"    "--arch=$ARCH $EXTRA" "$TMP/neg_u64.kr"    "64-bit integers not supported"
-    must_fail "${ARCH}_reject_i64"    "--arch=$ARCH $EXTRA" "$TMP/neg_i64.kr"    "64-bit integers not supported"
     must_fail "${ARCH}_reject_f64"    "--arch=$ARCH $EXTRA" "$TMP/neg_f64.kr"    "f16/f64 not supported"
     must_fail "${ARCH}_reject_f16"    "--arch=$ARCH $EXTRA" "$TMP/neg_f16.kr"    "f16/f64 not supported"
     must_fail "${ARCH}_reject_flit"   "--arch=$ARCH $EXTRA" "$TMP/neg_flit.kr"   "f16/f64 not supported"
-    must_fail "${ARCH}_reject_biglit" "--arch=$ARCH $EXTRA" "$TMP/neg_biglit.kr" "does not fit in 32 bits"
     must_fail "${ARCH}_reject_fs_alloc" "--arch=$ARCH --freestanding" "$TMP/neg_fs_alloc.kr" "unimplemented|not yet implemented|not supported|freestanding"
     must_fail "${ARCH}_reject_fs_write" "--arch=$ARCH --freestanding" "$TMP/neg_fs_write.kr" "unimplemented|not yet implemented|not supported|freestanding"
 done

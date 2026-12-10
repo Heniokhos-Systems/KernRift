@@ -498,13 +498,16 @@ fn ir_emit_arm32_insn(uint64 ii) {
     }
 
     // ----- MUL(4) UDIV(5) UMOD(6) SDIV(132) SMOD(133) -----
-    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 {
+    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 || op == 149 {
         uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
         uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = A32_T0 }
         if op == 4 {
             a32_mul(d, a_reg, b_reg)
+        } else if op == 149 {
+            // UMULL RdLo(r0), RdHi(d), Rn(a), Rm(b)
+            emit_u32_le(0xE0800090 | ((d & 15) << 16) | (A32_R0 << 12) | ((b_reg & 15) << 8) | (a_reg & 15))
         } else if op == 5 {
             a32_udiv(d, a_reg, b_reg)
         } else if op == 132 {

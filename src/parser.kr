@@ -3365,6 +3365,34 @@ fn parse_fn_decl() -> uint64 {
         if ret_kind_p == 95 { fn_ret_float_register(nt, 2) }
     }
 
+    // Record 64-bit integer param bitmask + return flag for 32-bit IR legalization.
+    if target_word_size() == 4 {
+        uint64 i64_pmask = 0
+        uint64 i64_pi = 0
+        uint64 wp_scan = params
+        while wp_scan != 0 {
+            if ast_kind(wp_scan) == 3 {
+                uint32 pt_tok = ast_data1(wp_scan)
+                uint64 ptk_s = tok_kind_at_raw(pt_tok)
+                if (ptk_s == 83 || ptk_s == 87) && i64_pi < 64 {
+                    i64_pmask = i64_pmask | (1 << i64_pi)
+                }
+                i64_pi = i64_pi + 1
+                uint32 pf_s = ast_data4(wp_scan)
+                if pf_s == 1 { i64_pi = i64_pi + 1 }
+            }
+            uint32 wp_nxt = ast_next(wp_scan)
+            wp_scan = wp_nxt
+        }
+        uint64 i64_ret = 0
+        uint32 rt_s = ast_data2(node)
+        if rt_s != 0 {
+            uint64 rtk_s = tok_kind_at_raw(rt_s)
+            if rtk_s == 83 || rtk_s == 87 { i64_ret = 1 }
+        }
+        fn_i64_sig_register(nt, i64_pmask, i64_ret)
+    }
+
     // Body
     uint64 body = parse_block()
     uint32 b32 = body
