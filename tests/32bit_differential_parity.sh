@@ -412,6 +412,10 @@ extern fn c_sum_s8(u32 k, S8 x) -> u32
 extern fn c_sum_s12(u32 k, S12 x) -> u32
 extern fn c_sum_s20(u32 k, S20 x) -> u32
 extern fn c_take_a8(u32 k, S8A8 x) -> u32
+extern fn c_take_u64(u32 k, u64 x) -> u32
+extern fn c_split_s8(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, S8 s) -> u32
+extern fn c_a8_at3(u32 a0, u32 a1, u32 a2, S8A8 s) -> u32
+extern fn c_split_s12(u32 a0, u32 a1, S12 s) -> u32
 extern fn c_mk_s3(u8 a, u8 b, u8 c) -> S3
 extern fn c_mk_s4(u32 a) -> S4
 extern fn c_mk_s8(u32 a, u32 b) -> S8
@@ -424,6 +428,10 @@ extern fn c_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) -> S20
 @export fn kr_sum_s12(u32 k, S12 x) -> u32 { return k + x.a + x.b * 2 + x.c * 3 }
 @export fn kr_sum_s20(u32 k, S20 x) -> u32 { return k + x.a + x.b + x.c + x.d + x.e }
 @export fn kr_take_a8(u32 k, S8A8 x) -> u32 { return k + (x.a & 0xFFFFFFFF) + (x.a >> 32) }
+@export fn kr_take_u64(u32 k, u64 x) -> u32 { return k + (x & 0xFFFFFFFF) + (x >> 32) }
+@export fn kr_split_s8(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, S8 s) -> u32 { return a0 + a6 + s.a + s.b }
+@export fn kr_a8_at3(u32 a0, u32 a1, u32 a2, S8A8 s) -> u32 { return a0 + a2 + (s.a & 0xFFFFFFFF) + (s.a >> 32) }
+@export fn kr_split_s12(u32 a0, u32 a1, S12 s) -> u32 { return a0 + a1 + s.a + s.b + s.c }
 @export fn kr_mk_s3(u8 a, u8 b, u8 c) -> S3 { return S3 { a, b, c } }
 @export fn kr_mk_s4(u32 a) -> S4 { return S4 { a } }
 @export fn kr_mk_s8(u32 a, u32 b) -> S8 { return S8 { a, b } }
@@ -437,6 +445,10 @@ extern fn c_mk_s20(u32 a, u32 b, u32 c, u32 d, u32 e) -> S20
     if c_sum_s12(1, S12 { 10, 20, 30 }) != 141 { return 4 }
     if c_sum_s20(2, S20 { 1, 2, 3, 4, 5 }) != 17 { return 5 }
     if c_take_a8(10, S8A8 { 0x0000000500000009 }) != 24 { return 6 }
+    if c_take_u64(10, 0x0000000500000009) != 24 { return 12 }
+    if c_split_s8(1, 2, 3, 4, 5, 6, 7, S8 { 100, 200 }) != 308 { return 13 }
+    if c_a8_at3(1, 2, 3, S8A8 { 0x000000040000000A }) != 18 { return 14 }
+    if c_split_s12(1, 2, S12 { 10, 20, 30 }) != 63 { return 15 }
     S3 r3 = c_mk_s3(9, 8, 7)
     if r3.a != 9 || r3.b != 8 || r3.c != 7 { return 7 }
     S4 r4 = c_mk_s4(0x12345678)
@@ -460,6 +472,8 @@ typedef struct { u32 a, b, c, d, e; } S20;
 typedef struct { u64 a; } S8A8;
 u32 kr_sum_s3(S3); u32 kr_sum_s4(S4); u32 kr_sum_s8(u32, S8);
 u32 kr_sum_s12(u32, S12); u32 kr_sum_s20(u32, S20); u32 kr_take_a8(u32, S8A8);
+u32 kr_take_u64(u32, u64); u32 kr_split_s8(u32,u32,u32,u32,u32,u32,u32,S8);
+u32 kr_a8_at3(u32,u32,u32,S8A8); u32 kr_split_s12(u32,u32,S12);
 S3 kr_mk_s3(u8, u8, u8); S4 kr_mk_s4(u32); S8 kr_mk_s8(u32, u32);
 S12 kr_mk_s12(u32, u32, u32); S20 kr_mk_s20(u32, u32, u32, u32, u32);
 u32 kr_run_checks(void);
@@ -469,6 +483,10 @@ u32 c_sum_s8(u32 k, S8 x) { return k + x.a*10u + x.b; }
 u32 c_sum_s12(u32 k, S12 x) { return k + x.a + x.b*2u + x.c*3u; }
 u32 c_sum_s20(u32 k, S20 x) { return k + x.a + x.b + x.c + x.d + x.e; }
 u32 c_take_a8(u32 k, S8A8 x) { return k + (u32)(x.a & 0xFFFFFFFFULL) + (u32)(x.a >> 32); }
+u32 c_take_u64(u32 k, u64 x) { return k + (u32)(x & 0xFFFFFFFFULL) + (u32)(x >> 32); }
+u32 c_split_s8(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,S8 s) { return a0+a6+s.a+s.b; }
+u32 c_a8_at3(u32 a0,u32 a1,u32 a2,S8A8 s) { return a0+a2+(u32)(s.a&0xFFFFFFFFULL)+(u32)(s.a>>32); }
+u32 c_split_s12(u32 a0,u32 a1,S12 s) { return a0+a1+s.a+s.b+s.c; }
 S3  c_mk_s3(u8 a, u8 b, u8 c) { S3 r = { a, b, c }; return r; }
 S4  c_mk_s4(u32 a) { S4 r = { a }; return r; }
 S8  c_mk_s8(u32 a, u32 b) { S8 r = { a, b }; return r; }
@@ -494,6 +512,10 @@ void _start(void) {
     if (kr_sum_s12(1, (S12){10,20,30}) != 141) sys_exit(24);
     if (kr_sum_s20(2, (S20){1,2,3,4,5}) != 17) sys_exit(25);
     if (kr_take_a8(10, (S8A8){0x0000000500000009ULL}) != 24) sys_exit(26);
+    if (kr_take_u64(10, 0x0000000500000009ULL) != 24) sys_exit(32);
+    if (kr_split_s8(1,2,3,4,5,6,7,(S8){100,200}) != 308) sys_exit(33);
+    if (kr_a8_at3(1,2,3,(S8A8){0x000000040000000AULL}) != 18) sys_exit(34);
+    if (kr_split_s12(1,2,(S12){10,20,30}) != 63) sys_exit(35);
     struct { S3 v; u8 guard; } g3; g3.guard = 0xA5; g3.v = kr_mk_s3(11, 22, 33);
     if (g3.v.a != 11 || g3.v.b != 22 || g3.v.c != 33 || g3.guard != 0xA5) sys_exit(27);
     if (kr_mk_s4(0xDEADBEEF).a != 0xDEADBEEF) sys_exit(28);
@@ -507,7 +529,7 @@ EOF
     for SPEC in \
         "riscv32:--target=riscv32-unknown-linux-gnu -march=rv32imac -mabi=ilp32:qemu-riscv32" \
         "arm32:--target=armv7a-linux-gnueabi -mfloat-abi=softfp:qemu-arm" \
-        "x86:--target=i686-linux-gnu -m32:native"; do
+        "x86:--target=i686-linux-gnu -m32 -mstackrealign:native"; do
         A="${SPEC%%:*}"; REST="${SPEC#*:}"; CFLAGS="${REST%%:*}"; RUNNER="${REST#*:}"
         if "$KRC" --arch="$A" -c "$TMP/c32_kr.kr" -o "$TMP/kr_${A}.o" >/dev/null 2>"$TMP/abi_${A}.err" && \
            clang -ffreestanding -O1 $CFLAGS -c "$TMP/c32_c.c" -o "$TMP/c_${A}.o" 2>>"$TMP/abi_${A}.err" && \

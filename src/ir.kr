@@ -4012,6 +4012,12 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     aoff = aoff + 4
                 }
             } else {
+                uint64 arg_is_i64 = 0
+                if target_word_size() == 4 && ai < 64 && ((ca_pmask >> ai) & 1) != 0 { arg_is_i64 = 1 }
+                // AAPCS32: 64-bit scalars (u64/i64/f64) align to an even register/stack slot.
+                if target_arch == 4 && arg_is_i64 != 0 && (ca_slot & 1) != 0 {
+                    ca_slot = ca_slot + 1
+                }
                 uint64 ca_idx = ca_slot
                 if ca_win64 != 0 { ca_idx = ca_slot + 200 }
                 if flat_n < 64 {
@@ -4020,7 +4026,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     flat_n = flat_n + 1
                 }
                 ca_slot = ca_slot + 1
-                if target_word_size() == 4 && ai < 64 && ((ca_pmask >> ai) & 1) != 0 {
+                if arg_is_i64 != 0 {
                     uint64 av_hi = 0
                     if ir_vreg_i64_get(av) != 0 {
                         av_hi = ir_i64_hi(av)
@@ -7096,18 +7102,24 @@ fn ir_lower_function(uint64 fn_node) {
                 wparam = pnxt_s
                 continue
             }
+            uint64 ptk = tok_kind_at_raw(wpt)
+            uint64 p_is_64 = 0
+            if target_word_size() == 4 && (ptk == 83 || ptk == 87 || (target_arch == 4 && ptk == 96)) { p_is_64 = 1 }
+            // AAPCS32: 64-bit scalars (u64/i64/f64) align to an even register/stack slot.
+            if target_arch == 4 && p_is_64 != 0 && (param_idx & 1) != 0 {
+                param_idx = param_idx + 1
+            }
             uint64 pvreg = ir_new_vreg()
             ir_emit(IR_COPY, pvreg, 0, 0, param_idx, ir_current_bb)
             ir_var_set(pname, pvreg)
             param_idx = param_idx + 1
             // If param type is float, set float kind
-            uint64 ptk = tok_kind_at_raw(wpt)
             if ptk == 96 { ir_vreg_fkind_set(pvreg, 1) }
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
             if ptk == 84 || ptk == 85 || ptk == 86 || ptk == 87 { ir_vreg_signed_set(pvreg, 1) }
             // 32-bit target: 64-bit integer (and arm32 f64) param arrives in two consecutive arg slots (lo, hi).
-            if target_word_size() == 4 && (ptk == 83 || ptk == 87 || (target_arch == 4 && ptk == 96)) {
+            if p_is_64 != 0 {
                 ir_vreg_i64_set(pvreg, 1)
                 uint64 pv_hi = ir_i64_hi(pvreg)
                 ir_emit(IR_COPY, pv_hi, 0, 0, param_idx, ir_current_bb)
