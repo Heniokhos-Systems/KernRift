@@ -3563,13 +3563,15 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             uint64 ptr_v = ir_lower_expr(wfa)
             // Remaining args are the actual call arguments
             uint64[64] cp_arg_vregs
+            uint64[64] cp_arg_si
             uint32 call_arg = ast_next(wfa)
             uint64 wca = call_arg
             uint64 cp_count = 0
+            uint64 cp_c32 = ir_c32_abi_active()
             while wca != 0 && cp_count < 64 {
-                // #293: a struct argument is BY VALUE here too -- pass a
-                // pointer to a fresh copy, exactly as a direct call does
-                // (the IR callee's parameter is that pointer).
+                // #293: a struct argument is BY VALUE here too -- on 64-bit pass
+                // a pointer to a fresh copy; on 32-bit C ABI (riscv32/arm32/x86)
+                // match the direct-call C struct-by-value convention.
                 ir_fa_struct_idx = 0xFFFFFFFF
                 uint64 av = ir_lower_expr(wca)
                 uint32 cak = ast_kind(wca)
@@ -3579,18 +3581,39 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     cs_si = struct_var_lookup(catk)
                 }
                 if cak == 36 || cak == 37 { cs_si = ir_fa_struct_idx }
+                if cp_c32 != 0 && cak == 48 {
+                    uint32 csl_tok = ast_data1(wca)
+                    cs_si = struct_lookup(csl_tok)
+                }
+                if cp_c32 != 0 && cak == 35 {
+                    uint32 csc_tok = ast_data1(wca)
+                    cs_si = fn_ret_struct_lookup(csc_tok)
+                }
+                uint64 cp_unpack_si = 0xFFFFFFFF
                 if cs_si != 0xFFFFFFFF {
                     uint64 cssize = struct_total_size(cs_si)
-                    uint64 ccopy_v = ir_new_vreg()
-                    ir_emit(IR_ALLOC, ccopy_v, 0, 0, cssize, ir_current_bb)
-                    uint64 csz_v = ir_new_vreg()
-                    ir_emit(IR_CONST, csz_v, 0, 0, cssize, ir_current_bb)
-                    ir_emit(IR_MEMCPY, 0, ccopy_v, av, csz_v, ir_current_bb)
-                    av = ccopy_v
+                    if cp_c32 != 0 && ir_c32_struct_param_by_val(cs_si) != 0 {
+                        cp_unpack_si = cs_si
+                    } else if cp_c32 != 0 {
+                        uint64 ccopy_v = ir_c32_alloc_struct(cssize)
+                        uint64 csz_v = ir_new_vreg()
+                        ir_emit(IR_CONST, csz_v, 0, 0, cssize, ir_current_bb)
+                        ir_emit(IR_MEMCPY, 0, ccopy_v, av, csz_v, ir_current_bb)
+                        av = ccopy_v
+                    } else {
+                        uint64 ccopy_v = ir_new_vreg()
+                        ir_emit(IR_ALLOC, ccopy_v, 0, 0, cssize, ir_current_bb)
+                        uint64 csz_v = ir_new_vreg()
+                        ir_emit(IR_CONST, csz_v, 0, 0, cssize, ir_current_bb)
+                        ir_emit(IR_MEMCPY, 0, ccopy_v, av, csz_v, ir_current_bb)
+                        av = ccopy_v
+                    }
                 }
                 ir_fa_struct_idx = 0xFFFFFFFF
                 uint64 avp = cp_arg_vregs + cp_count * 8
                 unsafe { *(avp as uint64) = av }
+                uint64 csip = cp_arg_si + cp_count * 8
+                unsafe { *(csip as uint64) = cp_unpack_si }
                 cp_count = cp_count + 1
                 uint32 anxt = ast_next(wca)
                 wca = anxt
@@ -3628,15 +3651,53 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // untouched, so KernRift's internal SysV convention is unchanged.
             uint64 cp_win64 = 0
             if cg_emit_mode == 9 && target_arch == 0 { cp_win64 = 1 }
+            uint64[64] cp_flat_vregs
+            uint64[64] cp_flat_slots
+            uint64 cp_flat_n = 0
+            uint64 cp_slot = 0
             uint64 cpi = 0
             while cpi < cp_count {
                 uint64 avp = cp_arg_vregs + cpi * 8
                 uint64 av = 0
                 unsafe { *(avp as uint64) -> av }
-                uint64 arg_idx = cpi
-                if cp_win64 != 0 { arg_idx = cpi + 200 }
-                ir_emit(IR_ARG, 0, av, 0, arg_idx, ir_current_bb)
+                uint64 csip = cp_arg_si + cpi * 8
+                uint64 csi = 0
+                unsafe { *(csip as uint64) -> csi }
+                if csi != 0xFFFFFFFF {
+                    if ir_c32_struct_align8(csi) != 0 && (cp_slot & 1) != 0 {
+                        cp_slot = cp_slot + 1
+                    }
+                    uint64 csz = struct_total_size(csi)
+                    uint64 coff = 0
+                    while coff < csz && cp_flat_n < 64 {
+                        uint64 crem = csz - coff
+                        uint64 cwv = ir_c32_load_word(av, coff, crem)
+                        unsafe { *((cp_flat_vregs + cp_flat_n * 8) as uint64) = cwv }
+                        unsafe { *((cp_flat_slots + cp_flat_n * 8) as uint64) = cp_slot }
+                        cp_flat_n = cp_flat_n + 1
+                        cp_slot = cp_slot + 1
+                        coff = coff + 4
+                    }
+                } else {
+                    uint64 arg_idx = cp_slot
+                    if cp_win64 != 0 { arg_idx = cp_slot + 200 }
+                    if cp_flat_n < 64 {
+                        unsafe { *((cp_flat_vregs + cp_flat_n * 8) as uint64) = av }
+                        unsafe { *((cp_flat_slots + cp_flat_n * 8) as uint64) = arg_idx }
+                        cp_flat_n = cp_flat_n + 1
+                    }
+                    cp_slot = cp_slot + 1
+                }
                 cpi = cpi + 1
+            }
+            uint64 cp_fi = 0
+            while cp_fi < cp_flat_n {
+                uint64 cfv = 0
+                uint64 cfs = 0
+                unsafe { *((cp_flat_vregs + cp_fi * 8) as uint64) -> cfv }
+                unsafe { *((cp_flat_slots + cp_fi * 8) as uint64) -> cfs }
+                ir_emit(IR_ARG, 0, cfv, 0, cfs, ir_current_bb)
+                cp_fi = cp_fi + 1
             }
             uint64 dest = ir_new_vreg()
             // imm=1 on IR_CALL_IND tells the x86 emitter to do
@@ -3662,7 +3723,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // still matters -- it tags the dest vreg via ir_vreg_fkind_set just
             // below, which is what makes downstream BinOp lowering pick
             // FMUL/FADD -- but the emitter needs nothing from it.
-            ir_emit(IR_CALL_IND, dest, ptr_v, 0, cp_count, ir_current_bb)
+            ir_emit(IR_CALL_IND, dest, ptr_v, 0, cp_slot, ir_current_bb)
             return dest
         }
 
