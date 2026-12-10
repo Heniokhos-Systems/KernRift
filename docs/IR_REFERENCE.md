@@ -585,7 +585,7 @@ The old text called all six "riscv32-only". **That is wrong for 143**, which
 is created by the pow2-`MUL`→`SHL` strength reduction for *every* arch
 (`src/ir.kr:14417`) and has handlers on all four backends. 140–142 and
 144–145 are created only under `target_arch == 2` (`src/ir.kr:14654`), even
-though xtensa carries handlers for them (`src/ir_xtensa.kr:2104`, `1983`) —
+though xtensa carries handlers for them (`src/ir_xtensa.kr:2109`, `1983`) —
 those xtensa arms are dead code today.
 
 Shift-amount width is enforced in the *producer*, not the consumer:
@@ -905,7 +905,7 @@ document. It runs once per function, after lowering and before liveness.
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:14124`, written only at
 `src/main.kr:11400`) and each backend skips the whole call
 (`src/ir.kr:16300`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2629`,
-`src/ir_xtensa.kr:3034`). Note the spelling: **`--O0`**, two dashes. There is
+`src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
 **What `--O0` does *not* disable**, because these live outside
@@ -1664,7 +1664,7 @@ removed; do not re-add them without re-verifying.
     stack pointer (#218); the source comment above the first site
     (`src/ir.kr:5731`) says so.
 12. **Dead handler arms.** Xtensa's `IR_AND_IMM`/`OR_IMM`/`XOR_IMM`/
-    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2104`, `1983`) are
+    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2109`, `1983`) are
     unreachable — their only producer (`src/ir.kr:14654`) is gated to
     `target_arch == 2` and xtensa is arch 3. Harmless, but do not mistake
     their presence for coverage. Relatedly, 140–145 are absent from **both**

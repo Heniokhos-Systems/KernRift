@@ -1770,15 +1770,20 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (a2, a3[, a4]) -----
+    // Stage through non-allocatable scratch regs A8/A9/A10 first so writing a2/a3
+    // cannot clobber a later return operand that happens to be allocated in a2/a3.
     if op == 82 || op == 83 {
-        uint64 r0_src = xt_resolve_src(s1_v, XT_A2)
-        if r0_src != XT_A2 { xt_mv(XT_A2, r0_src) }
-        uint64 r1_src = xt_resolve_src(s2_v, 3)
-        if r1_src != 3 { xt_mv(3, r1_src) }
+        uint64 r0_src = xt_resolve_src(s1_v, XT_A8)
+        if r0_src != XT_A8 { xt_mv(XT_A8, r0_src) }
+        uint64 r1_src = xt_resolve_src(s2_v, XT_A9)
+        if r1_src != XT_A9 { xt_mv(XT_A9, r1_src) }
         if op == 83 && imm > 0 && imm < ir_vreg_next {
-            uint64 r2_src = xt_resolve_src(imm, 4)
-            if r2_src != 4 { xt_mv(4, r2_src) }
+            uint64 r2_src = xt_resolve_src(imm, XT_A10)
+            if r2_src != XT_A10 { xt_mv(XT_A10, r2_src) }
         }
+        xt_mv(XT_A2, XT_A8)
+        xt_mv(3, XT_A9)
+        if op == 83 && imm > 0 && imm < ir_vreg_next { xt_mv(4, XT_A10) }
         uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
         uint32 rpo = out_len
         unsafe { *(rfp as uint32) = rpo }
