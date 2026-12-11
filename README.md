@@ -12,7 +12,7 @@ backends** — hosted/mobile **ARM32** (`--arch=arm32`, ARMv7-A A32 EABI5 + VFPv
 mask ROM loads straight from flash. All 32-bit backends support full 64-bit integer
 arithmetic (`u64`/`i64`) via target-independent IR legalization (`ir_legalize_i64`)
 and hardware `f32` (plus hardware VFPv3-D16 `f64` on `arm32`); see
-[32-bit & embedded targets](#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32)
+[32-bit & embedded targets](#32-bit--embedded-targets--arm32-x86-riscv32-and-xtensaesp32)
 for exact per-target status and caveats.
 
 ## What is actually proven
@@ -116,7 +116,7 @@ v2.10.0 also fixed a long list of silent miscompiles, the worst of which made `b
 - **Self-hosting** — the compiler compiles itself to a fixed point. No Rust, no C, no LLVM in the build.
 - **Optimising IR backend** — target-independent intermediate representation (not SSA — linear three-address code over unbounded vregs; named variables reuse one vreg across assignments, so no phi is needed) with liveness analysis, graph-coloring register allocation with Briggs/George copy coalescing, an AST-level function inliner, LICM, constant folding, DCE, and CSE. Emits x86_64 and AArch64 machine code directly — no assembler, no linker in the loop. `--legacy` falls back to the original direct codegen.
 - **Cross-platform** — Linux, Windows, macOS, Android on x86_64 and ARM64 from a single source tree.
-- **32-bit & embedded backends** — ARM32 (ARMv7-A A32 EABI5 + VFPv3-D16 `f32`/`f64`, self-hosting), x86 (IA-32 / i686 + SSE2 `f32`, Linux ELF32 + `.so` + Win32 PE32), 32-bit RISC-V (RV32IMAF + ILP32 C ABI), and Xtensa LX6 from the same IR, plus an ESP32 direct-boot image writer. Full `u64`/`i64` via `ir_legalize_i64`; see [32-bit & embedded targets](#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32).
+- **32-bit & embedded backends** — ARM32 (ARMv7-A A32 EABI5 + VFPv3-D16 `f32`/`f64`, self-hosting), x86 (IA-32 / i686 + SSE2 `f32`, Linux ELF32 + `.so` + Win32 PE32), 32-bit RISC-V (RV32IMAF + ILP32 C ABI), and Xtensa LX6 from the same IR, plus an ESP32 direct-boot image writer. Full `u64`/`i64` via `ir_legalize_i64`; see [32-bit & embedded targets](#32-bit--embedded-targets--arm32-x86-riscv32-and-xtensaesp32).
 - **Linux kernel modules** — `--emit=lkm` produces a loadable `.ko` relocatable object. See [docs/LKM.md](docs/LKM.md).
 - **Shared libraries & Android APKs (`--emit=so`, `--emit=apk`)** — emits dynamic ELF `.so` libraries (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT` / `R_ARM_GLOB_DAT` / `R_386_GLOB_DAT` + indirect stubs) and complete, installable Android APKs (single-ABI, `--apk-fat` dual-ABI, `--apk-fat-arm32` tri-ABI, or `--apk-fat-all` quad-ABI: `arm64-v8a` + `armeabi-v7a` + `x86_64` + `x86`) with binary AXML, `resources.arsc`, 16 KiB-aligned ZIP, pure-KernRift v1 PKCS#7 + v2 ECDSA P-256 signing, signed `--apk-asset=` bundling, and `--apk-media-service` (pure-KernRift 1,760-byte Dalvik DEX v035 emitter for `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`, `MediaSession.Callback`, and `AUDIO_BECOMING_NOISY`). Zero Java, Gradle, Android SDK/NDK, or OpenSSL.
 - **macOS Apple Silicon self-signing & dynamic binding** — `--arch=arm64 --target=macos` emits Apple Silicon ad-hoc `LC_CODE_SIGNATURE` (`CS_SuperBlob` + v`0x20400` 4 KiB SHA-256 `CodeDirectory`) and `LC_DYLD_CHAINED_FIXUPS` for `extern fn` imports from `libSystem.B.dylib` (`dlopen`, `dlsym`, POSIX), verified with `codesign --verify --strict` on `macos-15`.
@@ -369,6 +369,8 @@ above and counting instructions in `krc --emit=asm` output:
 | x86_64, `--legacy` | 3 × `mfence` |
 | **arm64, IR (default — this is what ships)** | **1 × `DSB SY`**, after the store: `LDAR W20,[X19]`, `STLR W21,[X19]`, `DSB SY` |
 | arm64, `--legacy` | 3 × `DSB SY`, after the plain `LDR` and around the plain `STR` |
+| arm32 | `DMB SY` after a load, before and after a store |
+| x86 (32-bit) | `mfence` after a load, before and after a store |
 | riscv32 | no fence: a plain `lw` / `sw` (the backend relies on the single in-order hart) |
 | xtensa | 2 × `memw`, one before the `l32i` and one before the `s32i`, none after either |
 
@@ -399,7 +401,7 @@ Compiler intrinsics — no imports needed.
 | Atomic | `atomic_load(ptr)`, `atomic_store(ptr, v)`, `atomic_cas(ptr, exp, des)`, `atomic_add/sub/and/or/xor(ptr, v)` |
 | Bitfield | `bit_get(v, n)`, `bit_set(v, n)`, `bit_clear(v, n)`, `bit_range(v, start, width)`, `bit_insert(v, start, width, bits)` |
 | Signed cmp | `signed_lt(a, b)`, `signed_gt(a, b)`, `signed_le(a, b)`, `signed_ge(a, b)` |
-| Float | `int_to_f64(v)`, `f64_to_int(v)`, `int_to_f32(v)`, `f32_to_int(v)`, `f32_to_f64(v)`, `f64_to_f32(v)`, `sqrt(v)`, `fma_f64(a,b,c)` |
+| Float | `int_to_f64(v)`, `f64_to_int(v)`, `int_to_f32(v)`, `f32_to_int(v)`, `f32_to_f64(v)`, `f64_to_f32(v)`, `sqrt(v)`, `sqrt_f32(v)`, `fma_f64(a,b,c)` |
 | Syscall | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` |
 | Platform | `get_target_os()`, `get_arch_id()`, `exec_process(path)`, `set_executable(path)`, `get_module_path(buf, size)`, `fmt_uint(buf, val)` |
 | Function ptrs | `fn_addr(name)`, `call_ptr(addr, ...)` |
@@ -511,40 +513,41 @@ observed doing it. Everything Android is emulated or loader-substituted.
 ## 32-bit & embedded targets: arm32 / x86 / riscv32 / xtensa / ESP32
 
 The same IR that feeds the eight 64-bit hosted platforms also drives five 32-bit
-backends. **These are a 4-byte-word subset of the language, not a second full
-implementation.** The table below is the honest support matrix — every cell was
-established by compiling and running (or structurally verifying) a program that
+backends. Every cell in the support matrix below was established by compiling
+and running (or linking against `clang` + `ld.lld` and running) a program that
 exercises the feature.
 
-| | x86_64 / arm64 | arm32 (ARMv7-A) | x86 (IA-32 / i686) | riscv32 hosted | xtensa (freestanding) |
+| | x86_64 / arm64 | arm32 (ARMv7-A) | x86 (IA-32 / i686) | riscv32 (RV32IMAF) | xtensa (freestanding) |
 |---|---|---|---|---|---|
 | Arithmetic, control flow, calls | Yes | Yes | Yes | Yes | Yes |
+| 64-bit integers (`u64` / `i64`) | Native | Yes (`ir_legalize_i64` + `umull`) | Yes (`ir_legalize_i64` + `mul`) | Yes (`ir_legalize_i64` + `mulhu`) | Yes (`ir_legalize_i64` + `muluh`, ESP32 HW verified) |
 | String literals, `str_len`/`str_eq` | Yes | Yes | Yes | Yes | Yes |
 | Static globals, MMIO `device` blocks | Yes | Yes | Yes | Yes | Yes |
 | Structs / struct arrays (hosted & `--freestanding` ≤ 4 KiB) | Yes | Yes | Yes | Yes | Yes |
 | `alloc()` / `dealloc()` (hosted) | Yes | Yes (`mmap2`) | Yes (`mmap2` / `VirtualAlloc`) | Yes (`mmap2`) | **No** |
-| Hardware atomics | Yes | Yes (`ldrex`/`strex`) | Yes (`lock xadd`/`cmpxchg`) | Yes (RV32A `amo*`/`lr.w`/`sc.w`) | Yes (`s32c1i`) |
+| Hardware atomics | Yes | Yes (`ldrex`/`strex`) | Yes (`lock xadd`/`cmpxchg`) | Yes (RV32A `amo*`/`lr.w`/`sc.w`) | Yes (`s32c1i`, ESP32 dual-core SMP verified) |
 | `f32` (hardware FPU, incl. `sqrt_f32`) | Yes | Yes (VFPv3) | Yes (SSE2) | Yes (RV32F) | Yes (LX6 FPU, ESP32 HW verified) |
-| `f64` / `f16` | Yes | **No** | **No** | **No** | **No** |
-| 64-bit integers (`u64` / `i64`) | Yes | **No** | **No** | **No** | **No** |
-| `ET_DYN` `.so` + Android APK | Yes | Yes (`armeabi-v7a`) | Yes (`x86`, native `dlopen` verified) | **No** | **No** |
-| Win32 `PE32` (`--emit=pe`) | Yes (PE32+) | **No** | Yes (`0x010B`, structural only) | **No** | **No** |
-| **Anything from `std/`** | Yes (55 modules) | **No** (`std/` is `u64`) | **No** (`std/` is `u64`) | **No** | **No** |
-| `.o` relocatable (`-c`) | Yes | Yes (`R_ARM_CALL`) | Yes (`R_386_PC32`) | Yes | **No** |
+| `f64` | Yes | **Yes** (hardware VFPv3-D16) | **No** | **No** | **No** |
+| `f16` | Yes | **No** | **No** | **No** | **No** |
+| `ET_DYN` `.so` + Android APK | Yes | Yes (`armeabi-v7a`, Watch 7 Bionic `dlopen` + APK verified) | Yes (`x86`, native `dlopen` verified) | **No** | **No** |
+| Win32 `PE32` (`--emit=pe`) | Yes (PE32+) | **No** | Yes (`0x010B`, live Wine verified: file I/O + `VirtualAlloc` + `GetTickCount`) | **No** | **No** |
+| `.o` relocatable (`-c`) + C struct-by-value ABI | Yes | Yes (`R_ARM_CALL`, AAPCS32 verified vs `clang`) | Yes (`R_386_PC32`, i386 SysV verified vs `clang`) | Yes (ILP32 **#307 closed**, verified vs `clang`) | **No** |
+| Self-hosting fixed point (`krc3 == krc4`) | Yes (CI + HW) | **Yes** (physical Pi `3.10 s` & Watch 7 `3.65 s`) | Not yet tested | Not yet tested | **No** (320 KiB SRAM) |
+| `std/` modules | Yes (56 modules) | Partial (freestanding HW modules compile; 64-bit OS modules target 64-bit) | Partial | Partial (`std/uart_pl011.kr` compiles) | Partial (`std/uart_pl011.kr` compiles) |
 
-The limitations are hard compile errors, not silent miscompiles:
+The remaining limitations are hard compile errors, not silent miscompiles:
 
-- **Floating point is `f32`-only on all four 32-bit targets.** `arm32` (VFPv3),
-  `x86` (SSE2), `riscv32` (RV32F), and `xtensa`/ESP32 (LX6 FPU) all support
-  hardware `f32` arithmetic, comparisons, `int_to_f32`/`f32_to_int`, and
-  `sqrt_f32`, while `f64`/`f16` remain unsupported.
-- **No 64-bit integers.** The word size is 4 bytes; `u64`/`i64` are rejected on
-  32-bit targets. Use `u32`. This is the limitation that bites first when
-  porting existing KernRift code, because `u64` is the language's integer
-  default — and it is why **none of the 55 `std/` modules compile** for 32-bit
-  targets. Every one of them declares `u64` somewhere near the top. There is no
-  standard library on 32-bit targets; you write against the builtins and
-  fixed-size types.
+- **Floating-point precision:** All four 32-bit targets support hardware `f32`
+  arithmetic, comparisons, `int_to_f32`/`f32_to_int`, and `sqrt_f32`. **`arm32`**
+  also supports hardware VFPv3-D16 `f64` (`vadd`/`vsub`/`vmul`/`vdiv`/`vsqrt.f64`,
+  `vcmp.f64`, `vcvt`, 64-bit int → `f64`). `f64` on `x86`/`riscv32`/`xtensa` and
+  `f16` on all four 32-bit targets are refused at compile time.
+- **64-bit integers (`u64` / `i64`):** Legalized target-independently via
+  `ir_legalize_i64()` into `(lo, hi)` 32-bit register pairs (plus 1-instruction
+  `IR_MULHU`) on all four 32-bit backends, with zero impact on 64-bit codegen.
+  Because `u64` is no longer refused, freestanding hardware modules such as
+  `std/uart_pl011.kr` compile on `riscv32`/`xtensa`; OS-bound 64-bit `std/`
+  modules still target 64-bit hosts.
 - **No `alloc()` when freestanding (structs ≤ 4 KiB work on the stack).** Local
   structs, struct literals, and struct arrays up to 4096 bytes lower to
   stack-allocated `IR_STACK_ADDR` when `--freestanding` is active, so they work
