@@ -8996,30 +8996,23 @@ done
 # IR, --O0 and --legacy (green before and after, except raw_f64_to_u64 on
 # x86_64/arm64, whose IR and --O0 configs gave 0 before the fix: the value
 # went to the hidden local of #203). raw_f64_to_u64 wants 9
-# (the raw f64 bits, as --legacy stores them); riscv32 has no float types,
-# so its raw_f64_to_u64 row pins the refusal instead (want the
-# no-hardware-FPU error on every config, no output).
+# (the raw f64 bits, as --legacy stores them). riscv32 has RV32D f64 now, so
+# its raw_f64_to_u64 row runs a variant with w = 0.1 (0x3FB99999_9999999A):
+# the u32 static must hold the LOW word 0x9999999A (exit 42). 42.0 is useless
+# here -- its low word is 0, the same value a dropped store would leave.
 for SDD_A in x86_64 arm64 riscv32; do
     for SDD_K in local param undeclared shadow_local write_form compound_store raw_f64_to_u64; do
         sdd_write $SDD_K $SDD_A
         SDD_ROW="static_deref_dest_guard_$SDD_K $SDD_A"
         if [ $SDD_K = raw_f64_to_u64 ] && [ $SDD_A = riscv32 ]; then
-            TOTAL=$((TOTAL + 1))
-            SDD_BAD=""
-            for SDD_F in "" --O0 --legacy; do
-                rm -f $SDD_T/bin
-                if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 $SDD_F $SDD_T/c.kr -o $SDD_T/bin > $SDD_T/ce 2>&1 || [ -f $SDD_T/bin ] \
-                   || ! grep -qF "c.kr:2:31: error: f16/f64 not supported on riscv32; use f32" $SDD_T/ce; then
-                    SDD_BAD="$SDD_BAD ${SDD_F:-IR}: $(head -1 $SDD_T/ce | cut -c1-120);"
-                fi
-            done
-            if [ -z "$SDD_BAD" ]; then
-                PASS=$((PASS + 1))
-                echo "  $SDD_ROW: PASS (riscv32 has no float types: refused at 2:31 on IR, --O0, --legacy)"
-            else
-                echo "FAIL: $SDD_ROW (want the riscv32 no-FPU refusal at 2:31, no output:$SDD_BAD)"
-                FAIL=$((FAIL + 1))
+            sed -e 's/f64 w = 42\.0/f64 w = 0.1/' -e 's/if gs == 42 { exit(42) }/if gs == 0x9999999A { exit(42) }/' \
+                $SDD_T/c.kr > $SDD_T/c2.kr && mv $SDD_T/c2.kr $SDD_T/c.kr
+            if ! grep -q 'f64 w = 0.1' $SDD_T/c.kr || ! grep -q '0x9999999A' $SDD_T/c.kr; then
+                TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
+                echo "FAIL: $SDD_ROW (fixture rewrite to w = 0.1 / 0x9999999A did not apply)"
+                continue
             fi
+            sdd_rt_row "$SDD_ROW" riscv32 42 $SDD_T/c.kr IR --O0 --legacy
             continue
         fi
         SDD_W=42

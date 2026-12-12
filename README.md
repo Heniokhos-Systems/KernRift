@@ -197,7 +197,7 @@ The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed
 |--------|---------------:|---------------------:|-------------:|
 | linux   x86_64 ELF    |  ~453 ms / 2.8 MiB | ~654 ms / 1.8 MiB | **−36 %** size |
 | linux   arm64  ELF    |  ~440 ms / 2.5 MiB | ~663 ms / 1.5 MiB | **−39 %** size |
-| **Fat binary (all 8)**| — | **~4.07 s / 6.9 MiB** | (IR all 8 slices) |
+| **Fat binary (all 8)**| — | **~4.07 s / 6.8 MiB** | (IR all 8 slices) |
 
 The IR path now produces smaller binaries than legacy on both architectures. Two things landed since v2.8.8 to flip the size story: a partial used-callee-save prologue + cross-register spill-reload peephole (v2.8.21 RA work), and v2.8.24's Briggs/George copy coalescer. The function inliner (v2.8.24) also folds pure single-expression callees so DCE can drop the originals.
 

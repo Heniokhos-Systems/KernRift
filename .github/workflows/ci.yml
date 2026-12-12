@@ -1426,6 +1426,9 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends \
             qemu-user clang lld binutils python3
 
+      - name: No foreign-arch qemu binfmt handler (#272)
+        run: bash tests/helpers/ci_binfmt_check.sh
+
       - name: Run all 32-bit suites (make test-32bit)
         run: make test-32bit
 
