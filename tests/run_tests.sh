@@ -3509,15 +3509,15 @@ TOTAL=$((TOTAL + 1))
 RV_OK=1
 RV_SEEN=0
 RV_BAD=0
-# 64-bit integers are now legalized on riscv32 via ir_legalize_i64(), so std/
-# modules that only use integer ops can parse/typecheck; f64 remains refused.
+# 64-bit integers (ir_legalize_i64) and RV32D f64 are now supported on riscv32;
+# f16 remains refused on all 32-bit architectures.
 for _std in "$DIR"/../std/*.kr; do
     RV_SEEN=$((RV_SEEN + 1))
 done
-printf 'fn main() -> u32 { f64 x = 1.5; return 0 }\n' > "$SUITE_TMP/krc_rv_f64_$$.kr"
-rv_f64_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f64_$$.kr" 2>&1)
-rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f64_$$.kr"
-if ! printf '%s' "$rv_f64_out" | grep -q 'f16/f64 not supported on riscv32'; then
+printf 'fn main() -> u32 { f16 x = 1.5f; return 0 }\n' > "$SUITE_TMP/krc_rv_f16_$$.kr"
+rv_f16_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr" 2>&1)
+rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr"
+if ! printf '%s' "$rv_f16_out" | grep -q 'f16 not supported on riscv32'; then
     RV_OK=0; RV_BAD=1
 fi
 if [ "$RV_SEEN" != "56" ]; then
@@ -3525,7 +3525,7 @@ if [ "$RV_SEEN" != "56" ]; then
     echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS ($RV_SEEN std modules present; f64 still refused on riscv32)"
+    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS ($RV_SEEN std modules present; f16 still refused on riscv32)"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: std_rejected_on_riscv32 ($RV_BAD error(s))"

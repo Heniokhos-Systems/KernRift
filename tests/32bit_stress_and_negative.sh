@@ -84,7 +84,7 @@ EOF
 for ARCH in arm32 x86 riscv32 xtensa; do
     EXTRA=""
     if [ "$ARCH" = "xtensa" ]; then EXTRA="--freestanding"; fi
-    if [ "$ARCH" != "arm32" ]; then
+    if [ "$ARCH" = "xtensa" ]; then
         must_fail "${ARCH}_reject_f64"  "--arch=$ARCH $EXTRA" "$TMP/neg_f64.kr"  "f16/f64 not supported"
         must_fail "${ARCH}_reject_flit" "--arch=$ARCH $EXTRA" "$TMP/neg_flit.kr" "f16/f64 not supported"
     fi

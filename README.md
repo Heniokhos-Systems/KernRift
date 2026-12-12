@@ -6,12 +6,13 @@ A self-hosted systems language compiler for kernel-first development. KernRift c
 
 Beyond the eight 64-bit hosted platform targets, the same IR feeds **five 32-bit
 backends** — hosted/mobile **ARM32** (`--arch=arm32`, ARMv7-A A32 EABI5 + VFPv3-D16 `f32`/`f64`) and
-**x86** (`--arch=x86`, IA-32 / i686 + SSE2 `f32`), plus the **embedded backends**
-32-bit RISC-V (`--arch=riscv32`, RV32IMAF + ILP32), Xtensa LX6 (`--arch=xtensa`), and the
+**x86** (`--arch=x86`, IA-32 / i686 + SSE2 `f32`/`f64`), plus the **embedded backends**
+32-bit RISC-V (`--arch=riscv32`, RV32IMAFD + ILP32), Xtensa LX6 (`--arch=xtensa`), and the
 **ESP32** machine target (`--target=esp32`), which emits a direct-boot image the
 mask ROM loads straight from flash. All 32-bit backends support full 64-bit integer
 arithmetic (`u64`/`i64`) via target-independent IR legalization (`ir_legalize_i64`)
-and hardware `f32` (plus hardware VFPv3-D16 `f64` on `arm32`); see
+and hardware `f32`, plus hardware `f64` on `arm32` (VFPv3-D16), `x86` (SSE2), and
+`riscv32` (RV32D); see
 [32-bit & embedded targets](#32-bit--embedded-targets--arm32-x86-riscv32-and-xtensaesp32)
 for exact per-target status and caveats.
 
@@ -72,12 +73,12 @@ QEMU.
 
 | Target | Status | Detail |
 |---|---|---|
-| ARM32 (`--arch=arm32`) | 🟢 Real hardware (self-hosting) | ARMv7-A A32 EABI5 + VFPv3-D16 (`f32` and hardware `f64`) + `ldrex`/`strex` atomics + `u64`/`i64` legalization (`umull`) + AAPCS32 C struct-by-value ABI. Emits Linux ELF32 executables, `Elf32` `.o` (`R_ARM_CALL`), `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), and zero-Java `armeabi-v7a` APKs (standalone or via `--apk-fat-arm32` / `--apk-fat-all`). Verified **14/14** under `qemu-arm` + `ld.lld` + `apksigner`, bidirectional `clang`+`ld.lld` AAPCS32 C ABI, AND live on physical **Raspberry Pi** and **Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16 / SDK 36)**: 3-stage bit-exact `-O1` self-compilation fixed point (`krc_arm32 == krc3 == krc4`, `3.10 s` on Pi / `3.65 s` on Watch 7), Android 16 Bionic 32-bit `dlopen()` of `--emit=so`, and a zero-Java `armeabi-v7a` `ANativeActivity` APK rendering `480×480` RGBA frames in 3 ms/frame. Not in CI yet; `f16` refused. |
-| x86 (`--arch=x86`) | 🟢 Native Linux + Wine + QEMU | IA-32 / i686 + SSE2 (`f32`) + hardware `lock` atomics + `u64`/`i64` legalization (`mul`) + Linux i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Emits Linux ELF32 executables, `Elf32` `.o` (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`), zero-Java Android `lib/x86/libmain.so` APKs (`--apk-fat-all`), and Win32 `PE32` (`0x010B`, `KERNEL32.DLL` IAT: `VirtualAlloc`, `CreateFileA`, `ReadFile`, `WriteFile`, `GetFileSize`, `CloseHandle`, `GetTickCount`, `ExitProcess`). Verified **15/15** natively on Linux 7.0 (`CONFIG_IA32_EMULATION=y`) + `qemu-i386` + `ld.lld -m elf_i386` + live native `dlopen()` + live Win32 PE32 execution under Wine + bidirectional `clang`+`ld.lld` i386 SysV C ABI. Android `x86` APK is verified with `readelf` + `apksigner` (**no physical x86 Android device**); `f16`/`f64` refused. |
+| ARM32 (`--arch=arm32`) | 🟢 Real hardware + CI (self-hosting) | ARMv7-A A32 EABI5 + VFPv3-D16 (`f32` and hardware `f64`) + `ldrex`/`strex` atomics + `u64`/`i64` legalization (`umull`) + AAPCS32 C struct-by-value ABI. Emits Linux ELF32 executables, `Elf32` `.o` (`R_ARM_CALL`), `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), and zero-Java `armeabi-v7a` APKs (standalone or via `--apk-fat-arm32` / `--apk-fat-all`). Verified **14/14** under `qemu-arm` + `ld.lld` + `apksigner`, bidirectional `clang`+`ld.lld` AAPCS32 C ABI, CI `test-32bit` (`make test-32bit` + cross-compiled `krc_arm32 --version`), AND live on physical **Raspberry Pi** and **Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16 / SDK 36)**: 3-stage bit-exact `-O1` self-compilation fixed point (`krc_arm32 == krc3 == krc4`, `3.10 s` on Pi / `3.65 s` on Watch 7), Android 16 Bionic 32-bit `dlopen()` of `--emit=so`, and a zero-Java `armeabi-v7a` `ANativeActivity` APK rendering `480×480` RGBA frames in 3 ms/frame. `f16` refused. |
+| x86 (`--arch=x86`) | 🟢 Native Linux + Wine + CI (self-hosting) | IA-32 / i686 + SSE2 (`f32` and hardware `f64`) + hardware `lock` atomics + `u64`/`i64` legalization (`mul`) + Linux i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Emits Linux ELF32 executables, `Elf32` `.o` (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`), zero-Java Android `lib/x86/libmain.so` APKs (`--apk-fat-all`), and Win32 `PE32` (`0x010B`, `KERNEL32.DLL` IAT: `VirtualAlloc`, `CreateFileA`, `ReadFile`, `WriteFile`, `GetFileSize`, `CloseHandle`, `GetTickCount`, `ExitProcess`). Verified **16/16** natively on Linux 7.0 (`CONFIG_IA32_EMULATION=y`) + `qemu-i386` + `ld.lld -m elf_i386` + live native `dlopen()` + live Win32 PE32 execution under Wine + bidirectional `clang`+`ld.lld` i386 SysV C ABI, plus a **3-stage bit-exact native self-compilation fixed point** (`krc_x86 == krc3_x86 == krc4_x86`, `6.28 MiB`, `1.96 s`), enforced in CI `test-32bit`. Android `x86` APK is verified with `readelf` + `apksigner` (**no physical x86 Android device**); `f16` refused. |
 | ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. Hardware LX6 FPU `f32` (with IEEE-754 `±0.0f` guards), hardware `S32C1I` dual-core SMP atomics (200k concurrent Core 0 + Core 1 `atomic_add` + 100k CAS spinlock verified with zero lost updates), `u64`/`i64` legalization (`muluh`, `fib64(50)` verified live), and freestanding stack-allocated `struct`s verified live on a physical `ESP32-D0WD-V3 (rev v3.1)` over UART0. |
 | Xtensa LX6 | 🟢 Real hardware | The backend behind the ESP32 row. Freestanding blobs flashed to real boards have carried downstream projects — including **CarRift**, an ESP32 CAN interface whose KernRift firmware drives a real TI VP230 transceiver, putting actual CANH/CANL on the wire at 500 kbit/s and round-tripping frames, verified 9 resets out of 9 on an ESP32-D0WD-V3. (Bench-validated at the target vehicle's bit rate; it has not yet been attached to a live vehicle bus.) Hosted ELF emission and `-c` relocatables are refused (`not yet implemented`), and neither is on the path to an MCU: you flash a blob, you do not link objects against an OS that isn't there. `f16`/`f64` refused. |
-| riscv32 (RV32IMAF) | 🟡 QEMU + `clang` C ABI | Hosted Linux ELF32, `--freestanding` flat blobs, and `Elf32` `.o` relocatables. Supports RV32M/A/F (hardware `f32` + `amoswap`/`amoadd`/`lr.w`/`sc.w` atomics), `u64`/`i64` legalization (`mulhu`), `SYS_clock_gettime64` `time_ns()`, and full ILP32 C struct-by-value ABI (**#307 closed**, verified bidirectionally against `clang` + `ld.lld` under `qemu-riscv32`). Differential-tested 68/68 across `-O1`/`-O0`/`--no-coalesce` against the `x86_64` oracle plus 7/7 in `run_rv32f_structs_tests.sh`. Verified under `qemu-riscv32` only (**no physical RV32 hardware**); `--emit=so` and `f16`/`f64` refused. |
-| **The standard library on 32-bit targets** | 🟡 Partial (freestanding / 64-bit host split) | `u64`/`i64` legalization lifted the blanket 64-bit integer refusal, so freestanding hardware modules such as `std/uart_pl011.kr` now compile on `riscv32` and `xtensa`. Most of the 56 `std/` modules still target 64-bit OS syscalls / `f64` math (only `arm32` has `f64`), so hosted 32-bit programs primarily use builtins and fixed-size types. |
+| riscv32 (RV32IMAFD) | 🟡 QEMU + `clang` C ABI + CI | Hosted Linux ELF32, `--freestanding` flat blobs, and `Elf32` `.o` relocatables. Supports RV32M/A/F/D (hardware `f32` + hardware `f64` + `amoswap`/`amoadd`/`lr.w`/`sc.w` atomics), `u64`/`i64` legalization (`mulhu`), `SYS_clock_gettime64` `time_ns()`, and full ILP32 C struct-by-value ABI (**#307 closed**, verified bidirectionally against `clang` + `ld.lld` under `qemu-riscv32`). Differential-tested 68/68 across `-O1`/`-O0`/`--no-coalesce` against the `x86_64` oracle plus 8/8 in `run_rv32f_structs_tests.sh` (`make test-32bit`, CI `test-32bit`). Verified under `qemu-riscv32` only (**no physical RV32 hardware**); `--emit=so` and `f16` refused. |
+| **The standard library on 32-bit targets** | 🟡 Partial (freestanding / 64-bit host split) | `u64`/`i64` legalization lifted the blanket 64-bit integer refusal, so freestanding hardware modules such as `std/uart_pl011.kr` now compile on `riscv32` and `xtensa`. Most of the 56 `std/` modules still target 64-bit OS syscalls, so hosted 32-bit programs primarily use builtins and fixed-size types. |
 
 So the general-purpose, library-backed, CI-gated coverage of this compiler is
 **x86_64 and ARM64**. The 32-bit backends cover **ARM32** (self-hosting on
@@ -196,7 +197,7 @@ The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed
 |--------|---------------:|---------------------:|-------------:|
 | linux   x86_64 ELF    |  ~453 ms / 2.8 MiB | ~654 ms / 1.8 MiB | **−36 %** size |
 | linux   arm64  ELF    |  ~440 ms / 2.5 MiB | ~663 ms / 1.5 MiB | **−39 %** size |
-| **Fat binary (all 8)**| — | **~4.07 s / 6.8 MiB** | (IR all 8 slices) |
+| **Fat binary (all 8)**| — | **~4.07 s / 6.9 MiB** | (IR all 8 slices) |
 
 The IR path now produces smaller binaries than legacy on both architectures. Two things landed since v2.8.8 to flip the size story: a partial used-callee-save prologue + cross-register spill-reload peephole (v2.8.21 RA work), and v2.8.24's Briggs/George copy coalescer. The function inliner (v2.8.24) also folds pure single-expression callees so DCE can drop the originals.
 
@@ -517,7 +518,7 @@ backends. Every cell in the support matrix below was established by compiling
 and running (or linking against `clang` + `ld.lld` and running) a program that
 exercises the feature.
 
-| | x86_64 / arm64 | arm32 (ARMv7-A) | x86 (IA-32 / i686) | riscv32 (RV32IMAF) | xtensa (freestanding) |
+| | x86_64 / arm64 | arm32 (ARMv7-A) | x86 (IA-32 / i686) | riscv32 (RV32IMAFD) | xtensa (freestanding) |
 |---|---|---|---|---|---|
 | Arithmetic, control flow, calls | Yes | Yes | Yes | Yes | Yes |
 | 64-bit integers (`u64` / `i64`) | Native | Yes (`ir_legalize_i64` + `umull`) | Yes (`ir_legalize_i64` + `mul`) | Yes (`ir_legalize_i64` + `mulhu`) | Yes (`ir_legalize_i64` + `muluh`, ESP32 HW verified) |
@@ -527,20 +528,21 @@ exercises the feature.
 | `alloc()` / `dealloc()` (hosted) | Yes | Yes (`mmap2`) | Yes (`mmap2` / `VirtualAlloc`) | Yes (`mmap2`) | **No** |
 | Hardware atomics | Yes | Yes (`ldrex`/`strex`) | Yes (`lock xadd`/`cmpxchg`) | Yes (RV32A `amo*`/`lr.w`/`sc.w`) | Yes (`s32c1i`, ESP32 dual-core SMP verified) |
 | `f32` (hardware FPU, incl. `sqrt_f32`) | Yes | Yes (VFPv3) | Yes (SSE2) | Yes (RV32F) | Yes (LX6 FPU, ESP32 HW verified) |
-| `f64` | Yes | **Yes** (hardware VFPv3-D16) | **No** | **No** | **No** |
+| `f64` | Yes | **Yes** (hardware VFPv3-D16) | **Yes** (hardware SSE2) | **Yes** (hardware RV32D) | **No** |
 | `f16` | Yes | **No** | **No** | **No** | **No** |
 | `ET_DYN` `.so` + Android APK | Yes | Yes (`armeabi-v7a`, Watch 7 Bionic `dlopen` + APK verified) | Yes (`x86`, native `dlopen` verified) | **No** | **No** |
 | Win32 `PE32` (`--emit=pe`) | Yes (PE32+) | **No** | Yes (`0x010B`, live Wine verified: file I/O + `VirtualAlloc` + `GetTickCount`) | **No** | **No** |
 | `.o` relocatable (`-c`) + C struct-by-value ABI | Yes | Yes (`R_ARM_CALL`, AAPCS32 verified vs `clang`) | Yes (`R_386_PC32`, i386 SysV verified vs `clang`) | Yes (ILP32 **#307 closed**, verified vs `clang`) | **No** |
-| Self-hosting fixed point (`krc3 == krc4`) | Yes (CI + HW) | **Yes** (physical Pi `3.10 s` & Watch 7 `3.65 s`) | Not yet tested | Not yet tested | **No** (320 KiB SRAM) |
+| Self-hosting fixed point (`krc3 == krc4`) | Yes (CI + HW) | **Yes** (physical Pi `3.10 s` & Watch 7 `3.65 s`) | **Yes** (native Linux `1.96 s` + CI `test-32bit`) | Not yet tested | **No** (320 KiB SRAM) |
 | `std/` modules | Yes (56 modules) | Partial (freestanding HW modules compile; 64-bit OS modules target 64-bit) | Partial | Partial (`std/uart_pl011.kr` compiles) | Partial (`std/uart_pl011.kr` compiles) |
 
 The remaining limitations are hard compile errors, not silent miscompiles:
 
 - **Floating-point precision:** All four 32-bit targets support hardware `f32`
   arithmetic, comparisons, `int_to_f32`/`f32_to_int`, and `sqrt_f32`. **`arm32`**
-  also supports hardware VFPv3-D16 `f64` (`vadd`/`vsub`/`vmul`/`vdiv`/`vsqrt.f64`,
-  `vcmp.f64`, `vcvt`, 64-bit int → `f64`). `f64` on `x86`/`riscv32`/`xtensa` and
+  (VFPv3-D16), **`x86`** (SSE2), and **`riscv32`** (RV32D) also support hardware
+  `f64` (arithmetic, `sqrt_f64`, NaN-safe comparisons, `i32`/`u32`/`f32`
+  conversions, and 64-bit `(lo, hi)` call/return ABI). `f64` on `xtensa` and
   `f16` on all four 32-bit targets are refused at compile time.
 - **64-bit integers (`u64` / `i64`):** Legalized target-independently via
   `ir_legalize_i64()` into `(lo, hi)` 32-bit register pairs (plus 1-instruction

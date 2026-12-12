@@ -472,18 +472,18 @@ is false; it is still present in MLRift's copy of this document.)*
 | 147 | `IR_LOAD_BIS` | `dest = *(src1 + src2 << log2(imm))`; `imm` = width 4\|8 | **SE** (DCE-kept; not CSE-pure; not hoisted) |
 | 148 | `IR_STORE_BIS` | `*(src1 + imm << log2(dest)) = src2`; `imm` is the **index vreg**, `dest` is the **width** | **SE** |
 
-### 5.4a 32-bit Legalization & ARM32 VFPv3-D16 `f64` (149–154)
+### 5.4a 32-bit Legalization & 32-bit Hardware `f64` (149–154)
 
-Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits 64-bit integer and ARM32 `f64` vregs into `(lo, hi)` 32-bit register pairs right after function lowering, before optimization, leaving 64-bit targets completely untouched). On `riscv32`, `arm32`, and `x86`, `ir_c32_*` (`ir_c32_struct_ret_mode`, `ir_c32_struct_param_by_val`, `ir_c32_struct_align8`, `ir_c32_load_word`, `ir_c32_store_word`, `ir_prescan_struct_rets`) lowers struct-by-value parameters and returns to the platform C ABI (ILP32 / AAPCS32 / i386 SysV).
+Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits 64-bit integer and `f64` vregs into `(lo, hi)` 32-bit register pairs right after function lowering, before optimization, leaving 64-bit targets completely untouched). On `riscv32`, `arm32`, and `x86`, `ir_c32_*` (`ir_c32_struct_ret_mode`, `ir_c32_struct_param_by_val`, `ir_c32_struct_align8`, `ir_c32_load_word`, `ir_c32_store_word`, `ir_prescan_struct_rets`) lowers struct-by-value parameters and returns to the platform C ABI (ILP32 / AAPCS32 / i386 SysV).
 
 | # | Name | Semantics | Effect |
 |---|---|---|---|
 | 149 | `IR_MULHU` | `dest = (uint32)(((uint64)src1 * (uint64)src2) >> 32)` (`umull` arm32, `mul` x86, `mulhu` riscv32, `muluh` xtensa) | pure |
-| 150 | `IR_F64_PACK` | ARM32 VFPv3-D16: `vmov d<imm>, src1(lo), src2(hi)` (no dest) | **SE** |
-| 151 | `IR_F64_UNPACK_LO` | ARM32 VFPv3-D16: `dest = lo32(d<imm>)` | **SE** |
-| 152 | `IR_F64_UNPACK_HI` | ARM32 VFPv3-D16: `dest = hi32(d<imm>)` | **SE** |
-| 153 | `IR_F64_OP` | ARM32 VFPv3-D16 arithmetic/cvt on `d0`/`d1` (`imm` = op selector; no dest) | **SE** |
-| 154 | `IR_F64_CMP` | ARM32 VFPv3-D16 `vcmp.f64 d0, d1; vmrs` or `vcvt.{s32,f32}.f64` -> GPR `dest` | **SE** |
+| 150 | `IR_F64_PACK` | Pack `(src1=lo, src2=hi)` into FP scratch reg `imm` (`arm32` VFP `d0`/`d1`, `x86` SSE2 `xmm0`/`xmm1`, `riscv32` RV32D `f0`/`f1`; no dest) | **SE** |
+| 151 | `IR_F64_UNPACK_LO` | `dest = lo32(fp_scratch[imm])` (`arm32`/`x86`/`riscv32`) | **SE** |
+| 152 | `IR_F64_UNPACK_HI` | `dest = hi32(fp_scratch[imm])` (`arm32`/`x86`/`riscv32`) | **SE** |
+| 153 | `IR_F64_OP` | Hardware `f64` arith/sqrt/cvt on FP scratch regs `0`/`1` (`imm` = op selector; no dest; `arm32` VFPv3-D16 / `x86` SSE2 / `riscv32` RV32D) | **SE** |
+| 154 | `IR_F64_CMP` | Hardware `f64` compare (`eq`/`ne`/`lt`/`le`/`gt`/`ge`) or `f64->{s32,f32}` -> GPR `dest` (`arm32`/`x86`/`riscv32`) | **SE** |
 
 - `IR_LOAD` zero-extends: `load8` of `0xFF` yields `0x00000000000000FF`,
   never `-1`.
@@ -917,7 +917,7 @@ document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:14674`, written only at
 `src/main.kr:11407`) and each backend skips the whole call
-(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2632`,
+(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2711`,
 `src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 

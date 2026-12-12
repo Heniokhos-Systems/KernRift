@@ -186,5 +186,65 @@ else
     fail "07_xtensa_s32c1i_atomics (compile failed: $(cat "$TMP/07.err"))"
 fi
 
+# 8. RV32D hardware f64 arithmetic, sqrt, conversions (i32/u32/f32), NaN comparisons, fn args/ret
+cat > "$TMP/08_rv32d_f64.kr" << 'EOF'
+fn hypot_sq(f64 a, f64 b) -> f64 {
+    return a * a + b * b
+}
+
+fn main() -> u32 {
+    f64 a = 10.5
+    f64 b = 2.5
+    if a + b != 13.0 { return 1 }
+    if a - b != 8.0 { return 2 }
+    if (a - b) * b != 20.0 { return 3 }
+    if 20.0 / 4.0 != 5.0 { return 4 }
+
+    f64 h = sqrt_f64(hypot_sq(3.0, 4.0))
+    if h != 5.0 { return 5 }
+
+    f64 root2 = sqrt_f64(2.0)
+    u32 scaled = f64_to_int(root2 * 1000000000.0)
+    if scaled != 1414213562 { return 6 }
+
+    i32 neg = 0 - 123456
+    f64 fn_neg = int_to_f64(neg)
+    if fn_neg >= 0.0 { return 7 }
+    if f64_to_int(fn_neg) != neg { return 8 }
+
+    f64 f_big = 3000000005.0
+    if f_big <= 2147483647.0 { return 9 }
+    f64 diff_u = f_big - 3000000000.0
+    if f64_to_int(diff_u) != 5 { return 10 }
+
+    f32 s32 = f64_to_f32(12.25)
+    if s32 != 12.25f { return 11 }
+    f64 back64 = f32_to_f64(s32)
+    if back64 != 12.25 { return 12 }
+
+    f64 z = 0.0
+    f64 nan = z / z
+    if nan == nan { return 13 }
+    if !(nan != nan) { return 14 }
+    if nan < 1.0 || nan <= 1.0 || nan > 1.0 || nan >= 1.0 { return 15 }
+
+    return 42
+}
+EOF
+if "$KRC" --arch=riscv32 "$TMP/08_rv32d_f64.kr" -o "$TMP/08_rv32d_f64" >/dev/null 2>"$TMP/08.err"; then
+    chmod +x "$TMP/08_rv32d_f64"
+    set +e
+    qemu-riscv32 "$TMP/08_rv32d_f64" >/dev/null 2>&1
+    RC8=$?
+    set -e
+    if [ "$RC8" -eq 42 ]; then
+        ok "08_rv32d_f64 (RV32D hardware f64 arith/sqrt/casts/NaN/fn ABI, qemu-riscv32 rc=42)"
+    else
+        fail "08_rv32d_f64 (rc=$RC8, want=42)"
+    fi
+else
+    fail "08_rv32d_f64 (compile failed: $(cat "$TMP/08.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

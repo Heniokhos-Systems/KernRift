@@ -1217,6 +1217,85 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- RV32D hardware f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: f<imm> = (src1=lo32, src2=hi32) via 8-byte stack scratch
+        uint64 lo_r = rv_resolve_src(s1_v, RV_T5)
+        uint64 hi_r = rv_resolve_src(s2_v, RV_T6)
+        uint64 fd = imm & 1
+        rv_i(0xFF8, RV_SP, 0, RV_SP, 0x13)          // addi sp, sp, -8
+        rv_s(0, lo_r, RV_SP, 2, 0x23)               // sw lo, 0(sp)
+        rv_s(4, hi_r, RV_SP, 2, 0x23)               // sw hi, 4(sp)
+        rv_i(0, RV_SP, 3, fd, 0x07)                 // fld f<fd>, 0(sp)
+        rv_i(8, RV_SP, 0, RV_SP, 0x13)              // addi sp, sp, 8
+        return
+    }
+    if op == 151 || op == 152 {
+        // IR_F64_UNPACK_LO (151) / HI (152): dest = lo32/hi32(f<imm>)
+        uint64 fs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        uint64 off = 0
+        if op == 152 { off = 4 }
+        rv_i(0xFF8, RV_SP, 0, RV_SP, 0x13)          // addi sp, sp, -8
+        rv_s(0, fs, RV_SP, 3, 0x27)                 // fsd f<fs>, 0(sp)
+        rv_i(off, RV_SP, 2, d, 0x03)                // lw d, off(sp)
+        rv_i(8, RV_SP, 0, RV_SP, 0x13)              // addi sp, sp, 8
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: RV32D op on f0/f1 -> f0
+        if imm == 20 { rv_r(0x01, 1, 0, 7, 0, 0x53); return } // fadd.d f0, f0, f1
+        if imm == 21 { rv_r(0x05, 1, 0, 7, 0, 0x53); return } // fsub.d f0, f0, f1
+        if imm == 22 { rv_r(0x09, 1, 0, 7, 0, 0x53); return } // fmul.d f0, f0, f1
+        if imm == 23 { rv_r(0x0D, 1, 0, 7, 0, 0x53); return } // fdiv.d f0, f0, f1
+        if imm == 97 { rv_r(0x2D, 0, 0, 7, 0, 0x53); return } // fsqrt.d f0, f0
+        if imm == 26 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x69, 0, a_reg, 0, 0, 0x53)                  // fcvt.d.w f0, a_reg
+            return
+        }
+        if imm == 260 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x69, 1, a_reg, 0, 0, 0x53)                  // fcvt.d.wu f0, a_reg
+            return
+        }
+        if imm == 103 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x78, 0, a_reg, 0, 0, 0x53)                  // fmv.w.x f0, a_reg
+            rv_r(0x21, 0, 0, 0, 0, 0x53)                      // fcvt.d.s f0, f0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP: RV32D cmp / f64->s32 / f64->f32 -> GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        if imm == 27 {
+            rv_r(0x61, 0, 0, 1, d, 0x53)                      // fcvt.w.d d, f0 (RTZ)
+        } else if imm == 104 {
+            rv_r(0x20, 1, 0, 7, 0, 0x53)                      // fcvt.s.d f0, f0
+            rv_r(0x70, 0, 0, 0, d, 0x53)                      // fmv.x.w d, f0
+        } else if imm == 24 {
+            rv_r(0x51, 1, 0, 2, d, 0x53)                      // feq.d d, f0, f1
+        } else if imm == 99 {
+            rv_r(0x51, 1, 0, 2, d, 0x53)                      // feq.d d, f0, f1
+            rv_i(1, d, 4, d, 0x13)                            // xori d, d, 1
+        } else if imm == 25 {
+            rv_r(0x51, 1, 0, 1, d, 0x53)                      // flt.d d, f0, f1
+        } else if imm == 100 {
+            rv_r(0x51, 1, 0, 0, d, 0x53)                      // fle.d d, f0, f1
+        } else if imm == 101 {
+            rv_r(0x51, 0, 1, 1, d, 0x53)                      // flt.d d, f1, f0
+        } else {
+            rv_r(0x51, 0, 1, 0, d, 0x53)                      // fle.d d, f1, f0
+        }
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
     // ----- RV32F hardware f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
     if op == 20 || op == 21 || op == 22 || op == 23 {
         uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
@@ -3046,7 +3125,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:2810-2815). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3088-3093). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.

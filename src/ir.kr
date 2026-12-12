@@ -451,7 +451,7 @@ fn ir_vreg_fkind_set(uint64 vreg, uint64 fk) {
         uint8 b = fk
         unsafe { *(p as uint8) = b }
     }
-    if target_arch == 4 && fk == 1 {
+    if (target_arch == 2 || target_arch == 4 || target_arch == 5) && fk == 1 {
         ir_vreg_i64_set(vreg, 1)
     }
 }
@@ -6839,7 +6839,7 @@ fn ir_legalize_i64() {
                 uint64 sh = ir_i64_hi(s1)
                 ir_emit(IR_STATIC_STORE, 0, s1, 0, imm, cur_bb)
                 ir_emit(IR_STATIC_STORE, 0, sh, 0, imm + 4, cur_bb)
-            } else if target_arch == 4 && (op == 20 || op == 21 || op == 22 || op == 23) && (imm == 1 || d64 != 0) {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && (op == 20 || op == 21 || op == 22 || op == 23) && (imm == 1 || d64 != 0) {
                 uint64 d_hi = ir_i64_hi(dest)
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
@@ -6848,7 +6848,7 @@ fn ir_legalize_i64() {
                 ir_emit(IR_F64_OP, 0, 0, 0, op, cur_bb)
                 ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
                 ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
-            } else if target_arch == 4 && op == 97 {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && op == 97 {
                 // IR_FSQRT (f64)
                 uint64 d_hi = ir_i64_hi(dest)
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
@@ -6856,13 +6856,13 @@ fn ir_legalize_i64() {
                 ir_emit(IR_F64_OP, 0, 0, 0, 97, cur_bb)
                 ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
                 ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
-            } else if target_arch == 4 && (op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102) && (s1_64 != 0 || s2_64 != 0) {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && (op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102) && (s1_64 != 0 || s2_64 != 0) {
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 uint64 b_hi = ir_l64_get_hi(s2, cur_bb)
                 ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
                 ir_emit(IR_F64_PACK, 0, s2, b_hi, 1, cur_bb)
                 ir_emit(IR_F64_CMP, dest, 0, 0, op, cur_bb)
-            } else if target_arch == 4 && op == 26 {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && op == 26 {
                 // IR_ITOF: int -> f64
                 uint64 d_hi = ir_i64_hi(dest)
                 if s1_64 != 0 {
@@ -6891,7 +6891,7 @@ fn ir_legalize_i64() {
                     ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
                     ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
                 }
-            } else if target_arch == 4 && op == 27 && s1_64 != 0 {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && op == 27 && s1_64 != 0 {
                 // IR_FTOI: f64 -> int
                 uint64 a_hi = ir_i64_hi(s1)
                 ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
@@ -6901,13 +6901,13 @@ fn ir_legalize_i64() {
                     uint64 c31 = ir_new_vreg(); ir_emit(IR_CONST, c31, 0, 0, 31, cur_bb)
                     ir_emit(IR_SAR, d_hi, dest, c31, 0, cur_bb)
                 }
-            } else if target_arch == 4 && op == 103 {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && op == 103 {
                 // IR_F32TOF64
                 uint64 d_hi = ir_i64_hi(dest)
                 ir_emit(IR_F64_OP, 0, s1, 0, 103, cur_bb)
                 ir_emit(IR_F64_UNPACK_LO, dest, 0, 0, 0, cur_bb)
                 ir_emit(IR_F64_UNPACK_HI, d_hi, 0, 0, 0, cur_bb)
-            } else if target_arch == 4 && op == 104 {
+            } else if (target_arch == 2 || target_arch == 4 || target_arch == 5) && op == 104 {
                 // IR_F64TOF32
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
@@ -7132,7 +7132,7 @@ fn ir_lower_function(uint64 fn_node) {
         uint32 fn_rt = ast_data2(fn_node)
         if fn_rt != 0 {
             uint64 fn_rtk = tok_kind_at_raw(fn_rt)
-            if fn_rtk == 83 || fn_rtk == 87 || (target_arch == 4 && fn_rtk == 96) { ir_cur_fn_ret_i64 = 1 }
+            if fn_rtk == 83 || fn_rtk == 87 || ((target_arch == 2 || target_arch == 4 || target_arch == 5) && fn_rtk == 96) { ir_cur_fn_ret_i64 = 1 }
         }
     }
 
@@ -7190,7 +7190,7 @@ fn ir_lower_function(uint64 fn_node) {
             }
             uint64 ptk = tok_kind_at_raw(wpt)
             uint64 p_is_64 = 0
-            if target_word_size() == 4 && (ptk == 83 || ptk == 87 || (target_arch == 4 && ptk == 96)) { p_is_64 = 1 }
+            if target_word_size() == 4 && (ptk == 83 || ptk == 87 || ((target_arch == 2 || target_arch == 4 || target_arch == 5) && ptk == 96)) { p_is_64 = 1 }
             // AAPCS32: 64-bit scalars (u64/i64/f64) align to an even register/stack slot.
             if target_arch == 4 && p_is_64 != 0 && (param_idx & 1) != 0 {
                 param_idx = param_idx + 1

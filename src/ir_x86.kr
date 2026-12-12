@@ -19,7 +19,7 @@ static uint64 X86_EBP = 5
 static uint64 X86_ESI = 6
 static uint64 X86_EDI = 7
 
-static uint64 X86_OUT_ARGS_SIZE = 64  // 16 outgoing stack arg slots (4B each)
+static uint64 X86_OUT_ARGS_SIZE = 128 // 32 outgoing stack arg slots (4B each)
 static uint64 X86_SCRATCH_SIZE  = 32
 static uint64 ir_x86_array_base_neg = 0   // negative disp from ebp for stack arrays
 static uint64 ir_x86_scratch_neg    = 0   // negative disp from ebp for scratchpad
@@ -471,6 +471,136 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         else { x86_store_spill(X86_EAX, dest_v) }
         return
     }
+
+    // ----- SSE2 hardware f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: xmm<imm> = (src1=lo32, src2=hi32)
+        uint64 lo_r = x86_resolve_src(s1_v, X86_EAX)
+        uint64 hi_r = x86_resolve_src(s2_v, X86_ECX)
+        uint64 xd = imm & 1
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (xd << 3) | (lo_r & 7)) // movd xmm_d, lo_r
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xD0 | (hi_r & 7))             // movd xmm2, hi_r
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x62); emit_byte(0xC2 | (xd << 3))              // punpckldq xmm_d, xmm2
+        return
+    }
+    if op == 151 {
+        // IR_F64_UNPACK_LO: dest = lo32(xmm<imm>)
+        uint64 xs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0 | (xs << 3) | (d & 7))    // movd d, xmm_s
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 152 {
+        // IR_F64_UNPACK_HI: dest = hi32(xmm<imm>)
+        uint64 xs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x70); emit_byte(0xD0 | xs); emit_byte(0x01)    // pshufd xmm2, xmm_s, 1
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xD0 | (d & 7))                // movd d, xmm2
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: SSE2 f64 op on xmm0/xmm1 -> xmm0
+        if imm == 20 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x58); emit_byte(0xC1); return } // addsd xmm0, xmm1
+        if imm == 21 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5C); emit_byte(0xC1); return } // subsd xmm0, xmm1
+        if imm == 22 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x59); emit_byte(0xC1); return } // mulsd xmm0, xmm1
+        if imm == 23 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5E); emit_byte(0xC1); return } // divsd xmm0, xmm1
+        if imm == 97 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x51); emit_byte(0xC0); return } // sqrtsd xmm0, xmm0
+        if imm == 26 {
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xC0 | (a_reg & 7))        // cvtsi2sd xmm0, a_reg
+            return
+        }
+        if imm == 260 {
+            // Exact branchless u32 -> f64: ((u32 >> 16) * 65536.0) + (u32 & 0xFFFF)
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_ECX, a_reg)
+            x86_mov_rr(X86_EAX, X86_ECX)
+            emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)                                         // shr eax, 16
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xC0)                      // cvtsi2sd xmm0, eax
+            emit_byte(0x31); emit_byte(0xC0)                                                        // xor eax, eax
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xD0)                      // movd xmm2, eax (lo=0)
+            x86_mov_ri(X86_EDX, 0x40F00000)                                                         // hi(65536.0)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xDA)                      // movd xmm3, edx
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x62); emit_byte(0xD3)                      // punpckldq xmm2, xmm3
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x59); emit_byte(0xC2)                      // mulsd xmm0, xmm2
+            x86_mov_rr(X86_EAX, X86_ECX)
+            emit_byte(0x25); emit_u32_le(0xFFFF)                                                    // and eax, 0xFFFF
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xD0)                      // cvtsi2sd xmm2, eax
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x58); emit_byte(0xC2)                      // addsd xmm0, xmm2
+            return
+        }
+        if imm == 103 {
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7))        // movd xmm0, a_reg
+            emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)                      // cvtss2sd xmm0, xmm0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP: f64 cmp / f64->s32 / f64->f32 -> GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        if imm == 27 {
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2C); emit_byte(0xC0 | ((d & 7) << 3))     // cvttsd2si d, xmm0
+        } else if imm == 104 {
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)                      // cvtsd2ss xmm0, xmm0
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0 | (d & 7))            // movd d, xmm0
+        } else if imm == 24 {
+            // == (ordered: ZF=1 && PF=0)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0)                                       // sete al
+            emit_byte(0x0F); emit_byte(0x9B); emit_byte(0xC1)                                       // setnp cl
+            emit_byte(0x20); emit_byte(0xC8)                                                        // and al, cl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))                      // movzx d, al
+        } else if imm == 99 {
+            // != (unordered-true: ZF=0 || PF=1)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x95); emit_byte(0xC0)                                       // setne al
+            emit_byte(0x0F); emit_byte(0x9A); emit_byte(0xC1)                                       // setp cl
+            emit_byte(0x08); emit_byte(0xC8)                                                        // or al, cl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))                      // movzx d, al
+        } else if imm == 25 {
+            // < : ucomisd xmm1, xmm0; seta al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)                      // ucomisd xmm1, xmm0
+            emit_byte(0x0F); emit_byte(0x97); emit_byte(0xC0)                                       // seta al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else if imm == 100 {
+            // <= : ucomisd xmm1, xmm0; setae al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)                      // ucomisd xmm1, xmm0
+            emit_byte(0x0F); emit_byte(0x93); emit_byte(0xC0)                                       // setae al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else if imm == 101 {
+            // > : ucomisd xmm0, xmm1; seta al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x97); emit_byte(0xC0)                                       // seta al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else {
+            // >= : ucomisd xmm0, xmm1; setae al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x93); emit_byte(0xC0)                                       // setae al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        }
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_SET_EXEC (115): chmod(path, 0755) via Linux i386 SYS_chmod (15) -----
+    if op == 115 {
+        if target_os == 2 { return }
+        uint64 path_r = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x53)                     // push ebx
+        x86_mov_rr(X86_EBX, path_r)
+        x86_mov_ri(X86_ECX, 493)            // 0755
+        x86_mov_ri(X86_EAX, 15)             // SYS_chmod
+        emit_byte(0xCD); emit_byte(0x80)    // int 0x80
+        emit_byte(0x5B)                     // pop ebx
+        return
+    }
     if op == 27 || op == 108 {
         uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
         emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7)) // movd xmm0, a_reg
@@ -613,7 +743,7 @@ fn ir_emit_x86_32_insn(uint64 ii) {
             uint64 src_reg = x86_resolve_src(s1_v, phys_target)
             x86_mov_rr(phys_target, src_reg)
         } else {
-            if imm >= 16 { x86_err("error: x86: too many call args (>16)\n") }
+            if imm >= 32 { x86_err("error: x86: too many call args (>32)\n") }
             uint64 src_reg = x86_resolve_src(s1_v, X86_EAX)
             x86_str_esp(src_reg, imm * 4)
         }

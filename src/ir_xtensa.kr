@@ -2653,7 +2653,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCPY (72): byte copy loop -----
-    // Semantics (ir.kr:79, mirror of ir_riscv.kr:1858-1916): dest = returned
+    // Semantics (ir.kr:79, mirror of ir_riscv.kr:2096-2154): dest = returned
     // dst pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
     // (not a literal — same "len vreg in imm" convention riscv/arm64 use).
     // End-pointer loop (cur < end via bltu) rather than riscv's decrement

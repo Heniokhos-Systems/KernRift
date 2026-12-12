@@ -2,6 +2,7 @@
 # Usage:
 #   make              - build the compiler
 #   make test         - run test suite
+#   make test-32bit   - run all 32-bit architecture suites (arm32, x86, riscv32, xtensa)
 #   make gate         - run test suite with REQUIRE_FULL_RUN=1 (every skip fails): merge/release gate
 #   make install      - install to ~/.local/bin
 #   make dist         - create distribution binaries for all platforms
@@ -18,7 +19,7 @@ SRCS = src/lexer.kr src/ast.kr src/parser.kr src/codegen.kr \
        std/sha256.kr src/format_espimage.kr \
        src/runtime.kr src/formatter.kr src/x86_len_tables.kr src/main.kr
 
-.PHONY: all build kr-runner test gate install dist clean bootstrap check check-test-fake-red check-test-fake-sleep pe-gate apk-gate
+.PHONY: all build kr-runner test test-32bit gate install dist clean bootstrap check check-test-fake-red check-test-fake-sleep pe-gate apk-gate
 
 all: build kr-runner
 
@@ -169,6 +170,17 @@ pe-gate: build/krc2 build/kr-bin
 
 apk-gate: build/krc2
 	@bash tests/test_so_apk.sh ./build/krc2
+
+# Run all 5 dedicated 32-bit architecture suites (arm32, x86, riscv32, xtensa,
+# negative/stress, and x86_64-oracle differential + bidirectional C ABI parity).
+test-32bit: build/krc2
+	@echo "=== Running 32-bit test suites ==="
+	@bash tests/arm32/run_arm32_tests.sh ./build/krc2
+	@bash tests/x86/run_x86_tests.sh ./build/krc2
+	@bash tests/riscv32/run_rv32f_structs_tests.sh ./build/krc2
+	@bash tests/32bit_stress_and_negative.sh ./build/krc2
+	@bash tests/32bit_differential_parity.sh ./build/krc2
+	@echo "=== All 32-bit test suites passed ==="
 
 # Merge and release gate: the suite with REQUIRE_FULL_RUN=1, so a row that
 # could not run (no wine, no qemu, ...) is a FAIL naming what is missing,
