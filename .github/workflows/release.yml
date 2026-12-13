@@ -45,7 +45,7 @@ jobs:
           mv build/krc2.stable build/krc2
           chmod +x build/krc2
 
-      # The release guard (v2.11.1, #199 review). During a release train the
+      # The release guard (#199 review). During a release train the
       # CHANGELOG opens with `## vX.Y.Z (unreleased)` and the suite's
       # version_*_matches_changelog rows accept that while the binaries still
       # report the previous version. A tag must not ship in that state: no
@@ -200,20 +200,25 @@ jobs:
       matrix:
         runner: [macos-latest, macos-26-intel]
     runs-on: ${{ matrix.runner }}
+    # a hung download or a prompt fails the job instead of holding it for GitHub's 6 h default
+    timeout-minutes: 45
     # read-only: this job only installs and tests; nothing it runs can push
     permissions:
       contents: read
     steps:
       - name: Checkout main
         uses: actions/checkout@v5
+        timeout-minutes: 10
         with:
           ref: main
           persist-credentials: false
       - name: Generate the formula from the published release
+        timeout-minutes: 5
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           bash scripts/update-packaging.sh "$VERSION"
       - name: brew install + brew test
+        timeout-minutes: 30
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_FROM_API: "1"
