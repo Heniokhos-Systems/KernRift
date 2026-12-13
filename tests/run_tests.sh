@@ -42182,6 +42182,65 @@ if [ -z "$ME_NA" ]; then
 fi
 me_row linux_no_errno_fixup "$ME_W" "$ME_C Linux and Android images: no fixup, no x16 trap"
 
+# The fixup itself, after EVERY trap the compiler emits for macOS: x86_64
+# `jae +3 ; neg rax`, arm64 `cneg x0, x0, hs`. calls.kr reaches the builtins
+# (exec, set_executable and time_ns emit their svc by another route than the
+# rest), traps.kr the --debug traps.
+for ME_V in "x86_64 ir" "x86_64 legacy" "arm64 ir" "arm64 legacy" "x86_64 obj" "arm64 obj"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_W=""; ME_S=""
+    ME_F=--emit=macho; [ $ME_B = legacy ] && ME_F="--legacy --emit=macho"; [ $ME_B = obj ] && ME_F="--target=macos -c"
+    if [ -z "$ME_NA" ]; then
+        for ME_P in "calls 31" "traps 5 --debug"; do
+            read -r ME_P ME_N ME_D2 <<< "$ME_P"
+            me_scan $ME_P --arch=$ME_A $ME_F $ME_D2
+            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -ge $ME_N ]; then
+                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}"
+            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N;"; fi
+        done
+    fi
+    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every trap is followed by its fixup:$ME_S"
+done
+
+# alloc tests the carry itself. The fixup comes first and must leave it alone:
+# trap, fixup, then jb / b.cs, with at most the x86_64 IR path's pop between.
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan calls --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in *" alloc=3 alloc_ok=3 "*) : ;; *) ME_W="$ME_W $ME_A $ME_B: $ME_O, want alloc=3 alloc_ok=3;" ;; esac
+        done
+    fi
+    me_row macos_errno_alloc_carry_order_$ME_A "$ME_W" "trap, fixup, carry test at all 3 allocs, IR and --legacy"
+done
+
+# A fat binary: both macOS slices carry the fixup, no other slice does.
+ME_W=""; ME_S=""
+if [ -z "$ME_NA" ]; then
+    rm -rf $ME_D/f.krbo $ME_D/sl
+    $KRC_RAW_CC --debug "$DIR/macos_errno/traps.kr" -o $ME_D/f.krbo > /dev/null 2>&1
+    python3 -I "$DIR/helpers/krbo_slices.py" $ME_D/f.krbo $ME_D/sl > /dev/null 2>&1
+    for ME_P in mac-x64 mac-arm64 linux-x64 linux-arm64 android-x64 android-arm64 win-x64 win-arm64; do
+        ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/sl/$ME_P 2>&1)
+        case "$ME_P $ME_O" in mac-x64\ traps=5\ fixed=5\ *|mac-arm64\ traps=9\ fixed=9\ *|linux-x64\ traps=5\ fixed=0\ *|android-x64\ traps=5\ fixed=0\ *|linux-arm64\ traps=9\ fixed=0\ *|android-arm64\ traps=9\ fixed=0\ *|win-*\ fixed=0\ *) ME_S="$ME_S $ME_P" ;;
+            *) ME_W="$ME_W $ME_P: $ME_O;" ;; esac
+    done
+fi
+me_row macos_errno_fixup_fat_slices "$ME_W" "fixups in the two macOS slices only; slices:$ME_S"
+
+# A trap the programmer types in inline asm stays raw: 3 traps, 2 of them the
+# compiler's own (exit, and the end of main).
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan typed_$ME_A --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in "traps=3 fixed=2 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want traps=3 fixed=2;" ;; esac
+        done
+    fi
+    me_row macos_errno_inline_asm_raw_$ME_A "$ME_W" "the typed trap has no fixup, the compiler's two do"
+done
+
 # #456: the arm64 IR --debug bounds check's b.lo landed ON the trap's svc, so
 # every IN-BOUNDS access repeated the last syscall. Structure: the branch over
 # each --debug trap lands right after it, on all three Unix targets.

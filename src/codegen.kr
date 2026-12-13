@@ -887,6 +887,19 @@ fn emit_x86_syscall_insn(uint64 what) {
     }
     emit_byte(0x0F)
     emit_byte(0x05)
+    if target_os == 1 && what != 0 { emit_x86_darwin_errno_fixup() }
+}
+
+// Darwin reports a failed syscall with CF set and a POSITIVE errno in rax;
+// every consumer (std's is_errno, `fd > 0xFFFFFFFF` tests, user code) expects
+// Linux's -errno. So each trap the compiler injects for macOS is followed by
+// `jae +3 ; neg rax` (#164). The errno NUMBERS stay Darwin's. A trap typed in
+// inline asm (what == 0) stays raw.
+// CF survives: on success nothing runs; on failure rax is non-zero, so `neg`
+// sets CF again. alloc's `jc` (emit_x86_alloc_fail_jcc) relies on that.
+fn emit_x86_darwin_errno_fixup() {
+    emit_byte(0x73); emit_byte(0x03)                        // jae +3 (CF = 0)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
 // ---------------------------------------------------------------------------
@@ -913,15 +926,15 @@ fn emit_x86_syscall_insn(uint64 what) {
 // THREE failure conventions, deliberately NOT unified:
 //
 //   Linux/Android  rax in [-4095, -1]        cmp rax,-4096 ; ja
-//   macOS          CF set, POSITIVE errno    jc
+//   macOS          CF set (rax = -errno)     jc
 //   Windows        VirtualAlloc returns NULL test rax,rax ; jz
 //
-// Darwin is the one that cannot share the Linux test: its BSD syscall ABI
-// reports failure with the carry flag and a POSITIVE errno, so `mmap` failure
-// leaves rax = 12 and the errno-range compare reads that as SUCCESS — the
-// header store would then write to address 12. Nothing that writes EFLAGS may
-// be emitted between the SYSCALL and this call; POP does not touch EFLAGS, so
-// the IR path's stack rebalance may legally precede it.
+// Darwin's BSD syscall ABI reports failure with the carry flag and a POSITIVE
+// errno. emit_x86_darwin_errno_fixup, right after the SYSCALL, has already made
+// that -errno and leaves CF as the kernel set it, so the carry is still the
+// direct test here. Nothing else that writes EFLAGS may be emitted between the
+// SYSCALL and this call; POP does not touch EFLAGS, so the IR path's stack
+// rebalance may legally precede it.
 fn emit_x86_alloc_fail_jcc() -> uint64 {
     if target_os == 2 {
         emit_byte(0x48); emit_byte(0x85); emit_byte(0xC0)   // test rax, rax
