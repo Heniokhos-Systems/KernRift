@@ -654,6 +654,24 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         emit_byte(0x5B)                     // pop ebx
         return
     }
+
+    // ----- IR_MODULE_PATH (146): Win32 GetModuleFileNameA(NULL, buf, size) -----
+    if op == 146 {
+        if target_os == 2 {
+            uint64 mp_buf_r = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_ECX, mp_buf_r)
+            uint64 mp_sz_r = x86_resolve_src(s2_v, X86_EDX)
+            emit_byte(0x50 | (mp_sz_r & 7))   // push size
+            emit_byte(0x51)                   // push buf (ecx)
+            emit_byte(0x6A); emit_byte(0)     // push NULL
+            x86_win_iat_call(11)              // GetModuleFileNameA -> eax = len
+        } else {
+            x86_mov_ri(X86_EAX, 0)
+        }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
     if op == 27 || op == 108 {
         uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
         emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7)) // movd xmm0, a_reg
@@ -1433,26 +1451,101 @@ fn ir_x86_gen(uint64 fn_node) {
         uint64 wnt_tr = fn_name_tok_tr
         if tok_matches(wnt_tr, "main", 4) != 0 && freestanding == 0 {
             uint64 argc_off = static_lookup_by_name("cli_argc", 8)
-            if argc_off != 0xFFFFFFFF {
-                x86_ldr_ebp(X86_EAX, 4)
-                x86_emit_addr_fixup(X86_ECX, 1, argc_off)
-                emit_byte(0x89); emit_byte(0x01) // mov [ecx], eax
-            }
             uint64 argv_off = static_lookup_by_name("cli_argv", 8)
-            if argv_off != 0xFFFFFFFF {
-                x86_lea_ebp(X86_EAX, 8)
-                x86_emit_addr_fixup(X86_ECX, 1, argv_off)
-                emit_byte(0x89); emit_byte(0x01)
-            }
-            uint64 envp_off = static_lookup_by_name("cli_envp", 8)
-            if envp_off != 0xFFFFFFFF {
-                x86_ldr_ebp(X86_EAX, 4)          // argc
-                emit_byte(0x40)                  // inc eax (argc + 1)
-                emit_byte(0xC1); emit_byte(0xE0); emit_byte(2) // shl eax, 2
-                x86_lea_ebp(X86_EDX, 8)          // &argv[0]
-                emit_byte(0x01); emit_byte(0xD0) // add eax, edx
-                x86_emit_addr_fixup(X86_ECX, 1, envp_off)
-                emit_byte(0x89); emit_byte(0x01)
+            if target_os == 2 {
+                // Win32: parse GetCommandLineA() into a 4-byte-stride argv[] array
+                if argc_off != 0xFFFFFFFF || argv_off != 0xFFFFFFFF {
+                    x86_win_iat_call(10)                       // GetCommandLineA -> eax
+                    x86_mov_rr(X86_ESI, X86_EAX)               // esi = cmdline
+                    emit_byte(0x6A); emit_byte(4)              // PAGE_READWRITE
+                    emit_byte(0x68); emit_u32_le(0x3000)       // MEM_COMMIT|MEM_RESERVE
+                    emit_byte(0x68); emit_u32_le(65536)        // 4KB argv ptrs + 60KB arg strings
+                    emit_byte(0x6A); emit_byte(0)              // NULL
+                    x86_win_iat_call(3)                        // VirtualAlloc -> eax = buf
+                    x86_mov_rr(X86_EBX, X86_EAX)               // ebx = argv_buf
+                    x86_mov_rr(X86_EDI, X86_EAX)
+                    emit_byte(0x81); emit_byte(0xC7); emit_u32_le(4096) // edi = buf + 4096
+                    x86_mov_ri(X86_EDX, 0)                     // edx = argc = 0
+                    // skip_ws:
+                    uint64 l_skip = out_len
+                    emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+                    emit_byte(0x84); emit_byte(0xC0)           // test al, al
+                    emit_byte(0x74); uint64 j_done = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x20)           // cmp al, ' '
+                    emit_byte(0x74); uint64 j_ws1 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x09)           // cmp al, '\t'
+                    emit_byte(0x75); uint64 j_arg = out_len; emit_byte(0)
+                    patch_u8(j_ws1, (out_len - (j_ws1 + 1)) & 0xFF)
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_skip - (out_len + 1)) & 0xFF)
+                    // start_arg:
+                    patch_u8(j_arg, (out_len - (j_arg + 1)) & 0xFF)
+                    // mov [ebx + edx*4], edi (89 3C 93)
+                    emit_byte(0x89); emit_byte(0x3C); emit_byte(0x93)
+                    emit_byte(0x42)                            // inc edx
+                    x86_mov_ri(X86_ECX, 0)                     // ecx = in_quote = 0
+                    // copy_ch:
+                    uint64 l_copy = out_len
+                    emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+                    emit_byte(0x84); emit_byte(0xC0)           // test al, al
+                    emit_byte(0x74); uint64 j_endarg1 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x22)           // cmp al, '"'
+                    emit_byte(0x75); uint64 j_notq = out_len; emit_byte(0)
+                    emit_byte(0x83); emit_byte(0xF1); emit_byte(0x01) // xor ecx, 1
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_copy - (out_len + 1)) & 0xFF)
+                    patch_u8(j_notq, (out_len - (j_notq + 1)) & 0xFF)
+                    emit_byte(0x85); emit_byte(0xC9)           // test ecx, ecx
+                    emit_byte(0x75); uint64 j_store = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x20)           // cmp al, ' '
+                    emit_byte(0x74); uint64 j_endarg2 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x09)           // cmp al, '\t'
+                    emit_byte(0x74); uint64 j_endarg3 = out_len; emit_byte(0)
+                    patch_u8(j_store, (out_len - (j_store + 1)) & 0xFF)
+                    emit_byte(0x88); emit_byte(0x07)           // mov [edi], al
+                    emit_byte(0x47)                            // inc edi
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_copy - (out_len + 1)) & 0xFF)
+                    // end_arg:
+                    uint64 l_endarg = out_len
+                    patch_u8(j_endarg1, (l_endarg - (j_endarg1 + 1)) & 0xFF)
+                    patch_u8(j_endarg2, (l_endarg - (j_endarg2 + 1)) & 0xFF)
+                    patch_u8(j_endarg3, (l_endarg - (j_endarg3 + 1)) & 0xFF)
+                    emit_byte(0xC6); emit_byte(0x07); emit_byte(0x00) // mov byte [edi], 0
+                    emit_byte(0x47)                            // inc edi
+                    emit_byte(0xEB); emit_byte((l_skip - (out_len + 1)) & 0xFF)
+                    // done:
+                    patch_u8(j_done, (out_len - (j_done + 1)) & 0xFF)
+                    if argc_off != 0xFFFFFFFF {
+                        x86_emit_addr_fixup(X86_ECX, 1, argc_off)
+                        emit_byte(0x89); emit_byte(0x11)       // mov [ecx], edx
+                    }
+                    if argv_off != 0xFFFFFFFF {
+                        x86_emit_addr_fixup(X86_ECX, 1, argv_off)
+                        emit_byte(0x89); emit_byte(0x19)       // mov [ecx], ebx
+                    }
+                }
+            } else {
+                if argc_off != 0xFFFFFFFF {
+                    x86_ldr_ebp(X86_EAX, 4)
+                    x86_emit_addr_fixup(X86_ECX, 1, argc_off)
+                    emit_byte(0x89); emit_byte(0x01) // mov [ecx], eax
+                }
+                if argv_off != 0xFFFFFFFF {
+                    x86_lea_ebp(X86_EAX, 8)
+                    x86_emit_addr_fixup(X86_ECX, 1, argv_off)
+                    emit_byte(0x89); emit_byte(0x01)
+                }
+                uint64 envp_off = static_lookup_by_name("cli_envp", 8)
+                if envp_off != 0xFFFFFFFF {
+                    x86_ldr_ebp(X86_EAX, 4)          // argc
+                    emit_byte(0x40)                  // inc eax (argc + 1)
+                    emit_byte(0xC1); emit_byte(0xE0); emit_byte(2) // shl eax, 2
+                    x86_lea_ebp(X86_EDX, 8)          // &argv[0]
+                    emit_byte(0x01); emit_byte(0xD0) // add eax, edx
+                    x86_emit_addr_fixup(X86_ECX, 1, envp_off)
+                    emit_byte(0x89); emit_byte(0x01)
+                }
             }
         }
     }

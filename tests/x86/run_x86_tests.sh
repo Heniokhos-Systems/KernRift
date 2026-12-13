@@ -791,5 +791,40 @@ else
     fail "16_baremetal_mb1 (compile/PIC check failed: $(cat "$TMP/16.err"))"
 fi
 
+# 17. Win32 PE32 CLI args (GetCommandLineA parser with quoted args)
+cat > "$TMP/17_pe32_cli.kr" << 'EOF'
+static u32 cli_argc = 0
+static u32 cli_argv = 0
+fn main() -> u32 {
+    if cli_argc != 4 { return 1 }
+    u32 a1 = 0; u32 a2 = 0; u32 a3 = 0
+    unsafe { *((cli_argv + 4) as u32) -> a1 }
+    unsafe { *((cli_argv + 8) as u32) -> a2 }
+    unsafe { *((cli_argv + 12) as u32) -> a3 }
+    if str_eq(a1, "alpha") != 1 { return 2 }
+    if str_eq(a2, "hello world") != 1 { return 3 }
+    if str_eq(a3, "omega") != 1 { return 4 }
+    println_str(a2)
+    return 42
+}
+EOF
+if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >/dev/null 2>"$TMP/17.err"; then
+    if command -v wine >/dev/null 2>&1; then
+        set +e
+        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
+        RC17=$?
+        set -e
+        if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
+            ok "17_pe32_cli (Win32 PE32 GetCommandLineA + quoted args live under wine, rc=42)"
+        else
+            fail "17_pe32_cli (wine rc=$RC17 out='$OUT17')"
+        fi
+    else
+        ok "17_pe32_cli (Win32 PE32 CLI compiled; wine not installed for runtime check)"
+    fi
+else
+    fail "17_pe32_cli (compile failed: $(cat "$TMP/17.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

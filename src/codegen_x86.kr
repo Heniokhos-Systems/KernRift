@@ -258,19 +258,24 @@ static uint64 x86_pe_iat_cap    = 0
 fn x86_win_iat_call(uint64 slot) {
     // call dword ptr [imm32] (FF 15 disp32) — patched in pe_finalize_x86
     if x86_pe_iat_cap == 0 {
-        x86_pe_iat_cap = 256
+        x86_pe_iat_cap = 1024
         x86_pe_iat_fixups = cg_alloc_or_die(x86_pe_iat_cap * 8, "x86 pe iat fixups")
+    } else if x86_pe_iat_count >= x86_pe_iat_cap {
+        uint64 new_cap = x86_pe_iat_cap * 2
+        uint64 new_buf = cg_alloc_or_die(new_cap * 8, "x86 pe iat fixups grow")
+        memcpy(new_buf, x86_pe_iat_fixups, x86_pe_iat_cap * 8)
+        dealloc(x86_pe_iat_fixups)
+        x86_pe_iat_fixups = new_buf
+        x86_pe_iat_cap = new_cap
     }
     emit_byte(0xFF); emit_byte(0x15)
     uint64 site = out_len
     emit_u32_le(0)
-    if x86_pe_iat_count < x86_pe_iat_cap {
-        uint64 ep = x86_pe_iat_fixups + x86_pe_iat_count * 8
-        uint32 s32 = site; uint32 sl32 = slot
-        unsafe { *(ep as uint32) = s32 }
-        unsafe { *((ep + 4) as uint32) = sl32 }
-        x86_pe_iat_count = x86_pe_iat_count + 1
-    }
+    uint64 ep = x86_pe_iat_fixups + x86_pe_iat_count * 8
+    uint32 s32 = site; uint32 sl32 = slot
+    unsafe { *(ep as uint32) = s32 }
+    unsafe { *((ep + 4) as uint32) = sl32 }
+    x86_pe_iat_count = x86_pe_iat_count + 1
 }
 
 fn x86_pe_emit_cstr(uint64 s) {
@@ -326,8 +331,8 @@ fn emit_pe_headers_x86() -> uint64 {
     emit_u32_le(0)               // @152 CheckSum
     emit_u16_le(3)               // @156 Subsystem = WINDOWS_CUI
     emit_u16_le(0x0100)          // @158 DllCharacteristics = NX_COMPAT (non-ASLR)
-    emit_u32_le(0x100000)        // SizeOfStackReserve
-    emit_u32_le(0x1000)          // SizeOfStackCommit
+    emit_u32_le(0x800000)        // SizeOfStackReserve (8 MiB)
+    emit_u32_le(0x100000)        // SizeOfStackCommit (1 MiB, avoids >4KB frame guard-page fault)
     emit_u32_le(0x100000)        // SizeOfHeapReserve
     emit_u32_le(0x1000)          // SizeOfHeapCommit
     emit_u32_le(0)               // LoaderFlags
@@ -371,11 +376,12 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 text_pages = (text_vsize + 0xFFF) & ~0xFFF
     uint64 idata_rva = 0x1000 + text_pages
 
-    // ---- Emit .idata (KERNEL32.DLL: 10 imports: ExitProcess, GetStdHandle, WriteFile,
-    // VirtualAlloc, VirtualFree, CreateFileA, ReadFile, GetFileSize, CloseHandle, GetTickCount) ----
+    // ---- Emit .idata (KERNEL32.DLL: 12 imports: ExitProcess, GetStdHandle, WriteFile,
+    // VirtualAlloc, VirtualFree, CreateFileA, ReadFile, GetFileSize, CloseHandle, GetTickCount,
+    // GetCommandLineA, GetModuleFileNameA) ----
     uint64 ilt_rva = idata_rva + 40
-    uint64 iat_rva = idata_rva + 84
-    uint64 dll_rva = idata_rva + 128
+    uint64 iat_rva = idata_rva + 92
+    uint64 dll_rva = idata_rva + 144
 
     // Import Descriptor 0 (KERNEL32.DLL) [0..20)
     emit_u32_le(ilt_rva)         // OriginalFirstThunk
@@ -387,17 +393,17 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 z = 0
     while z < 5 { emit_u32_le(0); z = z + 1 }
 
-    // Reserve ILT [40..84) and IAT [84..128) (11 x u32 each)
+    // Reserve ILT [40..92) and IAT [92..144) (13 x u32 each)
     uint64 ilt_file = out_len
-    z = 0; while z < 11 { emit_u32_le(0); z = z + 1 }
+    z = 0; while z < 13 { emit_u32_le(0); z = z + 1 }
     uint64 iat_file = out_len
-    z = 0; while z < 11 { emit_u32_le(0); z = z + 1 }
+    z = 0; while z < 13 { emit_u32_le(0); z = z + 1 }
 
-    // DLL Name [128..144)
+    // DLL Name [144..160)
     x86_pe_emit_cstr("KERNEL32.DLL")
-    while out_len < idata_file_off + 144 { emit_byte(0) }
+    while out_len < idata_file_off + 160 { emit_byte(0) }
 
-    // Hint/Name entries for slots 0..9
+    // Hint/Name entries for slots 0..11
     uint64 hn0 = idata_rva + (out_len - idata_file_off)
     emit_u16_le(0); x86_pe_emit_cstr("ExitProcess")
     if (out_len & 1) != 0 { emit_byte(0) }
@@ -428,17 +434,25 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     uint64 hn9 = idata_rva + (out_len - idata_file_off)
     emit_u16_le(0); x86_pe_emit_cstr("GetTickCount")
     if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn10 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetCommandLineA")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn11 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetModuleFileNameA")
+    if (out_len & 1) != 0 { emit_byte(0) }
 
-    patch_u32(ilt_file + 0,  hn0); patch_u32(iat_file + 0,  hn0)
-    patch_u32(ilt_file + 4,  hn1); patch_u32(iat_file + 4,  hn1)
-    patch_u32(ilt_file + 8,  hn2); patch_u32(iat_file + 8,  hn2)
-    patch_u32(ilt_file + 12, hn3); patch_u32(iat_file + 12, hn3)
-    patch_u32(ilt_file + 16, hn4); patch_u32(iat_file + 16, hn4)
-    patch_u32(ilt_file + 20, hn5); patch_u32(iat_file + 20, hn5)
-    patch_u32(ilt_file + 24, hn6); patch_u32(iat_file + 24, hn6)
-    patch_u32(ilt_file + 28, hn7); patch_u32(iat_file + 28, hn7)
-    patch_u32(ilt_file + 32, hn8); patch_u32(iat_file + 32, hn8)
-    patch_u32(ilt_file + 36, hn9); patch_u32(iat_file + 36, hn9)
+    patch_u32(ilt_file + 0,  hn0);  patch_u32(iat_file + 0,  hn0)
+    patch_u32(ilt_file + 4,  hn1);  patch_u32(iat_file + 4,  hn1)
+    patch_u32(ilt_file + 8,  hn2);  patch_u32(iat_file + 8,  hn2)
+    patch_u32(ilt_file + 12, hn3);  patch_u32(iat_file + 12, hn3)
+    patch_u32(ilt_file + 16, hn4);  patch_u32(iat_file + 16, hn4)
+    patch_u32(ilt_file + 20, hn5);  patch_u32(iat_file + 20, hn5)
+    patch_u32(ilt_file + 24, hn6);  patch_u32(iat_file + 24, hn6)
+    patch_u32(ilt_file + 28, hn7);  patch_u32(iat_file + 28, hn7)
+    patch_u32(ilt_file + 32, hn8);  patch_u32(iat_file + 32, hn8)
+    patch_u32(ilt_file + 36, hn9);  patch_u32(iat_file + 36, hn9)
+    patch_u32(ilt_file + 40, hn10); patch_u32(iat_file + 40, hn10)
+    patch_u32(ilt_file + 44, hn11); patch_u32(iat_file + 44, hn11)
 
     uint64 idata_vsize = out_len - idata_file_off
     while (out_len & 0x1FF) != 0 { emit_byte(0) }
