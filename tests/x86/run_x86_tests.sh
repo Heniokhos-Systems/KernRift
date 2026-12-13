@@ -729,5 +729,67 @@ fn main() -> u32 {
 EOF
 run_x86_test "15_sse2_f64" "$TMP/15_sse2_f64.kr" 42
 
+# 16. Bare-metal --emit=image (PIC flat binary + Multiboot1 32-bit stub + SSE2 f64 boot on qemu-system-i386)
+cat > "$TMP/16_baremetal_mb1.kr" << 'EOF'
+static u32 sen = 0
+fn outb(u32 port, u32 val) {
+    asm { "out dx, al" } in(port -> edx, val -> eax)
+}
+fn putc(u32 c) { outb(0x3F8, c) }
+fn puts(u32 s) {
+    u32 i = 0
+    while true {
+        u8 ch = 0
+        unsafe { *((s + i) as u8) -> ch }
+        if ch == 0 { break }
+        putc(ch)
+        i = i + 1
+    }
+}
+fn putu(u32 n) {
+    u8[16] buf
+    u32 len = fmt_uint(buf, n)
+    u32 i = 0
+    while i < len {
+        u8 ch = 0
+        unsafe { *((buf + i) as u8) -> ch }
+        putc(ch)
+        i = i + 1
+    }
+}
+fn stamp(u32 v) -> u32 { return v + 9 }
+fn _start() -> u32 {
+    sen = 2000000007
+    sen = stamp(sen)
+    f64 r = sqrt_f64(2.0)
+    u32 r_scaled = f64_to_int(r * 1000000000.0)
+    puts("X86-BM:")
+    putu(sen)
+    puts(":F64:")
+    putu(r_scaled)
+    puts("\n")
+    return 0
+}
+EOF
+if "$KRC" --arch=x86 --target=none --emit=image --load-addr=0x100000 "$TMP/16_baremetal_mb1.kr" -o "$TMP/16_pic1.img" >/dev/null 2>"$TMP/16.err" \
+   && "$KRC" --arch=x86 --target=none --emit=image --load-addr=0x200000 "$TMP/16_baremetal_mb1.kr" -o "$TMP/16_pic2.img" >/dev/null 2>>"$TMP/16.err" \
+   && cmp -s "$TMP/16_pic1.img" "$TMP/16_pic2.img" \
+   && "$KRC" --arch=x86 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000 "$TMP/16_baremetal_mb1.kr" -o "$TMP/16_mb1.img" >/dev/null 2>>"$TMP/16.err"; then
+    if command -v qemu-system-i386 >/dev/null 2>&1; then
+        set +e
+        OUT16="$(timeout 3 qemu-system-i386 -kernel "$TMP/16_mb1.img" -nographic -serial stdio -monitor none -no-reboot </dev/null 2>/dev/null)"
+        set -e
+        if printf '%s' "$OUT16" | grep -q "X86-BM:2000000016:F64:1414213562"; then
+            ok "16_baremetal_mb1 (PIC flat image + Multiboot1 stub + SSE2 f64 live boot on qemu-system-i386)"
+        else
+            fail "16_baremetal_mb1 (qemu-system-i386 serial='$OUT16')"
+        fi
+    else
+        ok "16_baremetal_mb1 (PIC flat image + Multiboot1 stub built; qemu-system-i386 not installed)"
+    fi
+else
+    fail "16_baremetal_mb1 (compile/PIC check failed: $(cat "$TMP/16.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

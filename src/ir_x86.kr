@@ -144,8 +144,8 @@ fn x86_store_spill(uint64 reg, uint64 vreg) {
 
 fn x86_emit_addr_fixup(uint64 rd, uint64 table_sel, uint64 payload) {
     uint64 site = 0
-    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 {
-        // Position-independent (ET_DYN .so / .apk):
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 {
+        // Position-independent (ET_REL -c / --emit=image / ET_DYN .so / .apk):
         //   call +0            (E8 00 00 00 00) -> pushes call_end = site - 3
         //   pop rd             (58 | rd)
         //   add rd, disp32     (81 (C0|rd) disp32) where disp32 = target - (site - 3)
@@ -201,12 +201,61 @@ fn ir_x86_32_syscall_nr(uint64 abstract_nr) -> uint64 {
     return abstract_nr
 }
 
+fn x86_32_asm_match(uint64 p, uint64 end, uint64 lit, uint64 lit_len) -> uint64 {
+    // Trim leading/trailing ASCII whitespace inside the quoted asm string
+    while p < end {
+        uint8 c = 0
+        unsafe { *((cg_source + p) as uint8) -> c }
+        if c == 32 || c == 9 { p = p + 1 } else { break }
+    }
+    while end > p {
+        uint8 c = 0
+        unsafe { *((cg_source + end - 1) as uint8) -> c }
+        if c == 32 || c == 9 { end = end - 1 } else { break }
+    }
+    if (end - p) != lit_len { return 0 }
+    uint64 i = 0
+    while i < lit_len {
+        uint8 a = 0; uint8 b = 0
+        unsafe { *((cg_source + p + i) as uint8) -> a }
+        unsafe { *((lit + i) as uint8) -> b }
+        if a != b { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
 fn asm_emit_x86_32(uint64 str_tok) {
     uint64 ts = tok_text_start(str_tok)
     uint64 tl = tok_text_len(str_tok)
-    if tl < 4 { return }
+    if tl < 2 { return }
     uint64 p = ts + 1
     uint64 end = ts + tl - 1
+    // Bare-metal IA-32 mnemonics (port I/O, flags, halt, barriers, system)
+    if x86_32_asm_match(p, end, "out dx, al", 10) != 0 { emit_byte(0xEE); return }
+    if x86_32_asm_match(p, end, "out dx, ax", 10) != 0 { emit_byte(0x66); emit_byte(0xEF); return }
+    if x86_32_asm_match(p, end, "out dx, eax", 11) != 0 { emit_byte(0xEF); return }
+    if x86_32_asm_match(p, end, "in al, dx", 9) != 0 { emit_byte(0xEC); return }
+    if x86_32_asm_match(p, end, "in ax, dx", 9) != 0 { emit_byte(0x66); emit_byte(0xED); return }
+    if x86_32_asm_match(p, end, "in eax, dx", 10) != 0 { emit_byte(0xED); return }
+    if x86_32_asm_match(p, end, "cli", 3) != 0 { emit_byte(0xFA); return }
+    if x86_32_asm_match(p, end, "sti", 3) != 0 { emit_byte(0xFB); return }
+    if x86_32_asm_match(p, end, "hlt", 3) != 0 { emit_byte(0xF4); return }
+    if x86_32_asm_match(p, end, "nop", 3) != 0 { emit_byte(0x90); return }
+    if x86_32_asm_match(p, end, "pause", 5) != 0 { emit_byte(0xF3); emit_byte(0x90); return }
+    if x86_32_asm_match(p, end, "cld", 3) != 0 { emit_byte(0xFC); return }
+    if x86_32_asm_match(p, end, "std", 3) != 0 { emit_byte(0xFD); return }
+    if x86_32_asm_match(p, end, "ret", 3) != 0 { emit_byte(0xC3); return }
+    if x86_32_asm_match(p, end, "iretd", 5) != 0 { emit_byte(0xCF); return }
+    if x86_32_asm_match(p, end, "cpuid", 5) != 0 { emit_byte(0x0F); emit_byte(0xA2); return }
+    if x86_32_asm_match(p, end, "rdtsc", 5) != 0 { emit_byte(0x0F); emit_byte(0x31); return }
+    if x86_32_asm_match(p, end, "wbinvd", 6) != 0 { emit_byte(0x0F); emit_byte(0x09); return }
+    if x86_32_asm_match(p, end, "mfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0); return }
+    if x86_32_asm_match(p, end, "lfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xE8); return }
+    if x86_32_asm_match(p, end, "sfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF8); return }
+    if x86_32_asm_match(p, end, "ud2", 3) != 0 { emit_byte(0x0F); emit_byte(0x0B); return }
+    // Hex byte passthrough ("0x90 0xF4 ...")
+    uint64 emitted = 0
     while p < end {
         uint8 ch = 0
         unsafe { *((cg_source + p) as uint8) -> ch }
@@ -226,10 +275,14 @@ fn asm_emit_x86_32(uint64 str_tok) {
                     else { break }
                 }
                 emit_byte(val & 0xFF)
+                emitted = emitted + 1
                 continue
             }
         }
         p = p + 1
+    }
+    if emitted == 0 && end > (ts + 1) {
+        x86_err("error: x86: unsupported inline asm mnemonic (use a supported IA-32 mnemonic or 0xNN hex bytes)\n")
     }
 }
 
@@ -1554,7 +1607,7 @@ fn x86_va_base() -> uint64 {
 
 fn resolve_string_fixups_x86(uint64 str_start) {
     uint64 pic = 0
-    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < str_fixup_count {
@@ -1573,7 +1626,7 @@ fn resolve_string_fixups_x86(uint64 str_start) {
 
 fn resolve_static_fixups_x86(uint64 data_start) {
     uint64 pic = 0
-    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < static_fixup_count {
@@ -1592,7 +1645,7 @@ fn resolve_static_fixups_x86(uint64 data_start) {
 
 fn resolve_fnaddr_fixups_x86() {
     uint64 pic = 0
-    if cg_emit_mode == 3 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
     uint64 vbase = x86_va_base()
     uint64 i = 0
     while i < fnaddr_fixup_count {

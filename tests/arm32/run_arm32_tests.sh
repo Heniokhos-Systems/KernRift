@@ -569,5 +569,66 @@ fn main() -> u32 {
 EOF
 run_qemu_test "13_vfp_f64" "$TMP/13_vfp_f64.kr" 42
 
+# 14. Bare-metal --emit=image (PIC flat binary + ARM Linux zImage header + VFPv3-D16 boot on qemu-system-arm)
+cat > "$TMP/14_baremetal_zimage.kr" << 'EOF'
+static u32 sen = 0
+fn putc(u32 c) {
+    volatile { *(0x09000000 as u32) = c }
+}
+fn puts(u32 s) {
+    u32 i = 0
+    while true {
+        u8 ch = 0
+        unsafe { *((s + i) as u8) -> ch }
+        if ch == 0 { break }
+        putc(ch)
+        i = i + 1
+    }
+}
+fn putu(u32 n) {
+    u8[16] buf
+    u32 len = fmt_uint(buf, n)
+    u32 i = 0
+    while i < len {
+        u8 ch = 0
+        unsafe { *((buf + i) as u8) -> ch }
+        putc(ch)
+        i = i + 1
+    }
+}
+fn stamp(u32 v) -> u32 { return v + 9 }
+fn _start() -> u32 {
+    sen = 1000000007
+    sen = stamp(sen)
+    f64 r = sqrt_f64(2.0)
+    u32 r_scaled = f64_to_int(r * 1000000000.0)
+    puts("ARM32-BM:")
+    putu(sen)
+    puts(":F64:")
+    putu(r_scaled)
+    puts("\n")
+    return 0
+}
+EOF
+if "$KRC" --arch=arm32 --target=none --emit=image --load-addr=0x8000 "$TMP/14_baremetal_zimage.kr" -o "$TMP/14_pic1.img" >/dev/null 2>"$TMP/14.err" \
+   && "$KRC" --arch=arm32 --target=none --emit=image --load-addr=0x40000000 "$TMP/14_baremetal_zimage.kr" -o "$TMP/14_pic2.img" >/dev/null 2>>"$TMP/14.err" \
+   && cmp -s "$TMP/14_pic1.img" "$TMP/14_pic2.img" \
+   && "$KRC" --arch=arm32 --target=none --emit=image --image-header --load-addr=0x40000000 --stack-top=0x40100000 "$TMP/14_baremetal_zimage.kr" -o "$TMP/14_zimage.img" >/dev/null 2>>"$TMP/14.err"; then
+    if command -v qemu-system-arm >/dev/null 2>&1; then
+        set +e
+        OUT14="$(timeout 3 qemu-system-arm -M virt -cpu cortex-a15 -kernel "$TMP/14_zimage.img" -nographic -serial stdio -monitor none -no-reboot </dev/null 2>/dev/null)"
+        set -e
+        if printf '%s' "$OUT14" | grep -q "ARM32-BM:1000000016:F64:1414213562"; then
+            ok "14_baremetal_zimage (PIC flat image + zImage header + VFPv3-D16 f64 live boot on qemu-system-arm -M virt)"
+        else
+            fail "14_baremetal_zimage (qemu-system-arm serial='$OUT14')"
+        fi
+    else
+        ok "14_baremetal_zimage (PIC flat image + zImage header built; qemu-system-arm not installed)"
+    fi
+else
+    fail "14_baremetal_zimage (compile/PIC check failed: $(cat "$TMP/14.err"))"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

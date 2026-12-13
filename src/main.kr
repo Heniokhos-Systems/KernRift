@@ -4004,6 +4004,56 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
 }
 
 // ---------------------------------------------------------------------------
+// 32-bit x86 (IA-32) Multiboot1 self-boot stub (--arch=x86 --emit=image
+// --stack-top=). Multiboot1 already enters in flat 32-bit protected mode
+// (4 GiB flat CS/DS/ES/SS), so no page tables or GDT switch are needed:
+// disable interrupts, enable SSE2 (CR4.OSFXSR|OSXMMEXCPT, CR0.MP & ~(EM|TS)),
+// load ESP from --stack-top=, call entry, and park on `hlt; jmp .`.
+// ---------------------------------------------------------------------------
+static uint64 x86_32stub_entry_site = 0
+static uint64 x86_32stub_start32_off = 0
+
+fn emit_x86_32_image_stub(uint64 ld, uint64 sp) {
+    uint64 base = out_len
+    uint64 mb_magic = 0x1BADB002
+    uint64 mb_flags = 0x00010000            // MULTIBOOT_AOUT_KLUDGE
+    uint64 mb_sum = (mb_magic + mb_flags) & 0xFFFFFFFF
+    uint64 mb_ck = (0xFFFFFFFF - mb_sum + 1) & 0xFFFFFFFF
+    emit_u32_le(mb_magic)
+    emit_u32_le(mb_flags)
+    emit_u32_le(mb_ck)
+    emit_u32_le((ld + base) & 0xFFFFFFFF)   // header_addr
+    emit_u32_le(ld & 0xFFFFFFFF)            // load_addr (file offset 0)
+    emit_u32_le(0)                          // load_end_addr = 0 = whole file
+    emit_u32_le(0)                          // bss_end_addr = 0
+    uint64 x32_hdr_entry = out_len
+    emit_u32_le(0)                          // entry_addr <- patched below
+
+    uint64 x32_start = out_len
+    x86_32stub_start32_off = x32_start
+    emit_byte(0xFA)                         // cli
+    emit_byte(0xFC)                         // cld
+    // Enable SSE2: CR4 |= OSFXSR|OSXMMEXCPT (0x600), CR0 = (CR0 & ~(EM|TS)) | MP
+    emit_byte(0x0F); emit_byte(0x20); emit_byte(0xE0) // mov eax, cr4
+    emit_byte(0x0D); emit_u32_le(0x600)               // or eax, 0x600
+    emit_byte(0x0F); emit_byte(0x22); emit_byte(0xE0) // mov cr4, eax
+    emit_byte(0x0F); emit_byte(0x20); emit_byte(0xC0) // mov eax, cr0
+    emit_byte(0x83); emit_byte(0xE0); emit_byte(0xF3) // and eax, ~0xC
+    emit_byte(0x83); emit_byte(0xC8); emit_byte(0x02) // or eax, 0x2
+    emit_byte(0x0F); emit_byte(0x22); emit_byte(0xC0) // mov cr0, eax
+    // Set stack pointer and call entry
+    emit_byte(0xBC); emit_u32_le(sp & 0xFFFFFFFF)     // mov esp, sp
+    emit_byte(0xB8)                                   // mov eax, entry_va
+    x86_32stub_entry_site = out_len
+    emit_u32_le(0)                                    // <- patched: ld + entry_off
+    emit_byte(0xFF); emit_byte(0xD0)                  // call eax
+    emit_byte(0xF4)                                   // hlt
+    emit_byte(0xEB); emit_byte(0xFD)                  // jmp .-2
+    while (out_len & 15) != 0 { emit_byte(0x90) }
+    patch_u32(x32_hdr_entry, (ld + x32_start) & 0xFFFFFFFF)
+}
+
+// ---------------------------------------------------------------------------
 // The x86_64 RESET-VECTOR stage (sub-project E, Task 2): 16-bit real ->
 // 32-bit protected -> long mode, emitted at file offset 0 of a fixed
 // 65536-byte artifact that `qemu-system-x86_64 -bios` boots and NOTHING else
@@ -5261,6 +5311,27 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         emit_u32_le(0)              // 60: res5
     }
 
+    // ARM32 Linux zImage header (--arch=arm32 --emit=image --image-header --stack-top=):
+    // 48 bytes at offset 0: b <stub> at 0x00, ARM NOPs (0xE1A00000) at 0x04..0x20,
+    // zImage magic 0x016F2818 at 0x24, start=0 at 0x28, end=img_size at 0x2C.
+    // Boots directly under `qemu-system-arm -M virt -kernel` and Raspberry Pi kernel7.img.
+    uint64 a32hdr_on = 0
+    if img_raw != 0 && arch == 4 && image_header_set != 0 {
+        a32hdr_on = 1
+        emit_u32_le(0xE1A00000)     // 0x00: b <stub>, PATCHED after stub emission
+        emit_u32_le(0xE1A00000)     // 0x04: mov r0, r0 (NOP)
+        emit_u32_le(0xE1A00000)     // 0x08: NOP
+        emit_u32_le(0xE1A00000)     // 0x0C: NOP
+        emit_u32_le(0xE1A00000)     // 0x10: NOP
+        emit_u32_le(0xE1A00000)     // 0x14: NOP
+        emit_u32_le(0xE1A00000)     // 0x18: NOP
+        emit_u32_le(0xE1A00000)     // 0x1C: NOP
+        emit_u32_le(0xE1A00000)     // 0x20: NOP
+        emit_u32_le(0x016F2818)     // 0x24: ARM Linux zImage magic
+        emit_u32_le(0)              // 0x28: start offset (0)
+        emit_u32_le(0)              // 0x2C: end offset = img_size (PATCHED at finalize)
+    }
+
     // ------------------------------------------------------------------
     // The x86_64 entry stub, PART 1 OF 2: the bytes (sub-project B2, D6).
     //
@@ -5311,6 +5382,12 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     if img_raw != 0 && arch == 0 && stack_top_set != 0 && reset_vector_set == 0 {
         x86_stub_on = 1
         emit_x86_image_stub(load_addr, stack_top)
+    }
+
+    uint64 x86_32_stub_on = 0
+    if img_raw != 0 && arch == 5 && stack_top_set != 0 {
+        x86_32_stub_on = 1
+        emit_x86_32_image_stub(load_addr, stack_top)
     }
 
     // ------------------------------------------------------------------
@@ -5723,6 +5800,47 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         emit_a64(0x14000000)
     }
 
+    // ARM32 bare-metal entry stub (--arch=arm32 --emit=image --stack-top=):
+    // disable IRQ/FIQ, enable VFPv3-D16 (CPACR cp10/cp11 + ISB + FPEXC.EN),
+    // load SP from --stack-top=, `bl <entry>`, and park on `b .` (0xEAFFFFFE).
+    if img_raw != 0 && arch == 4 && stack_top_set != 0 {
+        uint64 a32s_node = find_entry_node(root)
+        if a32s_node == 0 {
+            entry_missing_die()
+        }
+        uint32 a32s_tok = ast_data1(a32s_node)
+        while (out_len & 3) != 0 { emit_byte(0) }
+        img_stub_off = out_len
+        img_stub_set = 1
+        emit_u32_le(0xF10C00C0)                         // cpsid if
+        emit_u32_le(0xEE110F50)                         // mrc p15, 0, r0, c1, c0, 2 (CPACR)
+        emit_u32_le(0xE380060F)                         // orr r0, r0, #0x00F00000 (cp10+cp11 full)
+        emit_u32_le(0xEE010F50)                         // mcr p15, 0, r0, c1, c0, 2
+        emit_u32_le(0xF57FF06F)                         // isb sy
+        emit_u32_le(0xE3A00101)                         // mov r0, #0x40000000 (FPEXC.EN)
+        emit_u32_le(0xEEE80A10)                         // vmsr fpexc, r0
+        a32_movw(A32_SP, stack_top & 0xFFFF)
+        a32_movt(A32_SP, (stack_top >> 16) & 0xFFFF)
+        uint64 a32s_patch = out_len
+        emit_u32_le(0xEB000000)                         // bl #0 (placeholder)
+        fixup_table_ensure()
+        uint64 a32s_fe = fixup_table + fixup_count * 8
+        uint32 a32s_po = a32s_patch
+        unsafe { *(a32s_fe as uint32) = a32s_po }
+        unsafe { *((a32s_fe + 4) as uint32) = a32s_tok }
+        fixup_count = fixup_count + 1
+        emit_u32_le(0xEAFFFFFE)                         // b . (halt park)
+    }
+    if a32hdr_on != 0 && img_stub_set != 0 {
+        if img_stub_off > 33554436 {
+            uint64 ih32_far = "error: --image-header cannot reach the ARM32 entry stub (exceeds +/-32 MiB A32 branch range)\n"
+            write(2, ih32_far, str_len(ih32_far))
+            fatal_exit()
+        }
+        uint64 ih32_imm = ((img_stub_off - 8) >> 2) & 0x00FFFFFF
+        patch_u32(0, 0xEA000000 | ih32_imm)
+    }
+
     // ------------------------------------------------------------------
     // The Image header's `code0`, PART 2 OF 2 (sub-project C, Task 2).
     //
@@ -5830,6 +5948,24 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // any other way would run with a garbage stack, in 32-bit mode, on a
         // CPU with paging off.
         img_stub_off = x86stub_start32_off
+        img_stub_set = 1
+    }
+
+    if x86_32_stub_on != 0 {
+        uint64 x32_node = find_entry_node(root)
+        if x32_node == 0 {
+            entry_missing_die()
+        }
+        uint32 x32_tok = ast_data1(x32_node)
+        uint64 x32_wtok = x32_tok
+        uint64 x32_off = fn_lookup(x32_wtok)
+        if x32_off == 0xFFFFFFFF {
+            uint64 x32x_msg = "error: internal: entry function was selected but never registered in the code image\n"
+            write(2, x32x_msg, str_len(x32x_msg))
+            fatal_exit()
+        }
+        patch_u32(x86_32stub_entry_site, (load_addr + x32_off) & 0xFFFFFFFF)
+        img_stub_off = x86_32stub_start32_off
         img_stub_set = 1
     }
 
@@ -6738,6 +6874,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // build that exited 0.
         if a64hdr_on != 0 {
             patch_u64(16, img_size)
+        }
+        if a32hdr_on != 0 {
+            patch_u32(44, img_size & 0xFFFFFFFF)
         }
         // The two checks that need the FILE SIZE, so they cannot live with
         // the rest of the --load-addr/--stack-top validation (B2 Task 4,
@@ -11934,7 +12073,7 @@ fn main() {
         // below would silently not run (the exact "no --arch at all"
         // entrance that was sub-project A's Task-1 Critical).
         if arch_set == 0 {
-            uint64 im_ar = "error: --emit=image requires an explicit --arch=x86_64 or --arch=arm64: --load-addr validation is per-arch (arm64 demands 4096-alignment, x86_64 does not), so a silently defaulted arch would validate against the wrong rule\n"
+            uint64 im_ar = "error: --emit=image requires an explicit --arch=x86_64, arm64, arm32 or x86: --load-addr validation is per-arch (arm64 demands 4096-alignment, arm32 demands 4-alignment, 32-bit targets require < 2^32), so a silently defaulted arch would validate against the wrong rule\n"
             write(2, im_ar, str_len(im_ar))
             fatal_exit()
         }
@@ -12010,6 +12149,16 @@ fn main() {
             write(2, im_al, str_len(im_al))
             fatal_exit()
         }
+        if (arch == 4 || arch == 5) && load_addr >= 4294967296 {
+            uint64 im_32r = "error: --load-addr= must be below 2^32 on 32-bit architectures (arm32/x86)\n"
+            write(2, im_32r, str_len(im_32r))
+            fatal_exit()
+        }
+        if arch == 4 && (load_addr & 3) != 0 {
+            uint64 im_a32 = "error: --load-addr= must be 4-byte aligned on arm32: A32 instructions are 4-byte aligned\n"
+            write(2, im_a32, str_len(im_a32))
+            fatal_exit()
+        }
         if debug_info_mode != 0 {
             uint64 im_g = "error: -g conflicts with --emit=image: the DWARF footer and its section headers would land INSIDE the flat blob at addresses derived from the ELF layout the image does not have. Drop -g, or drop --emit=image to keep the ELF that -g understands\n"
             write(2, im_g, str_len(im_g))
@@ -12050,6 +12199,30 @@ fn main() {
                 if stack_top >= 4294967296 {
                     uint64 st_rg = "error: --stack-top= must be below 2^32 on arm64: the movz/movk pair the stub patches into the entry code covers bits 31:0 only. This constraint is arm64-only -- x86_64 stacks are bounded by their own range rule instead\n"
                     write(2, st_rg, str_len(st_rg))
+                    fatal_exit()
+                }
+            }
+            if arch == 4 {
+                if (stack_top & 7) != 0 {
+                    uint64 st_a32 = "error: --stack-top= must be 8-byte aligned on arm32 (AAPCS32 stack alignment)\n"
+                    write(2, st_a32, str_len(st_a32))
+                    fatal_exit()
+                }
+                if stack_top >= 4294967296 {
+                    uint64 st_a32r = "error: --stack-top= must be below 2^32 on arm32\n"
+                    write(2, st_a32r, str_len(st_a32r))
+                    fatal_exit()
+                }
+            }
+            if arch == 5 {
+                if (stack_top & 15) != 0 {
+                    uint64 st_x32 = "error: --stack-top= must be 16-byte aligned on x86 (i386 SysV + SSE2 stack alignment)\n"
+                    write(2, st_x32, str_len(st_x32))
+                    fatal_exit()
+                }
+                if stack_top >= 4294967296 {
+                    uint64 st_x32r = "error: --stack-top= must be below 2^32 on x86\n"
+                    write(2, st_x32r, str_len(st_x32r))
                     fatal_exit()
                 }
             }
@@ -12247,8 +12420,8 @@ fn main() {
         // bytes it precedes). Checked after the arch==2/arch==3 refusals
         // above, so arch here is only ever 0 (x86_64) or 1 (arm64).
         if image_header_set != 0 {
-            if arch == 0 {
-                uint64 ih_a64 = "error: --image-header requires --arch=arm64: the header is arm64's Linux Image format (magic 0x644d5241); x86_64 --emit=image already has its own front-of-file forms (the multiboot header --stack-top= adds, and the stage --reset-vector adds), so --image-header on x86_64 has nothing to attach to\n"
+            if arch == 0 || arch == 5 {
+                uint64 ih_a64 = "error: --image-header requires --arch=arm64 (or --arch=arm32): the header is ARM's Linux Image/zImage format; x86_64/x86 --emit=image already has its own front-of-file multiboot header via --stack-top=, so --image-header on x86 has nothing to attach to\n"
                 write(2, ih_a64, str_len(ih_a64))
                 fatal_exit()
             }
