@@ -1948,9 +1948,9 @@ value is a handle from `file_open`. A Windows failure is reported as −5 (EIO)
 whatever its cause; `sys_last_errno` (`std/sys.kr`) gives the cause, mapped to a
 Linux errno, if called immediately after the failing builtin.
 
-**macOS caveat:** a failing system call on macOS currently returns a
-**positive** errno (Darwin sets the carry flag; the builtins do not negate it),
-so `is_errno` does not recognise it there. This is a known defect (#164).
+**macOS:** the result is −errno too (since v2.12.1, #164), but the NUMBERS are
+Darwin's: 1 to 34 (`ENOENT`, `EBADF`, `EACCES`, ...) are the same as Linux's
+except 11 (`EDEADLK`; `EAGAIN` is 35), and higher ones differ (`ENOSYS` 78, not 38).
 
 **f-strings** (v2.8.3): `f"x = {x}, pi ≈ {3.14}"` interpolates each
 `{expr}` with the same type-directed formatter `print` uses. The literal
@@ -2029,13 +2029,13 @@ signed_le(a, b)    signed_ge(a, b)
 | `exit(code)` | Terminate the process with an exit code. |
 | `get_target_os()` | Target OS: `0`=Linux, `1`=macOS, `2`=Windows, `3`=Android, `4`=none (bare metal, `--target=none`). |
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa. |
-| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. |
+| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. If the program declares `static u64 exec_errno`, a failed `execve` (Linux, Android, macOS) returns with −errno in it. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
 | `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
-| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
+| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The number is passed as it is; a failure is −errno on every Unix target, macOS included. |
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
@@ -4063,6 +4063,8 @@ process, as bionic's and glibc's `exit` do. riscv32 has no `--debug`
 traps. `syscall_raw` is never remapped: the number you pass is the syscall
 made, so `syscall_raw` with Linux's `exit` number (60 x86_64, 93 arm64 and
 riscv32) ends only the calling thread — the threads library relies on it.
+Its RESULT is −errno on failure on macOS too, where the kernel itself reports
+a positive errno and the carry flag; a trap typed in inline `asm` stays raw.
 
 ### Linux x86_64
 

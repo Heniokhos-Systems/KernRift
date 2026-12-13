@@ -15770,9 +15770,8 @@ rm -f "$DIR/../a1c_tmp_$$.kr" $SUITE_TMP/a1cw_$$.krbo $SUITE_TMP/a1cn_$$.krbo
 # `/usr/share/kernrift//tmp/std/x.kr` because import_process re-resolves an
 # already-absolute path. Only the real batch is reported, deliberately.
 #
-# The exact set is NOT asserted: Linux has 5 search paths, macOS 4 (its $HOME
-# entry is silently absent because import_read_home reads /proc/self/environ)
-# and Windows 2.
+# The exact set is NOT asserted: Linux and macOS have 5 search paths (the last
+# one under $HOME) and Windows 2.
 TOTAL=$((TOTAL + 1))
 printf 'import "std/definitely_no_such_module.kr"\nfn main(){ exit(0) }\n' > "$DIR/../a2_tmp_$$.kr"
 a2_out=$($KRC "$DIR/../a2_tmp_$$.kr" -o /dev/null 2>&1)
@@ -42797,6 +42796,192 @@ EGPY
 done
 rm -rf $EG_D
 
+# --- #164: a failing builtin returns -errno on macOS too --------------------
+# Darwin reports a failed syscall with the carry set and a POSITIVE errno; the
+# compiler negates it right after each of its own traps. These rows read the
+# EMITTED code of the probes in tests/macos_errno/ (decoded by
+# tests/helpers/macho_errno_fixup.py, whose header lists the fields); what the
+# same probes do on real macOS is cross-platform.yml's tests/macos_errno/run_macos.sh.
+ME_D=$SUITE_TMP/macos_errno; rm -rf $ME_D; mkdir -p $ME_D
+me_scan() {    # me_scan PROBE FLAGS... -> ME_O: the helper's line, or why there is none
+    local p=$1 e; shift
+    rm -f $ME_D/o
+    e=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" "$DIR/macos_errno/$p.kr" -o $ME_D/o 2>&1)
+    if [ ! -s $ME_D/o ]; then ME_O="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; return; fi
+    ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/o 2>&1)
+}
+me_row() {     # me_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$ME_NA" ]; then skip_row "$1" "$ME_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+ME_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 || ME_NA="needs python3 and llvm-objdump"
+
+# The arm64 --debug traps: Darwin takes the syscall number from x16, and the IR
+# divide / modulo traps loaded it into x8, so a trap repeated the last call
+# instead of ending the process. traps.kr has the four divide traps (u64 and
+# int64, / and %) and one bounds check; --legacy adds three checked additions.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_V in "ir|--emit=macho|5" "legacy|--legacy --emit=macho|8"; do
+        IFS='|' read -r ME_B ME_F ME_N <<< "$ME_V"
+        me_scan traps --arch=arm64 --debug $ME_F
+        case "$ME_O" in *" exit1_x16=$ME_N exit1_x8=0 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want exit1_x16=$ME_N exit1_x8=0;" ;; esac
+    done
+fi
+me_row macos_debug_divtrap_x16_arm64 "$ME_W" "every --debug trap loads its number into x16, IR and --legacy"
+
+# Control: nothing of this reaches Linux or Android.
+ME_W=""; ME_C=0
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android; do for ME_A in x86_64 arm64; do for ME_B in "" --legacy; do for ME_P in calls traps; do
+        ME_F=""; [ $ME_P = traps ] && ME_F=--debug
+        me_scan $ME_P --arch=$ME_A --target=$ME_T $ME_B $ME_F
+        case "$ME_O" in "traps=0 "*) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: no trap found;" ;;
+            "traps="*" fixed=0 "*" exit1_x16=0 "*) ME_C=$((ME_C + 1)) ;;
+            *) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: $ME_O;" ;; esac
+    done; done; done; done
+fi
+me_row linux_no_errno_fixup "$ME_W" "$ME_C Linux and Android images: no fixup, no x16 trap"
+
+# The fixup itself, after EVERY trap the compiler emits for macOS: x86_64
+# `jae +3 ; neg rax`, arm64 `cneg x0, x0, hs`. calls.kr reaches the builtins
+# (exec, set_executable and time_ns emit their svc by another route than the
+# rest), traps.kr the --debug traps.
+for ME_V in "x86_64 ir" "x86_64 legacy" "arm64 ir" "arm64 legacy" "x86_64 obj" "arm64 obj"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_W=""; ME_S=""
+    ME_F=--emit=macho; [ $ME_B = legacy ] && ME_F="--legacy --emit=macho"; [ $ME_B = obj ] && ME_F="--target=macos -c"
+    if [ -z "$ME_NA" ]; then
+        for ME_P in "calls 31" "traps 5 --debug"; do
+            read -r ME_P ME_N ME_D2 <<< "$ME_P"
+            me_scan $ME_P --arch=$ME_A $ME_F $ME_D2
+            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -ge $ME_N ]; then
+                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}"
+            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N;"; fi
+        done
+    fi
+    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every trap is followed by its fixup:$ME_S"
+done
+
+# alloc tests the carry itself. The fixup comes first and must leave it alone:
+# trap, fixup, then jb / b.cs, with at most the x86_64 IR path's pop between.
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan calls --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in *" alloc=3 alloc_ok=3 "*) : ;; *) ME_W="$ME_W $ME_A $ME_B: $ME_O, want alloc=3 alloc_ok=3;" ;; esac
+        done
+    fi
+    me_row macos_errno_alloc_carry_order_$ME_A "$ME_W" "trap, fixup, carry test at all 3 allocs, IR and --legacy"
+done
+
+# A fat binary: both macOS slices carry the fixup, no other slice does.
+ME_W=""; ME_S=""
+if [ -z "$ME_NA" ]; then
+    rm -rf $ME_D/f.krbo $ME_D/sl
+    $KRC_RAW_CC --debug "$DIR/macos_errno/traps.kr" -o $ME_D/f.krbo > /dev/null 2>&1
+    python3 -I "$DIR/helpers/krbo_slices.py" $ME_D/f.krbo $ME_D/sl > /dev/null 2>&1
+    for ME_P in mac-x64 mac-arm64 linux-x64 linux-arm64 android-x64 android-arm64 win-x64 win-arm64; do
+        ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/sl/$ME_P 2>&1)
+        case "$ME_P $ME_O" in mac-x64\ traps=5\ fixed=5\ *|mac-arm64\ traps=9\ fixed=9\ *|linux-x64\ traps=5\ fixed=0\ *|android-x64\ traps=5\ fixed=0\ *|linux-arm64\ traps=9\ fixed=0\ *|android-arm64\ traps=9\ fixed=0\ *|win-*\ fixed=0\ *) ME_S="$ME_S $ME_P" ;;
+            *) ME_W="$ME_W $ME_P: $ME_O;" ;; esac
+    done
+fi
+me_row macos_errno_fixup_fat_slices "$ME_W" "fixups in the two macOS slices only; slices:$ME_S"
+
+# A trap the programmer types in inline asm stays raw: 3 traps, 2 of them the
+# compiler's own (exit, and the end of main).
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan typed_$ME_A --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in "traps=3 fixed=2 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want traps=3 fixed=2;" ;; esac
+        done
+    fi
+    me_row macos_errno_inline_asm_raw_$ME_A "$ME_W" "the typed trap has no fixup, the compiler's two do"
+done
+
+# #456: the arm64 IR --debug bounds check's b.lo landed ON the trap's svc, so
+# every IN-BOUNDS access repeated the last syscall. Structure: the branch over
+# each --debug trap lands right after it, on all three Unix targets.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android macos; do for ME_B in "" --legacy; do
+        me_scan traps --arch=arm64 --debug --target=$ME_T $ME_B
+        case "$ME_O" in "traps="*" exit1_jmp_bad=0") : ;; *) ME_W="$ME_W $ME_T $ME_B: $ME_O;" ;; esac
+    done; done
+fi
+me_row debug_trap_branch_target_arm64 "$ME_W" "the branch over every --debug trap lands after it: linux, android, macos, IR and --legacy"
+
+# Behaviour: inbounds.kr makes two 1-byte writes, each directly before an
+# in-bounds access (one store, one load). stdout must be exactly "xy", and
+# under qemu the -strace log must show those two writes and the exit, nothing
+# more. With an index past the end it must still exit 1, after the first write.
+for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_R=debug_inbounds_access_no_syscall_${ME_A}_$ME_B
+    TOTAL=$((TOTAL + 1)); or_runner $ME_A $ME_R || continue
+    ME_F=""; [ $ME_B = legacy ] && ME_F=--legacy
+    rm -f $ME_D/ib; ME_W=""; ME_X="stdout only"
+    ME_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$ME_A --target=linux --debug $ME_F "$DIR/macos_errno/inbounds.kr" -o $ME_D/ib 2>&1)
+    if [ ! -s $ME_D/ib ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (does not build: $(grep -m1 -i error <<< "$ME_E" | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/ib
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "42:xy" ] || ME_W="$ME_W in bounds: status $ME_RC, stdout '$ME_O', want 42 and 'xy';"
+    if [ -n "$OR_R" ]; then
+        ME_N=$(timeout -k 2 10 $OR_R -strace $ME_D/ib < /dev/null 2>&1 > /dev/null | grep -cE '[a-z_0-9]+\(')
+        ME_X="$ME_N syscalls"; [ "$ME_N" = 3 ] || ME_W="$ME_W in bounds: $ME_N syscalls, want 3 (write, write, exit);"
+    fi
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib 1 2 3 4 < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "1:x" ] || ME_W="$ME_W out of bounds: status $ME_RC, stdout '$ME_O', want 1 and 'x';"
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
+
+# krc reads its own environment (HOME, for the stdlib search path) from the
+# initial stack: macOS has no /proc, so there HOME was never found (#164).
+ME_W=$(grep -ac /proc/self/environ "$KRC_RAW_CC")
+TOTAL=$((TOTAL + 1))
+if [ "$ME_W" = 0 ]; then PASS=$((PASS + 1)); echo "  krc_no_proc_environ: PASS (the compiler does not name /proc/self/environ)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_no_proc_environ (the compiler still reads /proc/self/environ)"; fi
+
+# Nothing follows argv on Windows, so the walk must refuse before it reads a
+# slot. Both callers exclude Windows already: source only, no run can show it.
+TOTAL=$((TOTAL + 1))
+if sed -n '/^fn initial_env_value(/,/cli_argv_at/p' "$DIR/../src/main.kr" | grep -q '^    if get_target_os() == 2 { return 0 }$'; then
+    PASS=$((PASS + 1)); echo "  krc_env_windows_guard: PASS (initial_env_value returns before it reads argv)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_env_windows_guard (initial_env_value is missing, or reads argv before its Windows check)"; fi
+
+# argv's slots are 4 bytes on a 32-bit krc and 8 on a 64-bit one. The witness
+# is the KRC_TEST__GUARD_ARENAS hook, which refuses any value but 1: the
+# variable must be found first or last in the environment, with and without
+# arguments, and its absence must be seen too.
+for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
+    IFS='|' read -r ME_A ME_Q <<< "$ME_V"; ME_R=krc_env_walk_$ME_A; TOTAL=$((TOTAL + 1))
+    if [ $ME_A = x86_64 ]; then
+        or_runner x86_64 $ME_R || continue
+        ME_Q=$OR_R
+    else
+        ME_Q=$(qemu_bin $ME_Q) || { skip_row $ME_R "no qemu-arm or qemu-i386"; continue; }
+    fi
+    ME_W=""; rm -f $ME_D/k
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$ME_A "$DIR/../src/main.kr" -o $ME_D/k > $ME_D/k.err 2>&1
+    if [ ! -s $ME_D/k ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (krc does not build: $(grep -m1 -i error $ME_D/k.err | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/k
+    for ME_E in "KRC_TEST__GUARD_ARENAS=2 A=1 B=" "A=1 B= KRC_TEST__GUARD_ARENAS=2"; do for ME_X in --version "--version x y z"; do
+        ME_O=$(env -i $ME_E $ME_Q $ME_D/k $ME_X 2>&1); ME_RC=$?
+        case "$ME_RC:$ME_O" in "1:krc: KRC_TEST__GUARD_ARENAS accepts only 1"*) : ;; *) ME_W="$ME_W [$ME_E] $ME_X: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    done; done
+    ME_O=$(env -i A=1 XKRC_TEST__GUARD_ARENAS=2 $ME_Q $ME_D/k --version 2>&1); ME_RC=$?
+    case "$ME_RC:$ME_O" in "0:krc "[0-9]*) : ;; *) ME_W="$ME_W not set: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (the variable is found first and last, with 1 and 4 arguments; absent is absent)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
+rm -rf $ME_D
+
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
 # SAME compile as the image, so it equals the image byte for byte -- also for
@@ -45003,27 +45188,25 @@ lip_lines lip_diag_undeclared 1 3 "m.kr:2:14: error: use of undeclared identifie
      2 |   uint64 y = zz + 1
        |              ^~"
 
-# 115. HOME is read from the WHOLE of /proc/self/environ. Only the first 4096
-#      bytes were read, so a HOME entry straddling byte 4096 was cut (and
-#      str_len ran off the end of the buffer), and one past it was never seen:
-#      the $HOME stdlib directory silently dropped out of the search path.
-if [ -r /proc/self/environ ]; then
-    lip_h="$LIP_D/home"
-    mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
-    printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
-    printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
-    for lip_pad in 4085 5000; do
-        TOTAL=$((TOTAL + 1))
-        lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
-        if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
-           (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-fi
+# 115. HOME is found wherever it stands in the environment. Only the first 4096
+#      bytes were searched once, so a HOME entry straddling byte 4096 was cut
+#      (and str_len ran off the end of the buffer), and one past it was never
+#      seen: the $HOME stdlib directory silently dropped out of the search path.
+lip_h="$LIP_D/home"
+mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
+printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
+printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
+for lip_pad in 4085 5000; do
+    TOTAL=$((TOTAL + 1))
+    lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
+    if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
+       (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 # 116. A short read of a module is refused, not compiled truncated. sysfs
 #      reports st_size 4096 for a file whose read returns a few bytes, which is

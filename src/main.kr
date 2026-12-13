@@ -644,84 +644,7 @@ static uint64 import_search_count = 0
 static uint64 import_search_cap = 0
 
 fn import_read_home() -> uint64 {
-    // Read HOME from /proc/self/environ (Linux-specific).
-    //
-    // THE WHOLE FILE, not its first 4096 bytes. The old single read stopped
-    // there, so a HOME entry that STARTED inside the first page but ended past
-    // it was cut mid-value -- and the str_len() that measured it then ran on
-    // past the end of the 4096-byte buffer into whatever followed it, because
-    // nothing had terminated it. A HOME that started past 4096 was simply never
-    // seen. /proc reports st_size 0, so the read loops until it returns 0,
-    // growing the buffer, and every scan below is bounded by the byte count.
-    uint64 fd = file_open("/proc/self/environ", 0)
-    if fd >= 0xFFFFFFFF { return 0 }
-    uint64 cap = 4096
-    uint64 buf = alloc(cap + 1)
-    // Refused: no HOME lookup, exactly as when environ cannot be opened.
-    if buf == 0 {
-        file_close(fd)
-        return 0
-    }
-    uint64 total = 0
-    uint64 reading = 1
-    while reading != 0 {
-        if total == cap {
-            buf = grow_buf(buf, total, cap * 2 + 1)
-            cap = cap * 2
-        }
-        uint64 n = file_read(fd, buf + total, cap - total)
-        // 0 is end of file; anything larger than the room left is an error
-        // return (a negative errno read as unsigned), not a count.
-        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
-    }
-    file_close(fd)
-    uint64 endp = buf + total
-    uint8 ez = 0
-    unsafe { *(endp as uint8) = ez }
-    // environ is null-separated: VAR=VALUE\0VAR=VALUE\0...
-    uint64 pos = 0
-    while pos < total {
-        uint64 p = buf + pos
-        uint64 ch = 0
-        unsafe { *(p as uint8) -> ch }
-        // Check for "HOME=" (all five bytes inside the data read)
-        if ch == 72 && pos + 5 <= total {
-            uint64 p1 = p + 1; uint64 c1 = 0; unsafe { *(p1 as uint8) -> c1 }
-            uint64 p2 = p + 2; uint64 c2 = 0; unsafe { *(p2 as uint8) -> c2 }
-            uint64 p3 = p + 3; uint64 c3 = 0; unsafe { *(p3 as uint8) -> c3 }
-            uint64 p4 = p + 4; uint64 c4 = 0; unsafe { *(p4 as uint8) -> c4 }
-            if c1 == 79 && c2 == 77 && c3 == 69 && c4 == 61 {
-                // Found HOME=, copy value to new buffer. Bounded by `total`:
-                // the terminator written above guarantees a stop even when the
-                // last entry has no NUL of its own.
-                uint64 home_ptr = p + 5
-                uint64 home_len = 0
-                uint64 hc = 0
-                uint64 hp = home_ptr
-                unsafe { *(hp as uint8) -> hc }
-                while hc != 0 && pos + 5 + home_len < total {
-                    home_len = home_len + 1
-                    hp = home_ptr + home_len
-                    unsafe { *(hp as uint8) -> hc }
-                }
-                uint64 home_copy = cg_alloc(home_len + 1)
-                memcpy(home_copy, home_ptr, home_len)
-                uint64 htp = home_copy + home_len
-                uint8 hz = 0
-                unsafe { *(htp as uint8) = hz }
-                return home_copy
-            }
-        }
-        // Skip to the byte after the next NUL
-        uint64 skipping = 1
-        while pos < total && skipping != 0 {
-            p = buf + pos
-            unsafe { *(p as uint8) -> ch }
-            if ch == 0 { skipping = 0 }
-            pos = pos + 1
-        }
-    }
-    return 0
+    return initial_env_value("HOME=", 5)
 }
 
 fn import_init_search_paths() {
@@ -4577,15 +4500,15 @@ fn krc_token_buffer() -> uint64 {
 // PROT_NONE page begins, so a write one byte past either faults (exit 139)
 // instead of landing silently in a neighbouring mapping. That is how
 // xtensa_pcbase_token_at_exact_cap proves the synthetic token stays inside the
-// buffer. Read once at start from /proc/self/environ; the only accepted value
-// is 1. Elsewhere there is no /proc/self/environ and the hook stays off.
+// buffer. Read once at start from the environment; the only accepted value is
+// 1. Linux only (guard_nr): elsewhere the hook stays off.
 static uint64 krc_guard_arenas = 0
 static uint64 krc_guard_banner = 0
 static uint64 krc_test_ast_realloc = 0
 
 fn guard_hook_init() {
     if get_target_os() != 0 { return }
-    uint64 v = proc_environ_value("KRC_TEST__GUARD_ARENAS=", 23)
+    uint64 v = initial_env_value("KRC_TEST__GUARD_ARENAS=", 23)
     if v == 0 { return }
     if str_eq_full(v, "1") == 0 {
         uint64 gm = "krc: KRC_TEST__GUARD_ARENAS accepts only 1 (it is a test hook)\n"
@@ -4595,45 +4518,25 @@ fn guard_hook_init() {
     krc_guard_arenas = 1
 }
 
-// The value of one NAME= entry of /proc/self/environ (a fresh copy), or 0.
-fn proc_environ_value(uint64 prefix, uint64 plen) -> uint64 {
-    uint64 fd = file_open("/proc/self/environ", 0)
-    if fd >= 0xFFFFFFFF { return 0 }
-    uint64 cap = 4096
-    uint64 buf = cg_alloc(cap + 1)
-    uint64 total = 0
-    uint64 reading = 1
-    while reading != 0 {
-        if total == cap {
-            buf = grow_buf(buf, total, cap * 2 + 1)
-            cap = cap * 2
-        }
-        uint64 n = file_read(fd, buf + total, cap - total)
-        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
-    }
-    file_close(fd)
-    uint64 endp = buf + total
-    uint8 ez = 0
-    unsafe { *(endp as uint8) = ez }
-    uint64 pos = 0
-    while pos < total {
-        uint64 e = buf + pos
-        uint64 elen = str_len(e)
-        uint64 same = 0
-        if elen >= plen {
-            same = 1
-            uint64 k = 0
-            while k < plen && same != 0 {
-                if load8(e + k) != load8(prefix + k) { same = 0 }
-                k = k + 1
-            }
-        }
-        if same != 0 {
-            uint64 vcopy = cg_alloc(elen - plen + 1)
-            memcpy(vcopy, e + plen, elen - plen + 1)
-            return vcopy
-        }
-        pos = pos + elen + 1
+// The value of the first `prefix` (NAME=) entry of the environment krc started
+// with, or 0. It points into the initial stack, which lives as long as krc.
+//
+// The kernel puts the environment right after argv's NULL: slots argc + 1,
+// argc + 2, ... up to a 0, in the host's own pointer width (cli_argv_at).
+// Not /proc/self/environ, which macOS does not have (#164). Not cli_envp
+// either: declaring it would grow main's prologue on every target and make
+// exec_process forward the environment.
+// Windows has no environment there: argv is a heap array.
+fn initial_env_value(uint64 prefix, uint64 plen) -> uint64 {
+    if get_target_os() == 2 { return 0 }
+    uint64 i = cli_argc + 1
+    uint64 e = cli_argv_at(i)
+    while e != 0 {
+        uint64 k = 0
+        while k < plen && load8(e + k) == load8(prefix + k) { k = k + 1 }
+        if k == plen { return e + plen }
+        i = i + 1
+        e = cli_argv_at(i)
     }
     return 0
 }
@@ -5053,7 +4956,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7799) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7805) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5213,7 +5116,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7799), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7805), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5549,7 +5452,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16088 / codegen_aarch64.kr:6889).
+                    // early-return, codegen.kr:16101 / codegen_aarch64.kr:6895).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at

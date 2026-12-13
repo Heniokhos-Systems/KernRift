@@ -380,6 +380,12 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   suite_riscv32 hosted rows; no target_none, bare-metal, x86_64, PE, Mach-O or
 #   xtensa row. Against TN_PIN the nine not already listed are the last nine
 #   lines of the list.
+# #164: macOS only -- every trap the compiler emits there is followed by the
+#   fixup that turns Darwin's carry + positive errno into -errno, and the arm64
+#   IR --debug divide traps load their number into x16; #456: the arm64 IR
+#   --debug bounds check branches past its trap instead of onto it (Linux,
+#   Android, macOS). Against TN_PIN the three rows not already listed are the
+#   last three lines of the list.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -482,7 +488,10 @@ suite_riscv32_emit_asm_examples_riscv_hosted_asm_sysfence_sample_kr
 suite_riscv32_examples_riscv_hosted_echo_argv_kr
 suite_riscv32_examples_riscv_hosted_exit_code_kr
 suite_riscv32_examples_riscv_hosted_heap_kr
-suite_riscv32_examples_riscv_hosted_hello_kr"
+suite_riscv32_examples_riscv_hosted_hello_kr
+probe_x86_64_macos_asm
+probe_x86_64_macho
+probe_arm64_macos_asm"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 
