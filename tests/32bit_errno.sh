@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# A failed syscall on a 32-bit target is a 64-bit -errno (#451), and a negative number next to it
+# keeps its sign when it is widened (#461). x86, arm32 and riscv32; PE32 where wine is installed.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
+KRC="${1:?usage: $0 <path-to-krc>}"
+KRC="$(realpath "$KRC")"
+FX="$ROOT/tests/fixtures/errno32"
+TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_errno.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
+skip() { echo "  [SKIP] $1"; }
+
+QEMU_ARM="$(qemu_bin arm || true)"
+QEMU_RV32="$(qemu_bin riscv32 || true)"
+QEMU_I386=""
+if [ "$(uname -m)" != x86_64 ]; then QEMU_I386="$(qemu_bin i386 || true)"; fi
+if [ -z "$QEMU_ARM" ] || [ -z "$QEMU_RV32" ]; then echo "error: qemu-arm and qemu-riscv32 are needed" >&2; exit 1; fi
+emu() { case "$1" in x86) echo "$QEMU_I386" ;; arm32) echo "$QEMU_ARM" ;; riscv32) echo "$QEMU_RV32" ;; esac; }
+
+# run_one ARCH SOURCE FLAGS...: sets RC (or "build") and OUT (one line)
+run_one() {
+    local a=$1 src=$2; shift 2
+    local os=--target=linux
+    case " $* " in *" --target="* | *" --freestanding "*) os="" ;; esac
+    rm -f "$TMP/prog"
+    # shellcheck disable=SC2086
+    if ! "$KRC" --arch="$a" $os "$@" "$src" -o "$TMP/prog" > /dev/null 2> "$TMP/err"; then
+        RC=build; OUT="$(grep 'error:' "$TMP/err" | head -n 1 || true)"; return
+    fi
+    chmod +x "$TMP/prog"
+    RC=0
+    (cd "$TMP" && timeout 60 $(emu "$a") ./prog) > "$TMP/out" 2> /dev/null || RC=$?
+    OUT="$(tr '\n' ' ' < "$TMP/out" | head -c 300)"
+}
+
+# row NAME SOURCE WANT_RC WANT_OUT ARCHES [FLAGS]: WANT_OUT "-" is not compared
+row() {
+    local name=$1 src=$2 wrc=$3 wout=$4 arches=$5 a why=""; shift 5
+    for a in $arches; do
+        run_one "$a" "$src" "$@"
+        if [ "$RC" != "$wrc" ] || { [ "$wout" != - ] && [ "$OUT" != "$wout" ]; }; then why="$why [$a: rc $RC: $OUT]"; fi
+    done
+    if [ -z "$why" ]; then ok "$name"; else fail "$name:$why"; fi
+}
+ALL="x86 arm32 riscv32"
+
+row "E1_results (each builtin fails once)" "$FX/results.kr" 42 - "$ALL"
+
+# mmap2 is 192 on x86 and arm32, 222 on riscv32.
+E2_BAD=""
+for A in $ALL; do
+    NR=192; if [ "$A" = riscv32 ]; then NR=222; fi
+    sed "s/NR_MMAP/$NR/" "$FX/high_mmap.kr" > "$TMP/high_mmap.kr"
+    sed -i "s#\"\.\./\.\./\.\./std/#\"$ROOT/std/#" "$TMP/high_mmap.kr"
+    run_one "$A" "$TMP/high_mmap.kr"
+    [ "$RC" = 42 ] || E2_BAD="$E2_BAD [$A: rc $RC: $OUT]"
+done
+if [ -z "$E2_BAD" ]; then ok "E2_high_mmap (an address above 0x80000000 is not an error; EEXIST is)"; else fail "E2_high_mmap:$E2_BAD"; fi
+
+row "E3_consumers" "$FX/consumers.kr" 42 - "$ALL"
+row "E3o_results_O0" "$FX/results.kr" 42 - "$ALL" --O0
+row "E3o_consumers_O0" "$FX/consumers.kr" 42 - "$ALL" --O0
+
+# E4. riscv32 uses _llseek, so file_size has 64 bits of its own.
+E4_BAD=""
+for N in 4294965248 5000000000; do
+    truncate -s "$N" "$TMP/sparse.dat"
+    sed -e "s#PATH#sparse.dat#" -e "s/WANT/$N/" "$FX/sparse_size.kr" > "$TMP/sparse.kr"
+    run_one riscv32 "$TMP/sparse.kr"
+    [ "$RC" = 42 ] || E4_BAD="$E4_BAD [$N: rc $RC]"
+done
+if [ -z "$E4_BAD" ]; then ok "E4_riscv32_file_size (sparse files past 2 and 4 GiB)"; else fail "E4_riscv32_file_size:$E4_BAD"; fi
+
+# E5, E6. Win32: INVALID_HANDLE_VALUE and INVALID_FILE_SIZE are the only failures, as -1.
+cat > "$TMP/pe.kr" << 'EOF'
+import "std/io.kr"
+fn main() -> uint32 {
+    uint64 f = file_open("no_such_file.dat", 0)
+    if f != 0 - 1 || is_errno(f) != 1 { return 1 }
+    uint64 s = file_size(0x7777)
+    if s != 0 - 1 || is_errno(s) != 1 { return 2 }
+    uint64 b = file_open("sparse.dat", 0)
+    if b > 0xFFFF { return 3 }
+    uint64 n = file_size(b)
+    if n != 4294965248 || (n >> 32) != 0 { return 4 }
+    return 42
+}
+EOF
+sed -i "s#\"std/#\"$ROOT/std/#" "$TMP/pe.kr"
+if ! "$KRC" --arch=x86 --target=windows "$TMP/pe.kr" -o "$TMP/pe.exe" > /dev/null 2> "$TMP/err"; then
+    fail "E5_pe32 (build: $(head -n 1 "$TMP/err"))"
+elif command -v wine > /dev/null 2>&1; then
+    truncate -s 4294965248 "$TMP/sparse.dat"
+    RC=0
+    (cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 60 wine ./pe.exe) > /dev/null 2>&1 || RC=$?
+    if [ "$RC" = 42 ]; then ok "E5_pe32 (failed file_open and file_size are -1; a size above 2 GiB is not)"; else fail "E5_pe32 (rc $RC)"; fi
+else
+    skip "E5_pe32 (builds; wine not installed)"
+fi
+rm -f "$TMP/sparse.dat"
+
+# E7. krc itself, running on a 32-bit host: std imports resolve, output equals the 64-bit krc's.
+printf 'import "%s/std/io.kr"\nimport "%s/std/sys.kr"\nfn main() -> uint32 { println_str("hi") return 42 }\n' "$ROOT" "$ROOT" > "$TMP/imp.kr"
+printf 'import "%s/no_such_module.kr"\nfn main() { exit(0) }\n' "$TMP" > "$TMP/noimp.kr"
+if [ ! -f "$ROOT/build/krc.kr" ]; then make -C "$ROOT" build/krc.kr > /dev/null; fi
+for A in x86 arm32; do
+    WHY=""
+    if ! "$KRC" --arch="$A" --target=linux "$ROOT/build/krc.kr" -o "$TMP/krc_$A" > /dev/null 2> "$TMP/err"; then WHY="krc does not build: $(grep error: "$TMP/err" | head -n 1 || true)"
+    else
+        chmod +x "$TMP/krc_$A"
+        for T in x86_64 arm64 riscv32; do
+            rm -f "$TMP/o32" "$TMP/o64"
+            "$KRC" --arch="$T" "$TMP/imp.kr" -o "$TMP/o64" > /dev/null 2>&1 || WHY="$WHY [$T: 64-bit build failed]"
+            timeout 120 $(emu "$A") "$TMP/krc_$A" --arch="$T" "$TMP/imp.kr" -o "$TMP/o32" > "$TMP/err" 2>&1 || true
+            cmp -s "$TMP/o32" "$TMP/o64" || WHY="$WHY [$T: $(grep error "$TMP/err" | head -n 1 || true)]"
+        done
+        timeout 60 $(emu "$A") "$TMP/krc_$A" --arch=x86_64 "$TMP/noimp.kr" -o "$TMP/o32" > "$TMP/err" 2>&1 || true
+        grep -q "error: cannot open import: .*no_such_module.kr" "$TMP/err" || WHY="$WHY [missing import: $(head -n 1 "$TMP/err")]"
+    fi
+    if [ -z "$WHY" ]; then ok "E7_krc_on_$A"; else fail "E7_krc_on_$A:$WHY"; fi
+done
+
+# E8. exec_process has no lowering here; nothing must be written.
+printf 'fn main() { exit(exec_process("/bin/true")) }\n' > "$TMP/exec.kr"
+E8_BAD=""
+for A in $ALL; do
+    run_one "$A" "$TMP/exec.kr"
+    if [ "$RC" != build ] || [ -e "$TMP/prog" ]; then E8_BAD="$E8_BAD [$A: rc $RC]"; fi
+done
+if [ -z "$E8_BAD" ]; then ok "E8_exec_process_refused"; else fail "E8_exec_process_refused:$E8_BAD"; fi
+
+# E9. Programs this work must not touch, by md5. These are the bytes of the compiler BEFORE #451.
+# To re-pin: only in a commit that is meant to move them, from that commit's own build, after the
+# mover list has been checked against the parent.
+printf 'fn main() -> uint32 { println_str("hello") println(7) return 42 }\n' > "$TMP/hello.kr"
+printf 'fn main() { exit(3) }\n' > "$TMP/fsexit.kr"
+sed 's/DONE/s = code/' "$FX/bare.kr" > "$TMP/barext.kr"
+E9_BAD=""
+pin() {   # want, label, flags..., source last
+    local want=$1 label=$2 got; shift 2
+    rm -f "$TMP/pin"
+    "$KRC" "$@" -o "$TMP/pin" > /dev/null 2>&1 || true
+    got="$(md5sum < "$TMP/pin" 2> /dev/null | cut -c 1-32 || true)"
+    [ "$got" = "$want" ] || E9_BAD="$E9_BAD [$label: $got]"
+}
+pin eb858ac20c22280b969f0ce750179350 x86 --arch=x86 --target=linux "$TMP/hello.kr"
+pin 0c62fd84ca6d7fe80b08cc618a84f608 arm32 --arch=arm32 --target=linux "$TMP/hello.kr"
+pin 252176f2064bd304e694cf4970cae1dc riscv32 --arch=riscv32 --target=linux "$TMP/hello.kr"
+pin bd1e6e4185355c6cbc72dceea0c3bf3f "riscv32 freestanding exit" --arch=riscv32 --freestanding "$TMP/fsexit.kr"
+pin c2f010f42db0106f669c37b530b727d1 "xtensa negative literals" --arch=xtensa --freestanding "$TMP/barext.kr"
+if [ -z "$E9_BAD" ]; then ok "E9_untouched_outputs"; else fail "E9_untouched_outputs:$E9_BAD"; fi
+
+row "E10_negative_literals" "$FX/neg_literals.kr" 42 "0 " "$ALL"
+row "E10o_negative_literals_O0" "$FX/neg_literals.kr" 42 "0 " "x86 arm32" --O0
+row "E13_32bit_variables" "$FX/narrow.kr" 255 - "$ALL"
+row "E14_inlined" "$FX/inlined.kr" 0 "20 " "$ALL"
+row "E15_std_wrappers" "$FX/std_errno.kr" 42 - "$ALL"
+row "E16_call_ptr" "$FX/call_ptr.kr" 6 - "$ALL"
+row "E18_wide_forms" "$FX/wide_forms.kr" 42 "" "$ALL"
+row "E18o_wide_forms_O0" "$FX/wide_forms.kr" 42 "" "x86 arm32" --O0
+row "E18n_wide_forms_no_coalesce" "$FX/wide_forms.kr" 42 "" "$ALL" --no-coalesce
+
+# E19. Without an OS: exit through a raw Linux syscall, so qemu-user or the host can run it.
+sed 's/DONE/asm { "0xB8 0x01 0x00 0x00 0x00"; "0xCD 0x80" } in(code -> ebx) clobbers(eax)/' "$FX/bare.kr" > "$TMP/bare_x86.kr"
+sed 's/DONE/asm { "0xE3A07001"; "0xEF000000" } in(code -> r0)/' "$FX/bare.kr" > "$TMP/bare_arm32.kr"
+E19_BAD=""
+for A in x86 arm32; do for FL in --target=none --freestanding; do
+    run_one "$A" "$TMP/bare_$A.kr" "$FL"
+    [ "$RC" = 42 ] || E19_BAD="$E19_BAD [$A $FL: rc $RC]"
+done; done
+if [ -z "$E19_BAD" ]; then ok "E19_bare_metal"; else fail "E19_bare_metal:$E19_BAD"; fi
+
+echo "=== Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

@@ -6,6 +6,27 @@ All notable changes to `kernriftc` are documented in this file.
 
 ### Fixed
 
+**A failed system call on a 32-bit target is an errno (#451).** On `x86`, `arm32` and `riscv32` the result of
+`file_open`, `file_read`, `file_write`, `file_close`, `file_size`, `read`, `write` and `syscall_raw` arrived as a
+32-bit number and was zero-extended, so a failed open gave 4294967294 instead of −2: `is_errno` was false, `get_errno`
+0, and code that checks for errors carried on with a bad descriptor. The result is now the same 64-bit −errno as on
+x86_64 and arm64. 0xFFFFF001 to 0xFFFFFFFF counts as an error, as in libc; a high `mmap` address is still an address.
+- On x86 Windows a failed `file_open` and `file_size` are −1 as a 64-bit value. riscv32 `file_size` returns all 64 bits
+  of a size above 4 GiB, and −errno when it fails.
+- `krc` running on a 32-bit host reports a missing import again instead of `out of memory reading import`.
+
+**Negative numbers keep their sign on 32-bit targets (#461, #480).** `uint64 x = 0 - 2`, `return 0 - 38` from a
+`uint64` function, and `-E`, `~E`, `N - E` and sums of them, gave a value with a zero high half. They are now widened as on
+a 64-bit target, also without an operating system: `uint64 x = ~0` is 64 ones, and `addr & ~0xFFF` no longer clears the
+high half of `addr`. `xtensa` is unchanged.
+- **Behaviour change:** some comparisons that were true are false now. Against a failed result `r`: `r == 0xFFFFFFFE`, as
+  on x86_64, and `r == u` where `u` is a `uint32` copy of the result, which really is the 32-bit number here (compare two
+  `uint32`s, or test `is_errno(r)`). Against `0 - 1`: a `uint64` that holds 0xFFFFFFFF, as on x86_64.
+- Still 32 bits wide: `call_ptr(f)` and tuple results stored in a `uint64` (#466), a shift, `/` or `%` of a negative number,
+  and `E - N` below zero. Such a value no longer equals a failed result.
+- `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
+  `r` in a `uint32` first.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot

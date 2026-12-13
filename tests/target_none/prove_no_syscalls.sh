@@ -380,6 +380,12 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   suite_riscv32 hosted rows; no target_none, bare-metal, x86_64, PE, Mach-O or
 #   xtensa row. Against TN_PIN the nine not already listed are the last nine
 #   lines of the list.
+# #451, #461, #480: on the 32-bit targets a syscall result and a negative number
+#   keep 64 bits. Measured against v2.12.0 (TN_BASE=967f47fd): four rows move,
+#   exit statuses unchanged. Three are hosted riscv32 rows listed above already
+#   (echo_argv, heap, hello). The fourth, t8_ror, is freestanding: `32 - n` gets
+#   a high half that nothing reads and that is removed again, so only its frame
+#   and register numbers differ. It is the last line of the list.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
@@ -482,7 +488,8 @@ suite_riscv32_emit_asm_examples_riscv_hosted_asm_sysfence_sample_kr
 suite_riscv32_examples_riscv_hosted_echo_argv_kr
 suite_riscv32_examples_riscv_hosted_exit_code_kr
 suite_riscv32_examples_riscv_hosted_heap_kr
-suite_riscv32_examples_riscv_hosted_hello_kr"
+suite_riscv32_examples_riscv_hosted_hello_kr
+suite_riscv32_freestanding_examples_riscv_featuregap_t8_ror_kr"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 

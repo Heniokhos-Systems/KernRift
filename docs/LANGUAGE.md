@@ -216,6 +216,15 @@ char bad = 97              // compile error — int literal not assignable
   binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
   -- is a compile error at the literal ("integer literal does not fit in 64
   bits"), never a wrapped value. Leading zeros add no value and are fine.
+- **Negative numbers on 32-bit targets.** `-E`, `~E`, `N - E` with a literal
+  `N`, and `+ - * & | ^` on one of those are computed in the width of their
+  operands, and the high half is kept for a place that needs 64 bits: a
+  `uint64`/`int64` variable, argument, return or comparison gets the same value
+  as on a 64-bit target (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE). Storing the
+  number in a `uint32`, or passing it through a `uint32` parameter or return,
+  makes it that 32-bit value. Not covered: a shift, `/` or `%` of such a number,
+  and `E - N` that goes below zero; use a `uint64` or `int64` operand there. On
+  `xtensa` a negative number of 32-bit operands stays 32 bits wide throughout.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - Char: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\x41'` —
@@ -1946,7 +1955,16 @@ error for every I/O builtin (`read`, `file_read`, `write`, `file_write`,
 `file_size`); on Windows they become `GetStdHandle(−(10 + fd))`, and any other
 value is a handle from `file_open`. A Windows failure is reported as −5 (EIO)
 whatever its cause; `sys_last_errno` (`std/sys.kr`) gives the cause, mapped to a
-Linux errno, if called immediately after the failing builtin.
+Linux errno, if called immediately after the failing builtin. On **x86
+Windows** (`--arch=x86`) a failed `file_open` or `file_size` is −1, which
+`is_errno` recognises, and a failed `read`, `file_read`, `write` or
+`file_write` returns 0, not −5 (#468).
+
+On the 32-bit targets the kernel answers in a 32-bit register. The builtins
+read it as libc does: 0xFFFFF001 to 0xFFFFFFFF is an error and becomes the
+negative errno as a full 64-bit value, the same one as on a 64-bit target
+(v2.12.1, #451); every other value, such as an address above 0x80000000, is a
+result and is zero-extended. The low 32 bits are always the kernel's.
 
 **macOS caveat:** a failing system call on macOS currently returns a
 **positive** errno (Darwin sets the carry flag; the builtins do not negate it),
@@ -2028,14 +2046,14 @@ signed_le(a, b)    signed_ge(a, b)
 |---|---|
 | `exit(code)` | Terminate the process with an exit code. |
 | `get_target_os()` | Target OS: `0`=Linux, `1`=macOS, `2`=Windows, `3`=Android, `4`=none (bare metal, `--target=none`). |
-| `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa. |
+| `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa, `13` arm32 (Linux and bare metal), `14` Android arm32, `15` x86 (every OS). Hosted riscv32 returns `1` (#462). |
 | `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
 | `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
-| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
+| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The result is what the kernel returned; on a 32-bit target 0xFFFFF001 to 0xFFFFFFFF is sign-extended to the 64-bit −errno and any other value zero-extended, as for the I/O builtins. |
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
@@ -2046,7 +2064,7 @@ signed_le(a, b)    signed_ge(a, b)
 | Function | Description |
 |---|---|
 | `fn_addr("name")` | Get the address of a named function. **The name is a string literal**, resolved at link time — `fn_addr(name)` with a bare identifier is refused, because the resolver strips the quotes it expects and would otherwise look up a name two characters shorter than the one you wrote. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. |
 | `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`. The result comes back in the float return register, which `call_ptr` does not read. |
 
 Example — passing a comparator to a generic sort-ish loop:

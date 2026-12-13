@@ -1,0 +1,12 @@
+// E19: the widening rules hold without an operating system too (#461). DONE is filled in by the suite.
+static uint32 s = 0
+fn f(uint64 x) -> uint64 { uint64 k = x  s = s + 1  return k }
+fn bad(uint64 v) -> uint32 { if (v >> 32) == 0xFFFFFFFF { return 0 } return 1 }
+fn done(uint32 code) { DONE }
+fn main() {
+    uint64 a = 0 - 2
+    uint32 c = s
+    uint64 t = c == 0 ? -3 : 5
+    done(42 + bad(a) + bad(t) * 2 + bad(f(-4)) * 4)
+    loop { }
+}

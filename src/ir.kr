@@ -544,7 +544,68 @@ fn ir_vreg_i64_get(uint64 vreg) -> uint64 {
     uint64 p = ir_vreg_i64_buf + vreg
     uint8 val = 0
     unsafe { *(p as uint8) -> val }
-    return val
+    return val & 1
+}
+
+// #461: a 32-bit vreg can carry a WIDENING RULE in bits 1..2 of its i64 byte:
+//   1 = a negative literal (`-N`, or `M - N` of two literals): high half all ones
+//   2 = the high half is kept in ir_i64_hi(v), written by the instruction that
+//       defines v (ir_legalize_i64): `-E`, `~E`, `N - E`, + - * & | ^ with a
+//       tagged operand, and a ternary/match result with a tagged arm
+// It changes nothing while the value stays 32-bit; only the places that widen
+// to 64 bits read it. Xtensa has none: no syscall result is 64-bit there.
+// ir_vreg_i64_set clears it.
+fn ir_wide_rules_on() -> uint64 {
+    if target_arch == 2 || target_arch == 4 || target_arch == 5 { return 1 }
+    return 0
+}
+
+fn ir_vreg_wide_set(uint64 vreg, uint64 rule) { ir_vreg_i64_set(vreg, rule << 1) }
+
+fn ir_vreg_wide_get(uint64 vreg) -> uint64 {
+    if ir_vreg_i64_buf == 0 || vreg >= 65536 { return 0 }
+    uint8 wb = 0
+    unsafe { *((ir_vreg_i64_buf + vreg) as uint8) -> wb }
+    return wb >> 1
+}
+
+// The high half of a vreg that has a widening rule, or 0 when it has none.
+fn ir_wide_hi(uint64 v, uint64 bb) -> uint64 {
+    uint64 rule = ir_vreg_wide_get(v)
+    if rule == 0 { return 0 }
+    if rule == 2 { return ir_i64_hi(v) }
+    uint64 ones = ir_new_vreg()
+    ir_emit(IR_CONST, ones, 0, 0, 0xFFFFFFFF, bb)
+    return ones
+}
+
+// Bit 1 of data3 on a literal, a BinOp or a UnaryOp: the inliner put the node
+// where a uint8/uint16/uint32 parameter or result was (inline_mark_narrow), so
+// the value is that narrow one. Bit 0 on a BinOp is the parser's parenthesis.
+fn ir_node_narrowed(uint64 node) -> uint64 { return (ast_data3(node) & 2) >> 1 }
+
+fn ir_node_is_literal(uint64 node) -> uint64 {
+    if ast_kind(node) != 30 { return 0 }
+    return 1 - ir_node_narrowed(node)
+}
+
+// Tag `dest` = M - N, N a 32-bit literal, when it is below zero.
+fn ir_neg_literal(uint64 dest, uint64 node, uint64 m, uint64 n) {
+    if ir_wide_rules_on() == 0 || ir_node_narrowed(node) != 0 { return }
+    if m < n && n <= 0xFFFFFFFF { ir_vreg_wide_set(dest, 1) }
+}
+
+// Keep the high half of `dest`, the result of `node`, for whoever widens it.
+fn ir_keep_hi(uint64 dest, uint64 node) {
+    if ir_wide_rules_on() == 0 || ir_node_narrowed(node) != 0 { return }
+    if ir_vreg_i64_get(dest) == 0 { ir_vreg_wide_set(dest, 2) }
+}
+
+// A ternary/match result takes its width from its arms.
+fn ir_merge_width(uint64 result, uint64 arm) {
+    if ir_wide_rules_on() == 0 || ir_vreg_i64_get(result) != 0 { return }
+    if ir_vreg_i64_get(arm) != 0 { ir_vreg_i64_set(result, 1)  return }
+    if ir_vreg_wide_get(arm) != 0 { ir_vreg_wide_set(result, 2) }
 }
 
 fn ir_i64_hi(uint64 vreg) -> uint64 {
@@ -818,6 +879,17 @@ fn ir_emit_syscall(uint64 dest, uint64 nr, uint64 bb, uint64 builtin) -> uint64 
     uint64 og_slot = ir_insn_origin + idx * 8
     unsafe { *(og_slot as uint64) = builtin }
     return idx
+}
+
+// The result of a syscall the program sees is a 64-bit value that arrives in a
+// 32-bit register (#451); ir_legalize_i64 makes the high half.
+fn ir_syscall_dest64(uint64 dest) {
+    if target_arch == 2 || target_arch == 4 || target_arch == 5 { ir_vreg_i64_set(dest, 1) }
+}
+
+fn ir_emit_syscall_ret(uint64 dest, uint64 nr, uint64 bb, uint64 builtin) {
+    ir_emit_syscall(dest, nr, bb, builtin)
+    ir_syscall_dest64(dest)
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,6 +2354,13 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         if target_word_size() == 4 && (ir_vreg_i64_get(lhs) != 0 || (ir_vreg_i64_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR)) {
             ir_vreg_i64_set(dest, 1)
         }
+        if ir_op == IR_SUB && ir_node_is_literal(lhs_node) != 0 {
+            if ir_node_is_literal(rhs_node) != 0 {
+                ir_neg_literal(dest, node, parse_int_token(ast_data1(lhs_node)), parse_int_token(ast_data1(rhs_node)))
+            } else { ir_keep_hi(dest, node) }
+        } else if (ir_vreg_wide_get(lhs) != 0 || ir_vreg_wide_get(rhs) != 0) && (ir_op == IR_ADD || ir_op == IR_SUB || ir_op == IR_MUL || ir_op == IR_AND || ir_op == IR_OR || ir_op == IR_XOR) {
+            ir_keep_hi(dest, node)
+        }
         // `1 << u64_shift`: untyped IntLit LHS shifted by a 64-bit amount is 64-bit (e.g. 64-bit bitsets).
         if target_word_size() == 4 && ir_op == IR_SHL && ir_vreg_i64_get(rhs) != 0 && ast_kind(lhs_node) == 30 {
             ir_vreg_i64_set(dest, 1)
@@ -2416,6 +2495,8 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 ir_vreg_fkind_set(dest, src_fk)
             } else {
                 ir_emit(IR_NEG, dest, src, 0, 0, ir_current_bb)
+                if ir_node_is_literal(operand) != 0 { ir_neg_literal(dest, node, 0, parse_int_token(ast_data1(operand))) }
+                else { ir_keep_hi(dest, node) }
                 if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
                     ir_vreg_i64_set(dest, 1)
                     ir_vreg_signed_set(dest, 1)
@@ -2429,6 +2510,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         } else if op_kind == 26 {
             // ~ (bitwise NOT)
             ir_emit(IR_NOT, dest, src, 0, 0, ir_current_bb)
+            ir_keep_hi(dest, node)
             if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
                 ir_vreg_i64_set(dest, 1)
             }
@@ -2499,7 +2581,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, buf, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, len, 0, 2, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 1, ir_current_bb, "write")
+            ir_emit_syscall_ret(dest, 1, ir_current_bb, "write")
             return dest
         }
         // alloc(size) → IR_ALLOC
@@ -3086,7 +3168,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, buf, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, len, 0, 2, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 0, ir_current_bb, "read")
+            ir_emit_syscall_ret(dest, 0, ir_current_bb, "read")
             return dest
         }
         // memcpy(dst, src, len) → IR_MEMCPY
@@ -3204,7 +3286,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, flags_v, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, perm_v, 0, 2, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 2, ir_current_bb, "file_open")
+            ir_emit_syscall_ret(dest, 2, ir_current_bb, "file_open")
             return dest
         }
         if skip_builtin == 0 && tok_matches(wct, "file_close", 10) != 0 {
@@ -3216,7 +3298,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             uint64 fd_v = ir_lower_expr(arg1)
             ir_emit(IR_ARG, 0, fd_v, 0, 0, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 3, ir_current_bb, "file_close")
+            ir_emit_syscall_ret(dest, 3, ir_current_bb, "file_close")
             return dest
         }
         if skip_builtin == 0 && tok_matches(wct, "file_write", 10) != 0 {
@@ -3234,7 +3316,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, buf_v, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, len_v, 0, 2, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 1, ir_current_bb, "file_write")
+            ir_emit_syscall_ret(dest, 1, ir_current_bb, "file_write")
             return dest
         }
         if skip_builtin == 0 && tok_matches(wct, "file_read", 9) != 0 {
@@ -3252,7 +3334,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, buf_v, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, len_v, 0, 2, ir_current_bb)
             uint64 dest = ir_new_vreg()
-            ir_emit_syscall(dest, 0, ir_current_bb, "file_read")
+            ir_emit_syscall_ret(dest, 0, ir_current_bb, "file_read")
             return dest
         }
 
@@ -3273,7 +3355,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, zero_v, 0, 1, ir_current_bb)
             ir_emit(IR_ARG, 0, two_v, 0, 2, ir_current_bb)
             uint64 size_v = ir_new_vreg()
-            ir_emit_syscall(size_v, 8, ir_current_bb, "file_size")
+            ir_emit_syscall_ret(size_v, 8, ir_current_bb, "file_size")
             // lseek(fd, 0, SEEK_SET=0) -> rewind
             ir_emit(IR_ARG, 0, fd_v, 0, 0, ir_current_bb)
             ir_emit(IR_ARG, 0, zero_v, 0, 1, ir_current_bb)
@@ -3480,6 +3562,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             unsafe { *(nr_vp as uint64) -> nr_v }
             uint64 dest = ir_new_vreg()
             ir_emit(IR_SYSCALL_RAW, dest, nr_v, 0, 0, ir_current_bb)
+            ir_syscall_dest64(dest)
             return dest
         }
 
@@ -4145,6 +4228,8 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     uint64 av_hi = 0
                     if ir_vreg_i64_get(av) != 0 {
                         av_hi = ir_i64_hi(av)
+                    } else if ir_vreg_wide_get(av) != 0 {
+                        av_hi = ir_wide_hi(av, ir_current_bb)
                     } else if ir_vreg_signed_get(av) != 0 {
                         uint64 sh31 = ir_new_vreg()
                         ir_emit(IR_CONST, sh31, 0, 0, 31, ir_current_bb)
@@ -4313,6 +4398,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 t_fk = ir_vreg_fkind_get(thenv)
         if t_fk != 0 { ir_vreg_fkind_set(result, t_fk) }
         if ir_vreg_signed_get(thenv) != 0 { ir_vreg_signed_set(result, 1) }
+        ir_merge_width(result, thenv)
         ir_emit(IR_COPY, result, thenv, 0, 0, ir_current_bb)
         ir_emit(IR_BR, 0, 0, 0, bb_merge, ir_current_bb)
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)
@@ -4320,6 +4406,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 elsev = ir_lower_expr(else_idx)
         // #399: signed iff ANY arm is (as MatchExpr below) -- the else arm too.
         if ir_vreg_signed_get(elsev) != 0 { ir_vreg_signed_set(result, 1) }
+        ir_merge_width(result, elsev)
         ir_emit(IR_COPY, result, elsev, 0, 0, ir_current_bb)
         ir_emit(IR_BR, 0, 0, 0, bb_merge, ir_current_bb)
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)
@@ -4411,6 +4498,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 uint64 b_fk = ir_vreg_fkind_get(bodyv)
                 if b_fk != 0 { ir_vreg_fkind_set(result, b_fk) }
                 if ir_vreg_signed_get(bodyv) != 0 { ir_vreg_signed_set(result, 1) }
+                ir_merge_width(result, bodyv)
                 ir_emit(IR_COPY, result, bodyv, 0, 0, ir_current_bb)
                 ir_emit(IR_BR, 0, 0, 0, bb_exit, ir_current_bb)
                 ir_bb_set_succ(ir_current_bb, bb_exit, 0xFFFFFFFF)
@@ -5188,6 +5276,8 @@ fn ir_lower_stmt(uint64 node) {
                     ir_vreg_i64_set(conv, lhs_i64)
                     val = conv
                 }
+                // #461: the variable is 32 bits wide, so the rule ends here.
+                if lhs_i64 == 0 && ir_vreg_wide_get(val) != 0 { ir_vreg_wide_set(val, 0) }
             }
             // The LHS local's signed flag is AUTHORITATIVE and overwrites the
             // rvalue's, in both directions. Setting it keeps `int64 x = ...;
@@ -6491,6 +6581,8 @@ fn ir_l64_relink(uint64 bb, uint64 idx) {
 
 fn ir_l64_get_hi(uint64 v, uint64 bb) -> uint64 {
     if ir_vreg_i64_get(v) != 0 { return ir_i64_hi(v) }
+    uint64 wh = ir_wide_hi(v, bb)
+    if wh != 0 { return wh }
     if ir_vreg_signed_get(v) != 0 {
         uint64 s31 = ir_new_vreg()
         ir_emit(IR_CONST, s31, 0, 0, 31, bb)
@@ -6716,7 +6808,7 @@ fn ir_legalize_i64() {
     if has_i64 == 0 {
         uint64 vi = 1
         while vi < ir_vreg_next {
-            if ir_vreg_i64_get(vi) != 0 { has_i64 = 1; break }
+            if ir_vreg_i64_get(vi) != 0 || ir_vreg_wide_get(vi) == 2 { has_i64 = 1; break }
             vi = vi + 1
         }
     }
@@ -6762,6 +6854,7 @@ fn ir_legalize_i64() {
             uint64 s2   = ir_insn_src2(idx)
             uint64 imm  = ir_insn_imm(idx)
             uint64 d64  = ir_vreg_i64_get(dest)
+            if ir_vreg_wide_get(dest) == 2 { d64 = 1 }   // #461: also define the kept high half
             uint64 s1_64 = ir_vreg_i64_get(s1)
             uint64 s2_64 = ir_vreg_i64_get(s2)
 
@@ -6954,6 +7047,19 @@ fn ir_legalize_i64() {
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
                 ir_emit(IR_F64_CMP, dest, 0, 0, 104, cur_bb)
+            } else if (op == IR_SYSCALL || op == IR_SYSCALL_RAW) && d64 != 0 {
+                uint64 d_hi = ir_i64_hi(dest)
+                ir_l64_relink(cur_bb, idx)
+                if target_arch == 2 && op == IR_SYSCALL && imm == 8 {
+                    ir_emit(IR_EXTRACT_RDX, d_hi, 0, 0, 0, cur_bb)
+                } else {
+                    uint64 thr = 0xFFFFF001
+                    if target_os == 2 { thr = 0xFFFFFFFF }
+                    uint64 tv = ir_new_vreg(); ir_emit(IR_CONST, tv, 0, 0, thr, cur_bb)
+                    uint64 ev = ir_new_vreg(); ir_emit(IR_CMP_GE, ev, dest, tv, 0, cur_bb)
+                    uint64 zv = ir_new_vreg(); ir_emit(IR_CONST, zv, 0, 0, 0, cur_bb)
+                    ir_emit(IR_SUB, d_hi, zv, ev, 0, cur_bb)
+                }
             } else if op == IR_TIME_NS && d64 != 0 { uint64 d_hi = ir_i64_hi(dest); ir_emit(IR_TIME_NS, dest, 0, 0, 0, cur_bb); ir_emit(IR_EXTRACT_RDX, d_hi, 0, 0, 0, cur_bb) } else if op == IR_RET && ir_cur_fn_ret_i64 != 0 {
                 uint64 rh = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_RET2, 0, s1, rh, 0, cur_bb)
