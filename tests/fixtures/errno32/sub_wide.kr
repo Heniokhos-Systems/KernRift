@@ -1,0 +1,75 @@
+// `A - B` below zero, and << of a negative number, widen with their sign (#461): the same numbers
+// as on a 64-bit target, except for the rows with `n`: a uint32 variable is not cut to 32 bits there.
+import "../../../std/io.kr"
+static uint64 bad = 0
+static uint64 n_ck = 0
+@export fn ck(uint64 got, uint64 want) {
+    n_ck = n_ck + 1
+    if got == want { return }
+    bad = bad + 1
+    print(n_ck) print_str(":") print(got >> 32) print_str(".") print(got & 0xFFFFFFFF) print_str(" ")
+}
+@export fn one(uint64 k) -> uint32 { uint32 i = 0  while i < k { i = i + 1 }  return i }
+@export fn last(uint64 buf, uint32 n) -> uint32 {
+    uint64 i = n - 1
+    if i == 0 - 1 { return 99 }
+    return load8(buf + i)
+}
+@export fn ret(uint32 a, uint32 b) -> uint64 { return a - b }
+@export fn take(uint32 k, uint64 v) -> uint64 { return v + k }
+@export fn loop_down(uint32 n) -> uint64 {
+    uint64 sum = 0
+    uint64 i = n - 1
+    while i != 0 - 1 && sum < 100 { sum = sum + i  i = i - 1 }
+    return sum
+}
+@export fn pick(uint32 c, uint32 e, uint32 u) -> uint64 { return c ? e - 2 : u }
+
+fn main() -> uint32 {
+    uint32 e = one(1)
+    uint32 big = e * 0xFFFFFFF0
+    u8[4] buf
+    buf[0] = 5
+    ck(last(buf, 0), 99)
+    ck(last(buf, e), 5)
+    uint64 x = 0 - 2
+    ck(x == e - 3, 1)
+    ck(e - 3 == x, 1)
+    ck(x != e - 3, 0)
+    uint64 d = (e - 3) - (0 - 2)              ck(d, 0)
+    uint64 q = (-e) ^ ((~e) << 1)             ck(q, 3)
+    uint64 s = (e - 3) << 4                   ck(s, 0 - 32)
+    uint64 s2 = (e - 3) << 36                 ck(s2, 0xFFFFFFE000000000)
+    uint64 up = e - 3 + 5                     ck(up, 3)
+    uint64 up2 = 5 + (e - 3)                  ck(up2, 3)
+    uint64 m = (e - 3) * 3                    ck(m, 0 - 6)
+    uint64 a = (e - 3) & 0xFFFFFFFFFFFF       ck(a, 0xFFFFFFFFFFFE)
+    uint64 o = (e - 3) | 1                    ck(o, 0 - 1)
+    uint64 p = big - 8                        ck(p, 0xFFFFFFE8)
+    uint64 p2 = big - big                     ck(p2, 0)
+    uint64 p3 = e - big                       ck(p3, 0x11 - 0x100000000)
+    ck(ret(e, 3), 0 - 2)
+    ck(ret(big, 1), 0xFFFFFFEF)
+    ck(take(1, e - 3), 0 - 1)
+    ck(take(1, (e - 3) << 1), 0 - 3)
+    ck(loop_down(5 * e), 10)
+    ck(loop_down(0), 0)
+    ck(pick(e, e, big), 0 - 1)
+    ck(pick(0, e, big), 0xFFFFFFF0)
+    uint64 t = 7
+    t = t + (e - 3)                           ck(t, 5)
+    t = e - 2                                 ck(t, 0 - 1)
+    uint32 n = e - 3                          ck(n, 0xFFFFFFFE)
+    uint64 w = n                              ck(w, 0xFFFFFFFE)
+    uint32 lo = (e - 3) >> 28                 ck(lo, 15)
+    int64 sd = e - 3                          ck(sd < 0, 1)
+    int32 neg = 0 - 7 * e
+    int64 v = e && neg                        ck(v < 0, 1)
+    int64 v2 = (e - 1) || neg                 ck(v2, 0 - 7)
+    uint64 v3 = e || neg                      ck(v3, 1)
+    uint64 v4 = (e - 1) && neg                ck(v4, 0)
+    uint64 v5 = e ? neg : big                 ck(v5, 0 - 7)
+    uint64 v6 = (e - 1) ? neg : big           ck(v6, 0xFFFFFFF0)
+    print(n_ck) print_str(" ") print(bad) println_str("")
+    return bad == 0 ? 42 : 1
+}

@@ -15,9 +15,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
+SKIP=0
 ok()   { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
 fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
-skip() { echo "  [SKIP] $1"; }
+skip() { echo "  [SKIP] $1"; SKIP=$((SKIP + 1)); }
 
 QEMU_ARM="$(qemu_bin arm || true)"
 QEMU_RV32="$(qemu_bin riscv32 || true)"
@@ -202,20 +203,27 @@ bare_row "E19_bare_metal" "$FX/bare.kr"
 row "E20_and_or_64bit" "$FX/logic64.kr" 42 - "$ALL"
 row "E20o_and_or_64bit_O0" "$FX/logic64.kr" 42 - "$ALL" --O0
 row "E20n_and_or_64bit_no_coalesce" "$FX/logic64.kr" 42 - "$ALL" --no-coalesce
-if command -v qemu-system-xtensa > /dev/null 2>&1; then
+xt_row() {
+    if ! command -v qemu-system-xtensa > /dev/null 2>&1; then skip "$1 (qemu-system-xtensa not installed)"; return; fi
     RC=build
-    if "$KRC" --arch=xtensa --freestanding "$FX/logic64.kr" -o "$TMP/xt.elf" > /dev/null 2>&1; then
+    if "$KRC" --arch=xtensa --freestanding "$2" -o "$TMP/xt.elf" > /dev/null 2>&1; then
         RC=0; xt_boot 20 "$TMP/xt.elf" > /dev/null 2>&1 || RC=$?
     fi
-    if [ "$RC" = 42 ]; then ok "E20x_and_or_64bit_xtensa"; else fail "E20x_and_or_64bit_xtensa (rc $RC)"; fi
-else
-    skip "E20x_and_or_64bit_xtensa (qemu-system-xtensa not installed)"
-fi
+    if [ "$RC" = 42 ]; then ok "$1"; else fail "$1 (rc $RC)"; fi
+}
+xt_row "E20x_and_or_64bit_xtensa" "$FX/logic64.kr"
+row "E20s_and_or_signed" "$FX/logic_signed.kr" 42 "" "$ALL"
+xt_row "E20sx_and_or_signed_xtensa" "$FX/logic_signed.kr"
 bare_row "E20b_and_or_64bit_bare_metal" "$FX/bare_logic.kr"
 row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 
 # E22. A type alias resolved by size: one word for an alias of uint64.
 row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 " "$ALL"
 
-echo "=== Summary: $PASS passed, $FAIL failed ==="
+# E23. `n - 1` with n = 0 is the number `0 - 1` is, however it gets to 64 bits.
+row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "37 0 " "$ALL"
+row "E23o_subtraction_below_zero_O0" "$FX/sub_wide.kr" 42 "37 0 " "$ALL" --O0
+row "E23n_subtraction_no_coalesce" "$FX/sub_wide.kr" 42 "37 0 " "$ALL" --no-coalesce
+
+echo "=== Summary: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ "$FAIL" -eq 0 ]

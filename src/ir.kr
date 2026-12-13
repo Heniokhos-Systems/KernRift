@@ -550,11 +550,13 @@ fn ir_vreg_i64_get(uint64 vreg) -> uint64 {
 // #461: a 32-bit vreg can carry a WIDENING RULE in bits 1..2 of its i64 byte:
 //   1 = a negative literal (`-N`, or `M - N` of two literals): high half all ones
 //   2 = the high half is kept in ir_i64_hi(v), written by the instruction that
-//       defines v (ir_legalize_i64): `-E`, `~E`, `N - E`, + - * & | ^ with a
-//       tagged operand, and a ternary/match result with a tagged arm
+//       defines v (ir_legalize_i64): `-E`, `~E`, `A - B`, + * & | ^ with a
+//       tagged operand, << of one, and a ternary, match, && or || result with a
+//       tagged or signed arm
 // It changes nothing while the value stays 32-bit; only the places that widen
-// to 64 bits read it. Xtensa has none: no syscall result is 64-bit there.
-// ir_vreg_i64_set clears it.
+// to 64 bits read it, and bit 3 (ir_wide_need) says that one does: without it
+// the high half is not computed. Xtensa has none: no syscall result is 64-bit
+// there. ir_vreg_i64_set clears it all.
 fn ir_wide_rules_on() -> uint64 {
     if target_arch == 2 || target_arch == 4 || target_arch == 5 { return 1 }
     return 0
@@ -566,14 +568,36 @@ fn ir_vreg_wide_get(uint64 vreg) -> uint64 {
     if ir_vreg_i64_buf == 0 || vreg >= 65536 { return 0 }
     uint8 wb = 0
     unsafe { *((ir_vreg_i64_buf + vreg) as uint8) -> wb }
-    return wb >> 1
+    return (wb >> 1) & 3
 }
+
+fn ir_wide_needed(uint64 vreg) -> uint64 {
+    if ir_vreg_i64_buf == 0 || vreg >= 65536 { return 0 }
+    return load8(ir_vreg_i64_buf + vreg) >> 3
+}
+
+// The kept high half of `v` is read. Returns 1 when that is news.
+fn ir_wide_need(uint64 v) -> uint64 {
+    if ir_vreg_wide_get(v) != 2 || ir_wide_needed(v) != 0 { return 0 }
+    ir_vreg_i64_set(v, 12)
+    return 1
+}
+
+// 1 once ir_wide_mark_needs has run: from there on a read it did not foresee
+// would use a high half that no instruction writes.
+static uint64 ir_wide_marked = 0
 
 // The high half of a vreg that has a widening rule, or 0 when it has none.
 fn ir_wide_hi(uint64 v, uint64 bb) -> uint64 {
     uint64 rule = ir_vreg_wide_get(v)
     if rule == 0 { return 0 }
-    if rule == 2 { return ir_i64_hi(v) }
+    if rule == 2 {
+        if ir_wide_need(v) != 0 && ir_wide_marked != 0 {
+            write(2, "internal error: ir_wide_hi: high half never computed\n", 53)
+            fatal_exit()
+        }
+        return ir_i64_hi(v)
+    }
     uint64 ones = ir_new_vreg()
     ir_emit(IR_CONST, ones, 0, 0, 0xFFFFFFFF, bb)
     return ones
@@ -594,11 +618,16 @@ fn ir_keep_hi(uint64 dest) {
 // A ternary/match result takes its width from its arms, and a && or || result
 // from its right operand, the one it copies (#479: without this the branch on
 // `a && x` tested the low half of x). A 64-bit arm counts on every 32-bit
-// target, Xtensa too; the widening rules only where they exist.
+// target, Xtensa too; the widening rules only where they exist. A signed arm
+// widens with its sign: && and || do not make the result itself signed (they
+// do not on a 64-bit target either), so Xtensa makes it 64 bits wide.
 fn ir_merge_width(uint64 result, uint64 arm) {
     if target_word_size() != 4 || ir_vreg_i64_get(result) != 0 { return }
     if ir_vreg_i64_get(arm) != 0 { ir_vreg_i64_set(result, 1)  return }
-    if ir_wide_rules_on() != 0 && ir_vreg_wide_get(arm) != 0 { ir_vreg_wide_set(result, 2) }
+    uint64 s = ir_vreg_signed_get(arm)
+    if ir_wide_rules_on() != 0 {
+        if s != 0 || ir_vreg_wide_get(arm) != 0 { ir_vreg_wide_set(result, 2) }
+    } else if s != 0 && ir_vreg_signed_get(result) == 0 { ir_vreg_i64_set(result, 1) }
 }
 
 fn ir_i64_hi(uint64 vreg) -> uint64 {
@@ -2349,8 +2378,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         }
         if ir_op == IR_SUB && ast_kind(lhs_node) == 30 && ast_kind(rhs_node) == 30 {
             ir_neg_literal(dest, parse_int_token(ast_data1(lhs_node)), parse_int_token(ast_data1(rhs_node)))
-        } else if ir_op == IR_SUB && ast_kind(lhs_node) == 30 { ir_keep_hi(dest) }
-        else if (ir_vreg_wide_get(lhs) != 0 || ir_vreg_wide_get(rhs) != 0) && (ir_op == IR_ADD || ir_op == IR_SUB || ir_op == IR_MUL || ir_op == IR_AND || ir_op == IR_OR || ir_op == IR_XOR) {
+        } else if ir_op == IR_SUB || (ir_op == IR_SHL && ir_vreg_wide_get(lhs) != 0) {
+            ir_keep_hi(dest)
+        } else if (ir_vreg_wide_get(lhs) != 0 || ir_vreg_wide_get(rhs) != 0) && (ir_op == IR_ADD || ir_op == IR_MUL || ir_op == IR_AND || ir_op == IR_OR || ir_op == IR_XOR) {
             ir_keep_hi(dest)
         }
         // `1 << u64_shift`: untyped IntLit LHS shifted by a 64-bit amount is 64-bit (e.g. 64-bit bitsets).
@@ -2489,6 +2519,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 ir_emit(IR_NEG, dest, src, 0, 0, ir_current_bb)
                 if ast_kind(operand) == 30 { ir_neg_literal(dest, 0, parse_int_token(ast_data1(operand))) }
                 else { ir_keep_hi(dest) }
+                if target_arch == 2 { ir_wide_need(dest) }       // riscv32 has no IR_NEG of its own (#467)
                 if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
                     ir_vreg_i64_set(dest, 1)
                     ir_vreg_signed_set(dest, 1)
@@ -6815,6 +6846,39 @@ fn ir_l64_emit_divmod(uint64 op, uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a
     return bb_done
 }
 
+// Which kept high halves does the loop in ir_legalize_i64 read? An operand's is
+// read when the result or the other operand is 64 bits wide, and the result
+// counts as that when its own high half is needed, so repeat until nothing
+// changes. An instruction not listed counts as reading both operands: too many
+// marks cost a few instructions, one too few is the internal error above.
+fn ir_wide_mark_needs() {
+    uint64 news = ir_wide_rules_on()
+    while news != 0 {
+        news = 0
+        uint64 i = ir_insn_count
+        while i > 0 {
+            i = i - 1
+            uint64 op = ir_insn_opcode(i)
+            uint64 d = ir_insn_dest(i)
+            uint64 a = ir_insn_src1(i)
+            uint64 b = ir_insn_src2(i)
+            if op == 0 || op == IR_LOAD || op == IR_CALL || op == IR_CALL_IND { continue }
+            if op == IR_STORE {
+                if d == 8 { news = news + ir_wide_need(b) }
+                continue
+            }
+            if op == IR_RET {
+                if ir_cur_fn_ret_i64 != 0 { news = news + ir_wide_need(a) }
+                continue
+            }
+            if (ir_vreg_i64_get(d) | ir_wide_needed(d) | ir_vreg_i64_get(a) | ir_vreg_i64_get(b)) == 0 { continue }
+            news = news + ir_wide_need(a)
+            if op != IR_SHL && op != IR_SHR && op != IR_SAR { news = news + ir_wide_need(b) }
+        }
+    }
+    ir_wide_marked = 1
+}
+
 fn ir_legalize_i64() {
     if target_word_size() != 4 { return }
     // Fast-path scan: skip completely if function has zero 64-bit vregs/stores/returns.
@@ -6822,7 +6886,7 @@ fn ir_legalize_i64() {
     if has_i64 == 0 {
         uint64 vi = 1
         while vi < ir_vreg_next {
-            if ir_vreg_i64_get(vi) != 0 || ir_vreg_wide_get(vi) == 2 { has_i64 = 1; break }
+            if ir_vreg_i64_get(vi) != 0 || ir_wide_needed(vi) != 0 { has_i64 = 1; break }
             vi = vi + 1
         }
     }
@@ -6840,6 +6904,7 @@ fn ir_legalize_i64() {
         }
     }
     if has_i64 == 0 { return }
+    ir_wide_mark_needs()
 
     uint64 old_bb_count = ir_bb_count
     ir_split_base = old_bb_count
@@ -6868,7 +6933,7 @@ fn ir_legalize_i64() {
             uint64 s2   = ir_insn_src2(idx)
             uint64 imm  = ir_insn_imm(idx)
             uint64 d64  = ir_vreg_i64_get(dest)
-            if ir_vreg_wide_get(dest) == 2 { d64 = 1 }   // #461: also define the kept high half
+            if ir_wide_needed(dest) != 0 { d64 = 1 }   // #461: also define the kept high half
             uint64 s1_64 = ir_vreg_i64_get(s1)
             uint64 s2_64 = ir_vreg_i64_get(s2)
 
@@ -7097,6 +7162,7 @@ fn ir_legalize_i64() {
         if cur_bb != bb { ir_note_split(bb, first_new, cur_bb) }
         bb = bb + 1
     }
+    ir_wide_marked = 0
 }
 
 // ---------------------------------------------------------------------------

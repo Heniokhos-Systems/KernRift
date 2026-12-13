@@ -216,15 +216,17 @@ char bad = 97              // compile error — int literal not assignable
   binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
   -- is a compile error at the literal ("integer literal does not fit in 64
   bits"), never a wrapped value. Leading zeros add no value and are fine.
-- **Negative numbers on 32-bit targets.** `-E`, `~E`, `N - E` with a literal
-  `N`, and `+ - * & | ^` on one of those are computed in the width of their
-  operands, and the high half is kept for a place that needs 64 bits: a
-  `uint64`/`int64` variable, argument, return or comparison gets the same value
-  as on a 64-bit target (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE). Storing the
-  number in a `uint32`, or passing it through a `uint32` parameter or return,
-  makes it that 32-bit value. Not covered: a shift, `/` or `%` of such a number,
-  and `E - N` that goes below zero; use a `uint64` or `int64` operand there. On
-  `xtensa` a negative number of 32-bit operands stays 32 bits wide throughout.
+- **Negative numbers on 32-bit targets.** `-E`, `~E`, `A - B`, and `+ * & | ^`
+  and `<<` on one of those are computed in the width of their operands, and the
+  high half is kept for a place that needs 64 bits: a `uint64`/`int64` variable,
+  argument, return or comparison gets the same value as on a 64-bit target
+  (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE, and so is `uint64 x = n - 2` with
+  `n` zero). Storing the number in a `uint32`, or passing it through a `uint32`
+  parameter or return, makes it that 32-bit value. Not covered: `>>`, `/` and
+  `%` of such a number, which see 32 bits: with `uint32 n = 1`,
+  `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit
+  target. Use a `uint64` or `int64` operand there. On `xtensa` a negative number
+  of 32-bit operands stays 32 bits wide throughout.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - Char: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\x41'` —
