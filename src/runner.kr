@@ -584,7 +584,7 @@ fn kx_run_child(uint64 path, uint64 argv) {
     kx_unlink(path)
     syscall_raw(kx_nr(9), how_setmask, old, 0, 8, 0, 0)
     if got != child {
-        write(2, "kr: could not wait for the program (fork or wait4 failed)\n", 58)
+        write(2, "kr: could not wait for the program (wait4 failed)\n", 50)
         exit(1)
     }
     uint64 status = load64(st) & 0xFFFF
