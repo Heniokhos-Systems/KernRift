@@ -104,13 +104,15 @@ build_deb() {
 Description: Self-hosted systems language compiler for kernel and bare-metal development
  KernRift is a self-hosting systems language compiler with an optimising IR
  backend (not SSA) that emits native machine code directly -- no LLVM, no C,
- no external assembler. It produces native executables for x86_64 and AArch64 and
- cross-compiles bare-metal for RISC-V 32 and Xtensa LX6, including direct-boot
- ESP32 images and Linux kernel modules. It self-compiles in about half a second
- on modern hardware, reaching a bit-identical bootstrap fixed point. Kernel-first
- features include device blocks for typed MMIO, inline assembly, atomic and
- bitfield operations, signed comparisons, slice parameters, and a freestanding
- mode for targets with no operating system.
+ no external assembler. It produces native executables for x86_64, AArch64,
+ ARM32 (ARMv7-A), x86 (IA-32 / Win32 PE32), RISC-V 32 (RV32IMAFD) and
+ Xtensa LX6, including direct-boot ESP32 images, bare-metal flat images,
+ shared libraries, signed Android APKs, and Linux kernel modules. It
+ self-compiles in about half a second on modern hardware, reaching a
+ bit-identical bootstrap fixed point. Kernel-first features include device
+ blocks for typed MMIO, inline assembly, atomic and bitfield operations,
+ signed comparisons, slice parameters, and a freestanding mode for targets
+ with no operating system.
  .
  krc is a single static binary with no dependencies; the kr launcher is a
  bash script that runs the kr-bin runner.

@@ -1,0 +1,138 @@
+// examples/esp32/fpu_mandelbrot.kr — Bare-metal ESP32-D0WD-V3 hardware LX6 FPU
+// (f32) Mandelbrot renderer + EFUSE MAC + Hardware RNG + GPIO2 LED + TIMG0 us timer.
+//
+// Zero ESP-IDF, zero C, zero RTOS, zero libc. Compiles to a ~2.8 KiB direct-boot
+// esp-image flashed at 0x1000.
+//
+// Build & flash:
+//   krc --arch=xtensa --freestanding --target=esp32 examples/esp32/fpu_mandelbrot.kr -o mandel.bin
+//   esptool --port /dev/ttyUSB0 --baud 460800 write-flash 0x1000 mandel.bin
+
+device UartStatus at 0x3FF40000 { status at 0x1C : u32 }
+device UartFifo   at 0x60000000 { fifo   at 0x00 : u32 }
+device EfuseBlk0  at 0x3FF5A000 {
+    mac_lo at 0x04 : u32
+    mac_hi at 0x08 : u32
+}
+device Gpio at 0x3FF44000 {
+    out_w1ts    at 0x08 : u32
+    out_w1tc    at 0x0C : u32
+    enable_w1ts at 0x24 : u32
+}
+device Rng at 0x3FF75140 { val at 0x04 : u32 }
+device Timg0 at 0x3FF5F000 {
+    t0_cfg    at 0x00 : u32
+    t0_lo     at 0x04 : u32
+    t0_hi     at 0x08 : u32
+    t0_update at 0x0C : u32
+}
+
+struct Complex {
+    f32 re
+    f32 im
+}
+
+fn uart_putc(u32 c) {
+    while ((UartStatus.status >> 16) & 0xFF) >= 120 { }
+    UartFifo.fifo = c
+}
+
+fn uart_puts(u32 s) {
+    u32 i = 0
+    while true {
+        u8 ch = 0
+        unsafe { *((s + i) as u8) -> ch }
+        if ch == 0 { return }
+        uart_putc(ch)
+        i = i + 1
+    }
+}
+
+fn uart_put_u32(u32 v) {
+    u8[16] buf
+    u32 n = fmt_uint(buf, v)
+    unsafe { *((buf + n) as u8) = 0 }
+    uart_puts(buf)
+}
+
+fn uart_put_hex_byte(u32 b) {
+    u32 hi = (b >> 4) & 0xF
+    u32 lo = b & 0xF
+    if hi < 10 { uart_putc(48 + hi) } else { uart_putc(87 + hi) }
+    if lo < 10 { uart_putc(48 + lo) } else { uart_putc(87 + lo) }
+}
+
+fn timer_us() -> u32 {
+    Timg0.t0_update = 1
+    return Timg0.t0_lo
+}
+
+fn mandel_iter(f32 cr, f32 ci, u32 max_it) -> u32 {
+    Complex z = Complex { 0.0f, 0.0f }
+    u32 it = 0
+    while it < max_it {
+        f32 zr2 = z.re * z.re
+        f32 zi2 = z.im * z.im
+        if zr2 + zi2 > 4.0f { return it }
+        f32 nre = zr2 - zi2 + cr
+        f32 nim = 2.0f * z.re * z.im + ci
+        z.re = nre
+        z.im = nim
+        it = it + 1
+    }
+    return max_it
+}
+
+fn main() {
+    Gpio.enable_w1ts = 4
+    Timg0.t0_cfg = 0xC0000000 | (40 << 13)
+    u32 mlo = EfuseBlk0.mac_lo
+    u32 mhi = EfuseBlk0.mac_hi
+    u32 pal = " .:-=+*#%@"
+    u32 frame = 0
+
+    while true {
+        Gpio.out_w1ts = 4
+        uart_puts("\r\n=== KernRift Bare-Metal ESP32-D0WD-V3 (LX6 Hardware FPU f32) ===\r\n")
+        uart_puts("EFUSE MAC: ")
+        uart_put_hex_byte((mhi >> 8) & 0xFF);  uart_putc(58)
+        uart_put_hex_byte(mhi & 0xFF);         uart_putc(58)
+        uart_put_hex_byte((mlo >> 24) & 0xFF); uart_putc(58)
+        uart_put_hex_byte((mlo >> 16) & 0xFF); uart_putc(58)
+        uart_put_hex_byte((mlo >> 8) & 0xFF);  uart_putc(58)
+        uart_put_hex_byte(mlo & 0xFF)
+        uart_puts(" | HRNG=");  uart_put_u32(Rng.val)
+        uart_puts(" | frame="); uart_put_u32(frame)
+        uart_puts("\r\n")
+
+        u32 t0 = timer_us()
+        u32 total_iters = 0
+        u32 y = 0
+        while y < 22 {
+            f32 ci = 1.15f - int_to_f32(y) * 0.109f
+            u32 x = 0
+            while x < 64 {
+                f32 cr = (0.0f - 2.1f) + int_to_f32(x) * 0.048f
+                u32 it = mandel_iter(cr, ci, 32)
+                total_iters = total_iters + it
+                u32 idx = (it * 9) / 32
+                u8 ch = 0
+                unsafe { *((pal + idx) as u8) -> ch }
+                uart_putc(ch)
+                x = x + 1
+            }
+            uart_puts("\r\n")
+            y = y + 1
+        }
+        u32 t1 = timer_us()
+        Gpio.out_w1tc = 4
+
+        uart_puts("Render+UART time: "); uart_put_u32(t1 - t0)
+        uart_puts(" us | FPU iters: ");  uart_put_u32(total_iters)
+        uart_puts(" | sqrt(2)*1000=");   uart_put_u32(f32_to_int(sqrt_f32(2.0f) * 1000.0f))
+        uart_puts("\r\n")
+        frame = frame + 1
+        u32 d = 0
+        while d < 4000000 { d = d + 1 }
+    }
+}

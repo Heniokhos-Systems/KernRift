@@ -659,6 +659,26 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         n_ent = n_ent + 1
     }
 
+    if apk_so_arm32_len > 0 {
+        store64(e_name  + n_ent * 8, "lib/armeabi-v7a/libmain.so")
+        store64(e_nlen  + n_ent * 8, 26)
+        store64(e_data  + n_ent * 8, apk_so_arm32_buf)
+        store64(e_dlen  + n_ent * 8, apk_so_arm32_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(apk_so_arm32_buf, apk_so_arm32_len))
+        store64(e_align + n_ent * 8, 16384)
+        n_ent = n_ent + 1
+    }
+
+    if apk_so_x86_len > 0 {
+        store64(e_name  + n_ent * 8, "lib/x86/libmain.so")
+        store64(e_nlen  + n_ent * 8, 18)
+        store64(e_data  + n_ent * 8, apk_so_x86_buf)
+        store64(e_dlen  + n_ent * 8, apk_so_x86_len)
+        store64(e_crc   + n_ent * 8, apk_crc32(apk_so_x86_buf, apk_so_x86_len))
+        store64(e_align + n_ent * 8, 16384)
+        n_ent = n_ent + 1
+    }
+
     // Optional --apk-asset=<host_path>:<apk_path> entries (DEFLATE-compressed when smaller)
     uint64 ai = 0
     while ai < apk_cfg_asset_cnt {
@@ -775,7 +795,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
 
     // Build Section 1 (LFH + data)
-    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + extra_asset_bytes + 65536
+    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + apk_so_arm32_len + apk_so_x86_len + extra_asset_bytes + 65536
     uint64 sec1 = cg_alloc_or_die(sec1_cap, "apk zip sec1")
     uint64 pos = 0
     uint64 ei = 0
@@ -914,6 +934,11 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     out_len = final_len
 }
 
+static uint64 apk_so_arm32_buf = 0
+static uint64 apk_so_arm32_len = 0
+static uint64 apk_so_x86_buf = 0
+static uint64 apk_so_x86_len = 0
+
 // Single-ABI --emit=apk finalize
 @export
 fn finalize_apk(uint64 arch, uint64 target_os, uint64 output_path) {
@@ -922,8 +947,24 @@ fn finalize_apk(uint64 arch, uint64 target_os, uint64 output_path) {
     uint64 so_buf = cg_alloc_or_die(so_len, "apk libmain.so copy")
     memcpy(so_buf, out_buf, so_len)
 
+    apk_so_arm32_buf = 0
+    apk_so_arm32_len = 0
+    apk_so_x86_buf = 0
+    apk_so_x86_len = 0
     if arch == 0 {
         apk_pack_and_sign(0, 0, so_buf, so_len)
+    } else if arch == 4 {
+        apk_so_arm32_buf = so_buf
+        apk_so_arm32_len = so_len
+        apk_pack_and_sign(0, 0, 0, 0)
+        apk_so_arm32_buf = 0
+        apk_so_arm32_len = 0
+    } else if arch == 5 {
+        apk_so_x86_buf = so_buf
+        apk_so_x86_len = so_len
+        apk_pack_and_sign(0, 0, 0, 0)
+        apk_so_x86_buf = 0
+        apk_so_x86_len = 0
     } else {
         apk_pack_and_sign(so_buf, so_len, 0, 0)
     }

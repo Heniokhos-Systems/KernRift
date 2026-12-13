@@ -2,50 +2,85 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
-## v2.11.1 (unreleased)
+## v2.12.1 (unreleased)
 
-### Highlights
+### Correctness fixes that stop a program from building
 
-- **New output formats**: dynamic ELF shared libraries (`--emit=so`) and complete, signed, installable Android
-  APKs (`--emit=apk`) -- binary manifest, resources, a 16 KiB-aligned ZIP, v2 (and opt-in v1) signing, a dual-ABI
-  `--apk-fat`, bundled assets, and a built-in Dalvik DEX for a foreground media service -- with no Java, Gradle,
-  Android SDK / NDK or OpenSSL.
-- **macOS Apple Silicon**: executables carry their own ad-hoc code signature and bind `extern fn` imports from
-  libSystem at load time (chained fixups); macOS executables that cannot bind an extern refuse it at compile time.
-- **Windows**: `LoadLibraryA` / `GetProcAddress` for loading any DLL at run time, `--minimal-imports` (only the
-  DLLs an image calls; both arches), and narrow signed results of imported functions sign-extended.
-- **Signedness everywhere**: a value declared `int8`..`int64` is signed through every expression form on every
-  backend (#399), and `>>` is arithmetic exactly when its left operand is signed (#406).
-- **Many silent miscompilations fixed** -- inline-asm register reuse, `--legacy` struct and float ABIs, object-file
-  statics (now writable, zero ones in `.bss`), atomics, unused memory reads, `loop` and more -- most of them
-  silent before, each now pinned by a row that was red first.
-- **x86_64 inline asm**: `wbinvd`, `invd`, `ud2` and a general `clflush` operand.
+Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
+
+- **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
+  was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
+  and the refused entry, and no APK is written. The limit is the same for every `--apk-fat*` form.
+
+### Documentation and `--help`
+
+**`krc --help` and LANGUAGE.md list the shared-library, APK and 32-bit forms.** `--help` named neither
+`--emit=so` nor `--emit=apk` nor any `--apk-*` flag, and `--arch=`, `--emit=image`, `--stack-top=` and
+`--image-header` left out `arm32` and `x86`; LANGUAGE.md section 25 listed neither `--emit=so` nor `--emit=apk`.
+Both now describe them, with every `--apk-*` flag (`--apk-fat-arm32` and `--apk-fat-all` included), its default
+and its limit. LANGUAGE.md also said that zero-initialised statics of an object file are stored as zero bytes;
+they go to the zero-fill section (#401).
+
+**Figures re-measured.** README and STDLIB.md counted 55 modules and 731 functions in `std/`: there are 56 and
+781 (`std/android.kr` joined it). ABI_POLICY.md names the current release.
+
+**A row compares `--help` and LANGUAGE.md with the flags the compiler parses.** The existing rows compare the two
+texts with each other, so a flag missing from both passed; the new row (`parsed_flags_are_documented`) reads the
+list from main.kr. 118 line citations of IR_REFERENCE.md and of source comments that had drifted point at the
+lines they name again.
+
+### Packaging and installation
+
+**One install layout in every POSIX package (#395).** The `.deb`, the AUR package and the Homebrew formula now
+install what `make install` does: `kr` is the wrapper `packaging/kr.sh` and the runner is `kr-bin` beside it. They
+used to install the runner itself as `kr`, without the wrapper. Each depends on bash (the wrapper is a bash
+script). The manifests come from the
+same generator as before (`scripts/update-packaging.sh`), which now emits the layout. Scoop and winget still
+install `kr.exe`: the wrapper is a POSIX script.
+
+**The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
+script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
+(Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
+`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS` and its `kr` the tag's `packaging/kr.sh`, the
+`Packages` index lists every `.deb` with its real Size and SHA256, `Packages.gz` is `Packages` gzipped, and
+`Release` matches them with the live `Release`'s header. The signing key must be exactly one secret key whose
+fingerprint is the one key of the live `kernrift-archive-keyring.gpg` -- a wrong or ambiguous `--key=` is refused,
+and the published public-key files are never rewritten. It builds and signs in a staging directory, verifies both
+signatures with `gpgv` against the live keyring, and only then renames the files into place: a failure leaves the
+published metadata as it was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
+builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
+refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
+with fewer than 30 stdlib modules -- both packages or neither.
+
+**The release installs and tests the Homebrew formula on macOS.** A release job (read-only; arm64 and Intel
+runners, every step with a time limit) installs the generated formula through a local tap and runs `brew test`
+(`krc` builds a program that imports `std/`; `krc --version`; `kr --version` through the wrapper). The manifests
+are committed and published only after it passes.
+
+Twenty-two rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
+against the live keyring, the other key, an ambiguous and an unknown one refused, a live keyring holding two keys
+or none refused, a `Packages.gz` of other content refused (in staging and by `--check-only`), a `kr` that is not
+the tag's `kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
+an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
+skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
+wrapper.
+
+## v2.12.0 (2026-12-13)
 
 ### Added
 
-**Shared libraries: `--emit=so` (x86_64, arm64).** A dynamic ELF `ET_DYN` library: every `@export` fn is a
-dynamic symbol, and each `extern fn` it calls is bound by the dynamic linker through a GOT slot
-(`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT`) and an indirect stub; `DT_NEEDED` names libc (on Android only the
-Bionic / NDK libraries the code actually references: libdl, libandroid, liblog).
+**ARM32 backend (`--arch=arm32`, ARMv7-A A32 EABI5 + VFPv3-D16, self-hosting).** New IR backend (`src/ir_arm32.kr`, `src/codegen_arm32.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_ARM_CALL`), PIC `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), zero-Java `armeabi-v7a` Android APKs (standalone, `--apk-fat-arm32`, `--apk-fat-all`), labeled A32 `--emit=asm` disassembly, and bare-metal `--target=none --emit=image` PIC flat binaries with ARM Linux zImage `--image-header` (`0x016F2818`) + VFPv3-enabling `--stack-top=` boot stub. Full `u64`/`i64` arithmetic, hardware VFPv3-D16 `f32`/`f64`, `ldrex`/`strex` hardware atomics, 64-bit `time_ns()`, and bidirectional AAPCS32 softfp C struct-by-value ABI. Verified live on `qemu-arm`, `qemu-system-arm -M virt`, and **4 independent physical ARM32 SoCs** hitting a 3-stage bit-exact self-compilation fixed point (`krc_arm32 == krc3 == krc4`): Raspberry Pi (`3.10 s`), Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16, `3.65 s` + Bionic `dlopen()` + zero-Java APK), Motorola `moto g22` (`mt6765`, Android 12), and Lenovo `A6020a41` (`msm8916`, Android 5.1.1).
 
-**Android APKs: `--emit=apk`.** A complete installable APK built by krc alone: binary AXML manifest (package,
-label, permissions, icon), `resources.arsc`, the native library under `lib/<abi>/`, a 16 KiB-aligned ZIP, and APK
-signature scheme v2 (ECDSA P-256 over a self-signed X.509v3 certificate krc builds -- from a built-in debug key,
-or `--apk-key=`), with opt-in v1 / PKCS#7 signing
-(`--apk-v1`, `--apk-min-sdk=21`) for Android 5.1+. `--apk-fat` packs both ABIs; `--apk-asset=<host>:<apk path>`
-bundles files (DEFLATE-compressed when smaller); `--apk-media-service` adds a 1,760-byte Dalvik DEX v035 (also
-emitted by krc) with a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy /
-focus receiver forwarding to native code. `std/android.kr` gives the NativeActivity / ANativeWindow ABI.
+**x86 32-bit backend (`--arch=x86`, IA-32 / i686 + SSE2, self-hosting on Linux & Win32).** New IR backend (`src/ir_x86.kr`, `src/codegen_x86.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`, native `dlopen()` verified), Android `x86` APKs (`--apk-fat-all`), labeled IA-32 `--emit=asm` disassembly, bare-metal `--target=none --emit=image` PIC flat binaries with 32-bit Multiboot1 + SSE2-enabling `--stack-top=` boot stub (booted live on `qemu-system-i386 -kernel`), and **Win32 PE32** (`--emit=pe`, `0x010B`, 12-import `KERNEL32.DLL` IAT with dynamic IAT fixups, `VirtualAlloc`/`VirtualFree`, file I/O, 64-bit `GetTickCount`, `GetModuleFileNameA`, and quote-aware `GetCommandLineA` CLI parser). Full `u64`/`i64` arithmetic, hardware SSE2 `f32`/`f64`, `lock` hardware atomics, and i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Verified with **3-stage bit-exact self-compilation fixed points** on native Linux IA-32 (`1.96 s`) and Win32 PE32 under Wine (`6.07 s`).
 
-**macOS Apple Silicon: ad-hoc code signature and libSystem imports.** `--arch=arm64 --target=macos` executables
-carry an `LC_CODE_SIGNATURE` (a `CS_SuperBlob` with a SHA-256 CodeDirectory), so they run without `codesign`, and
-bind each called `extern fn` from `/usr/lib/libSystem.B.dylib` through `LC_DYLD_CHAINED_FIXUPS` at load time
-(LANGUAGE.md §24; see #423 below for what the other macOS builds do).
+**Target-independent 64-bit integer legalization (`ir_legalize_i64`) & 32-bit hardware `f64` (ops 149–154).** Splits 64-bit integers (`u64`/`i64`) and 32-bit `f64` vregs into `(lo, hi)` 32-bit register pairs right after function lowering, leaving 64-bit targets untouched. Adds `IR_MULHU (149)` (`umull`/`mul`/`mulhu`/`muluh`) on all four 32-bit targets and hardware `f64` (`150..154`) on `arm32` (VFPv3-D16), `x86` (SSE2), and `riscv32` (RV32D); `f64` on `xtensa` and `f16` on all four 32-bit targets remain hard compile errors. Includes full 64-bit `IR_TIME_NS` across `arm32`/`x86`/`riscv32` (eliminating 4.29 s 32-bit wraparound) and 2/3-tuple multi-return across all four 32-bit arches.
 
-**Windows: `LoadLibraryA` / `GetProcAddress` in every PE (kernel32), and `--minimal-imports`.** Any DLL can be
-loaded at run time through the two routed imports. `--minimal-imports` lists ws2_32.dll and bcrypt.dll only when
-the image calls one of their imports (see #424 below for arm64).
+**32-bit C struct-by-value ABI (#307 closed).** Replaced `refuse_rv32_obj_struct_abi` with shared `ir_c32_*` lowering in `src/ir.kr`: `riscv32` ILP32 (≤8 B in regs, >8 B by ptr/sret), `arm32` AAPCS32 softfp (even-slot alignment for 64-bit scalars/structs, ≤4 B in `r0`, >4 B sret), and `x86` i386 SysV (sret + callee `ret 4`), including `call_ptr` (`IR_CALL_IND`) and nested struct literals. Verified bidirectionally against `clang` + `ld.lld` across all three arches.
 
+**RISC-V 32 (RV32IMAFD) & Xtensa LX6 / ESP32 expansion.** Added RV32F (`f32`), RV32D (`f64`), RV32A hardware atomics (`amo*`/`lr.w`/`sc.w`), `SYS_clock_gettime64` `time_ns()`, and freestanding stack-allocated structs ≤ 4 KiB (`IR_STACK_ADDR`) on all four 32-bit targets. Added Xtensa LX6 hardware `f32` FPU (with IEEE-754 ±0.0f guards) and full `S32C1I` hardware atomics (`atomic_store`/`load`/`add`/`sub`/`and`/`or`/`xor`/`cas`), silicon-verified on ESP32, plus `examples/esp32/fpu_mandelbrot.kr`.
+
+**32-bit test infrastructure & CI (`make test-32bit`, `ci.yml` `test-32bit`).** Added 5 dedicated 32-bit test suites (137 tests total: `arm32`, `x86`, `rv32f_structs`, negative/stress, and `x86_64`-oracle differential + bidirectional C ABI parity) with automatic `qemu-i386`/`qemu-x86_64` fallback on non-x86 hosts, wired into `Makefile` (`make test-32bit`) and GitHub Actions (`test-32bit`, including 3-stage `x86` self-hosting fixed point and `qemu-system-arm`/`qemu-system-i386` bare-metal boot checks).
 
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
@@ -62,17 +97,7 @@ unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new
 
 ### Fixed — correctness
 
-**`extern fn` float results reach the caller (x86_64, arm64; the default IR backend).** A C function's `f32` /
-`f64` result arrives in xmm0 (x86_64) or s0 / d0 (arm64); with the IR backend the call now moves it to the register
-KernRift reads (rax / x0), and an `extern fn` declared to return a float or a signed integer is registered as such.
-`--legacy` still reads the integer register for an `extern fn` float result (#425, open).
-
-**`std/ps2.kr` / `std/console.kr`: typed input is not left in memory, and modifiers are tracked per key.**
-`ps2_kbd_pop` zeroes the keyboard-ring slot it pops (the ring holds typed scancodes -- a passphrase included --
-which stayed in RAM until overwritten); `console_readline` leaves the rest of the caller's buffer zeroed (bytes
-rubbed out with Backspace survived above the returned length). Left / right Shift, Ctrl and Alt (AltGr) are
-tracked per key, so releasing one while the other is held keeps the modifier; right Ctrl counts as Ctrl;
-`ps2_alt_held()` is new and `ps2_feed` is the host-testable translator.
+**Nested struct literal fields copy by value (`StructLit`, IR).** Initializing a struct whose field is itself a struct (`Outer { Inner { ... }, ... }`) previously stored the inner struct's address rather than copying its bytes into the outer struct's field slot. `ir.kr` now emits `IR_MEMCPY` when `ftk >= 256`. Also fixed `IR_RET2`/`IR_RET3` register aliasing on `riscv32` (`t5`/`t6`) and `xtensa` (`a8`/`a9`/`a10`), 32-bit `call_ptr` (`IR_CALL_IND`) struct-by-value and 64-bit scalar arg lowering, and `krc --help` now lists `--minimal-imports`.
 
 **`exit()` ends the process on Linux / Android arm64 and riscv32 (#440).** Every process exit there used syscall
 93 (`exit`), which ends only the calling thread: with another thread alive (a thread library, a raw `clone`), the
@@ -375,11 +400,8 @@ precedence table and the four common traps worked out with values.
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
-- **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
-  was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
-  and the refused entry, and no APK is written.
 - **A macOS executable calling an undefined `extern fn` is refused again, except on ARM64 with the IR
-  backend (#423)** — since the macOS ARM64 libSystem binding (unreleased), the "extern fn ... is never
+  backend (#423)** — since the macOS ARM64 libSystem binding, the "extern fn ... is never
   defined" check was skipped for every macOS executable, so macOS x86_64 (both backends) and ARM64
   `--legacy` built such a program (exit 0) whose extern call went nowhere: `--legacy` left a
   zero-displacement call, x86_64 IR called whatever function followed. Only ARM64 with the IR backend
@@ -524,42 +546,6 @@ Mach-O (Rosetta on Apple Silicon); the old fat output had a mac-arm64 slice — 
 (5) Drop `--arch=` next to `--targets=` (it was ignored). Survey: no build in KernRift,
 ApexRift ×4, CarRift, Morgana_VM, Comp_in_KernRift or the web playground changes or stops
 building.
-
-### Packaging and installation
-
-**One install layout in every POSIX package (#395).** The `.deb`, the AUR package and the Homebrew formula now
-install what `make install` does: `kr` is the wrapper `packaging/kr.sh` and the runner is `kr-bin` beside it. They
-used to install the runner itself as `kr`, without the wrapper. Each depends on bash (the wrapper is a bash
-script). The `.deb` also has `Provides: krc, kr`, so `apt install krc` installs it. The manifests come from the
-same generator as before (`scripts/update-packaging.sh`), which now emits the layout. Scoop and winget still
-install `kr.exe`: the wrapper is a POSIX script.
-
-**The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
-script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
-(Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
-`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS` and its `kr` the tag's `packaging/kr.sh`, the
-`Packages` index lists every `.deb` with its real Size and SHA256, `Packages.gz` is `Packages` gzipped, and
-`Release` matches them with the live `Release`'s header. The signing key must be exactly one secret key whose
-fingerprint is the one key of the live `kernrift-archive-keyring.gpg` -- a wrong or ambiguous `--key=` is refused,
-and the published public-key files are never rewritten. It builds and signs in a staging directory, verifies both
-signatures with `gpgv` against the live keyring, and only then renames the files into place: a failure leaves the
-published metadata as it was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
-builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
-refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
-with fewer than 30 stdlib modules -- both packages or neither.
-
-**The release installs and tests the Homebrew formula on macOS.** A release job (read-only; arm64 and Intel
-runners) installs the generated formula through a local tap and runs `brew test` (`krc` builds a program that imports `std/`; `krc --version`; `kr
---version` through the wrapper). The manifests are committed and published only after it passes.
-
-Twenty-two rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
-good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
-against the live keyring, the other key, an ambiguous and an unknown one refused, a live keyring holding two keys
-or none refused, a `Packages.gz` of other content refused (in staging and by `--check-only`), a `kr` that is not
-the tag's `kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
-an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
-skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
-wrapper.
 
 ### Tests / infrastructure
 

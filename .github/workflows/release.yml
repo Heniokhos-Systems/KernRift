@@ -514,15 +514,15 @@ jobs:
           git config --global user.name  "kernrift-release-bot"
 
           USER=$(gh api user --jq .login)
-          # Ensure the fork exists under the token holder's account.
+          # Ensure the fork exists and sync it server-side BEFORE cloning.
+          # Server-side `gh repo sync` brings upstream `.github/workflows/*` changes
+          # into the fork without needing the `workflow` PAT scope on `git push`.
           gh repo fork microsoft/winget-pkgs --clone=false --remote=false >/dev/null 2>&1 || true
+          gh repo sync "$USER/winget-pkgs" --branch master --force
 
           cd "$WORK"
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/$USER/winget-pkgs.git" fork
+          git clone --depth 1 --branch master "https://x-access-token:${GH_TOKEN}@github.com/$USER/winget-pkgs.git" fork
           cd fork
-          git remote add upstream https://github.com/microsoft/winget-pkgs.git
-          git fetch --depth 1 upstream master
-          git reset --hard upstream/master
 
           BRANCH="Pantelis23.KernRift-$VERSION"
           git checkout -b "$BRANCH"
@@ -530,7 +530,7 @@ jobs:
           cp "$MDIR"/*.yaml "manifests/p/Pantelis23/KernRift/$VERSION/"
           git add "manifests/p/Pantelis23/KernRift/$VERSION"
           git commit -m "New version: Pantelis23.KernRift $VERSION"
-          git push --force-with-lease origin "$BRANCH"
+          git push --force origin "$BRANCH"
 
           gh pr create \
             --repo microsoft/winget-pkgs \
