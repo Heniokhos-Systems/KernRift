@@ -126,7 +126,7 @@ nothing, i.e. that mode was already using the legacy backend.
 | **`--emit=obj` / `-c`** | **legacy** | byte-identical with and without `--legacy` (160 B both) |
 | **`--emit=lkm`** | **legacy** | byte-identical with and without `--legacy` |
 | `--emit=image`, `--emit=uefi` | **IR** | the gate excludes only modes 3 and 7; the usual "differs from `--legacy`" evidence is *unavailable* here — both require `--target=none`, and `--legacy` is refused under it (`t6_legacy_tnone_*`), so there is no legacy build to diff against |
-| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11634`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
+| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11806`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
 | `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10355`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
 | `--arch=arm32`, `--arch=x86`, `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these 32-bit arches; `--legacy` is a silent no-op |
 | `--emit=ir` | neither — lowering only | the `if emit_mode == 6` block in `compile()`, `src/main.kr` — exits before codegen |
@@ -214,8 +214,8 @@ $ krc --emit=ir prog.kr     # prog.kr does `println(some_f64)`
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (parsed at `src/main.kr:11188`, derived from `--emit` at
-`src/main.kr:11606`–`11606`, reset per slice by `compile_fat` at `src/main.kr:7846` and `src/main.kr:8577`):
+`target_os` values (parsed at `src/main.kr:11327`, derived from `--emit` at
+`src/main.kr:11778`–`11778`, reset per slice by `compile_fat` at `src/main.kr:7892` and `src/main.kr:8716`):
 
 <!-- The previous version of this line read "assigned in 9011-5258, defaults at
      3631/3859/4113/4361/4486/4618". The range ran backwards and every one of
@@ -526,7 +526,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
   reorders or renumbers blocks, you must maintain `succ0`/`succ1`, not just
   the terminator's `imm`.
 - Terminators are **not** emitted from the per-instruction dispatch on any
-  backend. x86 has explicit no-op cases at `src/ir.kr:14616`/`14035` and
+  backend. x86 has explicit no-op cases at `src/ir.kr:14616`/`14620` and
   skips them in the block loop (`src/ir.kr:17177`); arm64/riscv32/xtensa have
   no case at all and emit terminators in their function-level loop.
 
@@ -598,7 +598,7 @@ The old text called all six "riscv32-only". **That is wrong for 143**, which
 is created by the pow2-`MUL`→`SHL` strength reduction for *every* arch
 (`src/ir.kr:14968`) and has handlers on all four backends. 140–142 and
 144–145 are created only under `target_arch == 2` (`src/ir.kr:15207`), even
-though xtensa carries handlers for them (`src/ir_xtensa.kr:2109`, `1983`) —
+though xtensa carries handlers for them (`src/ir_xtensa.kr:2109`, `2130`) —
 those xtensa arms are dead code today.
 
 Shift-amount width is enforced in the *producer*, not the consumer:
@@ -676,7 +676,7 @@ function-level loop rather than the instruction dispatch.
 
 Consequences worth stating plainly:
 
-- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2234`
+- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2313`
   opens `if freestanding != 0 { rv_nyi_op(op); return }`) **and absent on
   `xtensa` entirely.** Under `--freestanding`, local structs and struct arrays
   up to 4 KiB lower to stack `IR_STACK_ADDR` (op 32) instead of `IR_ALLOC`, so
@@ -720,7 +720,7 @@ internal `fixup_table`; it never calls `extern_fn_lookup`. Extern symbols are
 the reason `--emit=obj` and `--emit=lkm` are routed to the legacy backend
 (§2).
 
-**One exception, and it is real:** `src/ir_riscv.kr:1743`–`1772` *does* emit
+**One exception, and it is real:** `src/ir_riscv.kr:1822`–`1851` *does* emit
 `R_RISCV_CALL_PLT` for an extern callee when `cg_emit_mode == 3`. riscv32 has
 no legacy backend, so `--emit=obj` there necessarily goes through the IR, and
 the relocation had to be implemented in it. Verified:
@@ -764,7 +764,7 @@ therefore cannot add an anonymous `IR_SYSCALL` by accident.
 
 Readers: `ir_insn_origin_at()` (`src/ir.kr:626`), called from the op-52
 handler on all three IR backends that have one (`src/ir.kr:12706`,
-`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2532`). Each falls back to
+`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2611`). Each falls back to
 `"an unnamed syscall lowering"` when the slot is 0 — never a guessed name.
 The table is also read by **codegen**: on Windows the op-52 dispatch copies the
 origin into `ir_win_sc_origin`, and the x86_64 and arm64 write arms read it
@@ -898,7 +898,7 @@ DCE-able: it reads the image's own data by name and cannot fault.
 - **AST-level DCE seeds only `main` and `@export`** (`dce_scan`,
   `src/codegen.kr:17935`). `_start` is not a seed, so freestanding riscv32 and
   xtensa (and `--emit=image`) entry points had to be added explicitly
-  (`src/main.kr:4829`–`4844`).
+  (`src/main.kr:4879`–`4894`).
 - **A provider reached only through override resolution gets pruned.** Under
   `--target=none`, `println` reroutes to the `@builtin_override fn write`
   provider, and an f-string's buffer reroutes to the `alloc` provider — but
@@ -918,8 +918,8 @@ The driver is `ir_optimize()` (`src/ir.kr:15934`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:14674`, written only at
-`src/main.kr:11546`) and each backend skips the whole call
-(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2711`,
+`src/main.kr:11579`) and each backend skips the whole call
+(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2714`,
 `src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
@@ -1598,17 +1598,17 @@ stale.
 
 ### Known gap: six `IR_ALLOC` sites with no bare-metal arm
 
-`src/ir.kr:3998`, `3975`, `4510`, `4786`, `4815`, `4832` emit `IR_ALLOC` with
+`src/ir.kr:4009`, `4178`, `4621`, `4898`, `4934`, `4959` emit `IR_ALLOC` with
 no `target_os == 4` arm and no provider routing:
 
 | Line | Construct |
 |---|---|
-| `src/ir.kr:3998` | struct passed **by value** as a call argument (alloc + memcpy) |
+| `src/ir.kr:4009` | struct passed **by value** as a call argument (alloc + memcpy) |
 | `src/ir.kr:4178` | struct **returned** from a call |
-| `src/ir.kr:4614` | struct **literal** expression (`P { 10, 20 }`) |
+| `src/ir.kr:4621` | struct **literal** expression (`P { 10, 20 }`) |
 | `src/ir.kr:4898` | local array declaration **over the 4096-byte stack threshold** |
-| `src/ir.kr:4927` | struct variable declaration **with** an initializer |
-| `src/ir.kr:4952` | struct variable declaration **without** one, including arrays of structs |
+| `src/ir.kr:4934` | struct variable declaration **with** an initializer |
+| `src/ir.kr:4959` | struct variable declaration **without** one, including arrays of structs |
 
 Three are in `ir_lower_stmt`, which has no `target_os` reference anywhere in
 its body — per-OS blindness by construction, not oversight.
@@ -1663,7 +1663,7 @@ removed; do not re-add them without re-verifying.
 9. **`--legacy --arch=arm64 --debug` emits no array bounds check.** Verified:
    the `--debug` artifact is byte-identical to the non-debug one, and an OOB
    store compiles clean and runs. Legacy x86_64 does emit the check;
-   IR arm64 does (`src/ir.kr:4565`/`5688` + trap at
+   IR arm64 does (`src/ir.kr:4565`/`5837` + trap at
    `src/ir_aarch64.kr:3222`). `arr_count_lookup` is simply absent from
    `src/codegen_aarch64.kr`. Pre-existing, all targets.
 10. **`IR_ARR_CHECK` is skipped entirely on arm64 + Windows**
@@ -1673,13 +1673,13 @@ removed; do not re-add them without re-verifying.
     exist on that pair.
 11. **Closed: inline-asm register names were resolved with the x86 table on
     other arches.** arm64 since 2e26c18; xtensa since #215. Both kind-43 sites,
-    `src/ir.kr:5969`/`5853`, call the one resolver `asm_reg_try` (x86_64,
+    `src/ir.kr:5969`/`6002`, call the one resolver `asm_reg_try` (x86_64,
     arm64 x0-x30, riscv32, xtensa a0-a15), after `asm_check_constraints`
     (`src/ir.kr:5940`) has refused, located, any name it does not know and the
     stack pointer (#218); the source comment above the first site
     (`src/ir.kr:5963`) says so.
 12. **Dead handler arms.** Xtensa's `IR_AND_IMM`/`OR_IMM`/`XOR_IMM`/
-    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2109`, `1983`) are
+    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2109`, `2130`) are
     unreachable — their only producer (`src/ir.kr:15207`) is gated to
     `target_arch == 2` and xtensa is arch 3. Harmless, but do not mistake
     their presence for coverage. Relatedly, 140–145 are absent from **both**
