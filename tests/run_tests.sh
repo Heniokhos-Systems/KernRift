@@ -20015,6 +20015,29 @@ for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
 done
 rm -rf "$MI_DIR"
 
+# #255: the inliner's rotation matcher wrote a leftover debug line, "[rot] init1 not BinOp", to stderr for any
+# function with two parameters, two variable declarations and a return whose first initialiser is not a binary
+# operator: once per slice, 8 times for a fat build. A clean compile writes nothing to stderr.
+TOTAL=$((TOTAL + 1)); RQ_WHY=""; RQ_D=$SUITE_TMP/krc_rotq_$$; mkdir -p "$RQ_D"
+printf 'fn f(uint64 a, uint64 b) -> uint64 {\n    uint64 x = a\n    uint64 y = x + b\n    return y\n}\nfn main() { exit(f(3, 4)) }\n' > "$RQ_D/a.kr"
+for RQ_A in --arch=x86_64 --arch=arm64 "--arch=x86_64 --legacy" "--arch=x86_64 --emit=obj" fat; do
+    rm -f "$RQ_D/o"; RQ_F=$RQ_A; [ "$RQ_A" != fat ] || RQ_F=""
+    krc_raw $RQ_F "$RQ_D/a.kr" -o "$RQ_D/o" > /dev/null 2> "$RQ_D/err"; RQ_RC=$?
+    if [ $RQ_RC != 0 ] || [ ! -s "$RQ_D/o" ]; then RQ_WHY="$RQ_WHY [$RQ_A: rc $RQ_RC, want a build]"
+    elif [ -s "$RQ_D/err" ]; then RQ_WHY="$RQ_WHY [$RQ_A: $(wc -l < "$RQ_D/err") lines on stderr, want none: $(head -1 "$RQ_D/err" | cut -c1-80)]"; fi
+done
+if [ -z "$RQ_WHY" ]; then PASS=$((PASS + 1)); echo "  clean_compile_stderr_empty: PASS (x86_64, arm64, --legacy, obj, fat)"
+else FAIL=$((FAIL + 1)); echo "  clean_compile_stderr_empty: FAIL ($RQ_WHY)"; fi
+rm -rf "$RQ_D"
+
+# ... and no source of the compiler holds a string that starts with such a tag ("[rot] ...") outside a comment.
+TOTAL=$((TOTAL + 1))
+RQ_RE='"\[[A-Za-z_][A-Za-z0-9_ .:-]+\]'
+RQ_HITS=$(grep -nE "$RQ_RE" "$DIR"/../src/*.kr | sed 's,^.*/src/,src/,' | grep -vE '^[^"]*//' | cut -c1-160)
+if ! printf 'write(2, "[rot] x\\n", 8)\n' | grep -qE "$RQ_RE"; then FAIL=$((FAIL + 1)); echo "  no_debug_tag_writes_in_src: FAIL (the pattern does not match the line it is for)"
+elif [ -n "$RQ_HITS" ]; then FAIL=$((FAIL + 1)); echo "  no_debug_tag_writes_in_src: FAIL ($RQ_HITS)"
+else PASS=$((PASS + 1)); echo "  no_debug_tag_writes_in_src: PASS ($(ls "$DIR"/../src/*.kr | wc -l) files)"; fi
+
 # #444: --apk-asset and --apk-perm hold at most 16 entries each; a 17th was dropped without a word (the APK simply
 # lacked the asset / permission). It is now refused, naming the flag, the limit and the entry, and no APK is
 # written; 16 still build. One row per flag.

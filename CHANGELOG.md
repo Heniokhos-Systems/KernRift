@@ -23,6 +23,12 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
   `--apk-min-sdk` above 2147483647 (it was cut to 32 bits). The errors about an asset file name `--apk-asset`, not
   `--apk-icon`. APKs that were correct are byte-identical.
 
+### Diagnostics
+
+**No debug line on stderr from a clean compile (#255).** A function with two parameters, two variable declarations
+and a return printed `[rot] init1 not BinOp` when its first initialiser was not a binary operator -- 8 times in a
+fat build, and for every program that imports `std/gc_init.kr`. The output is unchanged.
+
 ### Documentation and `--help`
 
 **`krc --help` and LANGUAGE.md list the shared-library, APK and 32-bit forms.** `--help` named neither
