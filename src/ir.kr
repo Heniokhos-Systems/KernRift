@@ -2797,7 +2797,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 bare_metal_builtin_refused(bmt, "there is no OS clock; read the platform's cycle counter with inline asm, or supply time_ns with @builtin_override")
             }
             uint64 dest = ir_new_vreg()
-            ir_emit(IR_TIME_NS, dest, 0, 0, 0, ir_current_bb)
+            ir_emit(IR_TIME_NS, dest, 0, 0, 0, ir_current_bb); if target_word_size() == 4 { ir_vreg_i64_set(dest, 1) }
             return dest
         }
         // isb() → IR_ISB. Instruction-sync barrier after writing new code
@@ -6912,7 +6912,7 @@ fn ir_legalize_i64() {
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_F64_PACK, 0, s1, a_hi, 0, cur_bb)
                 ir_emit(IR_F64_CMP, dest, 0, 0, 104, cur_bb)
-            } else if op == IR_RET && ir_cur_fn_ret_i64 != 0 {
+            } else if op == IR_TIME_NS && d64 != 0 { uint64 d_hi = ir_i64_hi(dest); ir_emit(IR_TIME_NS, dest, 0, 0, 0, cur_bb); ir_emit(IR_EXTRACT_RDX, d_hi, 0, 0, 0, cur_bb) } else if op == IR_RET && ir_cur_fn_ret_i64 != 0 {
                 uint64 rh = ir_l64_get_hi(s1, cur_bb)
                 ir_emit(IR_RET2, 0, s1, rh, 0, cur_bb)
             } else {

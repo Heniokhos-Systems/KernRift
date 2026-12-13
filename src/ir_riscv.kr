@@ -2633,6 +2633,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_TIME_NS (119): clock_gettime64(CLOCK_MONOTONIC=1, &ts64) -----
     // Linux riscv32 uses 64-bit time_t syscall SYS_clock_gettime64 = 403.
     // struct __kernel_timespec { int64 tv_sec (@0); int64 tv_nsec (@8); } (16 bytes)
+    // ----- IR_TIME_NS (119): clock_gettime64(CLOCK_MONOTONIC, &ts) -> full 64-bit ns (lo -> dest, hi -> a1) -----
     if op == 119 {
         if freestanding != 0 {
             rv_nyi_op(op)
@@ -2643,14 +2644,16 @@ fn ir_emit_riscv_insn(uint64 ii) {
         rv_r(0, RV_T5, RV_SP, 0, 11, 0x33) // a1 = sp + ir_rv_scratch_off
         rv_li(17, 403)                     // a7 = SYS_clock_gettime64
         rv_ecall("time_ns")
-        rv_i(0, 11, 2, RV_T5, 0x03)        // lw t5, 0(a1) (tv_sec low 32)
-        rv_li(RV_T6, 1000000000)
-        rv_r(1, RV_T6, RV_T5, 0, RV_T5, 0x33) // mul t5, t5, 1e9
+        rv_i(0, 11, 2, 10, 0x03)           // lw a0, 0(a1) (tv_sec low 32)
         rv_i(8, 11, 2, RV_T6, 0x03)        // lw t6, 8(a1) (tv_nsec low 32)
-        uint64 d = dst_r
-        if d == 0xFFFFFFFF { d = RV_T5 }
-        rv_r(0, RV_T6, RV_T5, 0, d, 0x33)  // add d, t5, t6
-        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        rv_li(RV_T5, 1000000000)
+        rv_r(1, RV_T5, 10, 3, 11, 0x33)    // mulhu a1, a0, t5 (hi32)
+        rv_r(1, RV_T5, 10, 0, 10, 0x33)    // mul   a0, a0, t5 (lo32)
+        rv_r(0, RV_T6, 10, 0, 10, 0x33)    // add   a0, a0, t6 (lo32 += tv_nsec)
+        rv_r(0, RV_T6, 10, 3, RV_T5, 0x33) // sltu  t5, a0, t6 (carry)
+        rv_r(0, RV_T5, 11, 0, 11, 0x33)    // add   a1, a1, t5 (hi32 += carry)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, 10) }
+        else { rv_store_spill(10, dest_v) }
         return
     }
 

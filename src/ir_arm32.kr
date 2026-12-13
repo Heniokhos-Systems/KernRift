@@ -1243,7 +1243,7 @@ fn ir_emit_arm32_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_TIME_NS (119): clock_gettime(CLOCK_MONOTONIC=1, &ts), low 32-bit ns -----
+    // ----- IR_TIME_NS (119): clock_gettime(CLOCK_MONOTONIC=1, &ts) -> full 64-bit ns (lo -> dest, hi -> r1) -----
     if op == 119 {
         if freestanding != 0 { a32_nyi_op(op); return }
         a32_li(A32_R0, 1)                       // CLOCK_MONOTONIC
@@ -1252,13 +1252,14 @@ fn ir_emit_arm32_insn(uint64 ii) {
         a32_svc0()
         a32_add_sp_off(A32_R2, ir_a32_scratch_off)
         a32_ldr_u12(A32_R0, A32_R2, 0)          // tv_sec (32-bit)
-        a32_ldr_u12(A32_R1, A32_R2, 4)          // tv_nsec (32-bit)
+        a32_ldr_u12(A32_R2, A32_R2, 4)          // tv_nsec (32-bit)
         a32_li(A32_T1, 1000000000)
-        a32_mul(A32_R0, A32_R0, A32_T1)
-        uint64 d = dst_r
-        if d == 0xFFFFFFFF { d = A32_T0 }
-        a32_add_reg(d, A32_R0, A32_R1)
-        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        // umull r3(lo), r1(hi), r0(tv_sec), r12(1e9)
+        emit_u32_le(0xE0800090 | (A32_R1 << 16) | (A32_R3 << 12) | (A32_T1 << 8) | A32_R0)
+        emit_u32_le(0xE0933002)                 // adds r3, r3, r2 (lo += tv_nsec, sets C)
+        emit_u32_le(0xE2A11000)                 // adc  r1, r1, #0 (hi += C)
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, A32_R3) }
+        else { a32_store_spill(A32_R3, dest_v) }
         return
     }
 

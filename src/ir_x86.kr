@@ -1192,12 +1192,14 @@ fn ir_emit_x86_32_insn(uint64 ii) {
     }
 
     // ----- IR_TIME_NS (119): SYS_clock_gettime (265) -----
+    // ----- IR_TIME_NS (119): full 64-bit ns (lo -> dest, hi -> edx) -----
     if op == 119 {
         if freestanding != 0 { x86_32_nyi_op(op); return }
         if target_os == 2 {
-            // Win32: GetTickCount() -> ms; multiply by 1,000,000 for 32-bit ns
+            // Win32: GetTickCount() -> ms; unsigned mul by 1,000,000 -> edx:eax (64-bit ns)
             x86_win_iat_call(9) // GetTickCount
-            emit_byte(0x69); emit_byte(0xC0); emit_u32_le(1000000) // imul eax, eax, 1000000
+            x86_mov_ri(X86_ECX, 1000000)
+            emit_byte(0xF7); emit_byte(0xE1) // mul ecx -> edx:eax
             if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
             else { x86_store_spill(X86_EAX, dest_v) }
             return
@@ -1208,10 +1210,12 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         x86_mov_ri(X86_EAX, 265)
         emit_byte(0xCD); emit_byte(0x80)
         emit_byte(0x5B) // pop ebx
-        x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg)
-        emit_byte(0x69); emit_byte(0xC0); emit_u32_le(1000000000) // imul eax, eax, 1e9
-        x86_ldr_ebp(X86_ECX, (ir_x86_scratch_neg + 4) & 0xFFFFFFFF)
-        emit_byte(0x01); emit_byte(0xC8) // add eax, ecx
+        x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg)              // tv_sec
+        x86_mov_ri(X86_ECX, 1000000000)
+        emit_byte(0xF7); emit_byte(0xE1)                      // mul ecx -> edx:eax
+        x86_ldr_ebp(X86_ECX, (ir_x86_scratch_neg + 4) & 0xFFFFFFFF) // tv_nsec
+        emit_byte(0x01); emit_byte(0xC8)                      // add eax, ecx
+        emit_byte(0x83); emit_byte(0xD2); emit_byte(0x00)     // adc edx, 0
         if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
         else { x86_store_spill(X86_EAX, dest_v) }
         return
