@@ -195,23 +195,61 @@ static uint64 ir_rv_scratch_off = 0
 // across an IR op.
 // ---------------------------------------------------------------------------
 
+// vreg -> slot for a function whose spills do not fit one slot per vreg
+// (rv_number_spills, #477); 0 for every other function.
+static uint64 rv_spill_map = 0
+static uint64 rv_spill_map_buf = 0
+static uint64 RV_LAST_PLAIN_VREG = 496     // its slot is at sp + 2044
+
 fn rv_spill_offset(uint64 vreg) -> uint64 {
     // One slot per vreg (vregs are 1-based). The old vreg-IR_NUM_REGS-1
     // mapping assumed a vreg numbered <= IR_NUM_REGS could never spill --
     // true only under an ascending-index colouring walk, which is not what
     // the colourer does any more. Otherwise the subtraction UNDERFLOWS.
     uint64 slot = vreg - 1
+    if rv_spill_map != 0 {
+        uint32 dense = 0
+        unsafe { *((rv_spill_map + vreg * 4) as uint32) -> dense }
+        slot = dense
+    }
     uint64 off = RV_OVERFLOW_RESERVE + slot * 4
     // lw/sw offsets are imm12: -2048..2047. The overall frame is no longer
     // capped (Task 6 lifted that via t5-assisted SP arithmetic for large
     // frames), but spill slots are deliberately NOT — lw/sw have no
-    // big-offset form here, so a function with enough spills to push this
-    // slot past imm12 (~495+ spilled vregs) loud-fails by design rather
-    // than silently truncating/miscompiling the offset.
+    // big-offset form here, so a function that really spills more than 496
+    // vregs loud-fails by design rather than silently truncating/
+    // miscompiling the offset.
     if off > 2047 {
         rv_err("error: riscv32: spill offset exceeds imm12 range\n")
     }
     return off
+}
+
+// Number the spill slots of the function just coloured; returns how many it
+// needs. One slot per vreg, unless a vreg past the reach of lw/sw is spilled:
+// such a function was refused, however few vregs it spilled, because a long
+// function has high vreg numbers. It gets one slot per SPILLED vreg. Every
+// other function keeps its frame, so its output does not move.
+fn rv_number_spills() -> uint64 {
+    rv_spill_map = 0
+    if ir_vreg_next <= 1 { return 0 }
+    uint64 v = RV_LAST_PLAIN_VREG + 1
+    while v < ir_vreg_next && ir_get_phys_reg(v) != 0xFFFFFFFF { v = v + 1 }
+    if v >= ir_vreg_next { return ir_vreg_next - 1 }
+    // ir_graph_color refuses more than 65536 vregs.
+    if rv_spill_map_buf == 0 { rv_spill_map_buf = cg_alloc(65536 * 4) }
+    rv_spill_map = rv_spill_map_buf
+    uint64 n = 0
+    v = 1
+    while v < ir_vreg_next {
+        if ir_get_phys_reg(v) == 0xFFFFFFFF {
+            uint32 slot = n
+            unsafe { *((rv_spill_map + v * 4) as uint32) = slot }
+            n = n + 1
+        }
+        v = v + 1
+    }
+    return n
 }
 
 fn rv_store_spill(uint64 reg, uint64 vreg) {
@@ -2533,7 +2571,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             //
             // The code is NOT in `imm` — `imm` is 231, the exit_group syscall
             // number (ir.kr:2408). The code arrives in a0 via IR_ARG (op 51,
-            // ir_riscv.kr:1546 places arg i at RV_A0 + i), so the magic word
+            // ir_riscv.kr:1584 places arg i at RV_A0 + i), so the magic word
             // must be built at RUNTIME from a0.
             //
             // Only the fail encoding is used: 0x3333 | (0 << 16) exits qemu
@@ -2729,10 +2767,7 @@ fn ir_riscv_gen(uint64 fn_node) {
     ir_graph_color()
 
     // 4. Compute spill count
-    ir_spill_count = 0
-    if ir_vreg_next > 1 {
-        ir_spill_count = ir_vreg_next - 1
-    }
+    ir_spill_count = rv_number_spills()
 
     // 4a. Snapshot the function's var map for DWARF (if -g)
     ir_snapshot_debug_vars()
@@ -2816,7 +2851,7 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:1705-1710) — NOT sp-relative.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:1743-1748) — NOT sp-relative.
         // Mirror of codegen_aarch64.kr:7000-7053 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
@@ -3128,7 +3163,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3088-3093). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3123-3128). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.

@@ -2,6 +2,16 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
+## v2.12.1 (unreleased)
+
+### Fixed
+
+**riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
+slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
+with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot
+per vreg that is really spilled, and only one that spills more than 496 is refused. `std/sha256.kr` and
+`std/gzip.kr` build for riscv32 as a result. Functions that were accepted before keep their frame and their bytes.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added
@@ -2778,7 +2788,7 @@ Major language expansion — pointers, arrays, and MMIO made first-class.
 - **Windows install script**: `install.ps1` now downloads from GitHub releases (was looking for local `dist/` binary that doesn't exist).
 - **Release CI**: Bootstraps from previous release binary instead of outdated Rust `kernriftc`.
 
-## Unreleased
+## v2.12.1 (unreleased)
 
 ### Added
 - **Kernel-first features**: 10 features for bare-metal and kernel development:

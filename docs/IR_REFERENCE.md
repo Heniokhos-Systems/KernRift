@@ -618,7 +618,7 @@ Four emitters, one dispatch function each:
 | AArch64 | `ir_emit_arm64_insn` | `src/ir_aarch64.kr:1270` | `a64_nyi_op`, `src/ir_aarch64.kr:906` |
 | ARM32 (ARMv7-A) | `ir_emit_arm32_insn` | `src/ir_arm32.kr` | `a32_nyi_op` |
 | x86 (IA-32) | `ir_emit_x86_32_insn` | `src/ir_x86.kr` | `x86_32_nyi_op` |
-| RV32IMAFD | `ir_emit_riscv_insn` | `src/ir_riscv.kr:1101` | `rv_nyi_op`, `src/ir_riscv.kr:133` |
+| RV32IMAFD | `ir_emit_riscv_insn` | `src/ir_riscv.kr:1139` | `rv_nyi_op`, `src/ir_riscv.kr:133` |
 | Xtensa LX6 | `ir_emit_xtensa_insn` | `src/ir_xtensa.kr:1721` | `xt_nyi_op`, `src/ir_xtensa.kr:157` |
 
 All six NYI helpers write `error: <arch>: IR op <N> not yet implemented\n`
@@ -676,7 +676,7 @@ function-level loop rather than the instruction dispatch.
 
 Consequences worth stating plainly:
 
-- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2234`
+- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2272`
   opens `if freestanding != 0 { rv_nyi_op(op); return }`) **and absent on
   `xtensa` entirely.** Under `--freestanding`, local structs and struct arrays
   up to 4 KiB lower to stack `IR_STACK_ADDR` (op 32) instead of `IR_ALLOC`, so
@@ -720,7 +720,7 @@ internal `fixup_table`; it never calls `extern_fn_lookup`. Extern symbols are
 the reason `--emit=obj` and `--emit=lkm` are routed to the legacy backend
 (§2).
 
-**One exception, and it is real:** `src/ir_riscv.kr:1743`–`1772` *does* emit
+**One exception, and it is real:** `src/ir_riscv.kr:1781`–`1810` *does* emit
 `R_RISCV_CALL_PLT` for an extern callee when `cg_emit_mode == 3`. riscv32 has
 no legacy backend, so `--emit=obj` there necessarily goes through the IR, and
 the relocation had to be implemented in it. Verified:
@@ -764,7 +764,7 @@ therefore cannot add an anonymous `IR_SYSCALL` by accident.
 
 Readers: `ir_insn_origin_at()` (`src/ir.kr:626`), called from the op-52
 handler on all three IR backends that have one (`src/ir.kr:12706`,
-`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2532`). Each falls back to
+`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2570`). Each falls back to
 `"an unnamed syscall lowering"` when the slot is 0 — never a guessed name.
 The table is also read by **codegen**: on Windows the op-52 dispatch copies the
 origin into `ir_win_sc_origin`, and the x86_64 and arm64 write arms read it
@@ -919,7 +919,7 @@ document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:14674`, written only at
 `src/main.kr:11546`) and each backend skips the whole call
-(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2711`,
+(`src/ir.kr:16854`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2749`,
 `src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
@@ -1545,7 +1545,7 @@ goes through exactly one emitter, and that emitter refuses.
 |---|---|---|---|
 | x86_64 | `SYSCALL` (`0F 05`) | `emit_x86_syscall_insn` | `src/codegen.kr:883` |
 | arm64 | `SVC` (`0xD4000001` / `0xD4001001`) | `emit_a64_svc_word` | `src/codegen_aarch64.kr:499` |
-| riscv32 | `ECALL` (`0x00000073`) | `rv_ecall` | `src/ir_riscv.kr:256` |
+| riscv32 | `ECALL` (`0x00000073`) | `rv_ecall` | `src/ir_riscv.kr:294` |
 | xtensa | `SIMCALL` | `xt_simcall` | `src/ir_xtensa.kr:287` |
 
 Verified by byte-level enumeration at HEAD: exactly one adjacent

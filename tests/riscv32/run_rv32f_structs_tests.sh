@@ -246,5 +246,113 @@ else
     fail "08_rv32d_f64 (compile failed: $(cat "$TMP/08.err"))"
 fi
 
+# 09. Spill slots past vreg 496 (#477). lw/sw reach 496 one-per-vreg slots; a longer function
+# that spills a later vreg used to be refused and is now numbered by what it really spills.
+# gen(n, live, odd) pads main to a chosen vreg count, holds `live` values across calls and checks
+# them; `late` spills too, after main. n=218 odd=1 spills vreg 496 last, n=219 odd=0 vreg 497.
+cat > "$TMP/09_gen.py" << 'EOF'
+import sys
+n, live, odd = (int(a) for a in sys.argv[1:4])
+M = 0xFFFFFFFF
+o = ["fn f(uint32 x) -> uint32 { uint32 i = 0  while i < 1 { i = i + 1 }  return x + i }",
+     "fn small(uint32 x) -> uint32 { uint32 a = f(x)  uint32 b = f(a)  return a * 3 + b }",
+     "fn main() -> uint32 {", "    uint32 s = f(0)"]
+s = 1
+for i in range(n):
+    o.append(f"    s = s + {i % 7}")
+    s += i % 7
+if odd:
+    o.append("    s = ~s")
+    s = ~s & M
+o += [f"    uint32 v{i} = f(s + {i})" for i in range(live)]
+o.append("    uint32 t = 0")
+t = 0
+for i in range(live):
+    o.append(f"    t = t * 3 + v{i}")
+    t = (t * 3 + s + i + 1) & M
+late = sum(2 + i + 1 for i in range(40))
+o += ["    if small(4) != 21 { return 1 }", f"    if t != {t} {{ return 2 }}",
+      f"    if late(2) != {late} {{ return 3 }}", "    return 42", "}",
+      "fn late(uint32 x) -> uint32 {"]
+o += [f"    uint32 w{i} = f(x + {i})" for i in range(40)]
+o += ["    return " + " + ".join(f"w{i}" for i in range(40)), "}"]
+print("\n".join(o))
+EOF
+SP_BAD=""
+for P in "2 14 0" "218 14 1" "219 14 0" "219 14 1" "400 14 0" "600 100 0"; do
+    # shellcheck disable=SC2086
+    python3 "$TMP/09_gen.py" $P > "$TMP/09_sp.kr"
+    rm -f "$TMP/09_sp"
+    if "$KRC" --arch=riscv32 "$TMP/09_sp.kr" -o "$TMP/09_sp" >/dev/null 2>"$TMP/09.err"; then
+        set +e
+        "$QEMU_RV32" "$TMP/09_sp" >/dev/null 2>&1
+        RC9=$?
+        set -e
+        [ "$RC9" -eq 42 ] || SP_BAD="$SP_BAD [$P: rc=$RC9]"
+        # A function that was accepted before keeps one slot per vreg: sw reg, 2044(sp) is vreg 496.
+        if [ "$P" = "218 14 1" ] && ! python3 -c '
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+sys.exit(not any(struct.unpack_from("<I", d, i)[0] & 0xFE0FFFFF == 0x7E012E23 for i in range(0, len(d) - 3, 2)))
+' "$TMP/09_sp"; then SP_BAD="$SP_BAD [$P: vreg 496 is not at sp+2044]"; fi
+    else
+        SP_BAD="$SP_BAD [$P: $(grep error "$TMP/09.err" | head -n 1 || true)]"
+    fi
+done
+if [ -z "$SP_BAD" ]; then
+    ok "09_spill_numbering (vreg 496 last plain, 497 first renumbered, 100 live after 600 statements, a later spilling function)"
+else
+    fail "09_spill_numbering:$SP_BAD"
+fi
+
+# 10. The limit that remains: more than 496 vregs really spilled is refused, with no output.
+python3 "$TMP/09_gen.py" 2 520 0 > "$TMP/10_sp.kr"
+set +e
+"$KRC" --arch=riscv32 "$TMP/10_sp.kr" -o "$TMP/10_sp" >/dev/null 2>"$TMP/10.err"
+RC10=$?
+set -e
+if [ "$RC10" -eq 1 ] && [ ! -e "$TMP/10_sp" ] && grep -q "spill offset exceeds imm12 range" "$TMP/10.err"; then
+    ok "10_spill_limit (520 values live at once: refused, no file)"
+else
+    fail "10_spill_limit (rc=$RC10: $(head -n 1 "$TMP/10.err"))"
+fi
+
+# 11./12. Programs that need it (#477): std/sha256.kr and std/gzip.kr, against the x86_64 build.
+# gzip gets an empty stdin in the optimised build: with data, every 32-bit target computes it wrong
+# there for another reason (LICM hoists above a 64-bit shift that the legaliser split into blocks).
+X64_RUN=""
+if [ "$(uname -m)" != x86_64 ]; then X64_RUN="$(qemu_bin x86_64 || true)"; fi
+head -c 70000 "$ROOT/src/ir_riscv.kr" > "$TMP/11.in"
+for SP in "11_sha256 sha256_test" "12_gzip gzip_stored"; do
+    ROW=${SP% *}; EX=${SP#* }
+    SP_WHY=""
+    "$KRC" --arch=x86_64 --target=linux "$ROOT/examples/$EX.kr" -o "$TMP/$ROW.x64" >/dev/null 2>"$TMP/$ROW.err" || SP_WHY="x86_64 build failed"
+    for FL in "" "--O0"; do
+        # shellcheck disable=SC2086
+        if [ -z "$SP_WHY" ] && ! "$KRC" --arch=riscv32 $FL "$ROOT/examples/$EX.kr" -o "$TMP/$ROW.rv" >/dev/null 2>"$TMP/$ROW.err"; then
+            SP_WHY="riscv32 $FL build failed: $(grep error "$TMP/$ROW.err" | head -n 1 || true)"
+        fi
+        if [ -z "$SP_WHY" ]; then
+            SP_IN="$TMP/11.in"
+            if [ "$ROW$FL" = 12_gzip ]; then SP_IN=/dev/null; fi
+            set +e
+            # shellcheck disable=SC2086
+            $X64_RUN "$TMP/$ROW.x64" < "$SP_IN" > "$TMP/$ROW.want"; RCW=$?
+            "$QEMU_RV32" "$TMP/$ROW.rv" < "$SP_IN" > "$TMP/$ROW.got"; RCG=$?
+            set -e
+            if [ ! -s "$TMP/$ROW.want" ]; then SP_WHY="x86_64 printed nothing"
+            elif [ "$RCW" -ne "$RCG" ] || ! cmp -s "$TMP/$ROW.want" "$TMP/$ROW.got"; then
+                SP_WHY="riscv32 $FL output differs (rc $RCG, x86_64 $RCW)"
+            fi
+        fi
+    done
+    # FIPS 180-4, the digest of "abc"
+    if [ "$ROW" = 11_sha256 ] && [ -z "$SP_WHY" ] \
+        && ! grep -q "^ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad$" "$TMP/$ROW.got"; then
+        SP_WHY="wrong digest of abc"
+    fi
+    if [ -z "$SP_WHY" ]; then ok "$ROW ($EX.kr on riscv32, default and --O0 == x86_64)"; else fail "$ROW ($SP_WHY)"; fi
+done
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
