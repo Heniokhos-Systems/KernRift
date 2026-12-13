@@ -40,6 +40,8 @@ them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an
 12 functions and its terminator, which is 52. Programs ran (checked under wine); a tool that goes by the directory missed the
 last entries.
 
+**The message for an unsupported target pair names `x86` and `arm32` (#452).** It listed only the other four architectures.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot

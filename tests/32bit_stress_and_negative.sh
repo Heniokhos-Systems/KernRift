@@ -105,6 +105,23 @@ must_fail "xtensa_reject_hosted"    "--arch=xtensa"                 "$TMP/ok_min
 must_fail "arm32_reject_undef_ext"  "--arch=arm32 --target=linux"   "$TMP/neg_undef_ext.kr" "undefined|unresolved|extern"
 must_fail "x86_reject_undef_ext"    "--arch=x86 --target=linux"     "$TMP/neg_undef_ext.kr" "undefined|unresolved|extern"
 
+# The message that refuses a target pair lists what each architecture builds for; it must agree with
+# what is refused, pair by pair (#452).
+"$KRC" --arch=arm32 --target=macos "$TMP/ok_min.kr" -o "$TMP/pair.out" > /dev/null 2> "$TMP/pair.err" || true
+PAIRS="$(sed -n 's/.*not a supported target pair: \(.*\) (--emit.*/\1/p' "$TMP/pair.err" | tr -d '.' | tr ';' '\n')"
+PAIR_BAD=""
+for ARCH in x86_64 arm64 arm32 x86 riscv32 xtensa; do
+    LINE="$(echo "$PAIRS" | grep -E "(^| )$ARCH( |$).* for " || true)"
+    for OS in linux macos windows android none; do
+        SAID=no; if echo "${LINE##* for }" | tr -d ',' | tr ' ' '\n' | grep -qx "$OS"; then SAID=yes; fi
+        BUILDS=yes
+        "$KRC" --arch="$ARCH" --target="$OS" "$TMP/ok_min.kr" -o "$TMP/pair.out" > /dev/null 2> "$TMP/pair.err" || true
+        if grep -q "not a supported target pair" "$TMP/pair.err"; then BUILDS=no; fi
+        [ "$SAID" = "$BUILDS" ] || PAIR_BAD="$PAIR_BAD [$ARCH/$OS: message $SAID, compiler $BUILDS]"
+    done
+done
+if [ -z "$PAIR_BAD" ]; then ok "target_pair_message_matches"; else fail "target_pair_message_matches:$PAIR_BAD"; fi
+
 # ---- 2. Hard positive edge-case / stress tests on arm32, x86, and riscv32 ----
 
 # 2A. IEEE-754 f32 NaN, -0.0, negative truncation toward zero

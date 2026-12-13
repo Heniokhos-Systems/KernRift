@@ -12789,7 +12789,7 @@ fn main() {
         uint64 xo2 = " --target="
         write(2, xo2, str_len(xo2))
         write(2, xo_o, str_len(xo_o))
-        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
+        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
         write(2, xo3, str_len(xo3))
         fatal_exit()
     }
