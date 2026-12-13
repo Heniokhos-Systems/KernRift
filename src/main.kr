@@ -11354,6 +11354,8 @@ fn main() {
                 if vc > 0 { apk_set_version_code(vc) }
             } else if str_starts_with(arg, "--apk-key=", 10) != 0 {
                 apk_set_key_path(arg + 10)
+            } else if str_starts_with(arg, "--apk-cert=", 11) != 0 {
+                apk_set_cert_path(arg + 11)
             } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
                 apk_set_icon_path(arg + 11)
             } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
@@ -11420,9 +11422,9 @@ fn main() {
                 write(1, h_apk0, str_len(h_apk0))
                 uint64 h_apk1 = "  --emit=apk                signed installable Android APK (AXML manifest, lib/<abi>/libmain.so, 16 KiB-aligned zip, v2 ECDSA P-256 signature)\n"
                 write(1, h_apk1, str_len(h_apk1))
-                uint64 h_apk2 = "    --apk-pkg=<name>          package name (default org.heniokhos.app)\n"
+                uint64 h_apk2 = "    --apk-pkg=<name>          package name, two parts or more (default org.heniokhos.app)\n"
                 write(1, h_apk2, str_len(h_apk2))
-                uint64 h_apk3 = "    --apk-label=<text>        app label, also the certificate subject (default KernRiftApp)\n"
+                uint64 h_apk3 = "    --apk-label=<text>        app label, UTF-8 (default KernRiftApp)\n"
                 write(1, h_apk3, str_len(h_apk3))
                 uint64 h_apk4 = "    --apk-version-name=<text> versionName (default 1.0)\n"
                 write(1, h_apk4, str_len(h_apk4))
@@ -11434,6 +11436,8 @@ fn main() {
                 write(1, h_apk7, str_len(h_apk7))
                 uint64 h_apk8 = "    --apk-key=<file>          P-256 private key, 32 raw bytes or 64 hex chars (default: a built-in debug key)\n"
                 write(1, h_apk8, str_len(h_apk8))
+                uint64 h_apk8c = "    --apk-cert=<file>         sign with this certificate (DER) of the key, to go on updating an older app\n"
+                write(1, h_apk8c, str_len(h_apk8c))
                 uint64 h_apk9 = "    --apk-icon=<png>          app icon (res/drawable/icon.png + resources.arsc)\n"
                 write(1, h_apk9, str_len(h_apk9))
                 uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable, at most 16 (no '.' -> android.permission.<name>)\n"

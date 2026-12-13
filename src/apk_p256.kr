@@ -1062,24 +1062,83 @@ fn apk_der_copy(uint64 dst, uint64 off, uint64 src, uint64 len) -> uint64 {
     return off + len
 }
 
-// Build 91-byte DER SubjectPublicKeyInfo + self-signed DER X.509v3 certificate
-// for any 32-byte NIST P-256 private key `priv32` and Common Name `cn_str`.
-// Writes 91 bytes to `spki_out` and returns exact byte length of DER cert written to `cert_out` (>= 512 bytes).
+// The DER element at `off` in buf[0 .. len): writes its tag, the offset of its contents and the offset just after it to
+// out[0..2]. Returns 0 when it is cut short or its length is not in DER's shortest form.
+fn apk_der_elem(uint64 buf, uint64 len, uint64 off, uint64 out) -> uint64 {
+    if off > len || len - off < 2 { return 0 }
+    uint64 n = load8(buf + off + 1)
+    uint64 at_body = off + 2
+    if n >= 0x80 {
+        uint64 k = n & 0x7F
+        if k == 0 || k > 3 || len - at_body < k { return 0 }
+        n = 0
+        uint64 i = 0
+        while i < k { n = (n << 8) | load8(buf + at_body + i); i = i + 1 }
+        if n < 128 || (n >> ((k - 1) * 8)) == 0 { return 0 }
+        at_body = at_body + k
+    }
+    if n > len - at_body { return 0 }
+    store64(out, load8(buf + off))
+    store64(out + 8, at_body)
+    store64(out + 16, at_body + n)
+    return 1
+}
+
+// The parts of an X.509 certificate that a PKCS#7 signature names. Writes offset and length of the issuer, the
+// serial number and the SubjectPublicKeyInfo (whole elements) to out[0..5]. Returns 0 when it is not a certificate.
 @export
-fn apk_build_x509_cert(uint64 priv32, uint64 cn_str, uint64 spki_out, uint64 cert_out) -> uint64 {
+fn apk_cert_parts(uint64 cert, uint64 len, uint64 out) -> uint64 {
+    u64[3] e
+    if apk_der_elem(cert, len, 0, e) == 0 || e[0] != 0x30 || e[2] != len { return 0 }      // Certificate
+    if apk_der_elem(cert, len, e[1], e) == 0 || e[0] != 0x30 { return 0 }                  // TBSCertificate
+    uint64 stop = e[2]
+    uint64 p = e[1]
+    if apk_der_elem(cert, stop, p, e) == 0 { return 0 }
+    if e[0] == 0xA0 {                                                                      // version
+        p = e[2]
+        if apk_der_elem(cert, stop, p, e) == 0 { return 0 }
+    }
+    if e[0] != 0x02 { return 0 }                                                           // serialNumber
+    store64(out + 16, p); store64(out + 24, e[2] - p)
+    p = e[2]
+    if apk_der_elem(cert, stop, p, e) == 0 || e[0] != 0x30 { return 0 }                    // signature
+    p = e[2]
+    if apk_der_elem(cert, stop, p, e) == 0 || e[0] != 0x30 { return 0 }                    // issuer
+    store64(out, p); store64(out + 8, e[2] - p)
+    p = e[2]
+    if apk_der_elem(cert, stop, p, e) == 0 || e[0] != 0x30 { return 0 }                    // validity
+    p = e[2]
+    if apk_der_elem(cert, stop, p, e) == 0 || e[0] != 0x30 { return 0 }                    // subject
+    p = e[2]
+    if apk_der_elem(cert, stop, p, e) == 0 || e[0] != 0x30 { return 0 }                    // subjectPublicKeyInfo
+    store64(out + 32, p); store64(out + 40, e[2] - p)
+    return 1
+}
+
+// The 91-byte DER SubjectPublicKeyInfo of a private key. Returns 0 when the key is not valid.
+@export
+fn apk_build_spki(uint64 priv32, uint64 spki_out) -> uint64 {
+    if apk_p256_key_ok(priv32) == 0 { return 0 }
     u8[32] qx
     u8[32] qy
     if apk_p256_pubkey_from_priv(priv32, qx, qy) == 0 { return 0 }
-
-    // 1. Build 91-byte SubjectPublicKeyInfo DER
     uint64 spki_hdr = "\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04"
     uint64 so = apk_der_copy(spki_out, 0, spki_hdr, 27)
     so = apk_der_copy(spki_out, so, qx, 32)
-    so = apk_der_copy(spki_out, so, qy, 32)
+    apk_der_copy(spki_out, so, qy, 32)
+    return 91
+}
 
-    // 2. Build X.501 Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String(cn_str) } } }
-    uint64 cn_len = str_len(cn_str)
-    if cn_len > 64 { cn_len = 64 }
+// The self-signed X.509v3 certificate of a P-256 private key, at most 640 bytes; `spki_out` is from apk_build_spki.
+//
+// IT MUST DEPEND ON THE KEY AND NOTHING ELSE, AND NEVER CHANGE. Android compares the whole certificate when an app is
+// updated: with another certificate the same key does not count, and the user must uninstall. (It used to contain the
+// app label, so renaming an app did that, #484.) The row apk_cert_is_pinned holds the bytes.
+@export
+fn apk_build_x509_cert(uint64 priv32, uint64 spki_out, uint64 cert_out) -> uint64 {
+    // X.501 Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String } } }
+    uint64 cn_str = "KernRift APK signing key"
+    uint64 cn_len = 24
     u8[96] name_der
     uint64 attr_val_len = 2 + cn_len
     uint64 atv_body_len = 5 + attr_val_len
@@ -1148,31 +1207,18 @@ fn apk_build_x509_cert(uint64 priv32, uint64 cn_str, uint64 spki_out, uint64 cer
 
 // Build DER-encoded PKCS#7 / CMS SignedData (META-INF/CERT.EC) for APK Signature Scheme v1
 // (Android 5.x/6.x compatibility when --apk-v1 or --apk-min-sdk < 24).
-// Uses the exact same P-256 key, SHA-256 digest, and RFC 5280 cert from apk_build_x509_cert.
+// Uses the exact same P-256 key, SHA-256 digest, and certificate as the v2 block.
+// `out_p7` needs cert_len + 1024 bytes; the issuer and the serial number are the certificate's own.
 @export
-fn apk_build_pkcs7_ec(uint64 priv32, uint64 cn_str, uint64 spki_der,
-                      uint64 cert_der, uint64 cert_len,
+fn apk_build_pkcs7_ec(uint64 priv32, uint64 cert_der, uint64 cert_len,
                       uint64 sf_data, uint64 sf_len, uint64 out_p7) -> uint64 {
-    // 1. Rebuild identical Issuer Name DER & 16-byte serial number as apk_build_x509_cert
-    uint64 cn_len = str_len(cn_str)
-    if cn_len > 64 { cn_len = 64 }
-    u8[96] name_der
-    uint64 attr_val_len = 2 + cn_len
-    uint64 atv_body_len = 5 + attr_val_len
-    uint64 atv_len      = 2 + atv_body_len
-    uint64 rdn_len      = 2 + atv_len
-    uint64 np = 0
-    np = apk_der_tl(name_der, np, 0x30, rdn_len)
-    np = apk_der_tl(name_der, np, 0x31, atv_len)
-    np = apk_der_tl(name_der, np, 0x30, atv_body_len)
-    np = apk_der_copy(name_der, np, "\x06\x03\x55\x04\x03", 5)
-    np = apk_der_tl(name_der, np, 0x0C, cn_len)
-    np = apk_der_copy(name_der, np, cn_str, cn_len)
-    uint64 name_len = np
-
-    u8[32] shash
-    sha256_hash(spki_der, 91, shash)
-    store8(shash, (load8(shash) & 0x7F) | 0x01)
+    // 1. IssuerAndSerialNumber: SEQUENCE { issuer, serialNumber }
+    u64[6] part
+    if apk_cert_parts(cert_der, cert_len, part) == 0 { return 0 }
+    uint64 ias_der = cg_alloc_or_die(cert_len + 16, "apk PKCS#7 signer name")
+    uint64 ias_len = apk_der_tl(ias_der, 0, 0x30, part[1] + part[3])
+    ias_len = apk_der_copy(ias_der, ias_len, cert_der + part[0], part[1])
+    ias_len = apk_der_copy(ias_der, ias_len, cert_der + part[2], part[3])
 
     // 2. Sign SHA-256(CERT.SF)
     u8[32] sf_hash
@@ -1181,18 +1227,10 @@ fn apk_build_pkcs7_ec(uint64 priv32, uint64 cn_str, uint64 spki_der,
     uint64 sig_len = apk_p256_ecdsa_sign(priv32, sf_hash, sig_der)
     if sig_len == 0 { return 0 }
 
-    // 3. Build IssuerAndSerialNumber: SEQUENCE { name_der, INTEGER(16B shash) }
-    u8[144] ias_der
-    uint64 ip = apk_der_tl(ias_der, 0, 0x30, name_len + 18)
-    ip = apk_der_copy(ias_der, ip, name_der, name_len)
-    ip = apk_der_tl(ias_der, ip, 0x02, 16)
-    ip = apk_der_copy(ias_der, ip, shash, 16)
-    uint64 ias_len = ip
-
-    // 4. Build SignerInfo body
+    // 3. Build SignerInfo body
     uint64 sha256_alg = "\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00"
     uint64 ecdsa_alg  = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
-    u8[320] si_body
+    uint64 si_body = cg_alloc_or_die(ias_len + 256, "apk PKCS#7 signer")
     uint64 sp = 0
     sp = apk_der_copy(si_body, sp, "\x02\x01\x01", 3)   // version = 1
     sp = apk_der_copy(si_body, sp, ias_der, ias_len)     // sid = IssuerAndSerialNumber
@@ -1201,12 +1239,12 @@ fn apk_build_pkcs7_ec(uint64 priv32, uint64 cn_str, uint64 spki_der,
     sp = apk_der_tl(si_body, sp, 0x04, sig_len)          // signature = OCTET STRING
     sp = apk_der_copy(si_body, sp, sig_der, sig_len)
 
-    u8[340] si_seq
+    uint64 si_seq = cg_alloc_or_die(sp + 8, "apk PKCS#7 signer")
     uint64 sis_len = apk_der_tl(si_seq, 0, 0x30, sp)
     sis_len = apk_der_copy(si_seq, sis_len, si_body, sp)
 
-    // 5. Build SignedData body
-    u8[1280] sd_body
+    // 4. Build SignedData body
+    uint64 sd_body = cg_alloc_or_die(cert_len + sis_len + 64, "apk PKCS#7 body")
     uint64 dp = 0
     dp = apk_der_copy(sd_body, dp, "\x02\x01\x01", 3)   // version = 1
     // digestAlgorithms = SET { AlgId(SHA-256) }
@@ -1222,16 +1260,16 @@ fn apk_build_pkcs7_ec(uint64 priv32, uint64 cn_str, uint64 spki_der,
     dp = apk_der_copy(sd_body, dp, si_seq, sis_len)
 
     // Wrap SignedData in SEQUENCE
-    u8[1300] sd_seq
+    uint64 sd_seq = cg_alloc_or_die(dp + 8, "apk PKCS#7 body")
     uint64 sds_len = apk_der_tl(sd_seq, 0, 0x30, dp)
     sds_len = apk_der_copy(sd_seq, sds_len, sd_body, dp)
 
     // Wrap in [0] EXPLICIT
-    u8[1320] exp0
+    uint64 exp0 = cg_alloc_or_die(sds_len + 8, "apk PKCS#7 body")
     uint64 e0_len = apk_der_tl(exp0, 0, 0xA0, sds_len)
     e0_len = apk_der_copy(exp0, e0_len, sd_seq, sds_len)
 
-    // 6. Final ContentInfo: SEQUENCE { OID(signedData), [0] EXPLICIT SignedData }
+    // 5. Final ContentInfo: SEQUENCE { OID(signedData), [0] EXPLICIT SignedData }
     uint64 oid_sd = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
     uint64 p7 = apk_der_tl(out_p7, 0, 0x30, 11 + e0_len)
     p7 = apk_der_copy(out_p7, p7, oid_sd, 11)

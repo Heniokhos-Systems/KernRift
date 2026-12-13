@@ -4,6 +4,9 @@ import "../../std/sha256.kr"
 import "../../std/args.kr"
 import "../../src/apk_p256.kr"
 
+// The compiler's allocator, which apk_p256.kr uses
+fn cg_alloc_or_die(uint64 n, uint64 _what) -> uint64 { return alloc(n) }
+
 fn hex(uint64 p, uint64 n) {
     uint64 d = "0123456789abcdef"
     uint64 i = 0

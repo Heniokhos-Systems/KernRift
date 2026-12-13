@@ -5,7 +5,7 @@
 //   - Optional resources.arsc + res/drawable/icon.png (--apk-icon=...)
 //   - lib/arm64-v8a/libmain.so and/or lib/x86_64/libmain.so (STORE, 16 KiB zip-aligned; supports dual-ABI fat APKs)
 //   - APK Signature Scheme v2 ("APK Sig Block 42", ID 0x7109871a, 1 MiB chunked SHA-256 + ECDSA P-256)
-//   - Pure-KernRift RFC 5280 self-signed X.509v3 DER certificate built from default debug key or --apk-key=
+//   - Pure-KernRift RFC 5280 self-signed X.509v3 DER certificate of the --apk-key= key
 
 // ---- CLI Configuration Globals ----
 
@@ -14,6 +14,7 @@ static uint64 apk_cfg_label    = 0
 static uint64 apk_cfg_ver_code = 1
 static uint64 apk_cfg_ver_name = 0
 static uint64 apk_cfg_key_path = 0
+static uint64 apk_cfg_cert_path = 0
 static uint64 apk_cfg_icon_path = 0
 static uint64 apk_cfg_fat      = 0
 static uint64 apk_cfg_v1       = 0
@@ -25,20 +26,48 @@ static uint64 apk_cfg_asset_src = 0
 static uint64 apk_cfg_asset_dst = 0
 static uint64 apk_cfg_asset_cnt = 0
 
+// On Windows krc gets its arguments in the ANSI code page, not in UTF-8 (#491). Bytes that are not UTF-8 are taken as
+// Latin-1 there, which is right for Western European text and what krc did before. Elsewhere apk_check_str refuses them.
+fn apk_arg_text(uint64 s) -> uint64 {
+    if get_target_os() != 2 { return s }
+    if axml_utf16_units(s) != 0xFFFFFFFF { return s }
+    uint64 n = str_len(s)
+    uint64 out = cg_alloc_or_die(n * 2 + 1, "apk argument")
+    uint64 o = 0
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(s + i)
+        if c < 0x80 {
+            store8(out + o, c)
+            o = o + 1
+        } else {
+            store8(out + o, 0xC0 | (c >> 6))
+            store8(out + o + 1, 0x80 | (c & 0x3F))
+            o = o + 2
+        }
+        i = i + 1
+    }
+    store8(out + o, 0)
+    return out
+}
+
 @export
 fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
 
 @export
-fn apk_set_label(uint64 s) { apk_cfg_label = s }
+fn apk_set_label(uint64 s) { apk_cfg_label = apk_arg_text(s) }
 
 @export
 fn apk_set_version_code(uint64 v) { apk_cfg_ver_code = v }
 
 @export
-fn apk_set_version_name(uint64 s) { apk_cfg_ver_name = s }
+fn apk_set_version_name(uint64 s) { apk_cfg_ver_name = apk_arg_text(s) }
 
 @export
 fn apk_set_key_path(uint64 s) { apk_cfg_key_path = s }
+
+@export
+fn apk_set_cert_path(uint64 s) { apk_cfg_cert_path = s }
 
 @export
 fn apk_set_icon_path(uint64 s) { apk_cfg_icon_path = s }
@@ -79,7 +108,36 @@ fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
 // A manifest string: its length is one 16-bit field whose top bit means "longer", so 32767 characters at most.
 // A longer one used to give a manifest no reader accepts, with exit 0 (#453).
 fn apk_check_str(uint64 flag, uint64 s) {
-    if str_len(s) > 32767 { apk_refuse(flag, "longer than 32767 bytes, the most a manifest string holds", s) }
+    uint64 units = axml_utf16_units(s)
+    if units == 0xFFFFFFFF { apk_refuse(flag, "not valid UTF-8", s) }
+    if units > 32767 { apk_refuse(flag, "longer than 32767 UTF-16 units, the most a manifest string holds", s) }
+}
+
+// A package name as Android accepts it: two or more parts with dots between, each a letter followed by letters, digits
+// and underscores. Anything else used to give an APK that no device installs, with exit 0. 127 is what
+// resources.arsc has room for.
+fn apk_check_pkg(uint64 s) {
+    uint64 n = str_len(s)
+    uint64 first = 1         // the next character starts a part
+    uint64 dots = 0
+    uint64 ok = 1
+    uint64 i = 0
+    while i < n {
+        uint64 c = load8(s + i)
+        uint64 letter = 0
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { letter = 1 }
+        if c == 46 {
+            if first == 1 { ok = 0 }
+            first = 1
+            dots = dots + 1
+        } else {
+            if letter == 0 && (first == 1 || ((c < 48 || c > 57) && c != 95)) { ok = 0 }
+            first = 0
+        }
+        i = i + 1
+    }
+    if ok == 0 || first == 1 || dots == 0 { apk_refuse("--apk-pkg", "not a package name Android accepts (like org.example.app)", s) }
+    if n > 127 { apk_refuse("--apk-pkg", "longer than 127 characters", s) }
 }
 
 // The decimal digits at `s`: versionCode and minSdkVersion are signed 32-bit fields. A larger number used to be
@@ -256,6 +314,26 @@ fn apk_read_file_all(uint64 flag, uint64 path, uint64 out_len_buf) -> uint64 {
     if got == 0 { apk_refuse(flag, "cannot read the file", path) }
     store64(out_len_buf, got)
     return buf
+}
+
+// --apk-cert: the certificate an app was first published with, to go on updating it. It must be for this key, or
+// the signature would not match it. 16384 bytes is far above any self-signed certificate.
+fn apk_load_cert(uint64 path, uint64 spki, uint64 len_box) -> uint64 {
+    uint64 c = apk_read_file_all("--apk-cert", path, len_box)
+    uint64 n = load64(len_box)
+    u64[6] part
+    if n > 16384 || apk_cert_parts(c, n, part) == 0 { apk_refuse("--apk-cert", "not a DER certificate", path) }
+    uint64 same = 0
+    if part[5] == 91 {
+        same = 1
+        uint64 i = 0
+        while i < 91 {
+            if load8(c + part[4] + i) != load8(spki + i) { same = 0 }
+            i = i + 1
+        }
+    }
+    if same == 0 { apk_refuse("--apk-cert", "this certificate belongs to another key than --apk-key", path) }
+    return c
 }
 
 // ---- IEEE 802.3 CRC-32 (ZIP standard) ----
@@ -583,7 +661,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 do_v1 = apk_cfg_v1
     if min_sdk < 24 { do_v1 = 1 }
 
-    apk_check_str("--apk-pkg", pkg)
+    apk_check_pkg(pkg)
     apk_check_str("--apk-label", label)
     apk_check_str("--apk-version-name", vname)
     uint64 pci = 0
@@ -596,19 +674,30 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     u8[32] priv32
     if apk_cfg_key_path != 0 {
         apk_load_priv_key(apk_cfg_key_path, priv32)
+        if apk_p256_key_ok(priv32) == 0 {
+            apk_refuse("--apk-key", "not a P-256 private key (it must be a number from 1 to n-1)", apk_cfg_key_path)
+        }
     } else {
         uint64 dk = apk_debug_priv32()
         uint64 ki = 0
         while ki < 32 { store8(priv32 + ki, load8(dk + ki)); ki = ki + 1 }
     }
     u8[91] spki_der
-    u8[640] cert_der
-    uint64 cert_len = apk_build_x509_cert(priv32, label, spki_der, cert_der)
-    if cert_len == 0 {
-        write(2, "error: apk x509 cert generation failed\n", 39)
+    uint64 spki_len = apk_build_spki(priv32, spki_der)
+    u64[1] cert_len_box
+    uint64 cert_der = 0
+    uint64 cert_len = 0
+    if apk_cfg_cert_path != 0 {
+        cert_der = apk_load_cert(apk_cfg_cert_path, spki_der, cert_len_box)
+        cert_len = load64(cert_len_box)
+    } else {
+        cert_der = cg_alloc_or_die(640, "apk certificate")
+        cert_len = apk_build_x509_cert(priv32, spki_der, cert_der)
+    }
+    if spki_len == 0 || cert_len == 0 {
+        write(2, "error: --emit=apk: cannot make the signing certificate\n", 55)
         fatal_exit()
     }
-    uint64 spki_len = 91
 
     // Optional icon + resources.arsc
     uint64 has_icon = 0
@@ -823,8 +912,8 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         uint64 sf_len = sfp
 
         // Build META-INF/CERT.EC (PKCS#7 CMS SignedData)
-        uint64 p7_buf = cg_alloc_or_die(2048, "apk CERT.EC")
-        uint64 p7_len = apk_build_pkcs7_ec(priv32, label, spki_der, cert_der, cert_len, sf_buf, sf_len, p7_buf)
+        uint64 p7_buf = cg_alloc_or_die(cert_len + 1024, "apk CERT.EC")
+        uint64 p7_len = apk_build_pkcs7_ec(priv32, cert_der, cert_len, sf_buf, sf_len, p7_buf)
         if p7_len == 0 {
             write(2, "error: apk v1 PKCS#7 signing failed\n", 36)
             fatal_exit()
@@ -937,7 +1026,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     sha256_final(top_ctx, top_digest)
 
     // Build signed_data (uses priv32, spki_der, cert_der built above)
-    uint64 sd_buf = cg_alloc_or_die(2048, "apk v2 signed_data")
+    uint64 sd_buf = cg_alloc_or_die(cert_len + 64, "apk v2 signed_data")
     uint64 sp = 0
     sp = apk_buf_u32(sd_buf, sp, 44)
     sp = apk_buf_u32(sd_buf, sp, 40)
@@ -959,7 +1048,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     // Build signer
     uint64 sig_item_len = 4 + 4 + sig_len
     uint64 sigs_seq_len = 4 + sig_item_len
-    uint64 signer_buf = cg_alloc_or_die(4096, "apk v2 signer")
+    uint64 signer_buf = cg_alloc_or_die(sd_len + 256, "apk v2 signer")
     uint64 sg = 0
     sg = apk_buf_u32(signer_buf, sg, sd_len)
     sg = apk_buf_bytes(signer_buf, sg, sd_buf, sd_len)

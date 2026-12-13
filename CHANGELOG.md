@@ -23,6 +23,19 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
   `--apk-min-sdk` above 2147483647 (it was cut to 32 bits). The errors about an asset file name `--apk-asset`, not
   `--apk-icon`. APKs that were correct are byte-identical.
 
+- **APK labels are read as UTF-8 (#486)** — each byte of `--apk-label`, `--apk-version-name` and `--apk-perm` became one
+  UTF-16 character, so any non-ASCII name was garbled on the device. Bytes that are not UTF-8 are an error.
+- **`--apk-pkg` must be a package name Android accepts (#492)** — others gave an APK that no device installs, with exit 0.
+
+### APK signing
+
+- **An app can be renamed and still be updated (#484).** The signing certificate contained the app label, and Android
+  refuses an update with another certificate. It now depends on the key alone. **The certificate of a given key
+  changes once with this release**: to update an app published with v2.12.0, pass its old certificate with the new flag
+  `--apk-cert=<file>` (LANGUAGE.md section 25 has the command).
+- **The signature nonce is the one of RFC 6979 (#485)**; it was a hash of the key and the digest. A key file holding 0
+  or a number not below the curve order is an error that says so.
+
 ### Diagnostics
 
 **No debug line on stderr from a clean compile (#255).** A function with two parameters, two variable declarations

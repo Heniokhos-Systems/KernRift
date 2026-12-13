@@ -3864,13 +3864,14 @@ X.509v3 certificate). Its options:
 
 | Flag | Effect | Default |
 |---|---|---|
-| `--apk-pkg=<name>` | The package name | `org.heniokhos.app` |
-| `--apk-label=<text>` | The app label (also the certificate's subject) | `KernRiftApp` |
+| `--apk-pkg=<name>` | The package name: two or more parts joined by dots, each a letter followed by letters, digits or `_`, at most 127 characters. Another name is an error: no device would install the APK | `org.heniokhos.app` |
+| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units) | `KernRiftApp` |
 | `--apk-version-name=<text>` | `versionName` | `1.0` |
 | `--apk-version-code=<n>` | `versionCode` (decimal) | `1` |
 | `--apk-min-sdk=<n>` | `minSdkVersion`; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
 | `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
 | `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | a built-in debug key |
+| `--apk-cert=<file>` | The certificate to sign with, in DER form; it must belong to the key. See below | one made from the key |
 | `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
 | `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, at most 16 (a 17th is an error) | none |
 | `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, at most 16 (a 17th is an error) | none |
@@ -3878,6 +3879,20 @@ X.509v3 certificate). Its options:
 | `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
 | `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
 | `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
+
+**Updating an app.** Android installs an update only if it carries the same certificate as the installed app, byte for
+byte: the same key is not enough. `krc` makes the certificate from the key alone, so as long as you keep the key, every
+APK you build with it can update the previous one, whatever its label, version or package name. Up to v2.12.0 the
+certificate also contained the label. To go on updating an app published with one of those versions, take its
+certificate out of the old APK once and pass it on every build:
+
+```bash
+unzip -p old.apk META-INF/CERT.EC | openssl pkcs7 -inform DER -print_certs | openssl x509 -outform DER -out app.der
+krc --emit=apk --apk-key=my.key --apk-cert=app.der ... app.kr -o new.apk
+```
+
+(An APK without v1 signing has no `CERT.EC`; `apksigner verify --print-certs-pem old.apk` prints its certificate.)
+Signatures use the deterministic nonce of RFC 6979, so the same input gives the same APK.
 
 `std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.
 
