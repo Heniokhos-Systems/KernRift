@@ -20206,6 +20206,30 @@ for MI_M in "" --legacy; do
     if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS ($MI_L)"
     else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
 done
+# --arch=x86 (Win32 PE32) does not route externs: its writer (pe_finalize_x86) has its own 12-slot import table for the
+# compiler's own calls, and nothing lowers a user's extern call to it. So a name of the PE32+ table -- the six above,
+# their _kr_w32_ form from std/win32.kr, and an older one (send) -- is refused there like any other undefined extern:
+# the located diagnostic naming the function, no output. Red before the arch gate in routed_win_import_by_name: "x86:
+# undefined function call" / "x86: fn_addr target not found", no location and no name. Control: std/win32.kr imported
+# with nothing called still builds.
+TOTAL=$((TOTAL + 1)); MI_N=win_table_externs_refused_on_x86_pe32; MI_WHY=""
+printf 'extern fn GetCurrentThread() -> u64\nfn main() { exit(GetCurrentThread() & 1) }\n' > "$MI_DIR/x1.kr"
+printf 'import "%s/std/win32.kr"\nfn main() { exit(_kr_w32_GetCurrentThread() & 1) }\n' "$(cd "$DIR/.." && pwd)" > "$MI_DIR/x2.kr"
+printf 'extern fn send(u64 a, u64 b, u64 c, u64 d) -> u64\nfn main() { exit(send(0, 0, 0, 0) & 1) }\n' > "$MI_DIR/x3.kr"
+printf 'extern fn send(u64 a, u64 b, u64 c, u64 d) -> u64\nfn main() { exit(fn_addr("send") & 1) }\n' > "$MI_DIR/x4.kr"
+printf 'import "%s/std/win32.kr"\nfn main() { exit(0) }\n' "$(cd "$DIR/.." && pwd)" > "$MI_DIR/x5.kr"
+for MI_X in x1:GetCurrentThread x2:_kr_w32_GetCurrentThread x3:send x4:send; do
+    rm -f "$MI_DIR/o.exe"
+    if krc_raw --arch=x86 --emit=pe "$MI_DIR/${MI_X%%:*}.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1; then MI_WHY="$MI_WHY ${MI_X%%:*}: built;"
+    elif [ -e "$MI_DIR/o.exe" ]; then MI_WHY="$MI_WHY ${MI_X%%:*}: refused but left an output;"
+    elif ! grep -qE "\.kr:[0-9]+:11: error: extern fn '${MI_X#*:}' is never defined" "$MI_DIR/err"; then
+        MI_WHY="$MI_WHY ${MI_X%%:*}: not the located refusal of '${MI_X#*:}': $(grep -m1 'error: ' "$MI_DIR/err" | cut -c1-100);"
+    fi
+done
+rm -f "$MI_DIR/o.exe"
+krc_raw --arch=x86 --emit=pe "$MI_DIR/x5.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 && [ -s "$MI_DIR/o.exe" ] || MI_WHY="$MI_WHY x5: std/win32.kr with nothing called does not build;"
+if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (3 calls and 1 fn_addr refused at the declaration; std/win32.kr imports)"
+else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
 rm -rf "$MI_DIR"
 
 echo ""
