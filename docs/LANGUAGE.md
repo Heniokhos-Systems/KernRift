@@ -1949,8 +1949,8 @@ whatever its cause; `sys_last_errno` (`std/sys.kr`) gives the cause, mapped to a
 Linux errno, if called immediately after the failing builtin.
 
 **macOS:** the result is −errno too (since v2.12.1, #164), but the NUMBERS are
-Darwin's: 1 to 34 (`ENOENT`, `EBADF`, `EACCES`, ...) are the same as Linux's,
-higher ones differ (`EAGAIN` 35 there, 11 on Linux; `ENOSYS` 78, not 38).
+Darwin's: 1 to 34 (`ENOENT`, `EBADF`, `EACCES`, ...) are the same as Linux's
+except 11 (`EDEADLK`; `EAGAIN` is 35), and higher ones differ (`ENOSYS` 78, not 38).
 
 **f-strings** (v2.8.3): `f"x = {x}, pi ≈ {3.14}"` interpolates each
 `{expr}` with the same type-directed formatter `print` uses. The literal

@@ -33,8 +33,8 @@
 // result was r (file_open, file_read, read, file_write, write, file_size).
 // Linux/Android/macOS compute it from r (the builtin already returned -errno;
 // on macOS the compiler negates Darwin's carry + positive errno, #164). macOS
-// keeps Darwin's NUMBERS: 1..34 are Linux's too, higher ones differ (EAGAIN is
-// 35 there, 11 on Linux). Windows' file_open returns INVALID_HANDLE_VALUE and
+// keeps Darwin's NUMBERS: 1..34 are Linux's but for 11 (EDEADLK there; EAGAIN
+// is 35), higher ones differ. Windows' file_open returns INVALID_HANDLE_VALUE and
 // the other file builtins -5 (EIO) for EVERY failure, so the cause is only in
 // GetLastError(), and the value lasts only until the next call that sets it:
 // CALL sys_last_errno IMMEDIATELY after the failing builtin, with nothing in
