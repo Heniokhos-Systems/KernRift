@@ -2,7 +2,7 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
-## v2.11.1 — 2026-12-08
+## v2.11.1 (unreleased)
 
 ### Highlights
 

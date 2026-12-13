@@ -32591,10 +32591,10 @@ rm -rf "$LKM_DIR"
 # Discriminating mutation: change any one of the four strings, or add a
 # CHANGELOG heading without bumping them, and this fails.
 #
-# The one exception is the release being written: while vX.Y.Z is under way
-# the CHANGELOG opens with `## vX.Y.Z (unreleased)` (exactly that suffix)
-# and the binaries still say the previous release. Such a heading names no
-# released version, so the rows check the first heading WITHOUT the suffix -- but only
+# The one exception is the release being written: while 2.11.1 is under way
+# the CHANGELOG opens with `## v2.11.1 (unreleased)` (exactly that suffix)
+# and the binaries still say 2.11.0. Such a heading names no released
+# version, so the rows check the first heading WITHOUT the suffix -- but only
 # in this shape, and anything else fails all three rows with the reason:
 #   - the `(unreleased)` heading must be the FIRST version heading;
 #   - there is at most one;
