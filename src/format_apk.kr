@@ -58,6 +58,44 @@ fn apk_set_media_service(uint64 v) { apk_cfg_media_svc = v }
 @export
 fn apk_is_fat() -> uint64 { return apk_cfg_fat }
 
+// error: <flag>: <what>: '<text>' (at most its first 60 bytes), and stop. Nothing has been written yet.
+fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
+    write(2, "error: ", 7)
+    write(2, flag, str_len(flag))
+    write(2, ": ", 2)
+    write(2, what, str_len(what))
+    write(2, ": '", 3)
+    uint64 tl = str_len(text)
+    if tl > 60 {
+        write(2, text, 60)
+        write(2, "...", 3)
+    } else {
+        write(2, text, tl)
+    }
+    write(2, "'\n", 2)
+    fatal_exit()
+}
+
+// A manifest string: its length is one 16-bit field whose top bit means "longer", so 32767 characters at most.
+// A longer one used to give a manifest no reader accepts, with exit 0 (#453).
+fn apk_check_str(uint64 flag, uint64 s) {
+    if str_len(s) > 32767 { apk_refuse(flag, "longer than 32767 bytes, the most a manifest string holds", s) }
+}
+
+// The decimal digits at `s`: versionCode and minSdkVersion are signed 32-bit fields. A larger number used to be
+// cut to its low 32 bits without a word (#453).
+@export
+fn apk_num_arg(uint64 flag, uint64 s) -> uint64 {
+    uint64 v = 0
+    uint64 i = 0
+    while load8(s + i) >= 48 && load8(s + i) <= 57 {
+        v = v * 10 + (load8(s + i) - 48)
+        if v > 2147483647 { apk_refuse(flag, "larger than 2147483647", s) }
+        i = i + 1
+    }
+    return v
+}
+
 @export
 fn apk_add_asset(uint64 spec) {
     if apk_cfg_asset_src == 0 {
@@ -81,6 +119,10 @@ fn apk_add_asset(uint64 spec) {
     if found == 0 || colon == 0 || load8(spec + colon + 1) == 0 {
         write(2, "error: --apk-asset requires <host_path>:<apk_path>\n", 51)
         fatal_exit()
+    }
+    // A ZIP directory record -- 46 bytes and the name -- is at most 65535 bytes long (#453).
+    if str_len(spec + colon + 1) > 65489 {
+        apk_refuse("--apk-asset", "the name in the APK is longer than 65489 bytes, the most a ZIP entry holds", spec + colon + 1)
     }
     uint64 src = cg_alloc_or_die(colon + 1, "apk asset src str")
     uint64 i = 0
@@ -159,7 +201,7 @@ fn apk_load_priv_key(uint64 path, uint64 out32) {
     u8[260] raw
     uint64 got = file_read(fd, raw, sz)
     file_close(fd)
-    if got < 32 {
+    if got < 32 || got > sz {   // a failed read returns a huge number
         write(2, "error: --apk-key: short read\n", 29)
         fatal_exit()
     }
@@ -193,23 +235,25 @@ fn apk_load_priv_key(uint64 path, uint64 out32) {
     }
 }
 
-fn apk_read_file_all(uint64 path, uint64 out_len_buf) -> uint64 {
+fn apk_read_file_all(uint64 flag, uint64 path, uint64 out_len_buf) -> uint64 {
     uint64 fd = file_open(path, 0)
-    if fd >= 0xFFFFFFFF {
-        write(2, "error: --apk-icon: cannot open file: ", 37)
-        write(2, path, str_len(path))
-        write(2, "\n", 1)
-        fatal_exit()
-    }
+    if fd >= 0xFFFFFFFF { apk_refuse(flag, "cannot open file", path) }
     uint64 sz = file_size(fd)
     if sz == 0 || sz > 16777216 {
         file_close(fd)
-        write(2, "error: --apk-icon: invalid file size\n", 37)
-        fatal_exit()
+        apk_refuse(flag, "the file must hold 1 to 16777216 bytes", path)
     }
-    uint64 buf = cg_alloc_or_die(sz, "apk icon file")
-    uint64 got = file_read(fd, buf, sz)
+    uint64 buf = cg_alloc_or_die(sz, "apk input file")
+    uint64 got = 0
+    uint64 n = 1
+    while n != 0 && got < sz {
+        n = file_read(fd, buf + got, sz - got)
+        // a failed read (a directory, say) returns a huge number, not a length
+        if n > sz - got { n = 0; got = 0; break }
+        got = got + n
+    }
     file_close(fd)
+    if got == 0 { apk_refuse(flag, "cannot read the file", path) }
     store64(out_len_buf, got)
     return buf
 }
@@ -539,6 +583,15 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 do_v1 = apk_cfg_v1
     if min_sdk < 24 { do_v1 = 1 }
 
+    apk_check_str("--apk-pkg", pkg)
+    apk_check_str("--apk-label", label)
+    apk_check_str("--apk-version-name", vname)
+    uint64 pci = 0
+    while pci < apk_cfg_perm_cnt {
+        apk_check_str("--apk-perm", load64(apk_cfg_perms + pci * 8))
+        pci = pci + 1
+    }
+
     // Load private key & synthesize self-signed DER X.509v3 certificate + SPKI up front
     u8[32] priv32
     if apk_cfg_key_path != 0 {
@@ -565,7 +618,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 arsc_sz  = 0
     if apk_cfg_icon_path != 0 {
         u64[1] ilen_box
-        icon_buf = apk_read_file_all(apk_cfg_icon_path, ilen_box)
+        icon_buf = apk_read_file_all("--apk-icon", apk_cfg_icon_path, ilen_box)
         icon_len = load64(ilen_box)
         arsc_ptr = axml_build_arsc(pkg)
         arsc_sz  = axml_get_arsc_len()
@@ -687,7 +740,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         uint64 asrc = load64(apk_cfg_asset_src + ai * 8)
         uint64 adst = load64(apk_cfg_asset_dst + ai * 8)
         u64[1] alen_box
-        uint64 abuf = apk_read_file_all(asrc, alen_box)
+        uint64 abuf = apk_read_file_all("--apk-asset", asrc, alen_box)
         uint64 alen = load64(alen_box)
         store64(e_name  + n_ent * 8, adst)
         store64(e_nlen  + n_ent * 8, str_len(adst))
@@ -710,8 +763,17 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     // Optional APK Signature Scheme v1 (JAR signing: META-INF/MANIFEST.MF, CERT.SF, CERT.EC)
     if do_v1 != 0 {
         uint64 n_payload = n_ent
-        uint64 mf_buf = cg_alloc_or_die(8192, "apk MANIFEST.MF")
-        uint64 sf_buf = cg_alloc_or_die(8192, "apk CERT.SF")
+        // Sized from the entries, as is the central directory below: both were a fixed 8192 bytes, and 16 long
+        // asset names ran past them into the other buffers (#453). A section is "Name: " (6), the name,
+        // "\r\nSHA-256-Digest: " (18), the digest (44) and an empty line (4).
+        uint64 jar_secs = 0
+        uint64 ji = 0
+        while ji < n_payload {
+            jar_secs = jar_secs + 72 + load64(e_nlen + ji * 8)
+            ji = ji + 1
+        }
+        uint64 mf_buf = cg_alloc_or_die(47 + jar_secs, "apk MANIFEST.MF")
+        uint64 sf_buf = cg_alloc_or_die(71 + 44 + 29 + jar_secs, "apk CERT.SF")
         uint64 mp = 0
         mp = apk_buf_bytes(mf_buf, mp, "Manifest-Version: 1.0\r\nCreated-By: KernRift\r\n\r\n", 47)
 
@@ -823,7 +885,10 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     uint64 sec1_len = pos
 
     // Build Section 3 (Central Directory)
-    uint64 sec3 = cg_alloc_or_die(8192, "apk zip cd")
+    uint64 sec3_cap = 0
+    ei = 0
+    while ei < n_ent { sec3_cap = sec3_cap + 46 + load64(e_nlen + ei * 8); ei = ei + 1 }
+    uint64 sec3 = cg_alloc_or_die(sec3_cap, "apk zip cd")
     uint64 cd_pos = 0
     ei = 0
     while ei < n_ent {
@@ -929,6 +994,10 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
 
     // Write final APK into out_buf in 4 bulk memcpy calls (zero per-byte emit_byte overhead)
     uint64 final_len = sec1_len + sig_block_total + sec3_len + 22
+    if final_len > 0xFFFFFFFF {
+        write(2, "error: --emit=apk: the APK would be larger than 4294967295 bytes, the most its ZIP fields hold\n", 95)
+        fatal_exit()
+    }
     if final_len > out_cap {
         uint64 new_buf = cg_alloc_or_die(final_len + 4096, "apk out_buf")
         dealloc(out_buf)

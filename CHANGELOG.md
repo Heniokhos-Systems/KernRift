@@ -15,6 +15,13 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
   a fixed 65536 bytes. `--apk-fat-all --apk-min-sdk=21` with an icon of some sizes wrote about 1000 bytes past it,
   and with one 800-letter asset name as well the result was an APK with a broken `META-INF/CERT.EC` and exit
   code 0. APKs that were correct are byte-identical.
+- **Long names and strings no longer break an APK (#453)** — the central directory, `MANIFEST.MF` and `CERT.SF`
+  were fixed buffers of 8192 bytes: 16 asset names of 3000 bytes overran them and the APK was broken, with exit
+  code 0. They are now sized from the entries. What the format cannot hold is an error that names the flag, and no
+  APK is written: a name of more than 65489 bytes in the APK, an `--apk-pkg`, `--apk-label`, `--apk-version-name`
+  or `--apk-perm` of more than 32767 bytes (its length was cut to 16 bits), and an `--apk-version-code` or
+  `--apk-min-sdk` above 2147483647 (it was cut to 32 bits). The errors about an asset file name `--apk-asset`, not
+  `--apk-icon`. APKs that were correct are byte-identical.
 
 ### Documentation and `--help`
 

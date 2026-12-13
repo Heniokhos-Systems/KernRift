@@ -20070,6 +20070,49 @@ else
     done
     ap_row apk_fat_all_v1_fits_buffer "4 ABIs, v1 + v2, icon, names up to 3000 letters: all read back"
 fi
+
+# #453: the central directory, MANIFEST.MF and CERT.SF were fixed buffers of 8192 bytes: 16 long names overran them
+# and the APK was broken, with exit 0. Names up to the most a ZIP entry holds (65489 bytes) are now written ...
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_long_names_read_back "needs python3"
+else
+    for AL_N in 600 3000 65489; do
+        AL_A=(); AL_C=""
+        for AL_I in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do
+            [ $AL_N != 65489 ] || [ $AL_I -le 2 ] || break
+            AL_V=assets/$AL_I$(ap_rep $((AL_N - 9)))
+            AL_A+=("--apk-asset=$AL_DIR/f.bin:$AL_V"); AL_C="$AL_C --asset '$AL_DIR/f.bin:$AL_V'"
+        done
+        ap_case "$AL_N-byte names, v2" "$AL_C" --arch=arm64 "${AL_A[@]}"
+        ap_case "$AL_N-byte names, v1 + v2" "--v1 $AL_C" --arch=arm64 --apk-v1 "${AL_A[@]}"
+    done
+    AL_V=$(ap_rep 32767)
+    ap_case "32767-byte strings" "--string $AL_V --version-code 2147483647" --arch=arm64 "--apk-label=$AL_V" "--apk-version-name=$AL_V" --apk-version-code=2147483647
+    ap_row apk_long_names_read_back "16 names of 600 and 3000 bytes, 2 of 65489, v1 and v2; manifest strings of 32767: all read back"
+fi
+
+# ... and an input that does not fit its field is refused, naming the flag, with no APK written. Each of these
+# built one that was broken, or that said something else than asked.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+ap_bad() {   # ap_bad FLAG TEXT KRC-ARG
+    local rc
+    rm -f "$AL_DIR/o.apk"
+    krc_raw --emit=apk --arch=arm64 "$3" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; rc=$?
+    if [ $rc != 1 ] || [ -e "$AL_DIR/o.apk" ] || ! grep -qF -- "error: $1: $2" "$AL_DIR/err"; then
+        AL_WHY="$AL_WHY [$1: rc $rc$([ -e "$AL_DIR/o.apk" ] && echo ', an APK written'), want \"error: $1: $2\" and no APK: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+    fi
+}
+ap_bad --apk-asset "the name in the APK is longer than 65489 bytes" "--apk-asset=$AL_DIR/f.bin:$(ap_rep 65490)"
+ap_bad --apk-asset "" "--apk-asset=$AL_DIR:assets/d"   # a directory: its size, or else the read, is refused
+ap_bad --apk-asset "the file must hold 1 to 16777216 bytes" "--apk-asset=/dev/null:assets/d"
+for AL_V in pkg label version-name perm; do
+    ap_bad --apk-$AL_V "longer than 32767 bytes" "--apk-$AL_V=.$(ap_rep 32767)"
+done
+for AL_V in version-code min-sdk; do
+    ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=2147483648"
+    ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=18446744073709551617"
+done
+ap_row apk_oversized_input_refused "asset name and file, 4 manifest strings, versionCode, minSdkVersion"
 rm -rf "$AL_DIR"
 
 echo ""
