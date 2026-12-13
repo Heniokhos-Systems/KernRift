@@ -42181,6 +42181,42 @@ if [ -z "$ME_NA" ]; then
     done; done; done; done
 fi
 me_row linux_no_errno_fixup "$ME_W" "$ME_C Linux and Android images: no fixup, no x16 trap"
+
+# #456: the arm64 IR --debug bounds check's b.lo landed ON the trap's svc, so
+# every IN-BOUNDS access repeated the last syscall. Structure: the branch over
+# each --debug trap lands right after it, on all three Unix targets.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android macos; do for ME_B in "" --legacy; do
+        me_scan traps --arch=arm64 --debug --target=$ME_T $ME_B
+        case "$ME_O" in "traps="*" exit1_jmp_bad=0") : ;; *) ME_W="$ME_W $ME_T $ME_B: $ME_O;" ;; esac
+    done; done
+fi
+me_row debug_trap_branch_target_arm64 "$ME_W" "the branch over every --debug trap lands after it: linux, android, macos, IR and --legacy"
+
+# Behaviour: inbounds.kr makes two 1-byte writes, each directly before an
+# in-bounds access (one store, one load). stdout must be exactly "xy", and
+# under qemu the -strace log must show those two writes and the exit, nothing
+# more. With an index past the end it must still exit 1, after the first write.
+for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_R=debug_inbounds_access_no_syscall_${ME_A}_$ME_B
+    TOTAL=$((TOTAL + 1)); or_runner $ME_A $ME_R || continue
+    ME_F=""; [ $ME_B = legacy ] && ME_F=--legacy
+    rm -f $ME_D/ib; ME_W=""; ME_X="stdout only"
+    ME_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$ME_A --target=linux --debug $ME_F "$DIR/macos_errno/inbounds.kr" -o $ME_D/ib 2>&1)
+    if [ ! -s $ME_D/ib ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (does not build: $(grep -m1 -i error <<< "$ME_E" | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/ib
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "42:xy" ] || ME_W="$ME_W in bounds: status $ME_RC, stdout '$ME_O', want 42 and 'xy';"
+    if [ -n "$OR_R" ]; then
+        ME_N=$(timeout -k 2 10 $OR_R -strace $ME_D/ib < /dev/null 2>&1 > /dev/null | grep -cE '[a-z_0-9]+\(')
+        ME_X="$ME_N syscalls"; [ "$ME_N" = 3 ] || ME_W="$ME_W in bounds: $ME_N syscalls, want 3 (write, write, exit);"
+    fi
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib 1 2 3 4 < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "1:x" ] || ME_W="$ME_W out of bounds: status $ME_RC, stdout '$ME_O', want 1 and 'x';"
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
 rm -rf $ME_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------

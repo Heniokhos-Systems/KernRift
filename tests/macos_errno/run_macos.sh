@@ -12,8 +12,8 @@ set -u
 BINS=$(cd "$1" && pwd); ARCH=$2
 P=$BINS/macos-errno
 case $ARCH in
-    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=35 ;;
-    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=39 ;;
+    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=37 ;;
+    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=41 ;;
     *) echo "run_macos.sh: unknown arch '$ARCH'" >&2; exit 2 ;;
 esac
 chmod +x "$KRC" "$KR" "$P"/*-"$ARCH"-* || exit 2
@@ -55,6 +55,9 @@ for be in ir legacy; do
     list=b:bounds
     [ $ARCH-$be = x86_64-ir ] || list="$list d:udiv m:umod D:sdiv M:smod"
     for c in $list; do go "$P/traps-$ARCH-$be" "${c%%:*}"; row "mac_debug_trap_${c#*:}_$be" "$(is 1)"; done
+    # #456: a bounds check that passes makes no syscall: stdout is exactly the program's own "xy"
+    go "$P/inbounds-$ARCH-$be"
+    [ "$RC" = 42 ] && [ "$(cat "$D/out")" = xy ]; row "mac_debug_inbounds_no_syscall_$be" $?
 done
 
 # --- 3. krc itself

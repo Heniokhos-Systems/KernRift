@@ -369,8 +369,8 @@ src/ir_aarch64.kr:3081 6f478d7ce7ed
 src/ir_aarch64.kr:3104 ee85df6447aa
 src/ir_aarch64.kr:3161 ec81f7e9acc6
 src/ir_aarch64.kr:3206 b141037f8fbe
-src/ir_aarch64.kr:3217 526db09448a4
-src/ir_aarch64.kr:3222 2c0326a5f805
+src/ir_aarch64.kr:3216 526db09448a4
+src/ir_aarch64.kr:3221 2c0326a5f805
 src/ir_aarch64.kr:3330 7a8b9d2c52f0
 src/ir_aarch64.kr:3332 9f3307f296db
 src/ir_aarch64.kr:3359 45673726faac

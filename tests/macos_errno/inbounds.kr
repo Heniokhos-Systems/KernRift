@@ -1,0 +1,18 @@
+// #456: a --debug bounds check that passes must do nothing. The index is argc - 1: in bounds
+// when run with no arguments (exit 42), past the end of arr with four or more (the trap, exit 1).
+//
+// The check's "in bounds" branch used to land on the trap's svc instead of after it, so every
+// access that was fine repeated the last syscall. Here that is a one-byte write(1) whose result,
+// 1, is also the fd of the repeat: each spurious call puts one more byte on stdout.
+static uint64 cli_argc = 0
+static u64[4] arr
+
+fn main() {
+    uint64 i = cli_argc - 1
+    write(1, "x", 1)
+    arr[i] = 5
+    write(1, "y", 1)
+    uint64 v = arr[i]
+    if v == 5 { exit(42) }
+    exit(3)
+}

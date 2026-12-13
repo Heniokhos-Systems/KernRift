@@ -789,7 +789,7 @@ Note that `IR_SYSCALL_RAW` (85) is a *different* opcode, emitted through plain
 | 113/114 `IR_EXEC*` | `src/ir.kr:13342`/`src/ir.kr:13449` | `src/ir_aarch64.kr:2872`/`src/ir_aarch64.kr:2965` | `CreateProcessA` + `WaitForSingleObject` + `ExitProcess` vs `execve` |
 | 115 `IR_SET_EXEC` | `src/ir.kr:13500` | `src/ir_aarch64.kr:3007` | **emits nothing on Windows**; `fchmodat` on Linux/Android, `chmod` nr 15 on macOS |
 | 119 `IR_TIME_NS` | `src/ir.kr:13577`/`src/ir.kr:13610` | `src/ir_aarch64.kr:3064`/`src/ir_aarch64.kr:3081`/`src/ir_aarch64.kr:3104` | QPC/QPF on Windows, `gettimeofday` on macOS, `clock_gettime(CLOCK_MONOTONIC)` on Linux/Android |
-| 131 `IR_ARR_CHECK` | `src/ir.kr:13721` | `src/ir_aarch64.kr:3217` | trap sequence differs per OS; **on arm64 + Windows the check is skipped entirely** (`if target_os == 2 { return }`, `src/ir_aarch64.kr:3206`) |
+| 131 `IR_ARR_CHECK` | `src/ir.kr:13721` | `src/ir_aarch64.kr:3216` | trap sequence differs per OS; **on arm64 + Windows the check is skipped entirely** (`if target_os == 2 { return }`, `src/ir_aarch64.kr:3206`) |
 | 146 `IR_MODULE_PATH` | `src/ir.kr:13520` | `src/ir_aarch64.kr:3042` | `GetModuleFileNameA` on Windows; otherwise the emitter loads 0 |
 
 Verified concretely — `alloc(64)` on Linux x86_64 emits an inline `mmap` and
@@ -1664,7 +1664,7 @@ removed; do not re-add them without re-verifying.
    the `--debug` artifact is byte-identical to the non-debug one, and an OOB
    store compiles clean and runs. Legacy x86_64 does emit the check;
    IR arm64 does (`src/ir.kr:4565`/`5688` + trap at
-   `src/ir_aarch64.kr:3222`). `arr_count_lookup` is simply absent from
+   `src/ir_aarch64.kr:3221`). `arr_count_lookup` is simply absent from
    `src/codegen_aarch64.kr`. Pre-existing, all targets.
 10. **`IR_ARR_CHECK` is skipped entirely on arm64 + Windows**
     (`src/ir_aarch64.kr:3206`, `if target_os == 2 { return }`). Deliberate —

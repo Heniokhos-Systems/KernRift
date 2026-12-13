@@ -13,5 +13,6 @@ for arch in x86_64 arm64; do
         f=; [ $be = legacy ] && f=--legacy
         "$KRC" $f --arch=$arch --emit=macho calls.kr -o "$OUT/calls-$arch-$be"
         "$KRC" $f --arch=$arch --emit=macho --debug traps.kr -o "$OUT/traps-$arch-$be"
+        "$KRC" $f --arch=$arch --emit=macho --debug inbounds.kr -o "$OUT/inbounds-$arch-$be"
     done
 done

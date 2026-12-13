@@ -3208,11 +3208,10 @@ fn ir_emit_arm64_insn(uint64 ii) {
         // Put count in x10 so idx can stay in its register.
         emit_a64_mov_imm(10, imm)
         emit_a64_cmp(idx_r, 10)
-        // Compute trap length in instructions.
-        //   Linux / Android: MOVZ x0 + MOVZ x8 + SVC #0 = 3 insns.
-        //   macOS:           MOVZ x0 + MOVZ x16 + SVC #0 = 3 insns.
-        // B.LO +3 insns (skip trap). Encoding: 0x54 | (3<<5) | 3.
-        emit_a64(0x54000063)
+        // B.LO over the trap, patched below. It counts from the branch ITSELF: a hand-counted
+        // +3 landed on the SVC, so every in-bounds access repeated the last syscall (#456).
+        uint64 bc_blo = out_len
+        emit_a64(0x54000003)
         emit_a64_mov_imm(0, 1)
         if target_os == 1 {
             emit_a64_mov_imm(16, 1)                        // macOS: exit = 1 via x16
@@ -3220,6 +3219,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             emit_a64_mov_imm(8, A64_LINUX_EXIT_GROUP)      // Linux/Android: exit_group = 94 via x8
         }
         emit_a64_svc_word(0xD4000001, "array bounds check (--debug)")                               // SVC #0
+        patch_u32(bc_blo, 0x54000003 | (a64_check_b19(out_len - bc_blo) << 5))
         return
     }
 
