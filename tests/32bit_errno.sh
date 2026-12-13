@@ -214,5 +214,8 @@ fi
 bare_row "E20b_and_or_64bit_bare_metal" "$FX/bare_logic.kr"
 row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 
+# E22. A type alias resolved by size: one word for an alias of uint64.
+row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 " "$ALL"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

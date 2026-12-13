@@ -1227,6 +1227,7 @@ fn parser_init(uint64 tokens, uint64 count_val) {
     p_last_err_pos = 0xFFFFFFFF
     p_fence_end = 0
     p_alias_types()
+    p_wide_aliases()
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1437,48 @@ fn p_alias_types() {
             }
         }
         i = i + 1
+    }
+}
+
+// #451: `type Big = uint64` on a 32-bit target. An alias resolves by SIZE only,
+// so a parameter, a result, a local or a field declared `Big` was one word and
+// lost its high half. Give every use of such an alias in a type position the
+// kind of its target, as for `byte`/`addr` above; an alias of an alias needs
+// another round. Word-sized and narrower aliases are right as they are, and a
+// 64-bit target has nothing to widen.
+fn p_wide_alias_uses(uint64 name_i, uint64 kind) -> uint64 {
+    uint64 name_p = src_ptr + tok_start_at(name_i)
+    uint64 name_n = tok_len_at(name_i)
+    uint32 k32 = kind
+    uint64 n = 0
+    uint64 i = 0
+    p_alias_in_fstr = 0
+    while i < p_tok_count {
+        uint64 fk = tok_kind_at(i)
+        if fk == 100 { p_alias_in_fstr = p_alias_in_fstr + 1 }
+        if fk == 102 && p_alias_in_fstr > 0 { p_alias_in_fstr = p_alias_in_fstr - 1 }
+        if fk == 1 && p_tok_is(i, name_p, name_n) != 0 && p_alias_is_type(i) != 0 {
+            store32(p_tok_buf + i * 16, k32)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn p_wide_aliases() {
+    if target_word_size() != 4 { return }
+    uint64 again = 1
+    while again != 0 {
+        again = 0
+        uint64 d = 0
+        while d + 3 < p_tok_count {
+            if tok_kind_at(d) == 89 && tok_kind_at(d + 2) == 34 {
+                uint64 k = tok_kind_at(d + 3)
+                if k == 83 || k == 87 { again = again + p_wide_alias_uses(d + 1, k) }
+            }
+            d = d + 1
+        }
     }
 }
 
