@@ -42,6 +42,9 @@ last entries.
 
 **The message for an unsupported target pair names `x86` and `arm32` (#452).** It listed only the other four architectures.
 
+**`--arch=x86 --target=windows --emit=obj` is an error (#459).** There is no 32-bit COFF writer; the compiler wrote a Linux ELF
+object instead and exited 0.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot

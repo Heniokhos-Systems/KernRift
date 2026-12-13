@@ -12794,6 +12794,13 @@ fn main() {
         fatal_exit()
     }
 
+    // #459: there is no i386 COFF writer; without this an ELF object comes out.
+    if arch == 5 && target_os == 2 && emit_mode == 3 {
+        uint64 co_m = "error: --emit=obj (-c) has no COFF writer for --arch=x86 --target=windows; build the executable (--emit=pe), or drop --target=windows for an ELF object\n"
+        write(2, co_m, str_len(co_m))
+        fatal_exit()
+    }
+
     // --target=esp32 is only meaningful on the xtensa freestanding ELF path
     // (arch 3, emit_mode 0). Any other combination is a hard error — loud-fail
     // over silently emitting a qemu-lx60-shaped image that cannot boot on the

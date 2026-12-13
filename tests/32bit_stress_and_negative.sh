@@ -105,6 +105,17 @@ must_fail "xtensa_reject_hosted"    "--arch=xtensa"                 "$TMP/ok_min
 must_fail "arm32_reject_undef_ext"  "--arch=arm32 --target=linux"   "$TMP/neg_undef_ext.kr" "undefined|unresolved|extern"
 must_fail "x86_reject_undef_ext"    "--arch=x86 --target=linux"     "$TMP/neg_undef_ext.kr" "undefined|unresolved|extern"
 
+# There is no i386 COFF writer (#459): refused, and no file. The ELF object and the PE32 still build.
+must_fail "x86_reject_windows_obj"   "--arch=x86 --target=windows --emit=obj" "$TMP/ok_min.kr" "no COFF writer for --arch=x86 --target=windows"
+must_fail "x86_reject_windows_c"     "--arch=x86 --target=windows -c"         "$TMP/ok_min.kr" "no COFF writer for --arch=x86 --target=windows"
+if [ -e "$TMP/x86_reject_windows_obj.out" ]; then fail "x86_windows_obj_leaves_no_file"; else ok "x86_windows_obj_leaves_no_file"; fi
+magic_is() { [ "$(od -An -tx1 -N "$((${#2} / 2))" "$1" 2> /dev/null | tr -d ' ')" = "$2" ]; }
+NEAR_BAD=""
+"$KRC" --arch=x86 --emit=obj "$TMP/ok_min.kr" -o "$TMP/near.o" > /dev/null 2>&1 && magic_is "$TMP/near.o" 7f454c46 || NEAR_BAD="$NEAR_BAD [--emit=obj]"
+"$KRC" --arch=x86 --target=windows "$TMP/ok_min.kr" -o "$TMP/near.exe" > /dev/null 2>&1 && magic_is "$TMP/near.exe" 4d5a || NEAR_BAD="$NEAR_BAD [--target=windows]"
+"$KRC" --arch=x86_64 --target=windows --emit=obj "$TMP/ok_min.kr" -o "$TMP/near.obj" > /dev/null 2>&1 && magic_is "$TMP/near.obj" 6486 || NEAR_BAD="$NEAR_BAD [x86_64 COFF]"
+if [ -z "$NEAR_BAD" ]; then ok "x86_windows_obj_neighbours_build"; else fail "x86_windows_obj_neighbours_build:$NEAR_BAD"; fi
+
 # The message that refuses a target pair lists what each architecture builds for; it must agree with
 # what is refused, pair by pair (#452).
 "$KRC" --arch=arm32 --target=macos "$TMP/ok_min.kr" -o "$TMP/pair.out" > /dev/null 2> "$TMP/pair.err" || true

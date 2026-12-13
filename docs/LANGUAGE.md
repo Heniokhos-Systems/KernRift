@@ -4180,6 +4180,9 @@ of `__data` that is referenced, `_krt<offset>` at a far `__text` target.
 
 ### Windows x86_64 / arm64 (COFF `.obj`)
 
+There is no COFF writer for `--arch=x86`: `--emit=obj` with `--target=windows`
+is refused there (an ELF object or a PE32 executable can be built).
+
 A `.text` section, then `.pdata` and `.xdata` (each function's unwind record,
 with relocations against `.text`) when the module has any function, then a
 writable `.data` section when there are statics, and one COFF symbol table.
