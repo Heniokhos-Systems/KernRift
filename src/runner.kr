@@ -368,9 +368,8 @@ fn kx_nr(uint64 op) -> uint64 {
     return 25
 }
 
-// A Linux syscall failed when it returned -4095..-1. On macOS a failure
-// returns the errno itself (the carry flag says which, and syscall_raw does
-// not report it), so the macOS callers check their results another way.
+// A syscall failed when it returned -4095..-1, on macOS too: the compiler
+// negates the positive errno the kernel reports there.
 fn kx_err(uint64 r) -> uint64 {
     if r >= 0xFFFFFFFFFFFFF000 { return 1 }
     return 0
@@ -438,9 +437,8 @@ fn kx_open_excl(uint64 path) -> uint64 {
     if get_target_os() == 1 {
         // O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC on Darwin.
         uint64 fd = syscall_raw(kx_nr(1), path, 0x1000A01, 0x1C0, 0, 0, 0)
-        // A failure returns the errno, which looks like a small descriptor.
         // Ours was opened close-on-exec, so F_GETFD (1) says FD_CLOEXEC (1);
-        // on a number that is not an open descriptor it returns EBADF (9).
+        // on the -errno of a failed open it returns -EBADF.
         if syscall_raw(kx_nr(12), fd, 1, 0, 0, 0, 0) != 1 { return 0xFFFFFFFFFFFFFFFF }
         return fd
     }
@@ -549,8 +547,6 @@ fn kx_run_child(uint64 path, uint64 argv) {
     uint64 in_child = 0
     if get_target_os() == 1 {
         // Darwin returns the PARENT's pid in the child; getpid tells them apart.
-        // A FAILED fork returns its errno in the parent, which looks like a
-        // pid: wait4 then finds no such child, and that is reported below.
         if syscall_raw(kx_nr(0), 0, 0, 0, 0, 0, 0) != pid0 { in_child = 1 }
     } else {
         if child == 0 { in_child = 1 }
@@ -571,7 +567,7 @@ fn kx_run_child(uint64 path, uint64 argv) {
         exec_process_argv(path, argv)
         exit(127)
     }
-    if get_target_os() != 1 && kx_err(child) != 0 {
+    if kx_err(child) != 0 {
         kx_unlink(path)
         syscall_raw(kx_nr(9), how_setmask, old, 0, 8, 0, 0)
         write(2, "kr: fork failed\n", 16)
@@ -580,9 +576,9 @@ fn kx_run_child(uint64 path, uint64 argv) {
     uint64 st = rn_alloc(8)
     store64(st, 0)
     uint64 got = syscall_raw(kx_nr(8), child, st, 0, 0, 0, 0)
-    // EINTR (Linux -4, Darwin 4) is retried; anything else that is not the
+    // -EINTR (-4) is retried; anything else that is not the
     // child's pid is a failure, never a status.
-    while got != child && (got == 0xFFFFFFFFFFFFFFFC || got == 4) {
+    while got == 0xFFFFFFFFFFFFFFFC {
         got = syscall_raw(kx_nr(8), child, st, 0, 0, 0, 0)
     }
     kx_unlink(path)
