@@ -5549,7 +5549,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16052 / codegen_aarch64.kr:6889).
+                    // early-return, codegen.kr:16088 / codegen_aarch64.kr:6889).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -11406,7 +11406,8 @@ fn main() {
                 write(1, "and execs the matching slice at startup.\n\n", 42)
 
                 write(1, "output:\n", 8)
-                write(1, "  --arch=x86_64|arm64|riscv32|xtensa   single-arch binary (no fat-binary wrap)\n", 79)
+                uint64 arch_help = "  --arch=x86_64|arm64|arm32|x86|riscv32|xtensa   single-arch binary (no fat-binary wrap)\n"
+                write(1, arch_help, str_len(arch_help))
                 // C1: what --target= builds, where it combines (the R-rules
                 // at resolve_os_container); c1_help_mentions_rules pins these
                 // lines and the --targets=/--emit=/-g ones below.
@@ -11425,7 +11426,7 @@ fn main() {
                 write(1, "                              e.g. linux-x64,macos-arm64,win-x64\n", 65)
                 uint64 exe_help = "  --emit=elfexe|macho|pe|android        single-target executable; must match --target= (and --arch= for win-arm64 etc.)\n"
                 write(1, exe_help, str_len(exe_help))
-                uint64 h_apk0 = "  --emit=so                 dynamic ELF shared library (.so): @export fns are dynamic symbols, extern fns bound through the GOT\n"
+                uint64 h_apk0 = "  --emit=so                 dynamic ELF shared library (.so; x86_64, arm64, arm32, x86): @export fns are dynamic symbols, extern fns bound through the GOT\n"
                 write(1, h_apk0, str_len(h_apk0))
                 uint64 h_apk1 = "  --emit=apk                signed installable Android APK (AXML manifest, lib/<abi>/libmain.so, 16 KiB-aligned zip, v2 ECDSA P-256 signature)\n"
                 write(1, h_apk1, str_len(h_apk1))
@@ -11451,6 +11452,10 @@ fn main() {
                 write(1, h_apk11, str_len(h_apk11))
                 uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
                 write(1, h_apk12, str_len(h_apk12))
+                uint64 h_apk12a = "    --apk-fat-arm32           three slices: those of --apk-fat and armeabi-v7a\n"
+                write(1, h_apk12a, str_len(h_apk12a))
+                uint64 h_apk12b = "    --apk-fat-all             four slices: those of --apk-fat-arm32 and x86\n"
+                write(1, h_apk12b, str_len(h_apk12b))
                 uint64 h_apk13 = "    --apk-media-service       add a classes.dex with a foreground mediaPlayback service\n"
                 write(1, h_apk13, str_len(h_apk13))
                 write(1, "  --emit=obj                relocatable .o (.obj on Windows)\n", 61)
@@ -11471,7 +11476,7 @@ fn main() {
                 // the two sub-forms. Neither the help<->docs gate nor anything
                 // else could see that: those rows compare flag TOKENS, and both
                 // tokens are in both texts.
-                uint64 h_img = "  --emit=image             raw flat binary, no container (bare metal; needs --target=none and an explicit --arch; --load-addr= too, EXCEPT under --reset-vector, which refuses it). Sub-forms: --image-header prefixes an arm64 boot header, --reset-vector selects the x86_64 QEMU -bios form\n"
+                uint64 h_img = "  --emit=image             raw flat binary, no container (bare metal; needs --target=none and an explicit --arch=x86_64|arm64|arm32|x86; --load-addr= too, EXCEPT under --reset-vector, which refuses it). Sub-forms: --image-header prefixes an arm64 Image or arm32 zImage header, --reset-vector selects the x86_64 QEMU -bios form\n"
                 write(1, h_img, str_len(h_img))
                 // A dedicated line, not a clause inside another flag's
                 // description: `hd_flags`'s regex stops at `=`, so it reads
@@ -11500,7 +11505,7 @@ fn main() {
                 write(1, h_arx, str_len(h_arx))
                 uint64 h_axm = "  --emit=arxmod            the same container as --emit=arx plus header flag bit 2 and a MODINFO table: an ApexRift LOADABLE KERNEL MODULE. Requires --mod-name=NAME and --mod-abi=N (the kernel module ABI it was built against); --mod-version=N is optional. The loader reads all three before it enters anything, which is the point -- a module discovers a mismatched ABI while it is already loaded and already privileged\n"
                 write(1, h_axm, str_len(h_axm))
-                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned) and reported, never embedded\n"
+                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned; arm32: 4-aligned; arm32 and x86: <2^32) and reported, never embedded\n"
                 write(1, h_la, str_len(h_la))
                 // EVERY x86_64 NUMBER ON THIS LINE IS THE MULTIBOOT STUB's, AND
                 // --reset-vector REPLACES ALL OF THEM (sub-project E, Task 4):
@@ -11511,9 +11516,9 @@ fn main() {
                 // second set of numbers: help_docs_stacktop_* probes THESE
                 // numbers against the compiler, and a line carrying two rule
                 // sets could satisfy those greps with the wrong one.
-                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline); validated per-arch (arm64: 16-byte aligned, <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4008, and --load-addr must then be in [0x4000,0x40000000)); on both arches the stack must not start inside the image; no default. Under --reset-vector NONE of the x86_64 rules here apply -- that form has its own, wider ones; see LANGUAGE.md\n"
+                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline, x86 a multiboot header); validated per-arch (arm64 and x86: 16-byte aligned, <2^32; arm32: 8-byte aligned, <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4008, and --load-addr must then be in [0x4000,0x40000000)); on every arch the stack must not start inside the image; no default. Under --reset-vector NONE of the x86_64 rules here apply -- that form has its own, wider ones; see LANGUAGE.md\n"
                 write(1, h_st, str_len(h_st))
-                uint64 h_ih = "  --image-header            prefix the 64-byte arm64 Linux Image header (magic 0x644d5241) so a loader can boot the artifact from its first byte; requires --emit=image, --arch=arm64 and --stack-top=\n"
+                uint64 h_ih = "  --image-header            prefix the 64-byte arm64 Linux Image header (magic 0x644d5241), or on arm32 the zImage header (magic 0x016f2818), so a loader can boot the artifact from its first byte; requires --emit=image, --arch=arm64 or arm32, and --stack-top=\n"
                 write(1, h_ih, str_len(h_ih))
                 uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top=, refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
                 write(1, h_rv, str_len(h_rv))
@@ -12106,12 +12111,12 @@ fn main() {
             fatal_exit()
         }
         if arch == 2 {
-            uint64 im_rv = "error: --emit=image is x86_64/arm64 only: --arch=riscv32 --freestanding already emits a raw boot image (entry hoisted to offset 0, sp preamble) and --emit=image would be a second spelling of it with different entry semantics\n"
+            uint64 im_rv = "error: --emit=image is x86_64, arm64, arm32 and x86 only: --arch=riscv32 --freestanding already emits a raw boot image (entry hoisted to offset 0, sp preamble) and --emit=image would be a second spelling of it with different entry semantics\n"
             write(2, im_rv, str_len(im_rv))
             fatal_exit()
         }
         if arch == 3 {
-            uint64 im_xt = "error: --emit=image is x86_64/arm64 only: xtensa raw emission is --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image), each with its own entry semantics\n"
+            uint64 im_xt = "error: --emit=image is x86_64, arm64, arm32 and x86 only: xtensa raw emission is --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image), each with its own entry semantics\n"
             write(2, im_xt, str_len(im_xt))
             fatal_exit()
         }

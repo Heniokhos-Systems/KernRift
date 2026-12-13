@@ -11548,7 +11548,7 @@ l1_cobj sysv_struct_ret_guard_20_x86_64 x86_64 0 "$L1_OR/abi_S20.kr" "$L1_OR/gua
 # the Win64 1/2/4/8 by-value rule (40 at base too).
 l1_trio legacy_struct_odd_sizes 40 $L1_RT/struct_odd_sizes.kr
 
-# #307 (refusals; the full riscv32 ILP32 lowering is v2.11.2): a routed
+# #307 (refusals; the riscv32 ILP32 lowering landed in v2.12.0): a routed
 # Windows import (kernel32/ws2_32/bcrypt through the import table) declared
 # with a struct parameter or return type is refused, like a float one;
 # exit 1, located, no output file. Red: built.
@@ -28159,6 +28159,36 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# 2b. Every flag main() parses is in both texts. Rows 1 and 2 compare the two
+#     texts with each other, so a flag missing from BOTH passes them, and their
+#     substring greps find --apk-fat inside --apk-fat-arm32: v2.12.0 shipped
+#     --emit=so, --emit=apk and every --apk-* flag undocumented and green. The
+#     list comes from main.kr's own arms, matched as whole tokens; internal test
+#     hooks (--test-*, --selftest-*, --dump-argv-*, --report-duplicates) are the
+#     only exemptions. --emit= values are read the same way for so and apk.
+TOTAL=$((TOTAL + 1))
+hd_parsed=$(python3 -I - "$DIR/../src/main.kr" "$HD_HELP" "$HD_DOC" <<'HDPYEOF'
+import re, sys
+src, help_, doc = (open(p).read() for p in sys.argv[1:4])
+flags = sorted(set(re.findall(r'str_(?:eq_full|starts_with)\(arg, "(--?[A-Za-z0-9][A-Za-z0-9-]*)', src)))
+internal = re.compile(r'--(test-|selftest-|dump-argv-|report-duplicates$)')
+flags = [f for f in flags if not internal.match(f)]
+bad = []
+for f in flags + ['--emit=so', '--emit=apk']:
+    tok = re.compile(r'(?<![A-Za-z0-9-])' + re.escape(f) + r'(?![A-Za-z0-9-])')
+    for name, text in (('--help', help_), ('LANGUAGE.md', doc)):
+        if not tok.search(text):
+            bad.append('%s not in %s' % (f, name))
+if len(flags) < 40:
+    bad.append('only %d parsed flags found' % len(flags))
+print('BAD ' + '; '.join(bad) if bad else 'OK %d' % len(flags))
+HDPYEOF
+)
+case $hd_parsed in
+    "OK "*) PASS=$((PASS + 1)); echo "  parsed_flags_are_documented: PASS (${hd_parsed#OK } flags)" ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL: parsed_flags_are_documented (${hd_parsed#BAD })" ;;
+esac
+
 # 3. The x86_64 --stack-top bounds: stated in both texts, enforced by the
 #    compiler, one row per claim.
 #
@@ -32576,9 +32606,9 @@ rm -rf "$LKM_DIR"
 # Discriminating mutation: change any one of the four strings, or add a
 # CHANGELOG heading without bumping them, and this fails.
 #
-# The one exception is the release being written: while 2.11.1 is under way
-# the CHANGELOG opens with `## v2.11.1 (unreleased)` (exactly that suffix)
-# and the binaries still say 2.11.0. Such a heading names no released
+# The one exception is the release being written: while 2.12.1 is under way
+# the CHANGELOG opens with `## v2.12.1 (unreleased)` (exactly that suffix)
+# and the binaries still say 2.12.0. Such a heading names no released
 # version, so the rows check the first heading WITHOUT the suffix -- but only
 # in this shape, and anything else fails all three rows with the reason:
 #   - the `(unreleased)` heading must be the FIRST version heading;

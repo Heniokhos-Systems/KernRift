@@ -2263,6 +2263,8 @@ krc <file.kr>                        # compile to <stem>.krbo (fat binary, all 8
 krc <file.kr> -o out                 # specify output name
 krc <file.kr> --arch=x86_64 -o out   # single-arch native ELF
 krc <file.kr> --arch=arm64 -o out    # single-arch ARM64 ELF
+krc <file.kr> --arch=arm32 -o out    # 32-bit ARM (ARMv7-A) ELF
+krc <file.kr> --arch=x86 -o out      # 32-bit x86 (IA-32) ELF; --emit=pe for a Win32 .exe
 krc <file.kr> --targets=linux-x64,macos-arm64 -o out.krbo   # custom fat subset (v2.8.x)
 
 # Single target (one platform, host or cross) instead of a fat binary,
@@ -2282,7 +2284,7 @@ krc <file.kr> --target=android -o out            # Android PIE ELF, arm64
 #   lkm                                                 → Linux kernel module (.ko) — see docs/LKM.md
 #   asm                                                 → annotated assembly listing (to -o path)
 #   ir                                                  → IR dump per function (to stdout; not SSA -- linear three-address code, see src/ir.kr)
-#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
+#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 or arm32 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
 #   uefi                                                → UEFI application (PE32+) that firmware loads and enters directly
 #   fatimage                                            → ONE boot image with several boot paths: x86_64 multiboot + UEFI and arm64 Image in one file (needs --arch=x86_64,arm64 — see below)
 krc <file.kr> --emit=pe -o out.exe
@@ -2360,14 +2362,14 @@ Emits a raw flat binary: there is no container, and nothing is truncated
 prefixed, and this format has **three** such front-of-file forms, never more
 than one at a time:
 
-* **arm64, `--image-header`** (below) — the 64-byte Linux `Image` header.
-* **x86_64, `--stack-top=`** (below) — a multiboot header.
+* **arm64 and arm32, `--image-header`** (below) — the 64-byte Linux `Image` header, or on arm32 the zImage header.
+* **x86_64 and x86, `--stack-top=`** (below) — a multiboot header.
 * **x86_64, `--reset-vector`** (below) — not a header at all but a whole
   16→32→64-bit stage, several hundred bytes of it, with the compiler's
   payload placed *after* it.
 
 They occupy the same slot and cannot combine: `--image-header` is refused on
-x86_64, and `--reset-vector` is refused on arm64 and never emits
+x86_64 and x86, and `--reset-vector` is refused on arm64 and never emits
 `--stack-top=`'s multiboot stub. So at most one thing ever precedes code.
 The build prints a report line the boot tooling parses:
 
@@ -2420,6 +2422,10 @@ self-sufficient:
   loads a 64-bit GDT, sets RSP and calls the entry function, then `hlt; jmp .`.
   The header carries the load and entry addresses, so
   `qemu-system-x86_64 -kernel` is the whole command line.
+* **arm32** — masks interrupts, enables VFPv3 (CPACR and FPEXC), loads the stack
+  top into `sp`, calls the entry function, then `b .`.
+* **x86** — a multiboot header, then a 32-bit stub that enables SSE, loads `%esp`
+  and calls the entry function, then parks.
 
 **Floating point in a bare image.** Both stubs enable the FP/SIMD unit before
 the entry function runs, so `f32`/`f64` code — and any function the compiler
@@ -2466,8 +2472,10 @@ below:
 |---|---|---|
 | **arm64** | 16-byte aligned, below 2^32 | 4096-aligned (unchanged by this flag) |
 | **x86_64** | **at most `0x40000000`**, and **at most `0x1000` or at least `0x4008`** | **`0x4000` … below `0x40000000`** |
+| **arm32** | 8-byte aligned, below 2^32 | 4-byte aligned, below 2^32 (with or without this flag) |
+| **x86** | 16-byte aligned, below 2^32 | below 2^32 (with or without this flag) |
 
-Both arches additionally refuse a stack top that starts **inside the image**
+All four arches additionally refuse a stack top that starts **inside the image**
 (again, this section's stubs only — `--reset-vector` refuses `--load-addr=`,
 so there is no load address for this rule to be computed from and it is not
 applied there):
@@ -2557,7 +2565,8 @@ Without the flag no byte of the output changes.
 `--image-header` requires all three of:
 
 * `--emit=image` — a flat image is the only thing to prefix.
-* `--arch=arm64` — the header is arm64's Linux `Image` format; x86_64
+* `--arch=arm64` (or `--arch=arm32`, which gets the ARM Linux zImage header, magic
+  `0x016f2818`, instead) — the header is arm64's Linux `Image` format; x86_64
   `--emit=image` already has its own front-of-file forms — the multiboot
   header `--stack-top=` adds, and the stage `--reset-vector` adds — so
   `--image-header` there has nothing to attach to.
@@ -3276,6 +3285,7 @@ krc --no-coalesce <file.kr>          # disable Briggs/George copy coalescing (de
 krc --coalesce <file.kr>             # ...and its explicit positive form (the default)
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
+krc -w <file.kr>                     # suppress warnings (errors are unaffected)
 krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
@@ -3297,7 +3307,7 @@ krc lc --deprecate <name>            # mark a proposal as deprecated
 krc lc --reject <name>               # revert a proposal to experimental
 krc --emit=ir <file.kr>              # dump the IR per function, not SSA
 krc --version                        # print the compiler version
-krc --help                           # usage info
+krc --help                           # usage info (also -h)
 ```
 
 For debugging — `-g` DWARF in gdb, the `--debug` trap table, and the
@@ -3831,7 +3841,7 @@ All fourteen `--emit=` modes, and the two formats that are reached by other flag
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
-| ELF shared library | `--emit=so` | A dynamic `.so` (x86_64 or arm64, Linux or Android) exporting every `@export` fn; see below |
+| ELF shared library | `--emit=so` | A dynamic `.so` (x86_64, arm64, arm32 or x86; Linux or Android) exporting every `@export` fn; see below |
 | Android APK | `--emit=apk` | A signed, installable Android package; see below |
 | Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
@@ -3844,12 +3854,12 @@ All fourteen `--emit=` modes, and the two formats that are reached by other flag
 ### `--emit=so` and `--emit=apk`
 
 `--emit=so` writes a dynamic ELF shared library (`ET_DYN`). Every `@export` function is a dynamic symbol; each
-`extern fn` it calls is bound by the dynamic linker through a GOT slot (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT`)
-and an indirect stub. `DT_NEEDED` names libc; on Android only the libraries the code references (libdl,
+`extern fn` it calls is bound by the dynamic linker through a GOT slot (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT` /
+`R_ARM_GLOB_DAT` / `R_386_GLOB_DAT`) and an indirect stub. `DT_NEEDED` names libc; on Android only the libraries the code references (libdl,
 libandroid, liblog).
 
 `--emit=apk` writes a complete, signed, installable Android APK: a binary AXML manifest, the program as
-`lib/<abi>/libmain.so`, a 16 KiB-aligned ZIP and an APK signature scheme v2 block (ECDSA P-256 over a self-signed
+`lib/<abi>/libmain.so` (`x86_64`, `arm64-v8a`, `armeabi-v7a` or `x86`), a 16 KiB-aligned ZIP and an APK signature scheme v2 block (ECDSA P-256 over a self-signed
 X.509v3 certificate). Its options:
 
 | Flag | Effect | Default |
@@ -3865,6 +3875,8 @@ X.509v3 certificate). Its options:
 | `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, at most 16 (a 17th is an error) | none |
 | `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, at most 16 (a 17th is an error) | none |
 | `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
+| `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
+| `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
 | `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
 
 `std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.
@@ -4144,7 +4156,7 @@ A relocatable object file (`.o` on Linux/macOS, `.obj` on Windows) produced
 by `--emit=obj` contains the minimum set of sections the platform linker
 needs. No `.rodata`: string literals are placed at the end of `.text` and
 referenced PC-relatively. `static` variables live in a writable data section
-(`.data`; Mach-O `__DATA,__data`) and are reached through relocations (v2.11.1:
+(`.data`; Mach-O `__DATA,__data`) and are reached through relocations (v2.12.0:
 they used to sit in `.text`, so a write faulted, #294 #149 #301); zero-initialised
 ones go to the zero-fill section (`.bss`; Mach-O `__DATA,__bss`), with no file
 bytes (#401). An object with no zero static has no zero-fill section.
