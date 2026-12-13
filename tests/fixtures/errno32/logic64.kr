@@ -1,0 +1,51 @@
+// E20: && and || with a 64-bit right operand whose low half is zero (#479). The exit code is 42, or
+// the number of the first check that fails. No imports: Xtensa runs this without an OS.
+fn one() -> uint64 { uint64 i = 0  while i < 1 { i = i + 1 }  return i }
+fn big() -> uint64 { uint64 k = 0x100000000  uint64 i = 0  while i < 1 { i = i + 1 }  return k }
+fn ck(uint32 id, uint32 good) { if good == 0 { exit(id) } }
+fn and_ops(uint64 a, uint64 x) {
+    uint32 t = 0
+    if a == 1 && x { t = 1 }
+    ck(1, t)
+    t = 1
+    if !(a == 1 && x) { t = 0 }
+    ck(2, t)
+    uint64 v = a == 1 && x
+    ck(3, v == x)
+    t = 0
+    while a == 1 && x { t = t + 1  if t == 1 { break } }
+    ck(4, t)
+    t = 0
+    if a == 1 && (a == 1 && x) { t = 1 }
+    ck(5, t)
+    t = 1
+    if a == 2 && x { t = 0 }
+    ck(6, t)
+    t = a == 1 && x ? 1 : 0
+    ck(7, t)
+}
+fn or_ops(uint64 a, uint64 x) {
+    uint32 t = 0
+    if a == 2 || x { t = 1 }
+    ck(11, t)
+    t = 1
+    if !(a == 2 || x) { t = 0 }
+    ck(12, t)
+    uint64 v = a == 2 || x
+    ck(13, v == x)
+    v = a == 1 || x
+    ck(14, v == 1)
+    t = 0
+    if a == 2 || (a == 3 || x) { t = 1 }
+    ck(15, t)
+}
+// A ternary or match arm keeps its 64 bits.
+fn arms(uint64 a, uint64 x) {
+    uint64 v = a == 1 ? x : 3
+    ck(21, v == x)
+    v = a == 2 ? 3 : x
+    ck(22, v == x)
+    v = match a { 1 => x  _ => 3 }
+    ck(23, v == x)
+}
+fn main() { and_ops(one(), big())  or_ops(one(), big())  arms(one(), big())  exit(42) }

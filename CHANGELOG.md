@@ -27,6 +27,12 @@ high half of `addr`. `xtensa` is unchanged.
 - `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
   `r` in a `uint32` first.
 
+**32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
+the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
+With `x` = 0x100000000, `if ok && x` was not taken and `if bad || x` was not either, although `x` is not zero; an `f64` right
+operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition without a message: rebuild. The left
+operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot

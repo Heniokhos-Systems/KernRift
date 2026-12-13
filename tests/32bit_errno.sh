@@ -6,6 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
 . "$ROOT/tests/helpers/qemu_bin.sh"
+. "$ROOT/tests/helpers/xtensa_boot.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
 KRC="$(realpath "$KRC")"
 FX="$ROOT/tests/fixtures/errno32"
@@ -169,14 +170,35 @@ row "E18o_wide_forms_O0" "$FX/wide_forms.kr" 42 "" "x86 arm32" --O0
 row "E18n_wide_forms_no_coalesce" "$FX/wide_forms.kr" 42 "" "$ALL" --no-coalesce
 
 # E19. Without an OS: exit through a raw Linux syscall, so qemu-user or the host can run it.
-sed 's/DONE/asm { "0xB8 0x01 0x00 0x00 0x00"; "0xCD 0x80" } in(code -> ebx) clobbers(eax)/' "$FX/bare.kr" > "$TMP/bare_x86.kr"
-sed 's/DONE/asm { "0xE3A07001"; "0xEF000000" } in(code -> r0)/' "$FX/bare.kr" > "$TMP/bare_arm32.kr"
-E19_BAD=""
-for A in x86 arm32; do for FL in --target=none --freestanding; do
-    run_one "$A" "$TMP/bare_$A.kr" "$FL"
-    [ "$RC" = 42 ] || E19_BAD="$E19_BAD [$A $FL: rc $RC]"
-done; done
-if [ -z "$E19_BAD" ]; then ok "E19_bare_metal"; else fail "E19_bare_metal:$E19_BAD"; fi
+DONE_X86='s/DONE/asm { "0xB8 0x01 0x00 0x00 0x00"; "0xCD 0x80" } in(code -> ebx) clobbers(eax)/'
+DONE_ARM32='s/DONE/asm { "0xE3A07001"; "0xEF000000" } in(code -> r0)/'
+bare_row() {
+    local a fl bad=""
+    sed "$DONE_X86" "$2" > "$TMP/bare_x86.kr"
+    sed "$DONE_ARM32" "$2" > "$TMP/bare_arm32.kr"
+    for a in x86 arm32; do for fl in --target=none --freestanding; do
+        run_one "$a" "$TMP/bare_$a.kr" "$fl"
+        [ "$RC" = 42 ] || bad="$bad [$a $fl: rc $RC]"
+    done; done
+    if [ -z "$bad" ]; then ok "$1"; else fail "$1:$bad"; fi
+}
+bare_row "E19_bare_metal" "$FX/bare.kr"
+
+# E20, E21. The value of && and || is the right operand, all 64 bits of it.
+row "E20_and_or_64bit" "$FX/logic64.kr" 42 - "$ALL"
+row "E20o_and_or_64bit_O0" "$FX/logic64.kr" 42 - "$ALL" --O0
+row "E20n_and_or_64bit_no_coalesce" "$FX/logic64.kr" 42 - "$ALL" --no-coalesce
+if command -v qemu-system-xtensa > /dev/null 2>&1; then
+    RC=build
+    if "$KRC" --arch=xtensa --freestanding "$FX/logic64.kr" -o "$TMP/xt.elf" > /dev/null 2>&1; then
+        RC=0; xt_boot 20 "$TMP/xt.elf" > /dev/null 2>&1 || RC=$?
+    fi
+    if [ "$RC" = 42 ]; then ok "E20x_and_or_64bit_xtensa"; else fail "E20x_and_or_64bit_xtensa (rc $RC)"; fi
+else
+    skip "E20x_and_or_64bit_xtensa (qemu-system-xtensa not installed)"
+fi
+bare_row "E20b_and_or_64bit_bare_metal" "$FX/bare_logic.kr"
+row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

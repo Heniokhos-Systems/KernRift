@@ -1583,7 +1583,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // low 32 bits of src1, rotates by src2 mod 32, and zeroes the upper
     // half — bit-identical to x86's `ROR r32, cl` lowering, so the result
     // is w32-clean and downstream `& 0xFFFFFFFF` masks stay elided
-    // (const-fold relies on that, see ir.kr:14832). The hardware count is
+    // (const-fold relies on that, see ir.kr:14837). The hardware count is
     // taken mod datasize, matching the documented `src2 mod imm` contract
     // without an explicit mask (unlike riscv, which must AND with 31).
     if op == 137 {
@@ -2728,14 +2728,14 @@ fn ir_emit_arm64_insn(uint64 ii) {
     if op == 94 {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 val_reg = ir_a64_resolve_src(s2_v, 10)
-        // Width is in the DEST slot (ir.kr:5981 for device fields, plus the
-        // vstore8/16/32/64 builtins at ir.kr:2975/2986/2670/2681).
+        // Width is in the DEST slot (ir.kr:5986 for device fields, plus the
+        // vstore8/16/32/64 builtins at ir.kr:2978/2989/2673/2684).
         // NOT dst_r: that is computed near the top of this function from
         // dest_v, which for op 94 is the width, not a vreg id.
         uint64 vw = dest_v
         // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt.
         // An unrecognised width takes the narrowest form, matching x86
-        // (ir.kr:12802): losing data locally beats corrupting neighbours.
+        // (ir.kr:12807): losing data locally beats corrupting neighbours.
         // Unreachable today — parser.kr:4409-4414 is the only producer and it
         // yields 1/2/4/8 only — but defensive, and cheap.
         uint64 vs_base = 0x089FFC00
@@ -2755,8 +2755,8 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // Width is in the IMM slot (ir.kr:4423 for device fields, plus the
-        // vload8/16/32/64 builtins at ir.kr:2958/2966/2691/2699).
+        // Width is in the IMM slot (ir.kr:4428 for device fields, plus the
+        // vload8/16/32/64 builtins at ir.kr:2961/2969/2694/2702).
         uint64 lw = imm
         // LDARB / LDARH / LDAR Wt / LDAR Xt. The narrow forms zero-extend into
         // Wt, and a Wt write zeroes Xt[63:32], so the 64-bit spill below stays

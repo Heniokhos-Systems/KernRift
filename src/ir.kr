@@ -601,11 +601,14 @@ fn ir_keep_hi(uint64 dest, uint64 node) {
     if ir_vreg_i64_get(dest) == 0 { ir_vreg_wide_set(dest, 2) }
 }
 
-// A ternary/match result takes its width from its arms.
+// A ternary/match result takes its width from its arms, and a && or || result
+// from its right operand, the one it copies (#479: without this the branch on
+// `a && x` tested the low half of x). A 64-bit arm counts on every 32-bit
+// target, Xtensa too; the widening rules only where they exist.
 fn ir_merge_width(uint64 result, uint64 arm) {
-    if ir_wide_rules_on() == 0 || ir_vreg_i64_get(result) != 0 { return }
+    if target_word_size() != 4 || ir_vreg_i64_get(result) != 0 { return }
     if ir_vreg_i64_get(arm) != 0 { ir_vreg_i64_set(result, 1)  return }
-    if ir_vreg_wide_get(arm) != 0 { ir_vreg_wide_set(result, 2) }
+    if ir_wide_rules_on() != 0 && ir_vreg_wide_get(arm) != 0 { ir_vreg_wide_set(result, 2) }
 }
 
 fn ir_i64_hi(uint64 vreg) -> uint64 {
@@ -4347,6 +4350,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         ir_bb_set_succ(ir_current_bb, bb_merge, bb_rhs)
         ir_current_bb = bb_rhs
         uint64 rhs = ir_lower_expr(rhs_idx)
+        ir_merge_width(result, rhs)
         ir_emit(IR_COPY, result, rhs, 0, 0, ir_current_bb)
         ir_emit(IR_BR, 0, 0, 0, bb_merge, ir_current_bb)
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)
@@ -4369,6 +4373,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         ir_bb_set_succ(ir_current_bb, bb_rhs, bb_merge)
         ir_current_bb = bb_rhs
         uint64 rhs = ir_lower_expr(rhs_idx)
+        ir_merge_width(result, rhs)
         ir_emit(IR_COPY, result, rhs, 0, 0, ir_current_bb)
         ir_emit(IR_BR, 0, 0, 0, bb_merge, ir_current_bb)
         ir_bb_set_succ(ir_current_bb, bb_merge, 0xFFFFFFFF)

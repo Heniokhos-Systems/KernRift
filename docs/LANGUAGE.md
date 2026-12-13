@@ -483,7 +483,8 @@ f(p(), q(), r())          // p(), q(), r()
 address expression of an `unsafe` deref store — the *whole* address, before
 *any* of the value. `arr[i] OP= v` follows the same rule and evaluates `i`
 exactly once. `&&` and `||` still short-circuit, so the right operand of
-those may not run at all (§5).
+those may not run at all (§5). When it does run, it is the value of the whole
+expression, at its full width; otherwise `&&` is 0 and `||` is 1.
 
 This is a language guarantee, not an artifact: `tests/diff_ir_legacy.sh`
 pins the order on all four backend configurations.
