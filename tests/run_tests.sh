@@ -15765,9 +15765,8 @@ rm -f "$DIR/../a1c_tmp_$$.kr" $SUITE_TMP/a1cw_$$.krbo $SUITE_TMP/a1cn_$$.krbo
 # `/usr/share/kernrift//tmp/std/x.kr` because import_process re-resolves an
 # already-absolute path. Only the real batch is reported, deliberately.
 #
-# The exact set is NOT asserted: Linux has 5 search paths, macOS 4 (its $HOME
-# entry is silently absent because import_read_home reads /proc/self/environ)
-# and Windows 2.
+# The exact set is NOT asserted: Linux and macOS have 5 search paths (the last
+# one under $HOME) and Windows 2.
 TOTAL=$((TOTAL + 1))
 printf 'import "std/definitely_no_such_module.kr"\nfn main(){ exit(0) }\n' > "$DIR/../a2_tmp_$$.kr"
 a2_out=$($KRC "$DIR/../a2_tmp_$$.kr" -o /dev/null 2>&1)
@@ -42276,6 +42275,46 @@ for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
     if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
+
+# krc reads its own environment (HOME, for the stdlib search path) from the
+# initial stack: macOS has no /proc, so there HOME was never found (#164).
+ME_W=$(grep -ac /proc/self/environ "$KRC_RAW_CC")
+TOTAL=$((TOTAL + 1))
+if [ "$ME_W" = 0 ]; then PASS=$((PASS + 1)); echo "  krc_no_proc_environ: PASS (the compiler does not name /proc/self/environ)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_no_proc_environ (the compiler still reads /proc/self/environ)"; fi
+
+# Nothing follows argv on Windows, so the walk must refuse before it reads a
+# slot. Both callers exclude Windows already: source only, no run can show it.
+TOTAL=$((TOTAL + 1))
+if sed -n '/^fn initial_env_value(/,/cli_argv_at/p' "$DIR/../src/main.kr" | grep -q '^    if get_target_os() == 2 { return 0 }$'; then
+    PASS=$((PASS + 1)); echo "  krc_env_windows_guard: PASS (initial_env_value returns before it reads argv)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_env_windows_guard (initial_env_value is missing, or reads argv before its Windows check)"; fi
+
+# argv's slots are 4 bytes on a 32-bit krc and 8 on a 64-bit one. The witness
+# is the KRC_TEST__GUARD_ARENAS hook, which refuses any value but 1: the
+# variable must be found first or last in the environment, with and without
+# arguments, and its absence must be seen too.
+for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
+    IFS='|' read -r ME_A ME_Q <<< "$ME_V"; ME_R=krc_env_walk_$ME_A; TOTAL=$((TOTAL + 1))
+    if [ $ME_A = x86_64 ]; then
+        or_runner x86_64 $ME_R || continue
+        ME_Q=$OR_R
+    else
+        ME_Q=$(qemu_bin $ME_Q) || { skip_row $ME_R "no qemu-arm or qemu-i386"; continue; }
+    fi
+    ME_W=""; rm -f $ME_D/k
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$ME_A "$DIR/../src/main.kr" -o $ME_D/k > $ME_D/k.err 2>&1
+    if [ ! -s $ME_D/k ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (krc does not build: $(grep -m1 -i error $ME_D/k.err | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/k
+    for ME_E in "KRC_TEST__GUARD_ARENAS=2 A=1 B=" "A=1 B= KRC_TEST__GUARD_ARENAS=2"; do for ME_X in --version "--version x y z"; do
+        ME_O=$(env -i $ME_E $ME_Q $ME_D/k $ME_X 2>&1); ME_RC=$?
+        case "$ME_RC:$ME_O" in "1:krc: KRC_TEST__GUARD_ARENAS accepts only 1"*) : ;; *) ME_W="$ME_W [$ME_E] $ME_X: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    done; done
+    ME_O=$(env -i A=1 XKRC_TEST__GUARD_ARENAS=2 $ME_Q $ME_D/k --version 2>&1); ME_RC=$?
+    case "$ME_RC:$ME_O" in "0:krc "[0-9]*) : ;; *) ME_W="$ME_W not set: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (the variable is found first and last, with 1 and 4 arguments; absent is absent)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
 rm -rf $ME_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
@@ -44484,27 +44523,26 @@ lip_lines lip_diag_undeclared 1 3 "m.kr:2:14: error: use of undeclared identifie
      2 |   uint64 y = zz + 1
        |              ^~"
 
-# 115. HOME is read from the WHOLE of /proc/self/environ. Only the first 4096
-#      bytes were read, so a HOME entry straddling byte 4096 was cut (and
-#      str_len ran off the end of the buffer), and one past it was never seen:
-#      the $HOME stdlib directory silently dropped out of the search path.
-if [ -r /proc/self/environ ]; then
-    lip_h="$LIP_D/home"
-    mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
-    printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
-    printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
-    for lip_pad in 4085 5000; do
-        TOTAL=$((TOTAL + 1))
-        lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
-        if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
-           (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-fi
+# 115. HOME is found wherever it stands in the environment. krc once read only
+#      the first 4096 bytes of /proc/self/environ, so a HOME entry straddling
+#      byte 4096 was cut (and str_len ran off the end of the buffer), and one
+#      past it was never seen: the $HOME stdlib directory silently dropped out
+#      of the search path. (It walks the initial stack now, #164.)
+lip_h="$LIP_D/home"
+mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
+printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
+printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
+for lip_pad in 4085 5000; do
+    TOTAL=$((TOTAL + 1))
+    lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
+    if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
+       (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 # 116. A short read of a module is refused, not compiled truncated. sysfs
 #      reports st_size 4096 for a file whose read returns a few bytes, which is
