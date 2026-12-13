@@ -3865,18 +3865,19 @@ X.509v3 certificate). Its options:
 | Flag | Effect | Default |
 |---|---|---|
 | `--apk-pkg=<name>` | The package name: two or more parts joined by dots, each a letter followed by letters, digits or `_`, at most 127 characters. Another name is an error: no device would install the APK | `org.heniokhos.app` |
-| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units) | `KernRiftApp` |
-| `--apk-version-name=<text>` | `versionName` | `1.0` |
-| `--apk-version-code=<n>` | `versionCode` (decimal) | `1` |
-| `--apk-min-sdk=<n>` | `minSdkVersion`; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
+| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units). On Windows only ASCII: other letters are an error there | `KernRiftApp` |
+| `--apk-label-file=<file>` | The label from a file: one line of UTF-8 | |
+| `--apk-version-name=<text>` | `versionName`, at most 32767 UTF-16 units | `1.0` |
+| `--apk-version-code=<n>` | `versionCode`, decimal, at most 2147483647 | `1` |
+| `--apk-min-sdk=<n>` | `minSdkVersion`, decimal, at most 2147483647; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
 | `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
 | `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | your own key, see below |
 | `--apk-cert=<file>` | The certificate to sign with, in DER form; it must belong to the key. See below | one made from the key |
 | `--apk-keygen=<file>` | Make a new key file, print the SHA-256 of its certificate and stop. An existing file is never overwritten | |
 | `--apk-key-info=<file>` | Check a key file, print the SHA-256 of its certificate and stop | |
 | `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
-| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front. Repeatable, at most 16 (a 17th is an error) | none |
-| `--apk-asset=<host path>:<apk path>` | Bundle a file (DEFLATE-compressed when smaller). Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front; at most 32767 UTF-16 units. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-asset=<host path>:<apk path>` | Bundle a file of 1 to 16777216 bytes (DEFLATE-compressed when smaller). The path in the APK is at most 65489 bytes, and not one the APK has already. Repeatable, at most 16 (a 17th is an error) | none |
 | `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
 | `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
 | `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
@@ -3885,14 +3886,16 @@ X.509v3 certificate). Its options:
 **The signing key** is the app's identity: you need the same key for every update, and whoever has it can publish one.
 Without `--apk-key`, `krc` signs with a key of your own, which it makes on the first `--emit=apk` and keeps for all your
 projects in `$XDG_CONFIG_HOME/kernrift/apk-signing.key` (`~/.config/kernrift/apk-signing.key` when that variable is not
-set, `%APPDATA%\KernRift\apk-signing.key` on Windows), readable only by you. Every such build prints the key's path and
+set, `%APPDATA%\KernRift\apk-signing.key` on Windows), readable only by you. 32-bit Windows and riscv32 builds of `krc` cannot
+make a key; make it elsewhere. Every such build prints the key's path and
 its certificate's SHA-256. **Back the file up**, and never commit it to a repository. When the environment variable `CI`
 is set, `krc` uses an existing key but does not make one, since a build server would make a different one on every run:
 make a key with `--apk-keygen`, store it as a secret and pass it with `--apk-key`.
 
 Up to v2.12.0, APKs built without `--apk-key` were signed with a private key that is part of the published source. Anyone
-can sign an update to such an app. Publish it again with your own key; Android then asks its users to uninstall the old
-one first. `krc` warns when it is given that key.
+can sign an update to such an app. Publish it again with your own key: Android refuses to install that over the old app,
+so its users must uninstall the old one first, which deletes its data. (You can still update it as it is, with that
+public key and `--apk-cert` as below, but so can anyone else.) `krc` warns when it is given that key.
 
 **Updating an app.** Android installs an update only if it carries the same certificate as the installed app, byte for
 byte: the same key is not enough. `krc` makes the certificate from the key alone, so as long as you keep the key, every
@@ -3905,7 +3908,13 @@ unzip -p old.apk META-INF/CERT.EC | openssl pkcs7 -inform DER -print_certs | ope
 krc --emit=apk --apk-key=my.key --apk-cert=app.der ... app.kr -o new.apk
 ```
 
-(An APK without v1 signing has no `CERT.EC`; `apksigner verify --print-certs-pem old.apk` prints its certificate.)
+An APK without v1 signing has no `CERT.EC`, and `openssl` cannot read the certificate of an app whose label was cut
+inside a letter. `apksigner`, from Android's build tools, prints it in both cases:
+
+```bash
+apksigner verify --print-certs-pem old.apk | sed -n '/BEGIN/,/END/p' | grep -v CERTIFICATE | base64 -d > app.der
+```
+
 Signatures use the deterministic nonce of RFC 6979, so the same input gives the same APK.
 
 `std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.

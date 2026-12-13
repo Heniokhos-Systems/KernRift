@@ -297,6 +297,7 @@ jobs:
           echo "OK: .SRCINFO in sync"
 
       - name: Commit and push
+        id: manifests
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if git diff --quiet -- packaging/ bucket/; then
@@ -351,7 +352,9 @@ jobs:
           git commit -m "kernrift $VERSION"
           git push origin HEAD:main
 
+      # Runs after a failed Homebrew publish too: one channel must not keep the other back. The job stays red.
       - name: Publish PKGBUILD to the AUR
+        if: ${{ !cancelled() && steps.manifests.outcome == 'success' }}
         env:
           AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
         run: |

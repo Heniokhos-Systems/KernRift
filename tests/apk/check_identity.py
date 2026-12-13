@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """APK manifest strings, package names and the signing certificate: check_identity.py <krc> <scratch dir>"""
-import hashlib, os, struct, subprocess, sys, zipfile
+import hashlib, os, shutil, struct, subprocess, sys, zipfile
 
 krc, tmp = sys.argv[1:3]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ def check(name, got, want=True):
 
 def apk(*flags, key=KEY):
     open(f("key"), "w").write(key)
+    os.chmod(f("key"), 0o600)
     if os.path.exists(f("o.apk")): os.remove(f("o.apk"))
     r = subprocess.run([krc, "--emit=apk", "--arch=arm64", "--target=android", "--apk-key=" + f("key"), *flags,
                         f("a.kr"), "-o", f("o.apk")], capture_output=True)
@@ -86,6 +87,18 @@ def main():
         check(f"length: {what}", rc == 0, ok)
         if rc == 0 and ok: check(f"length: {what}: in the manifest", strings()[23] == label)
 
+    # the label from a file
+    for name, data, want in [("a line", "Ωμέγα\n", "Ωμέγα"), ("no line end", "🚀 app", "🚀 app"), ("CR LF", "a b\r\n", "a b"),
+                             ("byte order mark", "\ufeffcafé\r\n", "café"), ("two lines", "a\nb\n", None), ("empty", "", None),
+                             ("only a line end", "\n", None), ("a tab", "a\tb", None), ("not UTF-8", b"caf\xe9\n", None),
+                             ("too long", "a" * 32768, None)]:
+        open(f("label"), "wb").write(data if isinstance(data, bytes) else data.encode())
+        rc, err = apk("--apk-label-file=" + f("label"))
+        if want is None: check(f"label file, {name}", (rc, "--apk-label" in err, os.path.exists(f("o.apk"))), (1, True, False))
+        else: check(f"label file, {name}", (rc, rc == 0 and strings()[23]), (0, want))
+    rc, err = apk("--apk-label-file=" + f("none"))
+    check("label file, missing", (rc, "cannot open file" in err), (1, True))
+
     # package names
     for pkg, ok in [("org.example.app", True), ("a.b", True), ("Org.Ex_1.a2", True), ("a." + "b" * 125, True),
                     ("a." + "b" * 126, False), ("app", False), ("", False), (".a.b", False), ("a.b.", False),
@@ -132,6 +145,13 @@ def main():
     check("--apk-cert in PEM form", (rc, "not a DER certificate" in err), (1, True))
     rc, err = apk("--apk-cert=" + f("one.der"), key="11" * 32)
     check("--apk-cert of another key", (rc, "belongs to another key" in err), (1, True))
+
+    # Android's own tool, where it is installed
+    if shutil.which("apksigner"):
+        apk("--apk-label=Ωμέγα", "--apk-min-sdk=21")
+        r = subprocess.run(["apksigner", "verify", "--verbose", "--print-certs", "--min-sdk-version", "21", f("o.apk")], capture_output=True, text=True)
+        check("apksigner", (r.returncode, PINNED in r.stdout, r.stdout.count("scheme (JAR signing): true") + r.stdout.count("v2): true")
+                            + r.stdout.count("Scheme v2): true") > 0), (0, True, True))
 
     # keys that are no keys
     n = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"

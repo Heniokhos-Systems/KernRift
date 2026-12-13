@@ -1133,7 +1133,7 @@ fn apk_build_spki(uint64 priv32, uint64 spki_out) -> uint64 {
 //
 // IT MUST DEPEND ON THE KEY AND NOTHING ELSE, AND NEVER CHANGE. Android compares the whole certificate when an app is
 // updated: with another certificate the same key does not count, and the user must uninstall. (It used to contain the
-// app label, so renaming an app did that, #484.) The row apk_cert_is_pinned holds the bytes.
+// app label, so renaming an app did that, #484.) The row apk_check_identity holds its hash.
 @export
 fn apk_build_x509_cert(uint64 priv32, uint64 spki_out, uint64 cert_out) -> uint64 {
     // X.501 Name: SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String } } }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The user's own APK signing key: check_key.py <krc> <scratch dir> [runner ...]
 A runner (qemu-aarch64, ...) is put in front of krc, to check a krc built for another host."""
-import os, re, shutil, stat, subprocess, sys
+import os, re, shutil, stat, subprocess, sys, time
 
 krc, tmp, runner = sys.argv[1], sys.argv[2], sys.argv[3:]
 T = os.path.join(tmp, "keytest")
@@ -59,6 +59,31 @@ check("--apk-key-info agrees", run("--apk-key-info=" + key), (0, one + "\n", "")
 rc, _, err = build("1.apk", "--apk-key=" + key, HOME=f("nowhere"))
 check("--apk-key: nothing is created or said", (rc, "note:" in err, os.path.exists(f("nowhere"))), (0, False, False))
 
+os.chmod(key, 0o644)
+rc, _, err = build("1.apk", HOME=home)
+check("a key others can read: a warning", (rc, "chmod 600 " + key in err, sha(err)), (0, True, one))
+os.chmod(key, 0o600)
+rc, _, err = build("1.apk", HOME=home)
+check("a private key: no warning", (rc, "warning: other users" in err), (0, False))
+OLD = "0661485490a1b8bf1b21e306dfd8605e7aec7987ffb47919c05593e3bdce04d7"   # what krc signed with up to v2.12.0; it is in every copy of that source
+open(f("old"), "w").write(OLD)
+os.chmod(f("old"), 0o600)
+rc, _, err = build("1.apk", "--apk-key=" + f("old"))
+check("the key that was public: a warning", (rc, "this signing key is public" in err), (0, True))
+rc, _, err = build("1.apk", "--apk-key=" + key)
+check("another key: no such warning", (rc, "public" in err), (0, False))
+
+# what a key file may hold
+raw = bytes(range(1, 33))
+for name, data, want in (("raw", raw, None), ("hex", raw.hex(), None), ("no line end", text.strip(), one), ("upper case, 0x, blanks", " 0x" + text.upper().strip() + "\r\n \t", one),
+                         ("half a hex key", text[:32], "cut off"), ("two keys", text.strip() * 2, "more than 64"), ("two lines", text + text, "more than 64"),
+                         ("a word after it", text + "key", "more than 64"), ("33 raw bytes", raw + b"!", "shorter")):
+    open(f("kf"), "wb").write(data if isinstance(data, bytes) else data.encode())
+    rc, out, err = run("--apk-key-info=" + f("kf"))
+    if want is None: want = raw_fp = globals().get("raw_fp") or out.strip()
+    if len(want) == 64: check(f"key file, {name}", (rc, out), (0, want + "\n"))
+    else: check(f"key file, {name}", (rc, out, want in err, f("kf") in err), (1, "", True, True))
+
 # XDG_CONFIG_HOME, and values that are no absolute path
 xdg = f("xdg")
 rc, _, err = build("3.apk", HOME=home, XDG_CONFIG_HOME=xdg)
@@ -85,7 +110,8 @@ for name, bad in (("empty", ""), ("cut short", text[:40]), ("not hex", "x" * 65)
     p = h + "/.config/kernrift/apk-signing.key"
     open(p, "w").write(bad)
     rc, _, err = build("7.apk", HOME=h)
-    check(f"damaged key, {name}", (rc, open(p).read() == bad, os.path.exists(f("7.apk"))), (1, True, False))
+    check(f"damaged key, {name}", (rc, open(p).read() == bad, os.path.exists(f("7.apk")), p in err), (1, True, False, True))
+    if len(bad) < 64: check(f"damaged key, {name}: what to do", "put your backup in its place" in err)
 os.chmod(p, 0)
 if os.getuid() != 0:
     rc, _, err = build("7.apk", HOME=h)
@@ -126,6 +152,30 @@ for rnd in range(5):
     errs = [p.communicate(timeout=120)[1] for p in ps]
     check(f"race {rnd}: all succeed", [p.returncode for p in ps], [0] * 8)
     check(f"race {rnd}: one certificate, created once", (len({sha(e) for e in errs}), sum("created" in e for e in errs)), (1, 1))
+
+# a build that finds the file while another krc is writing it waits for the rest
+for part in ("", text[:20]):
+    h = f("slow")
+    shutil.rmtree(h, ignore_errors=True)
+    os.makedirs(h + "/.config/kernrift")
+    p = h + "/.config/kernrift/apk-signing.key"
+    open(p, "w").write(part)
+    b = subprocess.Popen([*runner, krc, "--emit=apk", "--arch=arm64", "--target=android", f("a.kr"), "-o", f("slow.apk")],
+                         env=env(HOME=h), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    time.sleep(0.7)
+    check("slow writer: still waiting", b.poll(), None)
+    with open(p, "a") as o: o.write(text[len(part):])
+    err = b.communicate(timeout=120)[1]
+    check("slow writer: the same key", (b.returncode, sha(err)), (0, one))
+
+# the key reaches the disk before krc says it exists: the file, then the directory that names it
+if not runner and shutil.which("strace"):
+    r = subprocess.run(["strace", "-e", "trace=open,openat,write,fsync", krc, "--apk-keygen=" + f("synced")], capture_output=True, text=True, env=env())
+    if r.returncode == 0:
+        calls = re.sub(r"\s*=\s.*", "", r.stderr[r.stderr.index(f("synced")):], flags=re.M)
+        names = re.findall(r"^(open|write|fsync)(?:at)?\(", calls, re.M)
+        check("written, synced, directory synced, then reported", names[:5], ["write", "fsync", "open", "fsync", "open"])
+        check("the directory", T + '/"' in calls)
 
 shutil.rmtree(T)
 print(f"{total - fails}/{total} checks passed")

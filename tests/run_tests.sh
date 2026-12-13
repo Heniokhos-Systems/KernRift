@@ -3502,8 +3502,8 @@ README_UNIQ_N=$(printf '%s\n' "$README_COUNTS" | sort -u | grep -c '^[0-9][0-9]*
 TOTAL=$((TOTAL + 1)); SA_WHY=""
 if ! command -v python3 > /dev/null 2>&1; then skip_row std_arch_table_matches_docs "needs python3"
 else
-    SA_T=$(python3 -I "$DIR/../scripts/std-arch-table.py" "$KRC_RAW_CC" --markdown 2>&1); SA_RC=$?
-    [ $SA_RC = 0 ] || SA_WHY=" [the script: rc $SA_RC: $(printf '%s' "$SA_T" | tail -1 | cut -c1-200)]"
+    SA_T=$(python3 -I "$DIR/../scripts/std-arch-table.py" "$KRC_RAW_CC" --markdown 2> "$SUITE_TMP/sa_err_$$"); SA_RC=$?
+    [ $SA_RC = 0 ] || SA_WHY=" [the script: rc $SA_RC: $(tail -1 "$SUITE_TMP/sa_err_$$" | cut -c1-200)]"
     [ "$(printf '%s\n' "$SA_T" | grep -cE '^\| `(x86_64|arm64|arm32|x86|riscv32)` \|')" = 5 ] || SA_WHY="$SA_WHY [not one line for each of the 5 architectures]"
     for SA_F in README.md docs/STDLIB.md; do
         while IFS= read -r SA_L; do
@@ -3516,6 +3516,16 @@ else
     grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
     SA_P="| $(sa_n x86_64) / $(sa_n arm64) of $(sa_n x86_64) | $(sa_n arm32) of $(sa_n x86_64) | $(sa_n x86) of $(sa_n x86_64) | $(sa_n riscv32) of $(sa_n x86_64) |"
     grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    SA_P="$(for SA_L in arm32 x86 riscv32; do sa_n $SA_L; done | sort -n | sed -n '1p;$p' | paste -sd' ' | sed 's/ / to /') of the $(sa_n x86_64) \`std/\` modules compile for"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    # README's module list says of a module where it does not compile
+    SA_L=$(printf '%s\n' "$SA_T" | grep -E '^\| `(arm32|x86|riscv32)` \|' | while IFS='|' read -r _ SA_A _ _ SA_M _; do
+        for SA_F in $SA_M; do SA_F=${SA_F//[\`,]/}; [ "$SA_F" = — ] || echo "$SA_F ${SA_A//[\` ]/}"; done; done | sort)
+    SA_P=$(sed -n 's,^| `std/\([a-z0-9_]*\)\.kr` |.*Does not compile for \([^.|]*\)\..*,\1 \2,p' "$DIR/../README.md" | tr -d '`,' | sed 's/ and / /;s/ or / /' | while read -r SA_F SA_M; do
+        for SA_A in $SA_M; do echo "$SA_F $SA_A"; done; done | sort)
+    [ -n "$SA_P" ] && [ -z "$(comm -13 <(echo "$SA_L") <(echo "$SA_P"))" ] || SA_WHY="$SA_WHY [README.md's module list says 'Does not compile for' where it does: $(comm -13 <(echo "$SA_L") <(echo "$SA_P") | paste -sd,)]"
+    [ -z "$(comm -23 <(echo "$SA_L" | grep -F "$(echo "$SA_P" | cut -d' ' -f1 | sort -u | sed 's/$/ /')") <(echo "$SA_P"))" ] || SA_WHY="$SA_WHY [README.md's module list leaves an architecture out of a 'Does not compile for']"
+    rm -f "$SUITE_TMP/sa_err_$$"
     if [ -z "$SA_WHY" ]; then PASS=$((PASS + 1)); echo "  std_arch_table_matches_docs: PASS (x86_64 $(sa_n x86_64), arm64 $(sa_n arm64), arm32 $(sa_n arm32), x86 $(sa_n x86), riscv32 $(sa_n riscv32) modules)"
     else FAIL=$((FAIL + 1)); echo "  std_arch_table_matches_docs: FAIL ($SA_WHY)"; fi
 fi
@@ -20046,23 +20056,38 @@ else PASS=$((PASS + 1)); echo "  no_debug_tag_writes_in_src: PASS ($(ls "$DIR"/.
 # lacked the asset / permission). It is now refused, naming the flag, the limit and the entry, and no APK is
 # written; 16 still build. One row per flag.
 AL_DIR=$SUITE_TMP/krc_apklim_$$; rm -rf "$AL_DIR"; mkdir -p "$AL_DIR"
-. "$DIR/helpers/apk_test_key.sh"; kr_apk_test_key "$AL_DIR/xdg"
+# For the rest of the suite, hence in $SUITE_TMP: later rows build APKs too. The last row checks that nothing touched
+# the key of the person who runs this.
+AL_USER_KEY="${XDG_CONFIG_HOME:-$HOME/.config}/kernrift/apk-signing.key"
+AL_USER_WAS=$(ls -li "$AL_USER_KEY" 2> /dev/null)
+. "$DIR/helpers/apk_test_key.sh"; kr_apk_test_key "$SUITE_TMP/apk_test_xdg"
 
 # #483-#486, #492: what an APK is signed with and what its manifest says. The signer against RFC 6979 and an independent
 # implementation; labels, package names and the certificate, whose bytes are pinned because no user could update an app
 # if they changed; and the user's own key, which krc makes once, privately, and never overwrites.
 for AL_P in sign identity key; do
     TOTAL=$((TOTAL + 1)); mkdir -p "$AL_DIR/$AL_P"
-    if python3 "$DIR/apk/check_$AL_P.py" "$KRC" "$AL_DIR/$AL_P" > "$AL_DIR/$AL_P.log" 2>&1; then
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v openssl > /dev/null 2>&1; then skip_row apk_check_$AL_P "needs python3 and openssl"
+    elif python3 "$DIR/apk/check_$AL_P.py" "$KRC" "$AL_DIR/$AL_P" > "$AL_DIR/$AL_P.log" 2>&1; then
         PASS=$((PASS + 1)); echo "  apk_check_$AL_P: PASS ($(tail -1 "$AL_DIR/$AL_P.log"))"
     else FAIL=$((FAIL + 1)); echo "  apk_check_$AL_P: FAIL"; tail -20 "$AL_DIR/$AL_P.log" | sed 's/^/    /'; fi
 done
 
-# #483: every APK built without --apk-key used to be signed with a private key in this source. 32 or more \x escapes in a
-# in format_apk.kr must be the PUBLIC key that krc warns about.
+# #483: every APK built without --apk-key used to be signed with a private key in this source. Every 32-byte constant
+# in src/ that could be a key, written as \x escapes or as 64 hex characters, must be one of the known public values.
 TOTAL=$((TOTAL + 1))
-AL_HITS=$(grep -noE '"(\\x[0-9a-fA-F]{2}){32}"' "$DIR"/../src/format_apk.kr | grep -vF '"\x1e\x6f\xfe\x76')
-if grep -q 'apk_debug_priv32' "$DIR"/../src/*.kr || [ -n "$AL_HITS" ]; then
+AL_RE='"(\\x[0-9a-fA-F]{2}){32}"|(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'
+# the curve's p (and p-2), n (and n-2), b, Gx and Gy; the x coordinate of the public key that krc warns about
+AL_PUB='"\xff\xff\xff\xff\x00\x00\x00\x01
+"\xff\xff\xff\xff\x00\x00\x00\x00
+"\x5a\xc6\x35\xd8\xaa\x3a\x93\xe7
+"\x6b\x17\xd1\xf2\xe1\x2c\x42\x47
+"\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b
+"\x1e\x6f\xfe\x76\x5c\x04\x4d\xe6'
+AL_HITS=$(grep -nE "$AL_RE" "$DIR"/../src/*.kr | grep -vF "$AL_PUB" | sed 's,^.*/src/,src/,' | cut -c1-100)
+if ! printf '"%s"\n"%s"\n' "$(printf '\\x0%.0s' 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 | sed 's/\\x0/\\x0a/g')" "$(printf '%064d' 7)" | grep -cE "$AL_RE" | grep -qx 2; then
+    FAIL=$((FAIL + 1)); echo "  no_signing_key_in_src: FAIL (the pattern does not match the keys it is for)"
+elif grep -q 'apk_debug_priv32' "$DIR"/../src/*.kr || [ -n "$AL_HITS" ]; then
     FAIL=$((FAIL + 1)); echo "  no_signing_key_in_src: FAIL ($AL_HITS)"
 else PASS=$((PASS + 1)); echo "  no_signing_key_in_src: PASS"; fi
 printf 'fn main() { exit(0) }\n' > "$AL_DIR/a.kr"; printf 'x' > "$AL_DIR/f.bin"
@@ -20151,6 +20176,10 @@ ap_bad() {   # ap_bad FLAG TEXT KRC-ARG
 ap_bad --apk-asset "the name in the APK is longer than 65489 bytes" "--apk-asset=$AL_DIR/f.bin:$(ap_rep 65490)"
 ap_bad --apk-asset "" "--apk-asset=$AL_DIR:assets/d"   # a directory: its size, or else the read, is refused
 ap_bad --apk-asset "the file must hold 1 to 16777216 bytes" "--apk-asset=/dev/null:assets/d"
+ap_bad --apk-asset "cannot open file" "--apk-asset=$AL_DIR/nothere:assets/d"
+# a file whose read fails although it has a size: the loopback interface has no speed
+[ ! -s /sys/class/net/lo/speed ] || cat /sys/class/net/lo/speed > /dev/null 2>&1 || ap_bad --apk-asset "cannot read the file" "--apk-asset=/sys/class/net/lo/speed:assets/d"
+ap_bad --apk-asset "the APK has a file of this name already" "--apk-asset=$AL_DIR/f.bin:AndroidManifest.xml"
 for AL_V in pkg label version-name perm; do
     AL_E="longer than 32767 UTF-16 units"; [ $AL_V = pkg ] && AL_E="longer than 127 characters"
     ap_bad --apk-$AL_V "$AL_E" "--apk-$AL_V=a.$(ap_rep 32767)"
@@ -20158,8 +20187,23 @@ done
 for AL_V in version-code min-sdk; do
     ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=2147483648"
     ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=18446744073709551617"
+    for AL_E in "" 12abc -5 0x10; do ap_bad --apk-$AL_V "not a decimal number" "--apk-$AL_V=$AL_E"; done
 done
-ap_row apk_oversized_input_refused "asset name and file, 4 manifest strings, versionCode, minSdkVersion"
+ap_row apk_oversized_input_refused "asset names and files, 4 manifest strings, versionCode, minSdkVersion"
+
+# Two files of one name in an APK, with the names krc writes itself; a name is free when krc does not use it.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+AL_E="the APK has a file of this name already"
+for AL_V in "a/b|--apk-asset=$AL_DIR/f.bin:a/b" "META-INF/CERT.SF|--apk-v1" "lib/arm64-v8a/libmain.so|--apk-v1" "resources.arsc|--apk-icon=$AL_DIR/f.bin" "classes.dex|--apk-media-service"; do
+    for AL_C in with without; do
+        AL_A=("--apk-asset=$AL_DIR/f.bin:${AL_V%%|*}"); [ $AL_C = without ] || AL_A+=("${AL_V#*|}")
+        rm -f "$AL_DIR/o.apk"; krc_raw --emit=apk --arch=arm64 "${AL_A[@]}" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; AL_RC=$?
+        if [ $AL_C = with ] || [ "${AL_V%%|*}" = lib/arm64-v8a/libmain.so ]; then
+            { [ $AL_RC = 1 ] && [ ! -e "$AL_DIR/o.apk" ] && grep -qF -- "--apk-asset: $AL_E: '${AL_V%%|*}'" "$AL_DIR/err"; } || AL_WHY="$AL_WHY [$AL_V: rc $AL_RC, want a refusal: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+        else { [ $AL_RC = 0 ] && [ -s "$AL_DIR/o.apk" ]; } || AL_WHY="$AL_WHY [${AL_V%%|*} alone: rc $AL_RC, want a built APK]"; fi
+    done
+done
+ap_row apk_duplicate_name_refused "an asset twice, and the names of 4 files krc writes"
 rm -rf "$AL_DIR"
 
 echo ""
@@ -46135,6 +46179,12 @@ if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-
 else
     FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
+
+# The APK rows sign with the suite's own key (helpers/apk_test_key.sh): the key of whoever runs this was neither made
+# nor changed. Last, because any row may build an APK.
+TOTAL=$((TOTAL + 1))
+if [ "$(ls -li "$AL_USER_KEY" 2> /dev/null)" = "$AL_USER_WAS" ]; then PASS=$((PASS + 1)); echo "  apk_user_key_untouched: PASS"
+else FAIL=$((FAIL + 1)); echo "  apk_user_key_untouched: FAIL ($AL_USER_KEY was '$AL_USER_WAS', is '$(ls -li "$AL_USER_KEY" 2> /dev/null)')"; fi
 
 # --- Documentation pin 5, PART B (see Part A above) --------------------------
 # README.md advertises this suite's test count. Compare it against the total

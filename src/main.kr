@@ -11250,6 +11250,8 @@ fn main() {
                 apk_set_pkg(arg + 10)
             } else if str_starts_with(arg, "--apk-label=", 12) != 0 {
                 apk_set_label(arg + 12)
+            } else if str_starts_with(arg, "--apk-label-file=", 17) != 0 {
+                apk_set_label_file(arg + 17)
             } else if str_starts_with(arg, "--apk-version-name=", 19) != 0 {
                 apk_set_version_name(arg + 19)
             } else if str_starts_with(arg, "--apk-version-code=", 19) != 0 {
@@ -11333,11 +11335,13 @@ fn main() {
                 write(1, h_apk1, str_len(h_apk1))
                 uint64 h_apk2 = "    --apk-pkg=<name>          package name, two parts or more (default org.heniokhos.app)\n"
                 write(1, h_apk2, str_len(h_apk2))
-                uint64 h_apk3 = "    --apk-label=<text>        app label, UTF-8 (default KernRiftApp)\n"
+                uint64 h_apk3 = "    --apk-label=<text>        app label, UTF-8, at most 32767 UTF-16 units, as every string here (default KernRiftApp)\n"
                 write(1, h_apk3, str_len(h_apk3))
+                uint64 h_apk3f = "    --apk-label-file=<file>   the label from a UTF-8 file (Windows: for letters outside ASCII)\n"
+                write(1, h_apk3f, str_len(h_apk3f))
                 uint64 h_apk4 = "    --apk-version-name=<text> versionName (default 1.0)\n"
                 write(1, h_apk4, str_len(h_apk4))
-                uint64 h_apk5 = "    --apk-version-code=<n>    versionCode (default 1)\n"
+                uint64 h_apk5 = "    --apk-version-code=<n>    versionCode, at most 2147483647 (default 1)\n"
                 write(1, h_apk5, str_len(h_apk5))
                 uint64 h_apk6 = "    --apk-min-sdk=<n>         minSdkVersion (default 24; below 24 also signs v1)\n"
                 write(1, h_apk6, str_len(h_apk6))
@@ -11355,7 +11359,7 @@ fn main() {
                 write(1, h_apk9, str_len(h_apk9))
                 uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable, at most 16 (no '.' -> android.permission.<name>)\n"
                 write(1, h_apk10, str_len(h_apk10))
-                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable, at most 16 (DEFLATE when smaller)\n"
+                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable, at most 16; <path> at most 65489 bytes (DEFLATE when smaller)\n"
                 write(1, h_apk11, str_len(h_apk11))
                 uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
                 write(1, h_apk12, str_len(h_apk12))

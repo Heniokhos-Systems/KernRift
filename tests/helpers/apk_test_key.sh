@@ -4,5 +4,6 @@
 kr_apk_test_key() {
     mkdir -p "$1/kernrift" || return 1
     printf '%s\n' 00000000000000000000000000000000000000000000000000000000deadbeef > "$1/kernrift/apk-signing.key"
+    chmod 600 "$1/kernrift/apk-signing.key"
     export XDG_CONFIG_HOME="$1"
 }

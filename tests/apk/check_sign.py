@@ -2,7 +2,9 @@
 """The APK signer against RFC 6979: check_sign.py <krc> <scratch dir>
 
 The expected signatures come from the RFC (A.2.5) and from the independent implementation below, which is itself
-checked against the RFC and, when openssl is installed, verified by it."""
+checked against the RFC and, when openssl is installed, verified by it.
+
+The probe is a program of its own for this machine, x86_64 or arm64; 32-bit krc builds are checked by check_key.py."""
 import hashlib, hmac, os, platform, random, shutil, subprocess, sys
 
 ARCH = {"aarch64": "arm64"}.get(platform.machine(), platform.machine())

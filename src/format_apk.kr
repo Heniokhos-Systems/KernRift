@@ -26,42 +26,41 @@ static uint64 apk_cfg_asset_src = 0
 static uint64 apk_cfg_asset_dst = 0
 static uint64 apk_cfg_asset_cnt = 0
 
-// On Windows krc gets its arguments in the ANSI code page, not in UTF-8 (#491). Bytes that are not UTF-8 are taken as
-// Latin-1 there, which is right for Western European text and what krc did before. Elsewhere apk_check_str refuses them.
-fn apk_arg_text(uint64 s) -> uint64 {
-    if get_target_os() != 2 { return s }
-    if axml_utf16_units(s) != 0xFFFFFFFF { return s }
-    uint64 n = str_len(s)
-    uint64 out = cg_alloc_or_die(n * 2 + 1, "apk argument")
-    uint64 o = 0
-    uint64 i = 0
-    while i < n {
-        uint64 c = load8(s + i)
-        if c < 0x80 {
-            store8(out + o, c)
-            o = o + 1
-        } else {
-            store8(out + o, 0xC0 | (c >> 6))
-            store8(out + o + 1, 0x80 | (c & 0x3F))
-            o = o + 2
-        }
-        i = i + 1
-    }
-    store8(out + o, 0)
-    return out
-}
-
 @export
 fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
 
 @export
-fn apk_set_label(uint64 s) { apk_cfg_label = apk_arg_text(s) }
+fn apk_set_label(uint64 s) { apk_cfg_label = s }
+
+// --apk-label-file=<file>: the label from a UTF-8 file, without a byte order mark and the line end at its end. For
+// Windows, where krc gets its arguments in the ANSI code page and cannot tell which letters they were (#491).
+@export
+fn apk_set_label_file(uint64 path) {
+    u64[1] len_box
+    uint64 b = apk_read_file_all("--apk-label-file", path, len_box)
+    uint64 n = load64(len_box)
+    if n >= 3 {
+        if load8(b) == 0xEF && load8(b + 1) == 0xBB && load8(b + 2) == 0xBF { b = b + 3; n = n - 3 }
+    }
+    if n > 0 { if load8(b + n - 1) == 10 { n = n - 1 } }
+    if n > 0 { if load8(b + n - 1) == 13 { n = n - 1 } }
+    uint64 t = cg_alloc_or_die(n + 1, "apk label")
+    uint64 i = 0
+    while i < n {
+        if load8(b + i) < 32 { apk_refuse("--apk-label-file", "the label must be one line of text", path) }
+        store8(t + i, load8(b + i))
+        i = i + 1
+    }
+    store8(t + n, 0)
+    if n == 0 { apk_refuse("--apk-label-file", "the file holds no label", path) }
+    apk_cfg_label = t
+}
 
 @export
 fn apk_set_version_code(uint64 v) { apk_cfg_ver_code = v }
 
 @export
-fn apk_set_version_name(uint64 s) { apk_cfg_ver_name = apk_arg_text(s) }
+fn apk_set_version_name(uint64 s) { apk_cfg_ver_name = s }
 
 @export
 fn apk_set_key_path(uint64 s) { apk_cfg_key_path = s }
@@ -87,7 +86,7 @@ fn apk_set_media_service(uint64 v) { apk_cfg_media_svc = v }
 @export
 fn apk_is_fat() -> uint64 { return apk_cfg_fat }
 
-// error: <flag>: <what>: '<text>' (at most its first 60 bytes), and stop. Nothing has been written yet.
+// error: <flag>: <what>: '<text>' (at most its first 300 bytes: a path in whole), and stop. Nothing has been written yet.
 fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
     write(2, "error: ", 7)
     write(2, flag, str_len(flag))
@@ -95,8 +94,8 @@ fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
     write(2, what, str_len(what))
     write(2, ": '", 3)
     uint64 tl = str_len(text)
-    if tl > 60 {
-        write(2, text, 60)
+    if tl > 300 {
+        write(2, text, 300)
         write(2, "...", 3)
     } else {
         write(2, text, tl)
@@ -109,7 +108,12 @@ fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
 // A longer one used to give a manifest no reader accepts, with exit 0 (#453).
 fn apk_check_str(uint64 flag, uint64 s) {
     uint64 units = axml_utf16_units(s)
-    if units == 0xFFFFFFFF { apk_refuse(flag, "not valid UTF-8", s) }
+    if units == 0xFFFFFFFF {
+        if get_target_os() == 2 {
+            apk_refuse(flag, "on Windows only ASCII letters arrive intact here; --apk-label-file=<UTF-8 file> takes any label", s)
+        }
+        apk_refuse(flag, "not valid UTF-8", s)
+    }
     if units > 32767 { apk_refuse(flag, "longer than 32767 UTF-16 units, the most a manifest string holds", s) }
 }
 
@@ -151,6 +155,7 @@ fn apk_num_arg(uint64 flag, uint64 s) -> uint64 {
         if v > 2147483647 { apk_refuse(flag, "larger than 2147483647", s) }
         i = i + 1
     }
+    if i == 0 || load8(s + i) != 0 { apk_refuse(flag, "not a decimal number", s) }
     return v
 }
 
@@ -241,28 +246,32 @@ extern fn _kr_w32_CreateFileA(u64 path, u64 access, u64 share, u64 sa, u64 disp,
 extern fn _kr_w32_WriteFile(u64 h, u64 buf, u64 n, u64 done, u64 ovl) -> u64
 extern fn _kr_w32_CloseHandle(u64 h) -> u64
 extern fn _kr_w32_Sleep(u64 ms) -> u64
+extern fn _kr_w32_GetLastError() -> u64
+extern fn _kr_w32_MoveFileExA(u64 from, u64 to, u64 flags) -> u64
 
 fn apk_say(uint64 s) { write(2, s, str_len(s)) }
 
-// System calls by host. op: 0 open(at), 1 mkdir(at), 2 fsync, 3 unlink(at), 4 nanosleep (select on macOS).
+// System calls by host. op: 0 open(at), 1 mkdir(at), 2 fsync, 3 unlink(at), 4 nanosleep (select on macOS),
+// 5 fstat (the 64-bit one).
 // 0 when this host has no table here: then krc makes no key and asks for --apk-key.
 fn apk_nr(uint64 op) -> uint64 {
     uint64 a = get_arch_id()
-    if a == 1 || a == 8 { return apk_pick(op, 257, 258, 74, 263, 35) }          // x86_64 Linux, Android
-    if a == 2 || a == 7 { return apk_pick(op, 56, 34, 82, 35, 101) }            // arm64 Linux, Android
-    if a == 13          { return apk_pick(op, 322, 323, 118, 328, 162) }        // arm32 Linux
-    if a == 15          { return apk_pick(op, 295, 296, 118, 301, 162) }        // x86 Linux
-    if a == 6           { return apk_pick(op, 5, 136, 95, 10, 93) }             // arm64 macOS
-    if a == 5           { return 0x2000000 | apk_pick(op, 5, 136, 95, 10, 93) } // x86_64 macOS
+    if a == 1 || a == 8 { return apk_pick(op, 257, 258, 74, 263, 35, 5) }          // x86_64 Linux, Android
+    if a == 2 || a == 7 { return apk_pick(op, 56, 34, 82, 35, 101, 80) }            // arm64 Linux, Android
+    if a == 13          { return apk_pick(op, 322, 323, 118, 328, 162, 197) }        // arm32 Linux
+    if a == 15          { return apk_pick(op, 295, 296, 118, 301, 162, 197) }        // x86 Linux
+    if a == 6           { return apk_pick(op, 5, 136, 95, 10, 93, 339) }             // arm64 macOS
+    if a == 5           { return 0x2000000 | apk_pick(op, 5, 136, 95, 10, 93, 339) } // x86_64 macOS
     return 0
 }
 
-fn apk_pick(uint64 op, uint64 n0, uint64 n1, uint64 n2, uint64 n3, uint64 n4) -> uint64 {
+fn apk_pick(uint64 op, uint64 n0, uint64 n1, uint64 n2, uint64 n3, uint64 n4, uint64 n5) -> uint64 {
     if op == 0 { return n0 }
     if op == 1 { return n1 }
     if op == 2 { return n2 }
     if op == 3 { return n3 }
-    return n4
+    if op == 4 { return n4 }
+    return n5
 }
 
 fn apk_env(uint64 name_eq) -> uint64 {
@@ -287,11 +296,45 @@ fn apk_env(uint64 name_eq) -> uint64 {
 fn apk_mkdir(uint64 path) {                      // a failure shows when the file in it cannot be created
     if get_target_os() == 2 {
         if get_arch_id() != 15 { _kr_w32_CreateDirectoryA(path, 0) }
-    } else if get_target_os() == 1 {
-        syscall_raw(apk_nr(1), path, 0x1C0, 0, 0, 0, 0)
     } else {
-        syscall_raw(apk_nr(1), 0 - 100, path, 0x1C0, 0, 0, 0)
+        uint64 r = 1
+        if get_target_os() == 1 { r = syscall_raw(apk_nr(1), path, 0x1C0, 0, 0, 0, 0) }
+        else { r = syscall_raw(apk_nr(1), 0 - 100, path, 0x1C0, 0, 0, 0) }
+        if r == 0 { apk_sync_dir_of(path) }
     }
+}
+
+// fsync of an open file. macOS's leaves the data in the drive's cache; F_FULLFSYNC (51) does not, where it works.
+fn apk_sync_fd(uint64 fd) -> uint64 {
+    if get_target_os() == 2 {
+        return 1
+    } else {
+        if get_target_os() == 1 {
+            uint64 fc = 92
+            if get_arch_id() == 5 { fc = 0x200005C }
+            if syscall_raw(fc, fd, 51, 0, 0, 0, 0) == 0 { return 1 }
+        }
+        if syscall_raw(apk_nr(2), fd, 0, 0, 0, 0, 0) == 0 { return 1 }
+        return 0
+    }
+}
+
+// A new name is only safe from a power cut when its directory is on the disk too. Some file systems cannot do
+// this; there is nothing more to try then, so the result is not looked at.
+fn apk_sync_dir_of(uint64 path) {
+    uint64 n = str_len(path)
+    while n > 0 {
+        if load8(path + n - 1) == 47 { break }
+        n = n - 1
+    }
+    uint64 d = cg_alloc_or_die(n + 2, "directory name")
+    memcpy(d, path, n)
+    if n == 0 { store8(d, 46); n = 1 }
+    store8(d + n, 0)
+    uint64 fd = file_open(d, 0)
+    if fd > 0x7FFFFFFF { return }
+    apk_sync_fd(fd)
+    file_close(fd)
 }
 
 fn apk_wait_50ms() {
@@ -348,16 +391,17 @@ fn apk_create_secret(uint64 path, uint64 buf, uint64 n) -> uint64 {
             // GENERIC_WRITE, no sharing, CREATE_NEW, WRITE_THROUGH. %APPDATA% is private to the user already.
             uint64 h = _kr_w32_CreateFileA(path, 0x40000000, 0, 0, 1, 0x80000080, 0)
             if (h & 0xFFFFFFFF) == 0xFFFFFFFF {
-                uint64 there = file_open(path, 0)
-                if there > 0x7FFFFFFF { return 0 }
-                file_close(there)
-                return 2
+                // FILE_EXISTS, ALREADY_EXISTS, SHARING_VIOLATION: the krc that is making it has it open
+                uint64 e = _kr_w32_GetLastError() & 0xFFFFFFFF
+                if e == 80 || e == 183 || e == 32 { return 2 }
+                return 0
             }
             u64[1] done
             store64(done, 0)
             uint64 ok = _kr_w32_WriteFile(h, buf, n, done, 0) & 0xFFFFFFFF
             _kr_w32_CloseHandle(h)
             if ok != 0 && load32(done) == n { return 1 }
+            _kr_w32_MoveFileExA(path, apk_join(path, ".failed"), 1)    // out of the way: it is no key
             return 0
         }
     } else {
@@ -372,8 +416,9 @@ fn apk_create_secret(uint64 path, uint64 buf, uint64 n) -> uint64 {
             return 0
         }
         uint64 ok2 = 0
-        if file_write(fd, buf, n) == n && syscall_raw(apk_nr(2), fd, 0, 0, 0, 0, 0) == 0 { ok2 = 1 }
+        if file_write(fd, buf, n) == n && apk_sync_fd(fd) != 0 { ok2 = 1 }
         file_close(fd)
+        if ok2 == 1 { apk_sync_dir_of(path) }
         if ok2 == 0 {
             if get_target_os() == 1 { syscall_raw(apk_nr(3), path, 0, 0, 0, 0, 0) }
             else { syscall_raw(apk_nr(3), 0 - 100, path, 0, 0, 0, 0) }
@@ -382,9 +427,21 @@ fn apk_create_secret(uint64 path, uint64 buf, uint64 n) -> uint64 {
     }
 }
 
+fn apk_can_make_key() -> uint64 {
+    if get_target_os() == 2 {
+        if get_arch_id() == 15 { return 0 }
+        return 1
+    } else {
+        if apk_nr(0) == 0 { return 0 }
+        return 1
+    }
+}
+
 // Makes a new private key file (64 hex characters and a line end). Returns as apk_create_secret.
 fn apk_make_key(uint64 path) -> uint64 {
-    if get_target_os() != 2 && apk_nr(0) == 0 { apk_refuse("--apk-keygen", "this host cannot make a key file", path) }
+    if apk_can_make_key() == 0 {
+        apk_refuse("--apk-keygen", "krc on this system (32-bit Windows, or riscv32) cannot make a key; make it with krc on another one", path)
+    }
     u8[32] k
     uint64 tries = 0
     while 1 == 1 {
@@ -441,15 +498,33 @@ fn apk_default_key_path() -> uint64 {
     return apk_join(d, "/apk-signing.key")
 }
 
+// The size of the file, or 0xFFFFFFFF when it cannot be opened.
+fn apk_key_size(uint64 path) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if fd > 0x7FFFFFFF { return 0xFFFFFFFF }
+    uint64 n = file_size(fd)
+    file_close(fd)
+    if n > 0xFFFFFFFE { return 0 }
+    return n
+}
+
 // Without --apk-key: the user's own key, made now if there is none. Says which key signs, every time.
+//
+// The file gets its name before its contents, so whoever finds it shorter than a key waits: another krc is making it
+// at this moment. If it stays short, that krc was killed or the file was damaged. It is never replaced here, because
+// an app may have been signed with what it held.
 fn apk_default_key(uint64 out32) {
+    if apk_can_make_key() == 0 {
+        apk_say("error: --emit=apk: krc on this system (32-bit Windows, or riscv32) cannot make a signing key; make one with --apk-keygen=<file> on another one and pass it with --apk-key=<file>\n")
+        fatal_exit()
+    }
     uint64 path = apk_default_key_path()
     if path == 0 {
         apk_say("error: --emit=apk: no home directory to keep a signing key in; make a key with --apk-keygen=<file> and pass it with --apk-key=<file>\n")
         fatal_exit()
     }
-    uint64 fd = file_open(path, 0)
-    if fd > 0x7FFFFFFF {
+    uint64 sz = apk_key_size(path)
+    if sz == 0xFFFFFFFF {
         uint64 ci = apk_env("CI=")
         if ci != 0 {
             if load8(ci) != 0 {
@@ -461,25 +536,21 @@ fn apk_default_key(uint64 out32) {
         uint64 r = apk_make_key(path)
         if r == 0 { apk_refuse("--emit=apk", "cannot create a signing key (pass one with --apk-key=<file>)", path) }
         if r == 1 {
+            sz = 65
             apk_say("note: created your APK signing key: ")
             apk_say(path)
             apk_say("\nnote: BACK IT UP. Without this file you cannot update the apps you sign with it; whoever has it can.\n")
-        } else {
-            // Another krc is making it at this moment: wait until it is complete
-            uint64 w = 0
-            while w < 40 {
-                uint64 f2 = file_open(path, 0)
-                if f2 <= 0x7FFFFFFF {
-                    uint64 sz = file_size(f2)
-                    file_close(f2)
-                    if sz == 65 { break }
-                }
-                apk_wait_50ms()
-                w = w + 1
-            }
         }
-    } else {
-        file_close(fd)
+    }
+    uint64 w = 0
+    while w < 40 && (sz == 0xFFFFFFFF || sz < 64) {
+        apk_wait_50ms()
+        sz = apk_key_size(path)
+        w = w + 1
+    }
+    if sz == 0xFFFFFFFF { apk_refuse("--emit=apk", "cannot read your signing key", path) }
+    if sz < 64 {
+        apk_refuse("--emit=apk", "your signing key is cut off: put your backup in its place, or delete it if you never signed an app with it", path)
     }
     apk_load_priv_key(path, out32)
     apk_cfg_key_path = path
@@ -538,55 +609,71 @@ fn apk_hex_nibble(uint64 c) -> uint64 {
     return 0xFF
 }
 
-// Load 32-byte P-256 private key from file (accepts raw 32-byte binary OR 64-hex-char ASCII).
+// Says so when others can read the key. It is still used: the file may be on a file system without permissions.
+fn apk_warn_open_key(uint64 fd, uint64 path) {
+    if get_target_os() != 2 {
+        if apk_nr(0) == 0 { return }
+        u8[256] st
+        if syscall_raw(apk_nr(5), fd, st, 0, 0, 0, 0) != 0 { return }
+        uint64 mode = load16(st + 16)                                              // Linux: arm64, arm32, x86
+        if get_arch_id() == 1 || get_arch_id() == 8 { mode = load16(st + 24) }
+        if get_target_os() == 1 { mode = load16(st + 4) }
+        if (mode & 0x3F) != 0 {
+            apk_say("warning: other users of this machine can read your signing key; chmod 600 ")
+            apk_say(path)
+            apk_say("\n")
+        }
+    }
+}
+
+fn apk_is_blank(uint64 c) -> uint64 {
+    if c == 32 || c == 9 || c == 10 || c == 13 { return 1 }
+    return 0
+}
+
+// A private key: 32 raw bytes, or 64 hex characters with an optional 0x and blanks around them.
 fn apk_read_priv_key(uint64 path, uint64 out32) {
     uint64 fd = file_open(path, 0)
-    if fd > 0x7FFFFFFF {
-        write(2, "error: --apk-key: cannot open key file: ", 40)
-        write(2, path, str_len(path))
-        write(2, "\n", 1)
-        fatal_exit()
-    }
+    if fd > 0x7FFFFFFF { apk_refuse("--apk-key", "cannot open key file", path) }
     uint64 sz = file_size(fd)
     if sz < 32 || sz > 256 {
         file_close(fd)
-        write(2, "error: --apk-key: expected 32-byte raw or 64-hex-char P-256 private key\n", 72)
-        fatal_exit()
+        apk_refuse("--apk-key", "expected 32-byte raw or 64-hex-char P-256 private key", path)
     }
+    apk_warn_open_key(fd, path)
     u8[260] raw
     uint64 got = file_read(fd, raw, sz)
     file_close(fd)
-    if got < 32 || got > sz {   // a failed read returns a huge number
-        write(2, "error: --apk-key: short read\n", 29)
-        fatal_exit()
-    }
+    if got < 32 || got > sz { apk_refuse("--apk-key", "short read", path) }       // a failed read returns a huge number
+    uint64 i = 0
     if got == 32 {
-        uint64 i = 0
-        while i < 32 { store8(out32 + i, load8(raw + i)); i = i + 1 }
+        uint64 hexes = 0
+        while i < 32 {
+            store8(out32 + i, load8(raw + i))
+            if apk_hex_nibble(load8(raw + i)) != 0xFF { hexes = hexes + 1 }
+            i = i + 1
+        }
+        // Random bytes are all hex characters once in 10^34 keys; half a hex key always is
+        if hexes == 32 { apk_refuse("--apk-key", "half of a 64-hex-char key: the file is cut off", path) }
         return
     }
-    // Parse 64 hex chars (skip leading whitespace/0x)
     uint64 pos = 0
-    while pos < got && (load8(raw + pos) == 32 || load8(raw + pos) == 10 || load8(raw + pos) == 13 || load8(raw + pos) == 9) {
-        pos = pos + 1
-    }
+    while pos < got && apk_is_blank(load8(raw + pos)) != 0 { pos = pos + 1 }
     if pos + 2 <= got && load8(raw + pos) == 48 && (load8(raw + pos + 1) == 120 || load8(raw + pos + 1) == 88) {
         pos = pos + 2
     }
-    if pos + 64 > got {
-        write(2, "error: --apk-key: hex key shorter than 64 hex chars\n", 52)
-        fatal_exit()
+    if pos + 64 > got { apk_refuse("--apk-key", "hex key shorter than 64 hex chars", path) }
+    while i < 32 {
+        uint64 hi = apk_hex_nibble(load8(raw + pos + i * 2))
+        uint64 lo = apk_hex_nibble(load8(raw + pos + i * 2 + 1))
+        if hi == 0xFF || lo == 0xFF { apk_refuse("--apk-key", "invalid hex character in key file", path) }
+        store8(out32 + i, (hi << 4) | lo)
+        i = i + 1
     }
-    uint64 b = 0
-    while b < 32 {
-        uint64 hi = apk_hex_nibble(load8(raw + pos + b * 2))
-        uint64 lo = apk_hex_nibble(load8(raw + pos + b * 2 + 1))
-        if hi == 0xFF || lo == 0xFF {
-            write(2, "error: --apk-key: invalid hex character in key file\n", 52)
-            fatal_exit()
-        }
-        store8(out32 + b, (hi << 4) | lo)
-        b = b + 1
+    pos = pos + 64
+    while pos < got {
+        if apk_is_blank(load8(raw + pos)) == 0 { apk_refuse("--apk-key", "more than 64 hex characters in key file", path) }
+        pos = pos + 1
     }
 }
 
@@ -1250,6 +1337,19 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_crc   + n_ent * 8, apk_crc32(p7_buf, p7_len))
         store64(e_align + n_ent * 8, 4)
         n_ent = n_ent + 1
+    }
+
+    // Two entries of one name: readers disagree about which one counts, and Android refuses the APK
+    uint64 d1 = 0
+    while d1 < n_ent {
+        uint64 d2 = d1 + 1
+        while d2 < n_ent {
+            if str_eq_full(load64(e_name + d1 * 8), load64(e_name + d2 * 8)) != 0 {
+                apk_refuse("--apk-asset", "the APK has a file of this name already", load64(e_name + d1 * 8))
+            }
+            d2 = d2 + 1
+        }
+        d1 = d1 + 1
     }
 
     // Build Section 1 (LFH + data)
