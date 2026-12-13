@@ -42132,6 +42132,57 @@ EGPY
 done
 rm -rf $EG_D
 
+# --- #164: a failing builtin returns -errno on macOS too --------------------
+# Darwin reports a failed syscall with the carry set and a POSITIVE errno; the
+# compiler negates it right after each of its own traps. These rows read the
+# EMITTED code of the probes in tests/macos_errno/ (decoded by
+# tests/helpers/macho_errno_fixup.py, whose header lists the fields); what the
+# same probes do on real macOS is cross-platform.yml's tests/macos_errno/run_macos.sh.
+ME_D=$SUITE_TMP/macos_errno; rm -rf $ME_D; mkdir -p $ME_D
+me_scan() {    # me_scan PROBE FLAGS... -> ME_O: the helper's line, or why there is none
+    local p=$1 e; shift
+    rm -f $ME_D/o
+    e=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" "$DIR/macos_errno/$p.kr" -o $ME_D/o 2>&1)
+    if [ ! -s $ME_D/o ]; then ME_O="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; return; fi
+    ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/o 2>&1)
+}
+me_row() {     # me_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$ME_NA" ]; then skip_row "$1" "$ME_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+ME_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 || ME_NA="needs python3 and llvm-objdump"
+
+# The arm64 --debug traps: Darwin takes the syscall number from x16, and the IR
+# divide / modulo traps loaded it into x8, so a trap repeated the last call
+# instead of ending the process. traps.kr has the four divide traps (u64 and
+# int64, / and %) and one bounds check; --legacy adds three checked additions.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_V in "ir|--emit=macho|5" "legacy|--legacy --emit=macho|8"; do
+        IFS='|' read -r ME_B ME_F ME_N <<< "$ME_V"
+        me_scan traps --arch=arm64 --debug $ME_F
+        case "$ME_O" in *" exit1_x16=$ME_N exit1_x8=0 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want exit1_x16=$ME_N exit1_x8=0;" ;; esac
+    done
+fi
+me_row macos_debug_divtrap_x16_arm64 "$ME_W" "every --debug trap loads its number into x16, IR and --legacy"
+
+# Control: nothing of this reaches Linux or Android.
+ME_W=""; ME_C=0
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android; do for ME_A in x86_64 arm64; do for ME_B in "" --legacy; do for ME_P in calls traps; do
+        ME_F=""; [ $ME_P = traps ] && ME_F=--debug
+        me_scan $ME_P --arch=$ME_A --target=$ME_T $ME_B $ME_F
+        case "$ME_O" in "traps=0 "*) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: no trap found;" ;;
+            "traps="*" fixed=0 "*" exit1_x16=0 "*) ME_C=$((ME_C + 1)) ;;
+            *) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: $ME_O;" ;; esac
+    done; done; done; done
+fi
+me_row linux_no_errno_fixup "$ME_W" "$ME_C Linux and Android images: no fixup, no x16 trap"
+rm -rf $ME_D
+
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
 # SAME compile as the image, so it equals the image byte for byte -- also for
