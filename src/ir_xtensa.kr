@@ -1813,7 +1813,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_ARG (51): move value to CALL0 arg register a2..a7 -----
-    // Mirror of ir_riscv.kr:1738. imm is the 0-based arg index (ir.kr:4057):
+    // Mirror of ir_riscv.kr:1738. imm is the 0-based arg index (ir.kr:4046):
     // < 6 = register arg in a2..a7 (CALL0 ABI — six arg registers, vs
     // riscv's eight a0-a7); >= 100 = direct physical AR target (ASM I/O
     // constraints); 6..99 = overflow arg (the 7th+), stored to the pre-
@@ -1861,7 +1861,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // ----- IR_CALL (50): call0 <target> with a callee-name fixup -----
     // Mirror of ir_riscv.kr:1618, but xtensa reaches the callee in a single
     // `call0` (24-bit, PC-relative ±512 KiB) rather than an auipc+jalr pair.
-    // src1 is the ARG COUNT (ir.kr:4078), NOT a vreg — never resolve it. imm
+    // src1 is the ARG COUNT (ir.kr:4067), NOT a vreg — never resolve it. imm
     // is the callee's name token. Emit a placeholder call0 (imm18=0) and
     // record [call0_site:u32, callee_tok:u32] into the shared fixup_table;
     // resolve_fixups_xtensa() patches the imm18 after every function is laid
@@ -2185,7 +2185,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // Mirror of ir_riscv.kr:1415. Offset is always 0 — struct/array offsets
     // are folded into a prior ADD by the IR lowering, so the address is
     // entirely in src1. Width can arrive in imm OR src2 (struct field
-    // loads reuse the src2 slot — ir.kr:4350/4388/4456 — the same as the
+    // loads reuse the src2 slot — ir.kr:4359/4397/4465 — the same as the
     // riscv/arm64 backends read it). l8ui/l16ui/l32i zero-extend (as riscv's
     // lbu/lhu/lw) unless ir.kr marks the load IR_LOAD_SX (width | 0x100,
     // #399: a declared int8/int16 value): a 2-byte one takes l16si
@@ -2510,7 +2510,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_FN_ADDR (86): dst = code address of a named function -----
-    // imm = the fn_addr("name") STRING-LITERAL token (ir.kr:3643). Same PIC
+    // imm = the fn_addr("name") STRING-LITERAL token (ir.kr:3632). Same PIC
     // sequence as STR_CONST/STATIC_ADDR, table_sel 2 (fn addrs), resolved
     // against the function's code offset in resolve_addr_fixups_xtensa (NO
     // remap — code_start is final, H1). One PIC site → one reserved pool word
@@ -2560,7 +2560,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
 
     // ----- IR_STACK_ADDR (32): dst = address of a compile-time local array -----
     // imm = byte offset within this function's stack-array region (rel_off,
-    // assigned by ir.kr:4805). The region sits directly above the spill
+    // assigned by ir.kr:4814). The region sits directly above the spill
     // slots — exactly matching the frame layout already folded into
     // cs_base/total_frame above (ir_xtensa_gen step 5):
     //     base_off = XT_OVERFLOW_RESERVE + ir_spill_count*4 + imm
@@ -2588,10 +2588,10 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/12537, mirror of ir_riscv.kr:1843-1894): dest =
+    // Semantics (ir.kr:95/12546, mirror of ir_riscv.kr:1843-1894): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
-    // the one emit site, ir.kr:2384). Assume-equal result preset AFTER the
+    // the one emit site, ir.kr:2373). Assume-equal result preset AFTER the
     // loop (not before, unlike the riscv/arm64 twins): every write to `d`
     // happens only at the two converging exit points (natural loop
     // exhaustion / len==0 guard-skip -> both "equal") or at the mismatch
@@ -2762,7 +2762,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_STRLEN (73): byte scan loop -----
-    // Semantics (ir.kr:80/3177, mirror of ir_riscv.kr:1750-1785): dest =
+    // Semantics (ir.kr:80/3166, mirror of ir_riscv.kr:1750-1785): dest =
     // length, src1 = NUL-terminated string pointer. cur=a8 (walking ptr),
     // start=a9 (fixed at the original ptr), byte tmp=a10. Loop scans cur
     // forward until a NUL byte (forward beqz -> END, placeholder + patch,
@@ -2795,7 +2795,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_STR_EQ (75): byte-by-byte string compare, no flags -----
-    // Semantics (ir.kr:82/3195, mirror of ir_riscv.kr:1787-1841): dest = 1
+    // Semantics (ir.kr:82/3184, mirror of ir_riscv.kr:1787-1841): dest = 1
     // if equal else 0, src1/src2 = pointers. Mirrors this file's IR_MEMCMP
     // (88) shape but with no length bound: loop body loads both bytes, a
     // mismatch (bne) jumps to NE, a shared NUL (beqz on byteA once bytes
@@ -2846,7 +2846,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_FMT_UINT (74): format uint to buffer -----
-    // Semantics (ir.kr:3185-3194, "fmt_uint(buf, val) -> IR_FMT_UINT"): dest
+    // Semantics (ir.kr:3174-3183, "fmt_uint(buf, val) -> IR_FMT_UINT"): dest
     // = digit count, src1 = output buffer pointer, src2 = value. Mirror of
     // ir_riscv.kr:2009-2083's two-pass shape, but re-budgeted for Xtensa's
     // narrower free-scratch set (a5,a8-a11 = 5 regs vs riscv's a0-a7 = 8):
@@ -2998,7 +2998,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         // SIMCALL: a2 = call number (SYS_exit = 1), a3 = status.
         //
         // The status is NOT in `imm` — `imm` is 231, the exit_group syscall
-        // number (ir.kr:2533). The status arrives in a2 via IR_ARG (op 51),
+        // number (ir.kr:2522). The status arrives in a2 via IR_ARG (op 51),
         // because XT_ARG0 = 2 and CALL0 passes arg0 in a2 (ir_xtensa.kr:21).
         //
         // ORDER IS LOAD-BEARING: copy a2 into a3 BEFORE overwriting a2 with
@@ -3690,7 +3690,7 @@ fn resolve_addr_fixups_xtensa(uint64 str_start, uint64 data_start) {
 }
 
 // table_sel 2 = fn addrs. payload is the fn_addr("name") STRING-LITERAL
-// token (ir.kr:3643), whose text carries the surrounding quotes ("dbl" = 5
+// token (ir.kr:3632), whose text carries the surrounding quotes ("dbl" = 5
 // bytes), so fn_lookup — which byte-compares via tok_text_eq (length-first)
 // against the bare fn identifier ("dbl" = 3 bytes) — NEVER matches. Strip
 // the quotes and byte-scan fn_table directly. Ported from

@@ -1974,8 +1974,7 @@ fn parse_primary() -> uint64 {
         // produce identical AST and identical IR, so without this flag the
         // warning could not tell them apart.
         //
-        // ONLY BinOp/Compare. data3 is free on those two (the inliner uses bit 1
-        // on BinOp, see inline_mark_narrow), but this branch
+        // ONLY BinOp/Compare. data3 is free on those two, but this branch
         // returns whatever parse_expr() produced -- and on FieldAccess (36)
         // codegen reads data3 as a NODE INDEX gated on kind alone, so setting
         // it to 1 makes the scan recurse into the Module node: `(p.x)` would

@@ -579,25 +579,15 @@ fn ir_wide_hi(uint64 v, uint64 bb) -> uint64 {
     return ones
 }
 
-// Bit 1 of data3 on a literal, a BinOp or a UnaryOp: the inliner put the node
-// where a uint8/uint16/uint32 parameter or result was (inline_mark_narrow), so
-// the value is that narrow one. Bit 0 on a BinOp is the parser's parenthesis.
-fn ir_node_narrowed(uint64 node) -> uint64 { return (ast_data3(node) & 2) >> 1 }
-
-fn ir_node_is_literal(uint64 node) -> uint64 {
-    if ast_kind(node) != 30 { return 0 }
-    return 1 - ir_node_narrowed(node)
-}
-
 // Tag `dest` = M - N, N a 32-bit literal, when it is below zero.
-fn ir_neg_literal(uint64 dest, uint64 node, uint64 m, uint64 n) {
-    if ir_wide_rules_on() == 0 || ir_node_narrowed(node) != 0 { return }
+fn ir_neg_literal(uint64 dest, uint64 m, uint64 n) {
+    if ir_wide_rules_on() == 0 { return }
     if m < n && n <= 0xFFFFFFFF { ir_vreg_wide_set(dest, 1) }
 }
 
-// Keep the high half of `dest`, the result of `node`, for whoever widens it.
-fn ir_keep_hi(uint64 dest, uint64 node) {
-    if ir_wide_rules_on() == 0 || ir_node_narrowed(node) != 0 { return }
+// Keep the high half of `dest` for whoever widens it.
+fn ir_keep_hi(uint64 dest) {
+    if ir_wide_rules_on() == 0 { return }
     if ir_vreg_i64_get(dest) == 0 { ir_vreg_wide_set(dest, 2) }
 }
 
@@ -2357,12 +2347,11 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         if target_word_size() == 4 && (ir_vreg_i64_get(lhs) != 0 || (ir_vreg_i64_get(rhs) != 0 && ir_op != IR_SHL && ir_op != IR_SHR && ir_op != IR_SAR)) {
             ir_vreg_i64_set(dest, 1)
         }
-        if ir_op == IR_SUB && ir_node_is_literal(lhs_node) != 0 {
-            if ir_node_is_literal(rhs_node) != 0 {
-                ir_neg_literal(dest, node, parse_int_token(ast_data1(lhs_node)), parse_int_token(ast_data1(rhs_node)))
-            } else { ir_keep_hi(dest, node) }
-        } else if (ir_vreg_wide_get(lhs) != 0 || ir_vreg_wide_get(rhs) != 0) && (ir_op == IR_ADD || ir_op == IR_SUB || ir_op == IR_MUL || ir_op == IR_AND || ir_op == IR_OR || ir_op == IR_XOR) {
-            ir_keep_hi(dest, node)
+        if ir_op == IR_SUB && ast_kind(lhs_node) == 30 && ast_kind(rhs_node) == 30 {
+            ir_neg_literal(dest, parse_int_token(ast_data1(lhs_node)), parse_int_token(ast_data1(rhs_node)))
+        } else if ir_op == IR_SUB && ast_kind(lhs_node) == 30 { ir_keep_hi(dest) }
+        else if (ir_vreg_wide_get(lhs) != 0 || ir_vreg_wide_get(rhs) != 0) && (ir_op == IR_ADD || ir_op == IR_SUB || ir_op == IR_MUL || ir_op == IR_AND || ir_op == IR_OR || ir_op == IR_XOR) {
+            ir_keep_hi(dest)
         }
         // `1 << u64_shift`: untyped IntLit LHS shifted by a 64-bit amount is 64-bit (e.g. 64-bit bitsets).
         if target_word_size() == 4 && ir_op == IR_SHL && ir_vreg_i64_get(rhs) != 0 && ast_kind(lhs_node) == 30 {
@@ -2498,8 +2487,8 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 ir_vreg_fkind_set(dest, src_fk)
             } else {
                 ir_emit(IR_NEG, dest, src, 0, 0, ir_current_bb)
-                if ir_node_is_literal(operand) != 0 { ir_neg_literal(dest, node, 0, parse_int_token(ast_data1(operand))) }
-                else { ir_keep_hi(dest, node) }
+                if ast_kind(operand) == 30 { ir_neg_literal(dest, 0, parse_int_token(ast_data1(operand))) }
+                else { ir_keep_hi(dest) }
                 if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
                     ir_vreg_i64_set(dest, 1)
                     ir_vreg_signed_set(dest, 1)
@@ -2513,7 +2502,7 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         } else if op_kind == 26 {
             // ~ (bitwise NOT)
             ir_emit(IR_NOT, dest, src, 0, 0, ir_current_bb)
-            ir_keep_hi(dest, node)
+            ir_keep_hi(dest)
             if target_word_size() == 4 && ir_vreg_i64_get(src) != 0 {
                 ir_vreg_i64_set(dest, 1)
             }
@@ -4333,6 +4322,26 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint64 val = sz
         uint64 dest = ir_new_vreg()
         ir_emit(IR_CONST, dest, 0, 0, val, ir_current_bb)
+        return dest
+    }
+
+    // IntCoerce (58): the conversion a call would have made where the inliner
+    // put an argument, a body local or a result. The COPY narrows, or fills the
+    // high half from the value's sign or widening rule (ir_legalize_i64). A
+    // value that already has the type keeps its vreg: the rotation matcher
+    // wants to see both uses of `x`.
+    if kind == 58 {
+        uint64 cw = ast_data1(node)
+        uint64 cs = ast_data2(node)
+        uint64 v = ir_lower_expr(ast_child(node))
+        uint64 vfk = ir_vreg_fkind_get(v)
+        if ir_fkind_is_float(vfk) != 0 { return v }
+        if ir_vreg_i64_get(v) == cw && ir_vreg_signed_get(v) == cs && ir_vreg_wide_get(v) == 0 { return v }
+        uint64 dest = ir_new_vreg()
+        ir_emit(IR_COPY, dest, v, 0, 0, ir_current_bb)
+        if vfk != 0 { ir_vreg_fkind_set(dest, vfk) }      // bool/char: how print formats it
+        if cw != 0 { ir_vreg_i64_set(dest, 1) }
+        if cs != 0 { ir_vreg_signed_set(dest, 1) }
         return dest
     }
 
