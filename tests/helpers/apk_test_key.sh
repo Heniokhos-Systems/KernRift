@@ -7,3 +7,21 @@ kr_apk_test_key() {
     chmod 600 "$1/kernrift/apk-signing.key"
     export XDG_CONFIG_HOME="$1"
 }
+
+# kr_apk_verify APK: apksigner's verdict on the signature, and APK_SIG for the
+# text of the row. apksigner is taken from PATH, else from the newest
+# build-tools of $ANDROID_HOME, $ANDROID_SDK_ROOT or ~/android-sdk; without one
+# the status is 0 and the text says that the signature was not looked at.
+kr_apk_verify() {
+    _kav=$(command -v apksigner || true)
+    for _kav_d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME:-}/android-sdk"; do
+        [ -z "$_kav" ] && [ -d "$_kav_d/build-tools" ] || continue
+        for _kav_t in "$_kav_d"/build-tools/*/apksigner; do
+            if [ -x "$_kav_t" ]; then _kav=$_kav_t; fi
+        done
+    done
+    APK_SIG="signature not checked: no apksigner"
+    [ -n "$_kav" ] || return 0
+    APK_SIG="signature verified by apksigner"
+    "$_kav" verify "$1" > /dev/null 2>&1
+}

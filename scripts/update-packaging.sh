@@ -23,9 +23,9 @@ cd "$ROOT"
 
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
-    VERSION=$(grep -oE 'krc [0-9]+\.[0-9]+\.[0-9]+ \(KernRift' src/main.kr | head -1 | awk '{print $2}')
+    VERSION=$(grep -oE 'krc [0-9]+\.[0-9]+\.[0-9]+ \(KernRift' src/main.kr | awk 'NR == 1 {print $2}')
 fi
-if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "FAIL: could not determine a version (got '$VERSION'); pass one explicitly" >&2
     exit 1
 fi
