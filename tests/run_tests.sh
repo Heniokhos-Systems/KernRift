@@ -44523,11 +44523,10 @@ lip_lines lip_diag_undeclared 1 3 "m.kr:2:14: error: use of undeclared identifie
      2 |   uint64 y = zz + 1
        |              ^~"
 
-# 115. HOME is found wherever it stands in the environment. krc once read only
-#      the first 4096 bytes of /proc/self/environ, so a HOME entry straddling
-#      byte 4096 was cut (and str_len ran off the end of the buffer), and one
-#      past it was never seen: the $HOME stdlib directory silently dropped out
-#      of the search path. (It walks the initial stack now, #164.)
+# 115. HOME is found wherever it stands in the environment. Only the first 4096
+#      bytes were searched once, so a HOME entry straddling byte 4096 was cut
+#      (and str_len ran off the end of the buffer), and one past it was never
+#      seen: the $HOME stdlib directory silently dropped out of the search path.
 lip_h="$LIP_D/home"
 mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
 printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"

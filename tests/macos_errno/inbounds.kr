@@ -2,8 +2,9 @@
 // when run with no arguments (exit 42), past the end of arr with four or more (the trap, exit 1).
 //
 // The check's "in bounds" branch used to land on the trap's svc instead of after it, so every
-// access that was fine repeated the last syscall. Here that is a one-byte write(1) whose result,
-// 1, is also the fd of the repeat: each spurious call puts one more byte on stdout.
+// access that was fine repeated the last syscall. After the store that is write(1, "x", 1): its
+// result, 1, is also the fd of the repeat, so stdout gets a second x. After the load the repeat is
+// a write to a bad fd (x0 holds an address by then): only a syscall count shows that one.
 static uint64 cli_argc = 0
 static u64[4] arr
 
