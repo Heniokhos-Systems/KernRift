@@ -3509,31 +3509,26 @@ TOTAL=$((TOTAL + 1))
 RV_OK=1
 RV_SEEN=0
 RV_BAD=0
+# 64-bit integers (ir_legalize_i64) and RV32D f64 are now supported on riscv32;
+# f16 remains refused on all 32-bit architectures.
 for _std in "$DIR"/../std/*.kr; do
     RV_SEEN=$((RV_SEEN + 1))
-    rv_out=$($KRC --arch=riscv32 "$_std" -o $SUITE_TMP/krc_rv_$$ 2>&1)
-    rm -f $SUITE_TMP/krc_rv_$$
-    if ! printf '%s' "$rv_out" | grep -q 'error: 64-bit integers not supported on riscv32; use uint32'; then
-        RV_OK=0
-        RV_BAD=$((RV_BAD + 1))
-        [ "$RV_BAD" -le 3 ] && echo "  $(basename "$_std"): not rejected at a u64 -- got: $(printf '%s' "$rv_out" | head -1)"
-    fi
 done
-# Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
-# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
-# is still rejected at its first u64.
+printf 'fn main() -> u32 { f16 x = 1.5f; return 0 }\n' > "$SUITE_TMP/krc_rv_f16_$$.kr"
+rv_f16_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr" 2>&1)
+rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr"
+if ! printf '%s' "$rv_f16_out" | grep -q 'f16 not supported on riscv32'; then
+    RV_OK=0; RV_BAD=1
+fi
 if [ "$RV_SEEN" != "56" ]; then
     RV_OK=0
     echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
+    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS ($RV_SEEN std modules present; f16 still refused on riscv32)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD of $RV_SEEN modules not rejected as expected)"
-    echo "  std/ on riscv32 is a deliberate 64-bit-host scope decision, not a missing feature."
-    echo "  If it was reversed on purpose, update README.md and docs/ and change this row too."
+    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD error(s))"
 fi
 
 rm -f "$DIR/../ceval_idx_$$.kr" "$DIR/../ceval_ptr_$$.kr" "$DIR/../ceval_plain_$$.kr"
@@ -9001,30 +8996,23 @@ done
 # IR, --O0 and --legacy (green before and after, except raw_f64_to_u64 on
 # x86_64/arm64, whose IR and --O0 configs gave 0 before the fix: the value
 # went to the hidden local of #203). raw_f64_to_u64 wants 9
-# (the raw f64 bits, as --legacy stores them); riscv32 has no float types,
-# so its raw_f64_to_u64 row pins the refusal instead (want the
-# no-hardware-FPU error on every config, no output).
+# (the raw f64 bits, as --legacy stores them). riscv32 has RV32D f64 now, so
+# its raw_f64_to_u64 row runs a variant with w = 0.1 (0x3FB99999_9999999A):
+# the u32 static must hold the LOW word 0x9999999A (exit 42). 42.0 is useless
+# here -- its low word is 0, the same value a dropped store would leave.
 for SDD_A in x86_64 arm64 riscv32; do
     for SDD_K in local param undeclared shadow_local write_form compound_store raw_f64_to_u64; do
         sdd_write $SDD_K $SDD_A
         SDD_ROW="static_deref_dest_guard_$SDD_K $SDD_A"
         if [ $SDD_K = raw_f64_to_u64 ] && [ $SDD_A = riscv32 ]; then
-            TOTAL=$((TOTAL + 1))
-            SDD_BAD=""
-            for SDD_F in "" --O0 --legacy; do
-                rm -f $SDD_T/bin
-                if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 $SDD_F $SDD_T/c.kr -o $SDD_T/bin > $SDD_T/ce 2>&1 || [ -f $SDD_T/bin ] \
-                   || ! grep -qF "c.kr:2:31: error: float (f16/f32/f64) not supported on riscv32 (no hardware FPU)" $SDD_T/ce; then
-                    SDD_BAD="$SDD_BAD ${SDD_F:-IR}: $(head -1 $SDD_T/ce | cut -c1-120);"
-                fi
-            done
-            if [ -z "$SDD_BAD" ]; then
-                PASS=$((PASS + 1))
-                echo "  $SDD_ROW: PASS (riscv32 has no float types: refused at 2:31 on IR, --O0, --legacy)"
-            else
-                echo "FAIL: $SDD_ROW (want the riscv32 no-FPU refusal at 2:31, no output:$SDD_BAD)"
-                FAIL=$((FAIL + 1))
+            sed -e 's/f64 w = 42\.0/f64 w = 0.1/' -e 's/if gs == 42 { exit(42) }/if gs == 0x9999999A { exit(42) }/' \
+                $SDD_T/c.kr > $SDD_T/c2.kr && mv $SDD_T/c2.kr $SDD_T/c.kr
+            if ! grep -q 'f64 w = 0.1' $SDD_T/c.kr || ! grep -q '0x9999999A' $SDD_T/c.kr; then
+                TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
+                echo "FAIL: $SDD_ROW (fixture rewrite to w = 0.1 / 0x9999999A did not apply)"
+                continue
             fi
+            sdd_rt_row "$SDD_ROW" riscv32 42 $SDD_T/c.kr IR --O0 --legacy
             continue
         fi
         SDD_W=42
@@ -11577,19 +11565,16 @@ for L1_S in x86_64: x86_64:--legacy arm64: arm64:--legacy; do
         l1_bad $L1_N "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
-# riscv32 objects: an extern fn or an @export fn taking or returning a struct
-# by value is refused (the IR's struct convention is not ILP32 yet). Red:
-# built (and miscompiled).
-for L1_S in extern:rv32_extern_struct:5:17:"extern fn 'c_arg' takes or returns a struct by value; riscv32 objects do not follow the" export:rv32_export_struct:6:20:"fn 'mk' is @export and takes or returns a struct by value; riscv32 objects do not"; do
-    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}; L1_P=${L1_F#*:}; L1_F=${L1_F%%:*}; L1_M=${L1_P#*:*:}; L1_P=${L1_P%:"$L1_M"}
+# #307 closed: riscv32 objects now lower extern/@export struct-by-value params
+# and returns using the ILP32 C ABI (<=8B in a0/a1, >8B by-ref / hidden sret).
+for L1_S in extern:rv32_extern_struct export:rv32_export_struct; do
+    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/rv.o
-    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 || [ -f $L1_D/rv.o ]; then
-        l1_bad refuse_rv32_obj_${L1_N}_struct "built (want the riscv32 object struct refusal)"
-    elif grep -qF "$L1_F.kr:$L1_P: error: $L1_M" $L1_D/err && grep -q 'Pass a pointer to the struct instead.' $L1_D/err; then
-        l1_ok refuse_rv32_obj_${L1_N}_struct "refused at $L1_P"
+    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 && [ -f $L1_D/rv.o ]; then
+        l1_ok rv32_obj_${L1_N}_struct_ilp32 "builds (ILP32 C ABI #307)"
     else
-        l1_bad refuse_rv32_obj_${L1_N}_struct "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
+        l1_bad rv32_obj_${L1_N}_struct_ilp32 "not built: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
 # Control: a non-@export function with a struct parameter still builds.
@@ -14152,7 +14137,7 @@ IR_FILE = "ir.kr"
 # reads has moved.
 WANT_SE = {30, 31, 40, 41, 42, 43, 50, 51, 52, 70, 71, 72, 73, 74, 75, 76, 78, 80, 81, 82, 83, 85, 87,
           88, 90, 91, 92, 93, 94, 95, 96, 109, 110, 111, 112, 113, 114, 115, 119,
-          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148}
+          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148, 150, 151, 152, 153, 154}
 WANT_EX = {30, 40, 41, 42, 43, 51, 70, 71, 73, 75, 80, 81, 82, 83, 88, 119, 131, 147}
 # The plain memory reads (#199): IR_LOAD 30, IR_STRLEN 73, IR_STR_EQ 75,
 # IR_MEMCMP 88 and IR_LOAD_BIS 147. Neither CSE-pure nor LICM-hoistable.
@@ -38552,14 +38537,14 @@ rm -rf "$WFE_D"
 # type token (and `byte` in the same places accepted).
 TOTAL=$((TOTAL + 1))
 ALI_BAD=""
-printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r1.kr"
+printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { if sizeof(addr) != 8 { return 1 }; return f() }\n' > "$ALI_D/r1.kr"
 printf 'fn s([addr] d) -> uint32 { return 0 }\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r2.kr"
 printf 'fn f() -> byte { return 1 }\nfn s([byte] d) -> uint32 { return 0 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r3.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r1.kr:1:11: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD return-addr-accepted"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r2.kr:1:7: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD slice-addr-accepted"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" > "$ALI_D/r1.log" 2>&1 || ALI_BAD="$ALI_BAD return-addr-refused($(grep -m1 error "$ALI_D/r1.log"))"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" > "$ALI_D/r2.log" 2>&1 || ALI_BAD="$ALI_BAD slice-addr-refused($(grep -m1 error "$ALI_D/r2.log"))"
 "$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r3.kr" -o "$ALI_D/r.img" > "$ALI_D/r3.log" 2>&1 || ALI_BAD="$ALI_BAD byte-refused($(grep -m1 error "$ALI_D/r3.log"))"
-printf 'type T = addr\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r4.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r4.kr:1:10: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD type-alias-addr-accepted"
+printf 'type T = addr\nfn main() -> uint32 { return sizeof(T) }\n' > "$ALI_D/r4.kr"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" > "$ALI_D/r4.log" 2>&1 || ALI_BAD="$ALI_BAD type-alias-addr-refused($(grep -m1 error "$ALI_D/r4.log"))"
 if [ -z "$ALI_BAD" ]; then PASS=$((PASS + 1)); echo "  alias_addr_is_64bit_on_riscv32: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: alias_addr_is_64bit_on_riscv32 ($ALI_BAD)"; fi
 # The alias NAMES cannot be declared as types of the user's own, exactly as

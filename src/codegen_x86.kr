@@ -1,0 +1,568 @@
+// codegen_x86.kr — 32-bit IA-32 (i386/i686) ELF32 emission for target_arch == 5:
+// Elf32 executable headers (vaddr 0x08048000, EM_386 = 3) and Elf32
+// relocatable (.o) writer (R_386_PC32 = 2).
+
+static uint64 X86_LOAD_BASE = 0x08048000
+
+fn emit_elf_header_x86() {
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)  // \x7F E L F
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)        // ELFCLASS32, LSB, EV_CURRENT, SYSV
+    uint64 i = 0
+    while i < 8 { emit_byte(0); i = i + 1 }
+    emit_u16_le(2)          // e_type = ET_EXEC
+    emit_u16_le(3)          // e_machine = EM_386
+    emit_u32_le(1)          // e_version
+    emit_u32_le(0)          // e_entry (u32; patched at offset 24)
+    emit_u32_le(52)         // e_phoff = 52
+    emit_u32_le(0)          // e_shoff = 0
+    emit_u32_le(0)          // e_flags = 0
+    emit_u16_le(52)         // e_ehsize
+    emit_u16_le(32)         // e_phentsize
+    emit_u16_le(1)          // e_phnum
+    emit_u16_le(0)          // e_shentsize
+    emit_u16_le(0)          // e_shnum
+    emit_u16_le(0)          // e_shstrndx
+}
+
+fn emit_program_header_x86(uint64 text_size) {
+    uint64 total = 84 + text_size
+    emit_u32_le(1)               // p_type = PT_LOAD
+    emit_u32_le(0)               // p_offset = 0
+    emit_u32_le(X86_LOAD_BASE)   // p_vaddr = 0x08048000
+    emit_u32_le(X86_LOAD_BASE)   // p_paddr
+    emit_u32_le(total)           // p_filesz (offset 68; patched)
+    emit_u32_le(total)           // p_memsz  (offset 72; patched)
+    emit_u32_le(7)               // p_flags = PF_R | PF_W | PF_X
+    emit_u32_le(0x1000)          // p_align
+}
+
+// Elf32 relocatable (.o) writer for i386 (EM_386 = 3).
+// Relocations use SHT_REL (8-byte Elf32_Rel) with R_386_PC32 (2).
+fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
+    uint64 blob_len = out_len
+    uint64 blob = cg_alloc(blob_len + 16)
+    memcpy(blob, out_buf, blob_len)
+    out_len = 0
+
+    uint64 has_relocs = 0
+    if extern_call_count > 0 { has_relocs = 1 }
+
+    uint64 shstrtab_size = 55
+    if has_relocs != 0 { shstrtab_size = 65 }
+
+    uint64 strtab_buf = cg_alloc(16384)
+    uint64 strtab_len = 1
+    store8(strtab_buf, 0)
+
+    uint64 name_offsets = cg_alloc((fn_count + 1) * 8)
+    uint64 fi = 0
+    while fi < fn_count {
+        uint64 fe = fn_table + fi * 8
+        uint32 tok32 = 0
+        unsafe { *(fe as uint32) -> tok32 }
+        uint64 ws = tok32
+        store64(name_offsets + fi * 8, strtab_len)
+        uint64 nstart = tok_text_start(ws)
+        uint64 nlen = tok_text_len(ws)
+        memcpy(strtab_buf + strtab_len, cg_source + nstart, nlen)
+        strtab_len = strtab_len + nlen
+        store8(strtab_buf + strtab_len, 0)
+        strtab_len = strtab_len + 1
+        fi = fi + 1
+    }
+
+    uint64 ext_name_offsets = 0
+    if extern_fn_count > 0 {
+        ext_name_offsets = cg_alloc(extern_fn_count * 8)
+        uint64 ei = 0
+        while ei < extern_fn_count {
+            uint64 xe = extern_fn_table + ei * 8
+            uint32 xtok = 0
+            unsafe { *(xe as uint32) -> xtok }
+            uint64 wx = xtok
+            store64(ext_name_offsets + ei * 8, strtab_len)
+            uint64 xstart = tok_text_start(wx)
+            uint64 xlen = tok_text_len(wx)
+            memcpy(strtab_buf + strtab_len, cg_source + xstart, xlen)
+            strtab_len = strtab_len + xlen
+            store8(strtab_buf + strtab_len, 0)
+            strtab_len = strtab_len + 1
+            ei = ei + 1
+        }
+    }
+
+    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 symtab_size = sym_count * 16
+    uint64 rel_size = extern_call_count * 8
+    uint64 shnum = 7
+    if has_relocs != 0 { shnum = 8 }
+
+    uint64 text_off = 52
+    uint64 data_off = (text_off + text_len + 3) & ~3
+    uint64 symtab_off = (data_off + data_len + 3) & ~3
+    uint64 strtab_off = symtab_off + symtab_size
+    uint64 shstrtab_off = (strtab_off + strtab_len + 3) & ~3
+    uint64 rel_off = (shstrtab_off + shstrtab_size + 3) & ~3
+    uint64 shdr_off = rel_off
+    if has_relocs != 0 { shdr_off = (rel_off + rel_size + 3) & ~3 }
+
+    // 1. Elf32_Ehdr (52 bytes)
+    emit_byte(0x7F); emit_byte(69); emit_byte(76); emit_byte(70)
+    emit_byte(1); emit_byte(1); emit_byte(1); emit_byte(0)
+    uint64 zi = 0
+    while zi < 8 { emit_byte(0); zi = zi + 1 }
+    emit_u16_le(1)          // ET_REL
+    emit_u16_le(3)          // EM_386
+    emit_u32_le(1)          // EV_CURRENT
+    emit_u32_le(0)          // e_entry
+    emit_u32_le(0)          // e_phoff
+    emit_u32_le(shdr_off)   // e_shoff
+    emit_u32_le(0)          // e_flags
+    emit_u16_le(52)         // e_ehsize
+    emit_u16_le(0)          // e_phentsize
+    emit_u16_le(0)          // e_phnum
+    emit_u16_le(40)         // e_shentsize
+    emit_u16_le(shnum)      // e_shnum
+    emit_u16_le(5)          // e_shstrndx = .shstrtab
+
+    // 2. .text
+    uint64 bi = 0
+    while bi < text_len {
+        uint8 b = 0
+        unsafe { *((blob + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < data_off { emit_byte(0) }
+
+    // 3. .data
+    bi = 0
+    while bi < data_len {
+        uint8 b = 0
+        unsafe { *((blob + text_len + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < symtab_off { emit_byte(0) }
+
+    // 4. .symtab (Elf32_Sym = 16 bytes)
+    zi = 0
+    while zi < 16 { emit_byte(0); zi = zi + 1 }
+    fi = 0
+    while fi < fn_count {
+        uint64 fe = fn_table + fi * 8
+        uint32 foff = 0
+        unsafe { *((fe + 4) as uint32) -> foff }
+        emit_u32_le(load64(name_offsets + fi * 8))
+        emit_u32_le(foff)
+        emit_u32_le(0)
+        emit_byte(0x12)     // STB_GLOBAL | STT_FUNC
+        emit_byte(0)
+        emit_u16_le(1)      // .text
+        fi = fi + 1
+    }
+    uint64 xi = 0
+    while xi < extern_fn_count {
+        emit_u32_le(load64(ext_name_offsets + xi * 8))
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_byte(0x10)     // STB_GLOBAL | STT_NOTYPE
+        emit_byte(0)
+        emit_u16_le(0)      // SHN_UNDEF
+        xi = xi + 1
+    }
+
+    // 5. .strtab
+    bi = 0
+    while bi < strtab_len {
+        uint8 b = 0
+        unsafe { *((strtab_buf + bi) as uint8) -> b }
+        emit_byte(b)
+        bi = bi + 1
+    }
+    while out_len < shstrtab_off { emit_byte(0) }
+
+    // 6. .shstrtab
+    emit_byte(0)
+    so_emit_cstr(".text")
+    so_emit_cstr(".data")
+    so_emit_cstr(".symtab")
+    so_emit_cstr(".strtab")
+    so_emit_cstr(".shstrtab")
+    so_emit_cstr(".note.GNU-stack")
+    if has_relocs != 0 { so_emit_cstr(".rel.text") }
+    while out_len < rel_off { emit_byte(0) }
+
+    // 7. .rel.text (Elf32_Rel = 8 bytes: r_offset, r_info = (sym << 8) | R_386_PC32(2))
+    if has_relocs != 0 {
+        uint64 ri = 0
+        while ri < extern_call_count {
+            uint64 re = extern_call_sites + ri * 16
+            uint32 roff = 0
+            uint32 eidx = 0
+            unsafe { *(re as uint32) -> roff }
+            unsafe { *((re + 4) as uint32) -> eidx }
+            uint64 sym_idx = 1 + fn_count + eidx
+            emit_u32_le(roff)
+            emit_u32_le((sym_idx << 8) | 2) // R_386_PC32 = 2
+            ri = ri + 1
+        }
+        while out_len < shdr_off { emit_byte(0) }
+    }
+
+    // 8. Section Headers (Elf32_Shdr = 40 bytes each)
+    zi = 0
+    while zi < 40 { emit_byte(0); zi = zi + 1 }
+    // 1: .text
+    emit_u32_le(1); emit_u32_le(1); emit_u32_le(6); emit_u32_le(0)
+    emit_u32_le(text_off); emit_u32_le(text_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(16); emit_u32_le(0)
+    // 2: .data
+    emit_u32_le(7); emit_u32_le(1); emit_u32_le(3); emit_u32_le(0)
+    emit_u32_le(data_off); emit_u32_le(data_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(4); emit_u32_le(0)
+    // 3: .symtab
+    emit_u32_le(13); emit_u32_le(2); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(symtab_off); emit_u32_le(symtab_size); emit_u32_le(4); emit_u32_le(1)
+    emit_u32_le(4); emit_u32_le(16)
+    // 4: .strtab
+    emit_u32_le(21); emit_u32_le(3); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(strtab_off); emit_u32_le(strtab_len); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 5: .shstrtab
+    emit_u32_le(29); emit_u32_le(3); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(shstrtab_off); emit_u32_le(shstrtab_size); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 6: .note.GNU-stack
+    emit_u32_le(39); emit_u32_le(1); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(shdr_off); emit_u32_le(0); emit_u32_le(0); emit_u32_le(0)
+    emit_u32_le(1); emit_u32_le(0)
+    // 7: .rel.text
+    if has_relocs != 0 {
+        emit_u32_le(55); emit_u32_le(9); emit_u32_le(0x40); emit_u32_le(0)
+        emit_u32_le(rel_off); emit_u32_le(rel_size); emit_u32_le(3); emit_u32_le(1)
+        emit_u32_le(4); emit_u32_le(8)
+    }
+}
+
+// ============================================================================
+// Win32 PE32 (IMAGE_FILE_MACHINE_I386 = 0x014C, PE32 Optional Magic = 0x010B)
+// Fixed ImageBase = 0x00400000, .text RVA = 0x1000 @ file offset 0x200.
+// File offset -> Win32 VA = 0x00400E00 + file_off.
+// ============================================================================
+
+static uint64 x86_pe_iat_fixups = 0
+static uint64 x86_pe_iat_count  = 0
+static uint64 x86_pe_iat_cap    = 0
+
+fn x86_win_iat_call(uint64 slot) {
+    // call dword ptr [imm32] (FF 15 disp32) — patched in pe_finalize_x86
+    if x86_pe_iat_cap == 0 {
+        x86_pe_iat_cap = 1024
+        x86_pe_iat_fixups = cg_alloc_or_die(x86_pe_iat_cap * 8, "x86 pe iat fixups")
+    } else if x86_pe_iat_count >= x86_pe_iat_cap {
+        uint64 new_cap = x86_pe_iat_cap * 2
+        uint64 new_buf = cg_alloc_or_die(new_cap * 8, "x86 pe iat fixups grow")
+        memcpy(new_buf, x86_pe_iat_fixups, x86_pe_iat_cap * 8)
+        dealloc(x86_pe_iat_fixups)
+        x86_pe_iat_fixups = new_buf
+        x86_pe_iat_cap = new_cap
+    }
+    emit_byte(0xFF); emit_byte(0x15)
+    uint64 site = out_len
+    emit_u32_le(0)
+    uint64 ep = x86_pe_iat_fixups + x86_pe_iat_count * 8
+    uint32 s32 = site; uint32 sl32 = slot
+    unsafe { *(ep as uint32) = s32 }
+    unsafe { *((ep + 4) as uint32) = sl32 }
+    x86_pe_iat_count = x86_pe_iat_count + 1
+}
+
+fn x86_pe_emit_cstr(uint64 s) {
+    uint64 i = 0
+    while true {
+        uint8 c = 0
+        unsafe { *((s + i) as uint8) -> c }
+        emit_byte(c)
+        if c == 0 { break }
+        i = i + 1
+    }
+}
+
+fn emit_pe_headers_x86() -> uint64 {
+    x86_pe_iat_count = 0
+
+    // ---- DOS Header [0..64) ----
+    emit_byte(77); emit_byte(90) // "MZ"
+    uint64 i = 2
+    while i < 60 { emit_byte(0); i = i + 1 }
+    emit_u32_le(64)              // e_lfanew = 64
+
+    // ---- PE Signature [64..68) ----
+    emit_byte(80); emit_byte(69); emit_byte(0); emit_byte(0) // "PE\0\0"
+
+    // ---- COFF FileHeader [68..88) ----
+    emit_u16_le(0x014C)          // Machine = IMAGE_FILE_MACHINE_I386
+    emit_u16_le(2)               // NumberOfSections (.text, .idata)
+    emit_u32_le(0)               // TimeDateStamp
+    emit_u32_le(0)               // PointerToSymbolTable
+    emit_u32_le(0)               // NumberOfSymbols
+    emit_u16_le(224)             // SizeOfOptionalHeader (PE32 = 0xE0)
+    emit_u16_le(0x0102)          // Characteristics = EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+    // ---- Optional Header PE32 [88..312) ----
+    emit_u16_le(0x010B)          // Magic = PE32
+    emit_byte(1); emit_byte(0)   // LinkerVersion 1.0
+    emit_u32_le(0)               // @92  SizeOfCode (patched)
+    emit_u32_le(0)               // @96  SizeOfInitializedData (patched)
+    emit_u32_le(0)               // @100 SizeOfUninitializedData
+    emit_u32_le(0x1000)          // @104 AddressOfEntryPoint (patched)
+    emit_u32_le(0x1000)          // @108 BaseOfCode
+    emit_u32_le(0x2000)          // @112 BaseOfData (patched)
+    emit_u32_le(0x00400000)      // @116 ImageBase
+    emit_u32_le(0x1000)          // @120 SectionAlignment
+    emit_u32_le(0x200)           // @124 FileAlignment
+    emit_u16_le(6); emit_u16_le(0) // OSVersion 6.0
+    emit_u16_le(0); emit_u16_le(0) // ImageVersion
+    emit_u16_le(6); emit_u16_le(0) // SubsystemVersion 6.0
+    emit_u32_le(0)               // Win32VersionValue
+    emit_u32_le(0x3000)          // @144 SizeOfImage (patched)
+    emit_u32_le(0x200)           // @148 SizeOfHeaders
+    emit_u32_le(0)               // @152 CheckSum
+    emit_u16_le(3)               // @156 Subsystem = WINDOWS_CUI
+    emit_u16_le(0x0100)          // @158 DllCharacteristics = NX_COMPAT (non-ASLR)
+    emit_u32_le(0x800000)        // SizeOfStackReserve (8 MiB)
+    emit_u32_le(0x100000)        // SizeOfStackCommit (1 MiB, avoids >4KB frame guard-page fault)
+    emit_u32_le(0x100000)        // SizeOfHeapReserve
+    emit_u32_le(0x1000)          // SizeOfHeapCommit
+    emit_u32_le(0)               // LoaderFlags
+    emit_u32_le(16)              // NumberOfRvaAndSizes
+    // 16 DataDirectories [184..312): Import @192, IAT @280
+    i = 0
+    while i < 32 { emit_u32_le(0); i = i + 1 }
+
+    // ---- Section 0: .text [312..352) ----
+    emit_byte(46); emit_byte(116); emit_byte(101); emit_byte(120); emit_byte(116)
+    emit_byte(0); emit_byte(0); emit_byte(0)
+    emit_u32_le(0)               // @320 VirtualSize (patched)
+    emit_u32_le(0x1000)          // @324 VirtualAddress
+    emit_u32_le(0)               // @328 SizeOfRawData (patched)
+    emit_u32_le(0x200)           // @332 PointerToRawData
+    emit_u32_le(0); emit_u32_le(0); emit_u16_le(0); emit_u16_le(0)
+    emit_u32_le(0xE0000020)      // CODE | EXEC | READ | WRITE
+
+    // ---- Section 1: .idata [352..392) ----
+    emit_byte(46); emit_byte(105); emit_byte(100); emit_byte(97); emit_byte(116); emit_byte(97)
+    emit_byte(0); emit_byte(0)
+    emit_u32_le(0)               // @360 VirtualSize (patched)
+    emit_u32_le(0x2000)          // @364 VirtualAddress (patched)
+    emit_u32_le(0)               // @368 SizeOfRawData (patched)
+    emit_u32_le(0)               // @372 PointerToRawData (patched)
+    emit_u32_le(0); emit_u32_le(0); emit_u16_le(0); emit_u16_le(0)
+    emit_u32_le(0xC0000040)      // INITIALIZED_DATA | READ | WRITE
+
+    // Pad headers to 0x200
+    while out_len < 0x200 { emit_byte(0) }
+    return 0x200
+}
+
+fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
+    uint64 text_vsize = text_size
+    if text_vsize == 0 { text_vsize = 1 }
+    // Pad .text to FileAlignment (0x200)
+    while (out_len & 0x1FF) != 0 { emit_byte(0) }
+    uint64 text_raw = out_len - text_start
+    uint64 idata_file_off = out_len
+    uint64 text_pages = (text_vsize + 0xFFF) & ~0xFFF
+    uint64 idata_rva = 0x1000 + text_pages
+
+    // ---- Emit .idata (KERNEL32.DLL: 12 imports: ExitProcess, GetStdHandle, WriteFile,
+    // VirtualAlloc, VirtualFree, CreateFileA, ReadFile, GetFileSize, CloseHandle, GetTickCount,
+    // GetCommandLineA, GetModuleFileNameA) ----
+    uint64 ilt_rva = idata_rva + 40
+    uint64 iat_rva = idata_rva + 92
+    uint64 dll_rva = idata_rva + 144
+
+    // Import Descriptor 0 (KERNEL32.DLL) [0..20)
+    emit_u32_le(ilt_rva)         // OriginalFirstThunk
+    emit_u32_le(0)               // TimeDateStamp
+    emit_u32_le(0)               // ForwarderChain
+    emit_u32_le(dll_rva)         // Name
+    emit_u32_le(iat_rva)         // FirstThunk
+    // Null Import Descriptor [20..40)
+    uint64 z = 0
+    while z < 5 { emit_u32_le(0); z = z + 1 }
+
+    // Reserve ILT [40..92) and IAT [92..144) (13 x u32 each)
+    uint64 ilt_file = out_len
+    z = 0; while z < 13 { emit_u32_le(0); z = z + 1 }
+    uint64 iat_file = out_len
+    z = 0; while z < 13 { emit_u32_le(0); z = z + 1 }
+
+    // DLL Name [144..160)
+    x86_pe_emit_cstr("KERNEL32.DLL")
+    while out_len < idata_file_off + 160 { emit_byte(0) }
+
+    // Hint/Name entries for slots 0..11
+    uint64 hn0 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("ExitProcess")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn1 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetStdHandle")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn2 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("WriteFile")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn3 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("VirtualAlloc")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn4 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("VirtualFree")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn5 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("CreateFileA")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn6 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("ReadFile")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn7 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetFileSize")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn8 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("CloseHandle")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn9 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetTickCount")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn10 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetCommandLineA")
+    if (out_len & 1) != 0 { emit_byte(0) }
+    uint64 hn11 = idata_rva + (out_len - idata_file_off)
+    emit_u16_le(0); x86_pe_emit_cstr("GetModuleFileNameA")
+    if (out_len & 1) != 0 { emit_byte(0) }
+
+    patch_u32(ilt_file + 0,  hn0);  patch_u32(iat_file + 0,  hn0)
+    patch_u32(ilt_file + 4,  hn1);  patch_u32(iat_file + 4,  hn1)
+    patch_u32(ilt_file + 8,  hn2);  patch_u32(iat_file + 8,  hn2)
+    patch_u32(ilt_file + 12, hn3);  patch_u32(iat_file + 12, hn3)
+    patch_u32(ilt_file + 16, hn4);  patch_u32(iat_file + 16, hn4)
+    patch_u32(ilt_file + 20, hn5);  patch_u32(iat_file + 20, hn5)
+    patch_u32(ilt_file + 24, hn6);  patch_u32(iat_file + 24, hn6)
+    patch_u32(ilt_file + 28, hn7);  patch_u32(iat_file + 28, hn7)
+    patch_u32(ilt_file + 32, hn8);  patch_u32(iat_file + 32, hn8)
+    patch_u32(ilt_file + 36, hn9);  patch_u32(iat_file + 36, hn9)
+    patch_u32(ilt_file + 40, hn10); patch_u32(iat_file + 40, hn10)
+    patch_u32(ilt_file + 44, hn11); patch_u32(iat_file + 44, hn11)
+
+    uint64 idata_vsize = out_len - idata_file_off
+    while (out_len & 0x1FF) != 0 { emit_byte(0) }
+    uint64 idata_raw = out_len - idata_file_off
+    uint64 idata_pages = (idata_vsize + 0xFFF) & ~0xFFF
+    uint64 image_size = idata_rva + idata_pages
+
+    // Patch all x86_win_iat_call sites -> VA = 0x00400000 + iat_rva + slot * 4
+    uint64 fi = 0
+    while fi < x86_pe_iat_count {
+        uint64 ep = x86_pe_iat_fixups + fi * 8
+        uint32 site = 0; uint32 slot = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> slot }
+        patch_u32(site, (0x00400000 + iat_rva + slot * 4) & 0xFFFFFFFF)
+        fi = fi + 1
+    }
+
+    // Patch Optional Header + Section Headers
+    uint64 entry_rva = 0x1000 + (entry_off - text_start)
+    patch_u32(92,  text_raw)         // SizeOfCode
+    patch_u32(96,  idata_raw)        // SizeOfInitializedData
+    patch_u32(104, entry_rva)        // AddressOfEntryPoint
+    patch_u32(112, idata_rva)        // BaseOfData
+    patch_u32(144, image_size)       // SizeOfImage
+    patch_u32(192, idata_rva)        // DataDir[1] Import RVA
+    patch_u32(196, idata_vsize)      // DataDir[1] Import Size
+    patch_u32(280, iat_rva)          // DataDir[12] IAT RVA
+    patch_u32(284, 44)               // DataDir[12] IAT Size (11 * 4)
+
+    patch_u32(320, text_vsize)       // .text VirtualSize
+    patch_u32(328, text_raw)         // .text SizeOfRawData
+    patch_u32(360, idata_vsize)      // .idata VirtualSize
+    patch_u32(364, idata_rva)        // .idata VirtualAddress
+    patch_u32(368, idata_raw)        // .idata SizeOfRawData
+    patch_u32(372, idata_file_off)   // .idata PointerToRawData
+}
+
+// ============================================================================
+// x86 (IA-32 / i686) Disassembler for --emit=asm
+// ============================================================================
+
+fn x86_32_write_hex(uint64 fd, uint64 v, uint64 digits) {
+    uint8[16] buf
+    uint64 i = digits
+    while i > 0 {
+        i = i - 1
+        uint64 nib = v & 0xF
+        uint8 ch = 48 + nib
+        if nib >= 10 { ch = 87 + nib }
+        unsafe { *((buf + i) as uint8) = ch }
+        v = v >> 4
+    }
+    write(fd, buf, digits)
+}
+
+fn x86_32_reg_name(uint64 fd, uint64 r) {
+    if r == 0 { write(fd, "eax", 3); return }
+    if r == 1 { write(fd, "ecx", 3); return }
+    if r == 2 { write(fd, "edx", 3); return }
+    if r == 3 { write(fd, "ebx", 3); return }
+    if r == 4 { write(fd, "esp", 3); return }
+    if r == 5 { write(fd, "ebp", 3); return }
+    if r == 6 { write(fd, "esi", 3); return }
+    write(fd, "edi", 3)
+}
+
+fn x86_32_disasm_at(uint64 fd, uint64 pos, uint64 text_start) -> uint64 {
+    uint64 rel = pos - text_start
+    write(fd, "  ", 2)
+    x86_32_write_hex(fd, rel, 6)
+    write(fd, ": ", 2)
+    uint8 b0 = 0
+    unsafe { *((out_buf + pos) as uint8) -> b0 }
+    x86_32_write_hex(fd, b0, 2)
+    write(fd, "  ", 2)
+
+    if b0 == 0xC3 { write(fd, "ret\n", 4); return 1 }
+    if b0 == 0x90 { write(fd, "nop\n", 4); return 1 }
+    if b0 >= 0x50 && b0 <= 0x57 {
+        write(fd, "push ", 5); x86_32_reg_name(fd, b0 - 0x50); write(fd, "\n", 1); return 1
+    }
+    if b0 >= 0x58 && b0 <= 0x5F {
+        write(fd, "pop ", 4); x86_32_reg_name(fd, b0 - 0x58); write(fd, "\n", 1); return 1
+    }
+    if b0 >= 0xB8 && b0 <= 0xBF {
+        uint32 imm = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> imm }
+        write(fd, "mov ", 4); x86_32_reg_name(fd, b0 - 0xB8); write(fd, ", 0x", 4); x86_32_write_hex(fd, imm, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xE8 {
+        uint32 d = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> d }
+        write(fd, "call rel32 0x", 13); x86_32_write_hex(fd, d, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xE9 {
+        uint32 d = 0
+        unsafe { *((out_buf + pos + 1) as uint32) -> d }
+        write(fd, "jmp rel32 0x", 12); x86_32_write_hex(fd, d, 8); write(fd, "\n", 1); return 5
+    }
+    if b0 == 0xCD {
+        uint8 iv = 0
+        unsafe { *((out_buf + pos + 1) as uint8) -> iv }
+        write(fd, "int 0x", 6); x86_32_write_hex(fd, iv, 2); write(fd, "\n", 1); return 2
+    }
+    if b0 == 0xEB {
+        uint8 d = 0
+        unsafe { *((out_buf + pos + 1) as uint8) -> d }
+        write(fd, "jmp short 0x", 12); x86_32_write_hex(fd, d, 2); write(fd, "\n", 1); return 2
+    }
+    write(fd, ".byte 0x", 8); x86_32_write_hex(fd, b0, 2); write(fd, "\n", 1)
+    return 1
+}

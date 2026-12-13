@@ -356,8 +356,10 @@ won't sneak in behind your back, even as the language evolves. See the
 |------|--------------|
 | `krc <file.kr>` | Compile a source file (to a fat binary by default). |
 | `krc --arch=x86_64 <file.kr>` | Compile for a single architecture — native ELF. |
-| `krc --arch=riscv32 <file.kr>` | Compile for 32-bit RISC-V (hosted Linux ELF32). |
-| `krc --arch=riscv32 --freestanding <file.kr>` | Bare-metal RV32IMC flat blob, entry at offset 0. |
+| `krc --arch=arm32 <file.kr>` | Compile for ARM32 (ARMv7-A + VFPv3-D16 Linux ELF32; also `--emit=so`, `--emit=image`, APK). |
+| `krc --arch=x86 <file.kr>` | Compile for x86 IA-32 (i686 + SSE2 Linux ELF32; `--emit=pe` for Win32 `.exe`; `--emit=image` Multiboot1). |
+| `krc --arch=riscv32 <file.kr>` | Compile for 32-bit RISC-V (RV32IMAFD hosted Linux ELF32). |
+| `krc --arch=riscv32 --freestanding <file.kr>` | Bare-metal RV32IMAFD flat blob, entry at offset 0. |
 | `krc --arch=xtensa --freestanding <file.kr>` | Bare-metal Xtensa LX6 blob (xtensa is freestanding-only). |
 | `krc --arch=xtensa --freestanding --target=esp32 <file.kr>` | Bootable ESP32 flash image (write to flash `0x1000`). |
 | `krc --emit=lkm <file.kr>` | Loadable Linux kernel module (`.ko`). |
@@ -383,18 +385,22 @@ won't sneak in behind your back, even as the language evolves. See the
 | macOS x86_64  | Yes     | Yes     | Yes       |
 | macOS ARM64   | Yes     | Partial | —         |
 
-### Embedded targets
+### 32-bit & embedded targets
 
-These run the same compiler front end but a reduced language — **no floats, no
-64-bit integers**, and no structs or `alloc()` when freestanding. The full
-matrix and the freestanding `fn main() -> uint32` model are in the
-[README](../README.md#embedded-targets-riscv32--xtensa--esp32).
+All four 32-bit targets (`arm32`, `x86`, `riscv32`, `xtensa`) share the same
+compiler front end and IR, with 4-byte words, full `u64`/`i64` arithmetic via
+`ir_legalize_i64()`, hardware `f32`, and stack-allocated structs ≤ 4 KiB under
+`--freestanding`. Hardware `f64` works on `arm32`, `x86`, and `riscv32` (`f64`
+on `xtensa` and `f16` on all four are refused). The full matrix and freestanding
+model are in the
+[README](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32).
 
 | Target | Mode | Output |
 |--------|------|--------|
-| riscv32 (RV32IMC) | hosted | Linux ELF32 executable |
-| riscv32 (RV32IMC) | `--freestanding` | flat blob, entry at offset 0 |
-| Xtensa LX6 | `--freestanding` only | flat blob |
+| `arm32` (ARMv7-A) | hosted / `--emit=so` / `--emit=image` | Linux ELF32, `.so`, Android `armeabi-v7a` APK, bare-metal zImage |
+| `x86` (IA-32) | hosted / `--emit=pe` / `--emit=image` | Linux ELF32, `.so`, Win32 PE32 `.exe`, Android `x86` APK, Multiboot1 |
+| `riscv32` (RV32IMAFD) | hosted / `--freestanding` | Linux ELF32 executable / flat blob, entry at offset 0 |
+| Xtensa LX6 | `--freestanding` only | lx60 ELF boot image |
 | ESP32 | `--target=esp32` | esp-image, flashed at `0x1000` |
 
 ```sh

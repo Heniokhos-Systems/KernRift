@@ -651,8 +651,8 @@ fn a64_win_fixup_add(uint64 patch_off, uint64 slot) {
     // (codegen.kr) -- without it an arm64 image dropped the ws2_32 / bcrypt
     // import descriptors of slots it calls through.
     pe_note_iat_slot(slot)
-    if a64_win_iat_fixup_count >= 4096 {
-        cap_overflow("too many Windows import fixups", 4096, 0)
+    if a64_win_iat_fixup_count >= 16384 {
+        cap_overflow("too many Windows import fixups", 16384, 0)
         fatal_exit()
     }
     uint64 entry = a64_win_iat_fixups + a64_win_iat_fixup_count * 8
