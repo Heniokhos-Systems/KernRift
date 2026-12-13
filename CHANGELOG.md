@@ -41,6 +41,12 @@ they go to the zero-fill section (#401).
 **Figures re-measured.** README and STDLIB.md counted 55 modules and 731 functions in `std/`: there are 56 and
 781 (`std/android.kr` joined it). ABI_POLICY.md names the current release.
 
+**Which `std/` modules compile for which architecture is measured.** `scripts/std-arch-table.py` compiles each module
+with every function kept: 56 of 56 for x86_64, 43 for arm64 (the other 13 use x86_64 registers in inline assembly),
+40 for arm32, 41 for x86 and 38 for riscv32. README and STDLIB.md carry its table, and the row
+`std_arch_table_matches_docs` compares them with a fresh run. They said that `std/` as a whole targets 64-bit hosts,
+and that `std/sha256.kr` compiles for no 32-bit target; it does for arm32 and x86.
+
 **A row compares `--help` and LANGUAGE.md with the flags the compiler parses.** The existing rows compare the two
 texts with each other, so a flag missing from both passed; the new row (`parsed_flags_are_documented`) reads the
 list from main.kr. 118 line citations of IR_REFERENCE.md and of source comments that had drifted point at the

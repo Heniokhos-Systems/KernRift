@@ -45,7 +45,7 @@ wins.
 
 | Target | Status | What was actually run |
 |---|---|---|
-| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5178-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
+| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5179-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
 | Linux ARM64 | 🔵 CI-verified | Self-compiles to a fixed point; suite runs on a native ARM64 runner. |
 | Windows x86_64 | 🔵 CI-verified + hardware | Self-compile chain on a `windows-latest` runner every push. Also verified 2026-08-14 on a physical **Intel Core Ultra 9 275HX / Windows 11 Pro** laptop: the compiler rebuilt its own source twice on the machine and stages 1-3 are byte-identical (`sha256 5b21ae16…`), with the laptop-built compiler then compiling and running a program correctly. |
 | Windows ARM64 | 🔵 CI-verified | Self-compile chain through a fixed point on a `windows-11-arm` runner. |
@@ -78,7 +78,7 @@ QEMU.
 | ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. Hardware LX6 FPU `f32` (with IEEE-754 `±0.0f` guards), hardware `S32C1I` dual-core SMP atomics (200k concurrent Core 0 + Core 1 `atomic_add` + 100k CAS spinlock verified with zero lost updates), `u64`/`i64` legalization (`muluh`, `fib64(50)` verified live), and freestanding stack-allocated `struct`s verified live on a physical `ESP32-D0WD-V3 (rev v3.1)` over UART0. |
 | Xtensa LX6 | 🟢 Real hardware | The backend behind the ESP32 row. Freestanding blobs flashed to real boards have carried downstream projects — including **CarRift**, an ESP32 CAN interface whose KernRift firmware drives a real TI VP230 transceiver, putting actual CANH/CANL on the wire at 500 kbit/s and round-tripping frames, verified 9 resets out of 9 on an ESP32-D0WD-V3. (Bench-validated at the target vehicle's bit rate; it has not yet been attached to a live vehicle bus.) Hosted ELF emission and `-c` relocatables are refused (`not yet implemented`), and neither is on the path to an MCU: you flash a blob, you do not link objects against an OS that isn't there. `f16`/`f64` refused. |
 | riscv32 (RV32IMAFD) | 🟡 QEMU + `clang` C ABI + CI | Hosted Linux ELF32, `--freestanding` flat blobs, and `Elf32` `.o` relocatables. Supports RV32M/A/F/D (hardware `f32` + hardware `f64` + `amoswap`/`amoadd`/`lr.w`/`sc.w` atomics), `u64`/`i64` legalization (`mulhu`), `SYS_clock_gettime64` `time_ns()`, and full ILP32 C struct-by-value ABI (**#307 closed**, verified bidirectionally against `clang` + `ld.lld` under `qemu-riscv32`). Differential-tested 68/68 across `-O1`/`-O0`/`--no-coalesce` against the `x86_64` oracle plus 8/8 in `run_rv32f_structs_tests.sh` (`make test-32bit`, CI `test-32bit`). Verified under `qemu-riscv32` only (**no physical RV32 hardware**); `--emit=so` and `f16` refused. |
-| **The standard library on 32-bit targets** | 🟡 Partial (freestanding / 64-bit host split) | `u64`/`i64` legalization lifted the blanket 64-bit integer refusal, so freestanding hardware modules such as `std/uart_pl011.kr` now compile on `riscv32` and `xtensa`. Most of the 56 `std/` modules still target 64-bit OS syscalls, so hosted 32-bit programs primarily use builtins and fixed-size types. |
+| **The standard library on 32-bit targets** | 🟡 Partial | Of the 56 `std/` modules, 40 compile for `arm32`, 41 for `x86` and 38 for `riscv32` ([table](#standard-library)). That is a compile check: on 32-bit targets `std/sys.kr`, for one, returns `-ENOSYS` for most of its calls. `xtensa` is not measured (it has no `-c` objects); `std/uart_pl011.kr` compiles there. |
 
 So the general-purpose, library-backed, CI-gated coverage of this compiler is
 **x86_64 and ARM64**. The 32-bit backends cover **ARM32** (self-hosting on
@@ -197,7 +197,7 @@ krc lc program.kr
 
 ### Self-compilation (about 500 000 tokens, 310 000 AST nodes, 4.4 MiB of source)
 
-The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5178 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.12.0 either.
+The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5179 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.12.0 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
@@ -454,7 +454,22 @@ bindings `--emit=apk` programs use), and are
 | `std/log.kr` | `log_set_level`, `log_debug`, `log_info`, `log_warn`, `log_error`, `log_info_kv`, `log_error_int` |
 | `std/math_float.kr` | `sqrt`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `floor`, `ceil`, `abs_f`, `fmt_f64`, `fmt_f32`, `f64_pi`, `f64_e` |
 | `std/net.kr` | `net_socket`, `net_bind`, `net_listen`, `net_accept`, `net_connect`, `net_send`, `net_recv`, `net_close`, `net_setsockopt`, `net_htons`, `net_htonl`, `net_addr_ipv4` (Linux, Android, Windows; delegates to `sys.kr`) |
-| `std/sha256.kr` | `sha256_init`, `sha256_update`, `sha256_final`, `sha256_hash` — FIPS 180-4, streaming. **Host-only**: every declaration is `u64`, so it does not compile for riscv32/xtensa. |
+| `std/sha256.kr` | `sha256_init`, `sha256_update`, `sha256_final`, `sha256_hash` — FIPS 180-4, streaming. Does not compile for riscv32. |
+
+**Which modules compile for which architecture.** "Compiles", not "works": no function is run by this check.
+
+| Architecture | Modules that compile | x86_64-only | Do not compile |
+|---|---|---|---|
+| `x86_64` | 56 of 56 | 0 | — |
+| `arm64` | 43 of 56 | 13 | — |
+| `arm32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
+| `x86` | 41 of 56 | 13 | `font`, `widget` |
+| `riscv32` | 38 of 56 | 13 | `font`, `gc_init`, `gzip`, `sha256`, `widget` |
+
+x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
+
+Measured by `scripts/std-arch-table.py`: each module compiled to an object file (`-c`) with every function kept,
+together with the modules whose functions it calls. The x86_64-only ones use x86_64 registers in inline assembly.
 
 Import with `import "std/string.kr"` etc. The compiler searches `~/.local/share/kernrift/` automatically.
 
@@ -471,7 +486,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 103 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.5 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5178 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.12.0 either).
+About 103 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.5 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5179 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.12.0 either).
 
 | File | Purpose |
 |------|---------|
@@ -512,7 +527,7 @@ a thing works, that column says who watched it work.
 
 | Platform | Compile | Run | Self-host | File I/O | How it is checked |
 |----------|---------|-----|-----------|----------|-------------------|
-| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5178-test suite |
+| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5179-test suite |
 | Linux ARM64 | ✅ | ✅ | ✅ | ✅ | CI, native ARM64 runner; bootstrap fixed point |
 | Windows x86_64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-latest`; self-compile chain |
 | Windows ARM64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-11-arm`; self-compile chain to fixed point |
@@ -548,7 +563,7 @@ exercises the feature.
 | `.o` relocatable (`-c`) + C struct-by-value ABI | Yes | Yes (`R_ARM_CALL`, AAPCS32 verified vs `clang`) | Yes (`R_386_PC32`, i386 SysV verified vs `clang`) | Yes (ILP32 **#307 closed**, verified vs `clang`) | **No** |
 | Bare-metal flat binary (`--emit=image` / raw) | Yes (Multiboot1 / arm64 Image / UEFI / reset-vector) | **Yes** (`--emit=image` PIC + zImage `--image-header` + VFPv3 stub, `qemu-system-arm` verified) | **Yes** (`--emit=image` PIC + Multiboot1 + SSE2 stub, `qemu-system-i386` verified) | **Yes** (`--freestanding` raw flat binary, `qemu-system-riscv32` verified) | **Yes** (`--freestanding` lx60 ELF / `--target=esp32` esp-image) |
 | Self-hosting fixed point (`krc3 == krc4`) | Yes (CI + HW) | **Yes** (Pi `3.10 s`, Watch 7 `3.65 s`, Moto G22, Lenovo A6020a41) | **Yes** (Linux `1.96 s` + Win32 Wine `6.07 s` + CI `test-32bit`) | Not yet tested | **No** (320 KiB SRAM) |
-| `std/` modules | Yes (56 modules) | Partial (freestanding HW modules compile; 64-bit OS modules target 64-bit) | Partial | Partial (`std/uart_pl011.kr` compiles) | Partial (`std/uart_pl011.kr` compiles) |
+| `std/` modules that compile ([table](#standard-library)) | 56 / 43 of 56 | 40 of 56 | 41 of 56 | 38 of 56 | Not measured (`std/uart_pl011.kr` compiles) |
 
 The remaining limitations are hard compile errors, not silent miscompiles:
 
@@ -561,9 +576,8 @@ The remaining limitations are hard compile errors, not silent miscompiles:
 - **64-bit integers (`u64` / `i64`):** Legalized target-independently via
   `ir_legalize_i64()` into `(lo, hi)` 32-bit register pairs (plus 1-instruction
   `IR_MULHU`) on all four 32-bit backends, with zero impact on 64-bit codegen.
-  Because `u64` is no longer refused, freestanding hardware modules such as
-  `std/uart_pl011.kr` compile on `riscv32`/`xtensa`; OS-bound 64-bit `std/`
-  modules still target 64-bit hosts.
+  Because `u64` is no longer refused, 38 to 41 of the 56 `std/` modules compile for
+  `arm32`, `x86` and `riscv32` ([table](#standard-library)).
 - **No `alloc()` when freestanding (structs ≤ 4 KiB work on the stack).** Local
   structs, struct literals, and struct arrays up to 4096 bytes lower to
   stack-allocated `IR_STACK_ADDR` when `--freestanding` is active, so they work

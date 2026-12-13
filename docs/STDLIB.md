@@ -27,6 +27,22 @@ here** — read their source directly. They fall into five groups:
 import, so a function count of zero is the honest number for them and not a
 sign the count is broken.
 
+**Which modules compile for which architecture.** "Compiles", not "works": no function is run by this check
+(on 32-bit targets `sys`, for one, returns `-ENOSYS` for most of its calls).
+
+| Architecture | Modules that compile | x86_64-only | Do not compile |
+|---|---|---|---|
+| `x86_64` | 56 of 56 | 0 | — |
+| `arm64` | 43 of 56 | 13 | — |
+| `arm32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
+| `x86` | 41 of 56 | 13 | `font`, `widget` |
+| `riscv32` | 38 of 56 | 13 | `font`, `gc_init`, `gzip`, `sha256`, `widget` |
+
+x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
+
+Measured by `scripts/std-arch-table.py`: each module compiled to an object file (`-c`) with every function kept,
+together with the modules whose functions it calls. The x86_64-only ones use x86_64 registers in inline assembly.
+
 Import a module with its `std/` path:
 
 ```kr
@@ -548,13 +564,11 @@ A dependency-free SHA-256 (FIPS 180-4) with a streaming API. Verified against
 the standard test vectors, including the 56-byte case whose padding spills into
 a second block.
 
-> **Host-only.** Every declaration in this module is `u64`, and riscv32/xtensa
-> reject 64-bit integers — so this file does not compile for those targets. The
-> algorithm itself never needs a true 64-bit quantity (the message bit-length is
-> carried as two 32-bit halves), so a port would be a mechanical `u64` →
-> `uint32` substitution, **but that port has not been done.** Do not assume it
-> is drop-in for a 32-bit target. The ESP32 image hash is computed at compile
-> time, on the host, by the compiler; nothing hashes on the device.
+> **32-bit targets.** It compiles for `arm32` and `x86`. It does not for `riscv32`
+> (`spill offset exceeds imm12 range`). Every declaration is `u64`, which a 32-bit
+> target carries in two registers, although the algorithm never needs a 64-bit
+> quantity. The ESP32 image hash is computed at compile time, on the host, by the
+> compiler; nothing hashes on the device.
 
 The context is a caller-provided flat byte buffer of `SHA256_CTX_SIZE`
 (112) bytes — not a struct. Digests are written as 32 raw bytes into a

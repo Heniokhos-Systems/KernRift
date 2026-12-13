@@ -3495,40 +3495,45 @@ README_UNIQ=$(printf '%s\n' "$README_COUNTS" | sort -u | tr '\n' ' ' | sed 's/ *
 # reported PASS across every run while claiming to check exactly that.
 README_UNIQ_N=$(printf '%s\n' "$README_COUNTS" | sort -u | grep -c '^[0-9][0-9]*$')
 
-# 6. std/ DOES NOT COMPILE FOR riscv32, and that is a DELIBERATE SCOPE BOUNDARY,
-#    NOT A GAP. The stdlib is written for 64-bit hosts; riscv32 exists as
-#    scaffolding for the Xtensa/ESP32 backend. Every std module is rejected at
-#    its first u64. DO NOT "FIX" THIS by widening riscv32 or by rewriting std/ in
-#    uint32 -- if the scope decision is ever actually reversed, change the docs
-#    and this row together, deliberately.
-#
-#    Assert the ERROR TEXT, not just a non-zero exit: a missing file, a bad flag
-#    or any unrelated failure also exits non-zero and would keep this row green
-#    while proving nothing. Compile-only, so --arch=riscv32 is pinned safely.
+# 6. Which std/ modules compile for which architecture is measured by scripts/std-arch-table.py; README.md and
+#    docs/STDLIB.md carry its table, and this row compares each with a fresh run, so neither the counts nor the
+#    lists can drift. The script itself fails unless every module compiles for x86_64 and every module without
+#    x86_64 inline assembly for arm64.
+TOTAL=$((TOTAL + 1)); SA_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row std_arch_table_matches_docs "needs python3"
+else
+    SA_T=$(python3 -I "$DIR/../scripts/std-arch-table.py" "$KRC_RAW_CC" --markdown 2>&1); SA_RC=$?
+    [ $SA_RC = 0 ] || SA_WHY=" [the script: rc $SA_RC: $(printf '%s' "$SA_T" | tail -1 | cut -c1-200)]"
+    [ "$(printf '%s\n' "$SA_T" | grep -cE '^\| `(x86_64|arm64|arm32|x86|riscv32)` \|')" = 5 ] || SA_WHY="$SA_WHY [not one line for each of the 5 architectures]"
+    for SA_F in README.md docs/STDLIB.md; do
+        while IFS= read -r SA_L; do
+            [ -z "$SA_L" ] || grep -qxF -- "$SA_L" "$DIR/../$SA_F" || SA_WHY="$SA_WHY [$SA_F does not have the line: $SA_L]"
+        done <<< "$SA_T"
+    done
+    # the three figures that README's prose repeats
+    sa_n() { printf '%s\n' "$SA_T" | sed -n "s/^| \`$1\` | \([0-9]*\) of .*/\1/p"; }
+    SA_P="Of the $(ls "$DIR"/../std/*.kr | wc -l) \`std/\` modules, $(sa_n arm32) compile for \`arm32\`, $(sa_n x86) for \`x86\` and $(sa_n riscv32) for \`riscv32\`"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    SA_P="| $(sa_n x86_64) / $(sa_n arm64) of $(sa_n x86_64) | $(sa_n arm32) of $(sa_n x86_64) | $(sa_n x86) of $(sa_n x86_64) | $(sa_n riscv32) of $(sa_n x86_64) |"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    if [ -z "$SA_WHY" ]; then PASS=$((PASS + 1)); echo "  std_arch_table_matches_docs: PASS (x86_64 $(sa_n x86_64), arm64 $(sa_n arm64), arm32 $(sa_n arm32), x86 $(sa_n x86), riscv32 $(sa_n riscv32) modules)"
+    else FAIL=$((FAIL + 1)); echo "  std_arch_table_matches_docs: FAIL ($SA_WHY)"; fi
+fi
+
+# f16 is refused on riscv32, as on every 32-bit architecture.
 TOTAL=$((TOTAL + 1))
 RV_OK=1
-RV_SEEN=0
-RV_BAD=0
-# 64-bit integers (ir_legalize_i64) and RV32D f64 are now supported on riscv32;
-# f16 remains refused on all 32-bit architectures.
-for _std in "$DIR"/../std/*.kr; do
-    RV_SEEN=$((RV_SEEN + 1))
-done
 printf 'fn main() -> u32 { f16 x = 1.5f; return 0 }\n' > "$SUITE_TMP/krc_rv_f16_$$.kr"
 rv_f16_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr" 2>&1)
 rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr"
 if ! printf '%s' "$rv_f16_out" | grep -q 'f16 not supported on riscv32'; then
-    RV_OK=0; RV_BAD=1
-fi
-if [ "$RV_SEEN" != "56" ]; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS ($RV_SEEN std modules present; f16 still refused on riscv32)"
+    PASS=$((PASS + 1)); echo "  f16_rejected_on_riscv32: PASS"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD error(s))"
+    echo "FAIL: f16_rejected_on_riscv32 ($(printf '%s' "$rv_f16_out" | head -1 | cut -c1-160))"
 fi
 
 rm -f "$DIR/../ceval_idx_$$.kr" "$DIR/../ceval_ptr_$$.kr" "$DIR/../ceval_plain_$$.kr"
@@ -25253,7 +25258,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:486) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:502) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
