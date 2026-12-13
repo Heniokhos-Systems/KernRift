@@ -7,7 +7,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
+QEMU_I386="$(qemu_bin i386 || true)"
+QEMU_ARM="$(qemu_bin arm || true)"
+QEMU_RV32="$(qemu_bin riscv32 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_neg_stress.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -228,15 +232,28 @@ run_stress() {
     ok "${arch}_${name} [$emu] (rc=42)"
 }
 
-run_stress arm32   qemu-arm     "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
-run_stress x86     native       "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
-run_stress x86     qemu-i386    "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
-run_stress riscv32 qemu-riscv32 "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
+# Probe whether this host can execute 32-bit IA-32 binaries natively; fall back to qemu-i386 otherwise.
+CAN_NATIVE_X86=0
+if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "i686" ] || [ "$(uname -m)" = "i386" ]; then
+    if "$KRC" --arch=x86 --target=linux "$TMP/ok_min.kr" -o "$TMP/_probe_x86" >/dev/null 2>&1; then
+        chmod +x "$TMP/_probe_x86"
+        set +e; "$TMP/_probe_x86" >/dev/null 2>&1; [ $? -eq 42 ] && CAN_NATIVE_X86=1; set -e
+    fi
+fi
 
-run_stress arm32   qemu-arm     "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
-run_stress x86     native       "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
-run_stress x86     qemu-i386    "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
-run_stress riscv32 qemu-riscv32 "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
+run_stress arm32   "${QEMU_ARM:-qemu-arm}"         "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
+if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+    run_stress x86 native                          "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
+fi
+run_stress x86     "${QEMU_I386:-qemu-i386}"       "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
+run_stress riscv32 "${QEMU_RV32:-qemu-riscv32}"    "stress_nan_f32"  "$TMP/stress_nan_f32.kr"
+
+run_stress arm32   "${QEMU_ARM:-qemu-arm}"         "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
+if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+    run_stress x86 native                          "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
+fi
+run_stress x86     "${QEMU_I386:-qemu-i386}"       "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
+run_stress riscv32 "${QEMU_RV32:-qemu-riscv32}"    "stress_int_ctrl" "$TMP/stress_int_ctrl.kr"
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

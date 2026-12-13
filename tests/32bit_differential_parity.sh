@@ -7,7 +7,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
+QEMU_X64="$(qemu_bin x86_64 || true)"
+QEMU_I386="$(qemu_bin i386 || true)"
+QEMU_ARM="$(qemu_bin arm || true)"
+QEMU_RV32="$(qemu_bin riscv32 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_diff.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -330,6 +335,20 @@ EOF
 
 echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
 
+# Probe native x86_64 and IA-32 execution; fall back to qemu on non-x86 hosts.
+ORACLE_EMU=""
+if [ "$(uname -m)" != "x86_64" ]; then
+    ORACLE_EMU="${QEMU_X64:-qemu-x86_64}"
+fi
+X86_EMU="${QEMU_I386:-qemu-i386}"
+if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "i686" ] || [ "$(uname -m)" = "i386" ]; then
+    printf 'fn main() -> u32 { return 7 }\n' > "$TMP/_probe_x86.kr"
+    if "$KRC" --arch=x86 --target=linux "$TMP/_probe_x86.kr" -o "$TMP/_probe_x86" >/dev/null 2>&1; then
+        chmod +x "$TMP/_probe_x86"
+        set +e; "$TMP/_probe_x86" >/dev/null 2>&1; [ $? -eq 7 ] && X86_EMU="native"; set -e
+    fi
+fi
+
 for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges diff_07_int64; do
     SRC="$TMP/$TEST.kr"
     # Build x86_64 reference oracle
@@ -339,7 +358,11 @@ for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_alg
     fi
     chmod +x "$TMP/${TEST}_oracle"
     set +e
-    ORACLE_OUT="$("$TMP/${TEST}_oracle" 2>&1)"
+    if [ -n "$ORACLE_EMU" ]; then
+        ORACLE_OUT="$("$ORACLE_EMU" "$TMP/${TEST}_oracle" 2>&1)"
+    else
+        ORACLE_OUT="$("$TMP/${TEST}_oracle" 2>&1)"
+    fi
     ORACLE_RC=$?
     set -e
     if [ "$ORACLE_RC" -ne 42 ]; then
@@ -353,9 +376,9 @@ for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_alg
         if [ "$OPT_NAME" = "nocoal" ]; then OPT_FLAG="--no-coalesce"; fi
 
         for ARCH in arm32 x86 riscv32; do
-            EMU="qemu-arm"
-            if [ "$ARCH" = "x86" ]; then EMU="native"; fi
-            if [ "$ARCH" = "riscv32" ]; then EMU="qemu-riscv32"; fi
+            EMU="${QEMU_ARM:-qemu-arm}"
+            if [ "$ARCH" = "x86" ]; then EMU="$X86_EMU"; fi
+            if [ "$ARCH" = "riscv32" ]; then EMU="${QEMU_RV32:-qemu-riscv32}"; fi
 
             BIN="$TMP/${TEST}_${ARCH}_${OPT_NAME}"
             # shellcheck disable=SC2086
@@ -560,9 +583,9 @@ void _start(void) {
 }
 EOF
     for SPEC in \
-        "riscv32:--target=riscv32-unknown-linux-gnu -march=rv32imafc -mabi=ilp32:qemu-riscv32" \
-        "arm32:--target=armv7a-linux-gnueabi -mfloat-abi=softfp:qemu-arm" \
-        "x86:--target=i686-linux-gnu -m32 -mstackrealign:native"; do
+        "riscv32:--target=riscv32-unknown-linux-gnu -march=rv32imafc -mabi=ilp32:${QEMU_RV32:-qemu-riscv32}" \
+        "arm32:--target=armv7a-linux-gnueabi -mfloat-abi=softfp:${QEMU_ARM:-qemu-arm}" \
+        "x86:--target=i686-linux-gnu -m32 -mstackrealign:${X86_EMU}"; do
         A="${SPEC%%:*}"; REST="${SPEC#*:}"; CFLAGS="${REST%%:*}"; RUNNER="${REST#*:}"
         if "$KRC" --arch="$A" -c "$TMP/c32_kr.kr" -o "$TMP/kr_${A}.o" >/dev/null 2>"$TMP/abi_${A}.err" && \
            clang -ffreestanding -O1 $CFLAGS -c "$TMP/c32_c.c" -o "$TMP/c_${A}.o" 2>>"$TMP/abi_${A}.err" && \

@@ -304,16 +304,21 @@ fn main() -> u32 {
 EOF
 if "$KRC" --arch=x86 --target=linux "$TMP/05_builtins_cli.kr" -o "$TMP/05_builtins_cli" >/dev/null 2>"$TMP/05.err"; then
     chmod +x "$TMP/05_builtins_cli"
-    set +e
-    OUT5N="$("$TMP/05_builtins_cli" alpha beta 2>&1)"
-    RC5N=$?
-    OUT5Q="$(qemu-i386 "$TMP/05_builtins_cli" alpha beta 2>&1)"
-    RC5Q=$?
-    set -e
-    if [ "$RC5N" -eq 42 ] && [ "$OUT5N" = "123456789" ] && [ "$RC5Q" -eq 42 ] && [ "$OUT5Q" = "123456789" ]; then
-        ok "05_builtins_cli (native + qemu-i386, cli_argc/argv, rc=42)"
+    OK5=1; RAN5=""; ERR5=""
+    if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+        set +e; OUT5N="$("$TMP/05_builtins_cli" alpha beta 2>&1)"; RC5N=$?; set -e
+        if [ "$RC5N" -ne 42 ] || [ "$OUT5N" != "123456789" ]; then OK5=0; ERR5="nat: rc=$RC5N out='$OUT5N'"; fi
+        RAN5="native"
+    fi
+    if [ -n "$QEMU_I386" ]; then
+        set +e; OUT5Q="$("$QEMU_I386" "$TMP/05_builtins_cli" alpha beta 2>&1)"; RC5Q=$?; set -e
+        if [ "$RC5Q" -ne 42 ] || [ "$OUT5Q" != "123456789" ]; then OK5=0; ERR5="${ERR5:+$ERR5, }qemu: rc=$RC5Q out='$OUT5Q'"; fi
+        RAN5="${RAN5:+$RAN5 + }qemu-i386"
+    fi
+    if [ "$OK5" -eq 1 ]; then
+        ok "05_builtins_cli ($RAN5, cli_argc/argv, rc=42)"
     else
-        fail "05_builtins_cli (nat: rc=$RC5N out='$OUT5N', qemu: rc=$RC5Q out='$OUT5Q')"
+        fail "05_builtins_cli ($ERR5)"
     fi
 else
     fail "05_builtins_cli (compile failed: $(cat "$TMP/05.err"))"
@@ -485,11 +490,17 @@ EOFC
         ld.lld -m elf_i386 -dynamic-linker /lib/ld-linux.so.2 "$TMP/09_dl_host.o" /lib32/libc.so.6 -o "$TMP/09_dl_host" 2>>"$TMP/09_so.err" || SO_OK=0
         if [ "$SO_OK" -eq 1 ]; then
             set +e
-            "$TMP/09_dl_host"
-            DL_RC=$?
+            if [ "$CAN_NATIVE_X86" -eq 1 ]; then
+                "$TMP/09_dl_host"
+                DL_RC=$?
+                DL_TAG="native dlopen() rc=42"
+            else
+                "$QEMU_I386" "$TMP/09_dl_host"
+                DL_RC=$?
+                DL_TAG="qemu-i386 dlopen() rc=42"
+            fi
             set -e
             if [ "$DL_RC" -ne 42 ]; then SO_OK=0; fi
-            DL_TAG="native dlopen() rc=42"
         fi
     fi
     if [ "$SO_OK" -eq 1 ]; then
