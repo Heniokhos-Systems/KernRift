@@ -11,6 +11,10 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 - **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
   was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
   and the refused entry, and no APK is written. The limit is the same for every `--apk-fat*` form.
+- **An APK's buffer is the size of its contents (#454)** — the entries were written to a buffer of their data plus
+  a fixed 65536 bytes. `--apk-fat-all --apk-min-sdk=21` with an icon of some sizes wrote about 1000 bytes past it,
+  and with one 800-letter asset name as well the result was an APK with a broken `META-INF/CERT.EC` and exit
+  code 0. APKs that were correct are byte-identical.
 
 ### Documentation and `--help`
 

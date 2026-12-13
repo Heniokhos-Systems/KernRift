@@ -444,12 +444,16 @@ fn apk_deflate_fixed(uint64 src, uint64 slen, uint64 out_len_box) -> uint64 {
 
 // ---- ZIP entry emitters (STORE=0 or DEFLATE=8, aligned data offset) ----
 
+// Padding (as the extra field) that puts the data of an entry whose local header starts at `off` on `align`.
+fn apk_lfh_pad(uint64 off, uint64 name_len, uint64 align) -> uint64 {
+    uint64 rem = (off + 30 + name_len) % align
+    if rem == 0 { return 0 }
+    return align - rem
+}
+
 fn apk_emit_lfh(uint64 buf, uint64 off, uint64 name, uint64 name_len,
                 uint64 cdata, uint64 clen, uint64 ulen, uint64 method, uint64 crc, uint64 align) -> uint64 {
-    uint64 base = off + 30 + name_len
-    uint64 rem  = base % align
-    uint64 pad  = 0
-    if rem != 0 { pad = align - rem }
+    uint64 pad = apk_lfh_pad(off, name_len, align)
 
     off = apk_buf_u32(buf, off, 0x04034b50)
     off = apk_buf_u16(buf, off, 20)
@@ -582,7 +586,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
                                           apk_cfg_media_svc)
     uint64 axml_len = axml_get_len()
 
-    // Collect up to 32 ZIP entries (up to 5 base + 16 assets + 3 META-INF v1 entries)
+    // Collect up to 32 ZIP entries (at most 27: manifest, dex, arsc, icon, 4 .so, 16 assets, 3 META-INF v1 entries)
     u64[32] e_name
     u64[32] e_nlen
     u64[32] e_data
@@ -594,7 +598,6 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     u64[32] e_align
     u64[32] e_lfh
     uint64 n_ent = 0
-    uint64 extra_asset_bytes = 0
     uint64 zi = 0
     while zi < 32 { store64(e_meth + zi * 8, 0); store64(e_cdata + zi * 8, 0); store64(e_clen + zi * 8, 0); zi = zi + 1 }
 
@@ -617,7 +620,6 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_dlen  + n_ent * 8, dex_len)
         store64(e_crc   + n_ent * 8, apk_crc32(dex_buf, dex_len))
         store64(e_align + n_ent * 8, 4)
-        extra_asset_bytes = extra_asset_bytes + dex_len + 256
         n_ent = n_ent + 1
     }
 
@@ -700,9 +702,6 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
             store64(e_cdata + n_ent * 8, cbuf)
             store64(e_clen  + n_ent * 8, clen)
             store64(e_meth  + n_ent * 8, 8)
-            extra_asset_bytes = extra_asset_bytes + clen + 512
-        } else {
-            extra_asset_bytes = extra_asset_bytes + alen + 512
         }
         n_ent = n_ent + 1
         ai = ai + 1
@@ -795,10 +794,20 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
 
     // Build Section 1 (LFH + data)
-    uint64 sec1_cap = axml_len + arsc_sz + icon_len + len_arm64 + len_x64 + apk_so_arm32_len + apk_so_x86_len + extra_asset_bytes + 65536
+    // Its exact size, entry by entry: header, name, padding, data. It used to be the data plus a fixed 65536, which
+    // four .so paddings of up to 16383 bytes, the names and the META-INF entries exceed (#454).
+    uint64 sec1_cap = 0
+    uint64 ei = 0
+    while ei < n_ent {
+        uint64 sl = load64(e_dlen + ei * 8)
+        if load64(e_meth + ei * 8) == 8 { sl = load64(e_clen + ei * 8) }
+        uint64 sn = load64(e_nlen + ei * 8)
+        sec1_cap = sec1_cap + 30 + sn + apk_lfh_pad(sec1_cap, sn, load64(e_align + ei * 8)) + sl
+        ei = ei + 1
+    }
     uint64 sec1 = cg_alloc_or_die(sec1_cap, "apk zip sec1")
     uint64 pos = 0
-    uint64 ei = 0
+    ei = 0
     while ei < n_ent {
         store64(e_lfh + ei * 8, pos)
         uint64 cd = load64(e_data + ei * 8)

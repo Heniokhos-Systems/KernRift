@@ -20037,6 +20037,39 @@ for AL_R in "asset|--apk-asset=$AL_DIR/f.bin:assets/a@.bin" "perm|--apk-perm=PER
     if [ -z "$AL_WHY" ]; then PASS=$((PASS + 1)); echo "  $AL_N: PASS (16 build; the 17th is refused, named, no APK)"
     else FAIL=$((FAIL + 1)); echo "  $AL_N: FAIL ($AL_WHY)"; fi
 done
+
+# #454, #453: an APK's buffers hold its real contents. Each one krc writes is read back by helpers/apk_check.py,
+# which shares no code with krc (ZIP structure, CRC-32, alignment, v1 and v2 signatures, manifest strings).
+# ap_case LABEL CHECKS KRC-ARGS... -- build $AL_DIR/o.apk and check it; a failure adds to AL_WHY
+ap_case() {
+    local l=$1 c=$2 rc out; shift 2
+    rm -f "$AL_DIR/o.apk"
+    krc_raw --emit=apk "$@" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; rc=$?
+    if [ $rc != 0 ] || [ ! -s "$AL_DIR/o.apk" ]; then AL_WHY="$AL_WHY [$l: rc $rc, want a built APK: $(head -1 "$AL_DIR/err" | cut -c1-120)]"; return; fi
+    eval "set -- $c"
+    out=$(python3 -I "$DIR/helpers/apk_check.py" "$AL_DIR/o.apk" "$@" 2>&1)
+    [ "$out" = OK ] || AL_WHY="$AL_WHY [$l: rc 0, but the APK is broken: $(printf '%s' "$out" | tail -1 | cut -c1-200)]"
+}
+ap_row() {   # ap_row NAME TEXT -- the verdict on AL_WHY
+    if [ -z "$AL_WHY" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($2)"
+    else FAIL=$((FAIL + 1)); echo "  $1: FAIL ($AL_WHY)"; fi
+}
+ap_rep() { printf "%*s" "$1" "" | tr ' ' n; }   # a name of $1 letters
+
+# #454: four .so paddings, the names and the META-INF entries did not fit the fixed 65536 bytes allowed for them;
+# with a 13 400-byte icon the file was written past its buffer, and one 800-letter name beside it broke CERT.EC.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_fat_all_v1_fits_buffer "needs python3"
+else
+    head -c 13400 /dev/zero | tr '\0' 'i' > "$AL_DIR/i.png"
+    AP_HAS='--v1 --has res/drawable/icon.png --has lib/arm64-v8a/libmain.so --has lib/x86_64/libmain.so --has lib/armeabi-v7a/libmain.so --has lib/x86/libmain.so'
+    ap_case "icon" "$AP_HAS --min-sdk 21" --apk-fat-all --apk-min-sdk=21 "--apk-icon=$AL_DIR/i.png"
+    for AL_I in 800 3000; do
+        AL_V=assets/$(ap_rep $AL_I)
+        ap_case "icon + $AL_I-letter name" "$AP_HAS --asset '$AL_DIR/f.bin:$AL_V'" --apk-fat-all --apk-min-sdk=21 "--apk-icon=$AL_DIR/i.png" "--apk-asset=$AL_DIR/f.bin:$AL_V"
+    done
+    ap_row apk_fat_all_v1_fits_buffer "4 ABIs, v1 + v2, icon, names up to 3000 letters: all read back"
+fi
 rm -rf "$AL_DIR"
 
 echo ""
