@@ -851,31 +851,110 @@ fn apk_der_encode_int(uint64 out, uint64 off, uint64 bytes32) -> uint64 {
     return off
 }
 
-// Sign 32-byte digest `hash32` with 32-byte P-256 private key `priv32`.
-// Writes DER-encoded SEQUENCE { INTEGER r, INTEGER s } into `der_out` (must be >= 72 bytes)
-// and returns the exact DER length (or 0 on failure).
+// HMAC-SHA256 (RFC 2104) of m1 || m2 || m3 under a 32-byte key; `out` may be the key or one of the messages.
+fn apk_hmac32(uint64 key32, uint64 m1, uint64 n1, uint64 m2, uint64 n2, uint64 m3, uint64 n3, uint64 out) {
+    u8[64] pad
+    uint64 i = 0
+    while i < 64 {
+        uint64 c = 0
+        if i < 32 { c = load8(key32 + i) }
+        store8(pad + i, c ^ 0x36)
+        i = i + 1
+    }
+    u8[112] ctx
+    u8[32] inner
+    sha256_init(ctx)
+    sha256_update(ctx, pad, 64)
+    if n1 > 0 { sha256_update(ctx, m1, n1) }
+    if n2 > 0 { sha256_update(ctx, m2, n2) }
+    if n3 > 0 { sha256_update(ctx, m3, n3) }
+    sha256_final(ctx, inner)
+    i = 0
+    while i < 64 { store8(pad + i, load8(pad + i) ^ 0x6A); i = i + 1 }    // 0x36 ^ 0x5C
+    sha256_init(ctx)
+    sha256_update(ctx, pad, 64)
+    sha256_update(ctx, inner, 32)
+    sha256_final(ctx, out)
+}
+
+// The nonce of RFC 6979 section 3.2 for P-256 with SHA-256. kk and vv (32 bytes each) are its generator state.
+fn apk_nonce_init(uint64 kk, uint64 vv, uint64 priv32, uint64 hash32) {
+    // bits2octets(h1): h1 mod n, as 32 bytes
+    u64[8] z
+    u8[32] zb
+    bn_from_bytes(z, 8, hash32, 32)
+    if bn_cmp(z, p256_n_l, 8) != 2 { bn_sub(z, p256_n_l, 8) }
+    bn_to_bytes(zb, 32, z, 8)
+    u8[33] seed                               // the byte 0x00 or 0x01, then x
+    uint64 i = 0
+    while i < 32 {
+        store8(kk + i, 0)
+        store8(vv + i, 1)
+        store8(seed + 1 + i, load8(priv32 + i))
+        i = i + 1
+    }
+    store8(seed, 0)
+    apk_hmac32(kk, vv, 32, seed, 33, zb, 32, kk)       // d
+    apk_hmac32(kk, vv, 32, 0, 0, 0, 0, vv)             // e
+    store8(seed, 1)
+    apk_hmac32(kk, vv, 32, seed, 33, zb, 32, kk)       // f
+    apk_hmac32(kk, vv, 32, 0, 0, 0, 0, vv)             // g
+}
+
+// Step h: the next candidate, in k (8 limbs). A candidate outside 1..n-1 is dropped, never reduced.
+fn apk_nonce_next(uint64 kk, uint64 vv, uint64 k) {
+    while 1 == 1 {
+        apk_hmac32(kk, vv, 32, 0, 0, 0, 0, vv)
+        bn_from_bytes(k, 8, vv, 32)
+        if bn_is_zero(k, 8) == 0 && bn_cmp(k, p256_n_l, 8) == 2 { return }
+        apk_nonce_reject(kk, vv)
+    }
+}
+
+// Step h.3, after a candidate that is out of range or gives r = 0 or s = 0.
+fn apk_nonce_reject(uint64 kk, uint64 vv) {
+    u8[1] zero
+    store8(zero, 0)
+    apk_hmac32(kk, vv, 32, zero, 1, 0, 0, kk)
+    apk_hmac32(kk, vv, 32, 0, 0, 0, 0, vv)
+}
+
+// 1 when priv32 is a private key: a number in 1..n-1.
+@export
+fn apk_p256_key_ok(uint64 priv32) -> uint64 {
+    if p256_ctx_init() == 0 { return 0 }
+    u64[8] d
+    if bn_from_bytes(d, 8, priv32, 32) == 0 { return 0 }
+    if bn_is_zero(d, 8) == 1 || bn_cmp(d, p256_n_l, 8) != 2 { return 0 }
+    return 1
+}
+
+// Sign the 32-byte digest `hash32` with the 32-byte P-256 private key `priv32`, with the deterministic nonce of
+// RFC 6979. Writes the DER SEQUENCE { INTEGER r, INTEGER s } to `der_out` (72 bytes at most) and returns its
+// length, or 0 when the key is not in 1..n-1.
 @export
 fn apk_p256_ecdsa_sign(uint64 priv32, uint64 hash32, uint64 der_out) -> uint64 {
-    if p256_ctx_init() == 0 { return 0 }
+    if apk_p256_key_ok(priv32) == 0 { return 0 }
+    u8[32] kk
+    u8[32] vv
+    apk_nonce_init(kk, vv, priv32, hash32)
+    while 1 == 1 {
+        u64[8] k
+        apk_nonce_next(kk, vv, k)
+        uint64 n = apk_p256_sign_with(priv32, hash32, k, der_out)
+        if n != 0 { return n }
+        apk_nonce_reject(kk, vv)
+    }
+    return 0
+}
 
+// One signature with the nonce k (1..n-1); 0 when r or s comes out as zero.
+fn apk_p256_sign_with(uint64 priv32, uint64 hash32, uint64 k, uint64 der_out) -> uint64 {
     u64[8] d
     u64[8] e
     if bn_from_bytes(d, 8, priv32, 32) == 0 { return 0 }
     if bn_from_bytes(e, 8, hash32, 32) == 0 { return 0 }
     if bn_cmp(e, p256_n_l, 8) != 2 { bn_sub(e, p256_n_l, 8) }
-
-    // Deterministic nonce: k = SHA-256(priv32 || hash32) mod n
-    u8[112] sctx
-    u8[32] kbytes
-    sha256_init(sctx)
-    sha256_update(sctx, priv32, 32)
-    sha256_update(sctx, hash32, 32)
-    sha256_final(sctx, kbytes)
-
-    u64[8] k
-    if bn_from_bytes(k, 8, kbytes, 32) == 0 { return 0 }
-    if bn_cmp(k, p256_n_l, 8) != 2 { bn_sub(k, p256_n_l, 8) }
-    if bn_is_zero(k, 8) == 1 { bn_set_u32(k, 8, 1) }
 
     // R = k * G
     u64[8] gx

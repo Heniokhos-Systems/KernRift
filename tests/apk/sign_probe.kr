@@ -1,0 +1,44 @@
+// Runs the APK signer on records of 64 bytes (private key, digest) from a file: for tests/apk/check_sign.py.
+// Per record one line: the DER signature, then the second nonce candidate (what a rejected first one leads to).
+import "../../std/sha256.kr"
+import "../../std/args.kr"
+import "../../src/apk_p256.kr"
+
+fn hex(uint64 p, uint64 n) {
+    uint64 d = "0123456789abcdef"
+    uint64 i = 0
+    while i < n {
+        write(1, d + (load8(p + i) >> 4), 1)
+        write(1, d + (load8(p + i) & 15), 1)
+        i = i + 1
+    }
+}
+
+fn main() -> uint64 {
+    uint64 fd = file_open(sys_arg(1), 0)
+    uint64 n = file_size(fd)
+    uint64 b = alloc(n)
+    if file_read(fd, b, n) != n { return 9 }
+    uint64 at_rec = 0
+    while at_rec < n {
+        u8[80] der
+        uint64 len = apk_p256_ecdsa_sign(b + at_rec, b + at_rec + 32, der)
+        hex(der, len)
+        write(1, " ", 1)
+        if len != 0 {
+            u8[32] kk
+            u8[32] vv
+            u64[8] k
+            u8[32] kb
+            apk_nonce_init(kk, vv, b + at_rec, b + at_rec + 32)
+            apk_nonce_next(kk, vv, k)
+            apk_nonce_reject(kk, vv)
+            apk_nonce_next(kk, vv, k)
+            bn_to_bytes(kb, 32, k, 8)
+            hex(kb, 32)
+        }
+        write(1, "\n", 1)
+        at_rec = at_rec + 64
+    }
+    return 0
+}
