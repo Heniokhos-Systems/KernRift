@@ -36,6 +36,10 @@ operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit
 **arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
 them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
 
+**x86 Windows: the import address table is declared at its full size (#457).** The PE32 header gave 44 bytes for a table of
+12 functions and its terminator, which is 52. Programs ran (checked under wine); a tool that goes by the directory missed the
+last entries.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot
