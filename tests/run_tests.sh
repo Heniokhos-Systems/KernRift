@@ -20187,6 +20187,7 @@ done
 for AL_V in version-code min-sdk; do
     ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=2147483648"
     ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=18446744073709551617"
+    ap_bad --apk-$AL_V "must be at least 1" "--apk-$AL_V=0"
     for AL_E in "" 12abc -5 0x10; do ap_bad --apk-$AL_V "not a decimal number" "--apk-$AL_V=$AL_E"; done
 done
 ap_row apk_oversized_input_refused "asset names and files, 4 manifest strings, versionCode, minSdkVersion"
@@ -20204,6 +20205,19 @@ for AL_V in "a/b|--apk-asset=$AL_DIR/f.bin:a/b" "META-INF/CERT.SF|--apk-v1" "lib
     done
 done
 ap_row apk_duplicate_name_refused "an asset twice, and the names of 4 files krc writes"
+
+# A Windows krc gets its arguments in the ANSI code page; what goes into the APK is taken from the UTF-16 command line.
+AL_W=$(wine_path)
+for AL_V in x86_64 x86; do
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "apk_windows_text_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_windows_text_$AL_V" "needs python3"
+    else
+        krc_raw --arch=$AL_V --target=windows --emit=pe "$DIR/../src/main.kr" -o "$AL_DIR/krc.exe" > "$AL_DIR/err" 2>&1
+        WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "apk_windows_text_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+done
 rm -rf "$AL_DIR"
 
 echo ""

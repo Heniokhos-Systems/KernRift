@@ -11247,16 +11247,15 @@ fn main() {
                     freestanding = 1
                 }
             } else if str_starts_with(arg, "--apk-pkg=", 10) != 0 {
-                apk_set_pkg(arg + 10)
+                apk_set_pkg(apk_arg_text(i, 10))
             } else if str_starts_with(arg, "--apk-label=", 12) != 0 {
-                apk_set_label(arg + 12)
+                apk_set_label(apk_arg_text(i, 12))
             } else if str_starts_with(arg, "--apk-label-file=", 17) != 0 {
                 apk_set_label_file(arg + 17)
             } else if str_starts_with(arg, "--apk-version-name=", 19) != 0 {
-                apk_set_version_name(arg + 19)
+                apk_set_version_name(apk_arg_text(i, 19))
             } else if str_starts_with(arg, "--apk-version-code=", 19) != 0 {
-                uint64 vc = apk_num_arg("--apk-version-code", arg + 19)
-                if vc > 0 { apk_set_version_code(vc) }
+                apk_set_version_code(apk_num_arg("--apk-version-code", apk_arg_text(i, 19)))
             } else if str_starts_with(arg, "--apk-key=", 10) != 0 {
                 apk_set_key_path(arg + 10)
             } else if str_starts_with(arg, "--apk-cert=", 11) != 0 {
@@ -11270,9 +11269,9 @@ fn main() {
             } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
                 apk_set_icon_path(arg + 11)
             } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
-                apk_add_asset(arg + 12)
+                apk_add_asset(arg + 12, apk_arg_text(i, 12))
             } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
-                apk_add_permission(arg + 11)
+                apk_add_permission(apk_arg_text(i, 11))
             } else if str_eq_full(arg, "--apk-fat") != 0 {
                 apk_set_fat(1)
             } else if str_eq_full(arg, "--apk-fat-arm32") != 0 {
@@ -11286,8 +11285,7 @@ fn main() {
             } else if str_eq_full(arg, "--minimal-imports") != 0 {
                 pe_set_minimal_imports(1)
             } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
-                uint64 ms = apk_num_arg("--apk-min-sdk", arg + 14)
-                if ms > 0 { apk_set_min_sdk(ms) }
+                apk_set_min_sdk(apk_num_arg("--apk-min-sdk", apk_arg_text(i, 14)))
             } else if str_starts_with(arg, "-h=", 3) != 0 {
                 // -h is matched with str_eq_full below (bare spelling
                 // only), so without this arm `-h=1` fell through to the
@@ -11337,7 +11335,7 @@ fn main() {
                 write(1, h_apk2, str_len(h_apk2))
                 uint64 h_apk3 = "    --apk-label=<text>        app label, UTF-8, at most 32767 UTF-16 units, as every string here (default KernRiftApp)\n"
                 write(1, h_apk3, str_len(h_apk3))
-                uint64 h_apk3f = "    --apk-label-file=<file>   the label from a UTF-8 file (Windows: for letters outside ASCII)\n"
+                uint64 h_apk3f = "    --apk-label-file=<file>   the label from a UTF-8 file\n"
                 write(1, h_apk3f, str_len(h_apk3f))
                 uint64 h_apk4 = "    --apk-version-name=<text> versionName (default 1.0)\n"
                 write(1, h_apk4, str_len(h_apk4))

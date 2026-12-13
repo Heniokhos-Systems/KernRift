@@ -65,7 +65,8 @@ check("a key others can read: a warning", (rc, "chmod 600 " + key in err, sha(er
 os.chmod(key, 0o600)
 rc, _, err = build("1.apk", HOME=home)
 check("a private key: no warning", (rc, "warning: other users" in err), (0, False))
-OLD = "0661485490a1b8bf1b21e306dfd8605e7aec7987ffb47919c05593e3bdce04d7"   # what krc signed with up to v2.12.0; it is in every copy of that source
+# Not a secret: what krc signed with up to v2.12.0, in every copy of that source. Nothing is signed with it any more.
+OLD = "0661485490a1b8bf1b21e306dfd8605e7aec7987ffb47919c05593e3bdce04d7"
 open(f("old"), "w").write(OLD)
 os.chmod(f("old"), 0o600)
 rc, _, err = build("1.apk", "--apk-key=" + f("old"))
@@ -112,10 +113,15 @@ for name, bad in (("empty", ""), ("cut short", text[:40]), ("not hex", "x" * 65)
     rc, _, err = build("7.apk", HOME=h)
     check(f"damaged key, {name}", (rc, open(p).read() == bad, os.path.exists(f("7.apk")), p in err), (1, True, False, True))
     if len(bad) < 64: check(f"damaged key, {name}: what to do", "put your backup in its place" in err)
+open(p, "wb").write(raw)
+rc, _, err = build("7.apk", HOME=h)
+check("a raw key, as --apk-key takes", (rc, sha(err)), (0, raw_fp))
 os.chmod(p, 0)
 if os.getuid() != 0:
     rc, _, err = build("7.apk", HOME=h)
-    check("unreadable key", (rc, "cannot" in err), (1, True))
+    check("unreadable key", (rc, "cannot read your signing key" in err), (1, True))
+    rc, _, err = build("7.apk", HOME=h, CI="true")
+    check("unreadable key, CI", (rc, "cannot read your signing key" in err), (1, True))
 ro = f("ro")
 os.makedirs(ro)
 os.chmod(ro, 0o500)

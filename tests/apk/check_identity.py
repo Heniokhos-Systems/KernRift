@@ -90,12 +90,15 @@ def main():
     # the label from a file
     for name, data, want in [("a line", "Ωμέγα\n", "Ωμέγα"), ("no line end", "🚀 app", "🚀 app"), ("CR LF", "a b\r\n", "a b"),
                              ("byte order mark", "\ufeffcafé\r\n", "café"), ("two lines", "a\nb\n", None), ("empty", "", None),
-                             ("only a line end", "\n", None), ("a tab", "a\tb", None), ("not UTF-8", b"caf\xe9\n", None),
+                             ("only a line end", "\n", None), ("a tab", "a\tb", None), ("not UTF-8", b"caf\xe9\n", None), ("UTF-16", "a\n".encode("utf-16-le"), None),
+                             ("UTF-16 with its mark", b"\xff\xfea\0", None), ("big-endian", b"\xfe\xff\0a", None),
                              ("too long", "a" * 32768, None)]:
         open(f("label"), "wb").write(data if isinstance(data, bytes) else data.encode())
         rc, err = apk("--apk-label-file=" + f("label"))
-        if want is None: check(f"label file, {name}", (rc, "--apk-label" in err, os.path.exists(f("o.apk"))), (1, True, False))
+        if want is None: check(f"label file, {name}", (rc, "--apk-label-file: " in err, os.path.exists(f("o.apk"))), (1, True, False))
         else: check(f"label file, {name}", (rc, rc == 0 and strings()[23]), (0, want))
+    open(f("label"), "wb").write("Ω".encode("utf-16"))
+    check("label file, UTF-16: what to do", "save it as UTF-8" in apk("--apk-label-file=" + f("label"))[1])
     rc, err = apk("--apk-label-file=" + f("none"))
     check("label file, missing", (rc, "cannot open file" in err), (1, True))
 

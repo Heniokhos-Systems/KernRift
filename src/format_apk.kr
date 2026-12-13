@@ -11,6 +11,7 @@
 
 static uint64 apk_cfg_pkg      = 0
 static uint64 apk_cfg_label    = 0
+static uint64 apk_cfg_label_file = 0      // 1: from --apk-label-file
 static uint64 apk_cfg_ver_code = 1
 static uint64 apk_cfg_ver_name = 0
 static uint64 apk_cfg_key_path = 0
@@ -30,15 +31,135 @@ static uint64 apk_cfg_asset_cnt = 0
 fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
 
 @export
-fn apk_set_label(uint64 s) { apk_cfg_label = s }
+fn apk_set_label(uint64 s) { apk_cfg_label = s; apk_cfg_label_file = 0 }
 
-// --apk-label-file=<file>: the label from a UTF-8 file, without a byte order mark and the line end at its end. For
-// Windows, where krc gets its arguments in the ANSI code page and cannot tell which letters they were (#491).
+// Text that goes into the APK: argument `idx` after its first `skip` bytes, in UTF-8.
+//
+// On Windows krc's arguments are in the ANSI code page, in which a letter that the page lacks has become `?` or a
+// letter that looks like it, so the text is taken from the UTF-16 command line. It is split by the rules that made
+// argv (UCRT's: see spec C7 in ir.kr). File paths stay in the code page: that is what CreateFileA takes.
+@export
+fn apk_arg_text(uint64 idx, uint64 skip) -> uint64 {
+    uint64 ansi = cli_argv_at(idx)
+    if get_target_os() == 2 {
+        uint64 u = apk_wide_arg(apk_wide_cmdline(), idx)
+        uint64 i = 0
+        while i < skip {
+            if load8(u + i) != load8(ansi + i) { apk_refuse("krc", "cannot read this argument exactly: it or one before it holds a quote, or a letter that Windows turned into one", ansi) }
+            i = i + 1
+        }
+        return u + skip
+    }
+    return ansi + skip
+}
+
+// 32-bit Windows only: stores the address of the process environment block at `out`.
+@naked
+fn apk_peb32(uint64 out) {
+    asm {
+        "0x64 0xA1 0x30 0x00 0x00 0x00";         // mov eax, fs:[0x30]
+        "0x8B 0x4C 0x24 0x04";                   // mov ecx, [esp+4]
+        "0x89 0x01";                             // mov [ecx], eax
+        "0xC3"
+    }
+}
+
+// The process's command line in UTF-16. The 64-bit PEs reach GetCommandLineW through GetProcAddress: it has no import
+// slot. The 32-bit one imports neither and reads what that function returns: PEB (fs:[0x30]) -> ProcessParameters
+// (+0x10) -> CommandLine.Buffer (+0x44).
+fn apk_wide_cmdline() -> uint64 {
+    uint64 w = 0
+    if get_target_os() == 2 {
+        if get_arch_id() == 15 {
+            u32[1] peb
+            apk_peb32(peb)
+            w = load32(load32(load32(peb) + 0x10) + 0x44)
+        } else {
+            uint64 p = _kr_w32_GetProcAddress(_kr_w32_LoadLibraryA("kernel32.dll"), "GetCommandLineW")
+            if p != 0 { w = call_ptr(p) }
+        }
+    }
+    if w == 0 {
+        apk_say("error: --emit=apk: cannot read the command line\n")
+        fatal_exit()
+    }
+    return w
+}
+
+fn apk_put_utf8(uint64 o, uint64 c) -> uint64 {
+    if c < 0x80 { store8(o, c); return o + 1 }
+    if c < 0x800 { store8(o, 0xC0 | (c >> 6)); store8(o + 1, 0x80 | (c & 0x3F)); return o + 2 }
+    if c < 0x10000 {
+        store8(o, 0xE0 | (c >> 12)); store8(o + 1, 0x80 | ((c >> 6) & 0x3F)); store8(o + 2, 0x80 | (c & 0x3F))
+        return o + 3
+    }
+    store8(o, 0xF0 | (c >> 18)); store8(o + 1, 0x80 | ((c >> 12) & 0x3F))
+    store8(o + 2, 0x80 | ((c >> 6) & 0x3F)); store8(o + 3, 0x80 | (c & 0x3F))
+    return o + 4
+}
+
+// Argument `idx` of the UTF-16 command line `w`, in UTF-8; "" when there are fewer. Half a surrogate pair becomes three
+// bytes that are no UTF-8, and is refused as such later.
+fn apk_wide_arg(uint64 w, uint64 idx) -> uint64 {
+    uint64 units = 0
+    while load16(w + units * 2) != 0 { units = units + 1 }
+    uint64 out = cg_alloc_or_die(units * 3 + 1, "command line")
+    uint64 o = out
+    uint64 q = 0
+    uint64 c = load16(w)
+    // argv[0]: no backslash rule
+    while c != 0 && (q == 1 || (c != 32 && c != 9)) {
+        if c == 34 { q = 1 - q } else if idx == 0 { o = apk_put_utf8(o, c) }
+        w = w + 2
+        c = load16(w)
+    }
+    uint64 n = 1
+    while n <= idx {
+        while c == 32 || c == 9 { w = w + 2; c = load16(w) }
+        if c == 0 { break }
+        q = 0
+        o = out
+        while 1 == 1 {
+            uint64 bs = 0
+            while c == 92 { bs = bs + 1; w = w + 2; c = load16(w) }
+            uint64 literal = 1
+            if c == 34 {
+                if (bs & 1) == 0 {
+                    if q == 1 && load16(w + 2) == 34 { w = w + 2 } else { literal = 0; q = 1 - q }
+                }
+                bs = bs >> 1
+            }
+            while bs != 0 { store8(o, 92); o = o + 1; bs = bs - 1 }
+            if c == 0 || (q == 0 && (c == 32 || c == 9)) { break }
+            if literal == 1 {
+                if (c & 0xFC00) == 0xD800 && (load16(w + 2) & 0xFC00) == 0xDC00 {
+                    c = 0x10000 + ((c & 0x3FF) << 10) + (load16(w + 2) & 0x3FF)
+                    w = w + 2
+                }
+                o = apk_put_utf8(o, c)
+            }
+            w = w + 2
+            c = load16(w)
+        }
+        n = n + 1
+    }
+    if n <= idx { o = out }
+    store8(o, 0)
+    return out
+}
+
+// --apk-label-file=<file>: the label from a UTF-8 file, without a byte order mark and the line end at its end.
 @export
 fn apk_set_label_file(uint64 path) {
     u64[1] len_box
     uint64 b = apk_read_file_all("--apk-label-file", path, len_box)
     uint64 n = load64(len_box)
+    if n >= 2 {
+        // What `>` writes in Windows PowerShell 5
+        if (load8(b) == 0xFF && load8(b + 1) == 0xFE) || (load8(b) == 0xFE && load8(b + 1) == 0xFF) {
+            apk_refuse("--apk-label-file", "the file is UTF-16; save it as UTF-8", path)
+        }
+    }
     if n >= 3 {
         if load8(b) == 0xEF && load8(b + 1) == 0xBB && load8(b + 2) == 0xBF { b = b + 3; n = n - 3 }
     }
@@ -54,6 +175,7 @@ fn apk_set_label_file(uint64 path) {
     store8(t + n, 0)
     if n == 0 { apk_refuse("--apk-label-file", "the file holds no label", path) }
     apk_cfg_label = t
+    apk_cfg_label_file = 1
 }
 
 @export
@@ -108,12 +230,7 @@ fn apk_refuse(uint64 flag, uint64 what, uint64 text) {
 // A longer one used to give a manifest no reader accepts, with exit 0 (#453).
 fn apk_check_str(uint64 flag, uint64 s) {
     uint64 units = axml_utf16_units(s)
-    if units == 0xFFFFFFFF {
-        if get_target_os() == 2 {
-            apk_refuse(flag, "on Windows only ASCII letters arrive intact here; --apk-label-file=<UTF-8 file> takes any label", s)
-        }
-        apk_refuse(flag, "not valid UTF-8", s)
-    }
+    if units == 0xFFFFFFFF { apk_refuse(flag, "not valid UTF-8", s) }
     if units > 32767 { apk_refuse(flag, "longer than 32767 UTF-16 units, the most a manifest string holds", s) }
 }
 
@@ -145,7 +262,7 @@ fn apk_check_pkg(uint64 s) {
 }
 
 // The decimal digits at `s`: versionCode and minSdkVersion are signed 32-bit fields. A larger number used to be
-// cut to its low 32 bits without a word (#453).
+// cut to its low 32 bits without a word (#453), and 0 was replaced by the default (#498).
 @export
 fn apk_num_arg(uint64 flag, uint64 s) -> uint64 {
     uint64 v = 0
@@ -156,11 +273,29 @@ fn apk_num_arg(uint64 flag, uint64 s) -> uint64 {
         i = i + 1
     }
     if i == 0 || load8(s + i) != 0 { apk_refuse(flag, "not a decimal number", s) }
+    if v == 0 { apk_refuse(flag, "must be at least 1", s) }
     return v
 }
 
+// Where the colon of <host path>:<apk path> is, or 0xFFFFFFFF. The colon of a Windows drive (C:\a.png) is not it.
+fn apk_asset_colon(uint64 spec) -> uint64 {
+    uint64 i = 0
+    if get_target_os() == 2 {
+        uint64 c = load8(spec) | 32
+        if c >= 97 && c <= 122 {
+            if load8(spec + 1) == 58 && (load8(spec + 2) == 92 || load8(spec + 2) == 47) { i = 2 }
+        }
+    }
+    while load8(spec + i) != 0 {
+        if load8(spec + i) == 58 { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+// `spec` names the file to read, `text` is the same argument in UTF-8 and gives its name in the APK (apk_arg_text).
 @export
-fn apk_add_asset(uint64 spec) {
+fn apk_add_asset(uint64 spec, uint64 text) {
     if apk_cfg_asset_src == 0 {
         apk_cfg_asset_src = cg_alloc_or_die(16 * 8, "apk asset src")
         apk_cfg_asset_dst = cg_alloc_or_die(16 * 8, "apk asset dst")
@@ -173,26 +308,22 @@ fn apk_add_asset(uint64 spec) {
         write(2, "'\n", 2)
         fatal_exit()
     }
-    uint64 colon = 0
-    uint64 found = 0
-    while load8(spec + colon) != 0 {
-        if load8(spec + colon) == 58 { found = 1; break }
-        colon = colon + 1
-    }
-    if found == 0 || colon == 0 || load8(spec + colon + 1) == 0 {
+    uint64 colon = apk_asset_colon(spec)
+    uint64 tcolon = apk_asset_colon(text)
+    if colon == 0xFFFFFFFF || tcolon == 0xFFFFFFFF || colon == 0 || load8(text + tcolon + 1) == 0 {
         write(2, "error: --apk-asset requires <host_path>:<apk_path>\n", 51)
         fatal_exit()
     }
     // A ZIP directory record -- 46 bytes and the name -- is at most 65535 bytes long (#453).
-    if str_len(spec + colon + 1) > 65489 {
-        apk_refuse("--apk-asset", "the name in the APK is longer than 65489 bytes, the most a ZIP entry holds", spec + colon + 1)
+    if str_len(text + tcolon + 1) > 65489 {
+        apk_refuse("--apk-asset", "the name in the APK is longer than 65489 bytes, the most a ZIP entry holds", text + tcolon + 1)
     }
     uint64 src = cg_alloc_or_die(colon + 1, "apk asset src str")
     uint64 i = 0
     while i < colon { store8(src + i, load8(spec + i)); i = i + 1 }
     store8(src + colon, 0)
     store64(apk_cfg_asset_src + apk_cfg_asset_cnt * 8, src)
-    store64(apk_cfg_asset_dst + apk_cfg_asset_cnt * 8, spec + colon + 1)
+    store64(apk_cfg_asset_dst + apk_cfg_asset_cnt * 8, text + tcolon + 1)
     apk_cfg_asset_cnt = apk_cfg_asset_cnt + 1
 }
 
@@ -248,6 +379,8 @@ extern fn _kr_w32_CloseHandle(u64 h) -> u64
 extern fn _kr_w32_Sleep(u64 ms) -> u64
 extern fn _kr_w32_GetLastError() -> u64
 extern fn _kr_w32_MoveFileExA(u64 from, u64 to, u64 flags) -> u64
+extern fn _kr_w32_LoadLibraryA(u64 name) -> u64
+extern fn _kr_w32_GetProcAddress(u64 dll, u64 name) -> u64
 
 fn apk_say(uint64 s) { write(2, s, str_len(s)) }
 
@@ -508,6 +641,19 @@ fn apk_key_size(uint64 path) -> uint64 {
     return n
 }
 
+// 1 when there is no such file, 0 when it is there or that cannot be told (no permission, say).
+fn apk_key_absent(uint64 path) -> uint64 {
+    uint64 fd = file_open(path, 0)
+    if fd <= 0x7FFFFFFF { file_close(fd); return 0 }
+    uint64 e = (0 - fd) & 0xFFFFFFFF
+    if get_target_os() == 2 {
+        if get_arch_id() != 15 { e = _kr_w32_GetLastError() & 0xFFFFFFFF }
+        if e == 3 { return 1 }                             // PATH_NOT_FOUND
+    }
+    if e == 2 { return 1 }                                 // ENOENT, FILE_NOT_FOUND
+    return 0
+}
+
 // Without --apk-key: the user's own key, made now if there is none. Says which key signs, every time.
 //
 // The file gets its name before its contents, so whoever finds it shorter than a key waits: another krc is making it
@@ -524,7 +670,7 @@ fn apk_default_key(uint64 out32) {
         fatal_exit()
     }
     uint64 sz = apk_key_size(path)
-    if sz == 0xFFFFFFFF {
+    if apk_key_absent(path) != 0 {
         uint64 ci = apk_env("CI=")
         if ci != 0 {
             if load8(ci) != 0 {
@@ -543,13 +689,13 @@ fn apk_default_key(uint64 out32) {
         }
     }
     uint64 w = 0
-    while w < 40 && (sz == 0xFFFFFFFF || sz < 64) {
+    while w < 40 && (sz == 0xFFFFFFFF || (sz < 64 && sz != 32)) {      // 32: a raw key, as --apk-key takes
         apk_wait_50ms()
         sz = apk_key_size(path)
         w = w + 1
     }
     if sz == 0xFFFFFFFF { apk_refuse("--emit=apk", "cannot read your signing key", path) }
-    if sz < 64 {
+    if sz < 64 && sz != 32 {
         apk_refuse("--emit=apk", "your signing key is cut off: put your backup in its place, or delete it if you never signed an app with it", path)
     }
     apk_load_priv_key(path, out32)
@@ -1051,7 +1197,9 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     if min_sdk < 24 { do_v1 = 1 }
 
     apk_check_pkg(pkg)
-    apk_check_str("--apk-label", label)
+    uint64 lflag = "--apk-label"
+    if apk_cfg_label_file != 0 { lflag = "--apk-label-file" }
+    apk_check_str(lflag, label)
     apk_check_str("--apk-version-name", vname)
     uint64 pci = 0
     while pci < apk_cfg_perm_cnt {

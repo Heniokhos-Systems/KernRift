@@ -3865,11 +3865,11 @@ X.509v3 certificate). Its options:
 | Flag | Effect | Default |
 |---|---|---|
 | `--apk-pkg=<name>` | The package name: two or more parts joined by dots, each a letter followed by letters, digits or `_`, at most 127 characters. Another name is an error: no device would install the APK | `org.heniokhos.app` |
-| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units). On Windows only ASCII: other letters are an error there | `KernRiftApp` |
+| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units) | `KernRiftApp` |
 | `--apk-label-file=<file>` | The label from a file: one line of UTF-8 | |
 | `--apk-version-name=<text>` | `versionName`, at most 32767 UTF-16 units | `1.0` |
-| `--apk-version-code=<n>` | `versionCode`, decimal, at most 2147483647 | `1` |
-| `--apk-min-sdk=<n>` | `minSdkVersion`, decimal, at most 2147483647; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
+| `--apk-version-code=<n>` | `versionCode`, decimal, 1 to 2147483647 | `1` |
+| `--apk-min-sdk=<n>` | `minSdkVersion`, decimal, 1 to 2147483647; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
 | `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
 | `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | your own key, see below |
 | `--apk-cert=<file>` | The certificate to sign with, in DER form; it must belong to the key. See below | one made from the key |
