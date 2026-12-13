@@ -523,7 +523,10 @@ fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
 EOF
 if "$KRC" --arch=x86 --emit=apk --apk-pkg=org.heniokhos.krx86test --apk-name="KRX86" "$TMP/10_apk.kr" -o "$TMP/krx86.apk" >/dev/null 2>"$TMP/10_apk.err"; then
     APK_OK=1
-    unzip -l "$TMP/krx86.apk" | grep -q "lib/x86/libmain.so" || APK_OK=0
+    # The listing goes to a file first: `grep -q` exits at the first match while
+    # unzip is still writing, and pipefail turned its SIGPIPE (141) into a FAIL.
+    unzip -l "$TMP/krx86.apk" > "$TMP/krx86.list" || APK_OK=0
+    grep -q "lib/x86/libmain.so" "$TMP/krx86.list" || APK_OK=0
     unzip -p "$TMP/krx86.apk" "lib/x86/libmain.so" > "$TMP/extracted_x86_libmain.so"
     readelf -h "$TMP/extracted_x86_libmain.so" | grep -q "Machine:.*Intel 80386" || APK_OK=0
     readelf -d "$TMP/extracted_x86_libmain.so" | grep -q "liblog.so" || APK_OK=0
@@ -543,10 +546,11 @@ fi
 # 11. Quad-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64 + x86, v2 signed)
 if "$KRC" --emit=apk --apk-fat-all --apk-pkg=org.heniokhos.krquad --apk-name="KR QuadABI" "$TMP/10_apk.kr" -o "$TMP/kr_quad.apk" >/dev/null 2>"$TMP/11_quad.err"; then
     QUAD_OK=1
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/arm64-v8a/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/armeabi-v7a/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86_64/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" > "$TMP/kr_quad.list" || QUAD_OK=0
+    grep -q "lib/arm64-v8a/libmain.so" "$TMP/kr_quad.list" || QUAD_OK=0
+    grep -q "lib/armeabi-v7a/libmain.so" "$TMP/kr_quad.list" || QUAD_OK=0
+    grep -q "lib/x86_64/libmain.so" "$TMP/kr_quad.list" || QUAD_OK=0
+    grep -q "lib/x86/libmain.so" "$TMP/kr_quad.list" || QUAD_OK=0
     if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
         /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_quad.apk" >/dev/null 2>&1 || QUAD_OK=0
     fi

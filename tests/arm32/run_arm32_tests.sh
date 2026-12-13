@@ -265,7 +265,10 @@ fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
 EOF
 if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-name="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
     APK_OK=1
-    unzip -l "$TMP/kr32.apk" | grep -q "lib/armeabi-v7a/libmain.so" || APK_OK=0
+    # The listing goes to a file first: `grep -q` exits at the first match while
+    # unzip is still writing, and pipefail turned its SIGPIPE (141) into a FAIL.
+    unzip -l "$TMP/kr32.apk" > "$TMP/kr32.list" || APK_OK=0
+    grep -q "lib/armeabi-v7a/libmain.so" "$TMP/kr32.list" || APK_OK=0
     unzip -p "$TMP/kr32.apk" "lib/armeabi-v7a/libmain.so" > "$TMP/extracted_libmain.so"
     readelf -h "$TMP/extracted_libmain.so" | grep -q "Machine:.*ARM" || APK_OK=0
     readelf -d "$TMP/extracted_libmain.so" | grep -q "liblog.so" || APK_OK=0
@@ -448,9 +451,10 @@ fi
 # 11. Tri-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64, v2 signed)
 if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-name="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
     TRI_OK=1
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/arm64-v8a/libmain.so" || TRI_OK=0
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/armeabi-v7a/libmain.so" || TRI_OK=0
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/x86_64/libmain.so" || TRI_OK=0
+    unzip -l "$TMP/kr_tri.apk" > "$TMP/kr_tri.list" || TRI_OK=0
+    grep -q "lib/arm64-v8a/libmain.so" "$TMP/kr_tri.list" || TRI_OK=0
+    grep -q "lib/armeabi-v7a/libmain.so" "$TMP/kr_tri.list" || TRI_OK=0
+    grep -q "lib/x86_64/libmain.so" "$TMP/kr_tri.list" || TRI_OK=0
     if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
         /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_tri.apk" >/dev/null 2>&1 || TRI_OK=0
     fi
