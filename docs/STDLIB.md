@@ -504,7 +504,7 @@ file builtin (`file_open`, `file_read`, `read`, `file_write`, `write`,
 `file_size`) that just returned `r` — call it **immediately**: on Windows
 `file_open` reports every failure as −1 (INVALID_HANDLE_VALUE) and the other
 five as −5, and the cause lives only in `GetLastError()`, which the next Win32
-call overwrites.
+call overwrites. On macOS it is Darwin's number (1 to 34 are Linux's too).
 `sys_getenv(name, out, cap)` (`std/args.kr`) copies a variable's value: its
 length, −ENOENT if unset, −ERANGE if it does not fit; the name matches whole.
 macOS and none return −ENOSYS for the four file calls (`sys_getenv` on macOS

@@ -2,6 +2,17 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
+## v2.12.1 (unreleased)
+
+### Fixed
+
+**A failing builtin syscall returns −errno on macOS, and `krc` works there again (#164).** Darwin reports a failure with the carry flag and a *positive* errno, and the builtins handed that on: a failed `file_open` returned 2, which looks like a valid fd, and `is_errno` never fired. `krc` itself took a `std/io.kr` that was not beside the source for fd 2, closed its own stderr and exited 1 without a word, so on macOS no installed `krc`, Homebrew's included, could compile a program that imports `std/` (a copy of `std/` beside the source hid it). Every trap the compiler emits for macOS is now followed by a negate-on-carry, on both arches and both backends, in objects and in the macOS slices of fat binaries.
+- **Behaviour change on macOS:** `syscall_raw` and `exec_errno` follow the same rule, so code that tested for a *positive* errno there must test for a negative one. The numbers are Darwin's: 1 to 34 are the same as Linux's, higher ones differ. A `syscall` / `svc` typed in inline `asm` is unchanged.
+- `krc` finds `$HOME/.local/share/kernrift` on macOS, where `install.sh` puts the stdlib. It read `HOME` from `/proc/self/environ`, which macOS does not have.
+- The arm64 `--debug` divide and modulo traps end the process with status 1 on macOS. They loaded the exit number into the wrong register, repeated the last syscall instead, and the program went on.
+
+**An in-bounds array access under `--debug` no longer makes a syscall on arm64 (#456).** In IR-backend `--debug` builds for Linux, Android and macOS, the branch that skips the bounds-check trap landed on its `svc`, so every access that was *in* bounds repeated the last syscall: a `write` followed by one array store and one load wrote twice more. Present since v2.8.14, when the check was added. `--legacy` and non-`--debug` builds were not affected.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added

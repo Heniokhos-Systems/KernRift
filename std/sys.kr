@@ -31,10 +31,10 @@
 //
 // sys_last_errno(r): the POSITIVE errno of the failing FILE BUILTIN whose
 // result was r (file_open, file_read, read, file_write, write, file_size).
-// Linux/Android compute it from r (the builtin already returned -errno).
-// macOS does NOT: a failing Darwin syscall returns a POSITIVE errno with the
-// carry flag set and the builtins do not negate it, so r is not errno-shaped
-// there (a known defect, #164). Windows' file_open returns INVALID_HANDLE_VALUE and
+// Linux/Android/macOS compute it from r (the builtin already returned -errno;
+// on macOS the compiler negates Darwin's carry + positive errno, #164). macOS
+// keeps Darwin's NUMBERS: 1..34 are Linux's too, higher ones differ (EAGAIN is
+// 35 there, 11 on Linux). Windows' file_open returns INVALID_HANDLE_VALUE and
 // the other file builtins -5 (EIO) for EVERY failure, so the cause is only in
 // GetLastError(), and the value lasts only until the next call that sets it:
 // CALL sys_last_errno IMMEDIATELY after the failing builtin, with nothing in
