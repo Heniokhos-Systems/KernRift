@@ -180,6 +180,7 @@ test-32bit: build/krc2
 	@bash tests/riscv32/run_rv32f_structs_tests.sh ./build/krc2
 	@bash tests/32bit_stress_and_negative.sh ./build/krc2
 	@bash tests/32bit_differential_parity.sh ./build/krc2
+	@bash tests/32bit_licm.sh ./build/krc2
 	@echo "=== All 32-bit test suites passed ==="
 
 # Merge and release gate: the suite with REQUIRE_FULL_RUN=1, so a row that

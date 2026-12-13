@@ -318,8 +318,6 @@ else
 fi
 
 # 11./12. Programs that need it (#477): std/sha256.kr and std/gzip.kr, against the x86_64 build.
-# gzip gets an empty stdin in the optimised build: with data, every 32-bit target computes it wrong
-# there for another reason (LICM hoists above a 64-bit shift that the legaliser split into blocks).
 X64_RUN=""
 if [ "$(uname -m)" != x86_64 ]; then X64_RUN="$(qemu_bin x86_64 || true)"; fi
 head -c 70000 "$ROOT/src/ir_riscv.kr" > "$TMP/11.in"
@@ -333,12 +331,10 @@ for SP in "11_sha256 sha256_test" "12_gzip gzip_stored"; do
             SP_WHY="riscv32 $FL build failed: $(grep error "$TMP/$ROW.err" | head -n 1 || true)"
         fi
         if [ -z "$SP_WHY" ]; then
-            SP_IN="$TMP/11.in"
-            if [ "$ROW$FL" = 12_gzip ]; then SP_IN=/dev/null; fi
             set +e
             # shellcheck disable=SC2086
-            $X64_RUN "$TMP/$ROW.x64" < "$SP_IN" > "$TMP/$ROW.want"; RCW=$?
-            "$QEMU_RV32" "$TMP/$ROW.rv" < "$SP_IN" > "$TMP/$ROW.got"; RCG=$?
+            $X64_RUN "$TMP/$ROW.x64" < "$TMP/11.in" > "$TMP/$ROW.want"; RCW=$?
+            "$QEMU_RV32" "$TMP/$ROW.rv" < "$TMP/11.in" > "$TMP/$ROW.got"; RCG=$?
             set -e
             if [ ! -s "$TMP/$ROW.want" ]; then SP_WHY="x86_64 printed nothing"
             elif [ "$RCW" -ne "$RCG" ] || ! cmp -s "$TMP/$ROW.want" "$TMP/$ROW.got"; then

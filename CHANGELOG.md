@@ -12,6 +12,14 @@ with `spill offset exceeds imm12 range`, even when it spilled only a handful. Su
 per vreg that is really spilled, and only one that spills more than 496 is refused. `std/sha256.kr` and
 `std/gzip.kr` build for riscv32 as a result. Functions that were accepted before keep their frame and their bytes.
 
+**32-bit targets: wrong code in loops next to a 64-bit shift or division (#490).** On `x86`, `arm32`, `riscv32`
+and `xtensa`, a 64-bit `<<`, `>>`, `/` or `%` with both halves in use is compiled into several blocks. Loop-invariant code
+motion still used the block numbers from before that: in an outer loop it could move a computation above the
+assignment it depends on, or take a value that changes on every pass for a constant one. Nothing was reported. A
+loop nest with such an operation in it could compute wrong values or crash; `std/gzip.kr` wrote corrupt output for any
+non-empty input, and a SHA-256 benchmark crashed. `--O0` was not affected, nor were the 64-bit targets. Rebuild
+32-bit programs made with v2.12.0.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added

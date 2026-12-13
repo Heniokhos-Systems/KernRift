@@ -385,6 +385,7 @@ fn ir_init() {
         ir_loops = cg_alloc(ir_loop_cap * 16)
     }
     ir_loop_count = 0
+    ir_split_base = 0xFFFFFFFF
 
     if ir_overflow_args == 0 {
         // 64 slots, matching the call-argument cap. Sized larger than an
@@ -403,6 +404,7 @@ fn ir_reset() {
     ir_vreg_next = 1
     ir_loop_depth = 0
     ir_loop_count = 0
+    ir_split_base = 0xFFFFFFFF
     if ir_vreg_fkind_buf != 0 {
         memset(ir_vreg_fkind_buf, 0, ir_vreg_fkind_cap)
     }
@@ -1434,6 +1436,44 @@ static uint64 ir_loop_exit_stack = 0       // bb indices for break targets
 static uint64 ir_loops = 0
 static uint64 ir_loop_count = 0
 static uint64 ir_loop_cap = 0
+
+// Blocks the 32-bit legaliser adds when it splits one at a 64-bit shift or
+// division (#490). They are numbered after every block of the function, so a
+// range in ir_loops cannot cover the pieces of a loop block without covering
+// unrelated blocks too. Each one remembers the block it was cut from instead,
+// and LICM compares that. No split block: ir_split_base is past every index.
+static uint64 ir_split_base = 0xFFFFFFFF   // first added block
+static uint64 ir_split_home = 0            // uint32[ir_bb_cap]: block -> original
+
+fn ir_bb_home(uint64 bb) -> uint64 {
+    if bb < ir_split_base { return bb }
+    uint32 h = 0
+    unsafe { *((ir_split_home + bb * 4) as uint32) -> h }
+    return h
+}
+
+// Block `bb` was legalised into itself plus blocks [first_new .. ir_bb_count-1]
+// and now leaves through `tail`.
+fn ir_note_split(uint64 bb, uint64 first_new, uint64 tail) {
+    if ir_split_home == 0 { ir_split_home = cg_alloc(ir_bb_cap * 4) }
+    uint32 bb32 = bb
+    uint64 nb = first_new
+    while nb < ir_bb_count {
+        unsafe { *((ir_split_home + nb * 4) as uint32) = bb32 }
+        nb = nb + 1
+    }
+    // A preheader is the block that jumps to the header: now that is the tail.
+    uint32 tail32 = tail
+    uint64 li = 0
+    while li < ir_loop_count {
+        uint64 le = ir_loops + li * 16
+        uint32 ph32 = 0
+        unsafe { *(le as uint32) -> ph32 }
+        if ph32 == bb32 { unsafe { *(le as uint32) = tail32 } }
+        li = li + 1
+    }
+}
+
 static uint64 ir_loop_header_stack = 0     // bb indices for continue targets
 static uint64 ir_loop_hdr_buf_stack = 0    // header vreg snapshot pointers
 static uint64 ir_loop_hdr_count_stack = 0  // header vreg snapshot counts
@@ -6696,8 +6736,10 @@ fn ir_legalize_i64() {
     if has_i64 == 0 { return }
 
     uint64 old_bb_count = ir_bb_count
+    ir_split_base = old_bb_count
     uint64 bb = 0
     while bb < old_bb_count {
+        uint64 first_new = ir_bb_count
         uint64 head = ir_bb_first_insn(bb)
         uint64 old_s0 = ir_bb_succ0(bb)
         uint64 old_s1 = ir_bb_succ1(bb)
@@ -6932,6 +6974,7 @@ fn ir_legalize_i64() {
             idx = next_idx
         }
         ir_bb_set_succ(cur_bb, old_s0, old_s1)
+        if cur_bb != bb { ir_note_split(bb, first_new, cur_bb) }
         bb = bb + 1
     }
 }
@@ -15820,6 +15863,7 @@ fn ir_licm_is_invariant_vreg(uint64 vreg, uint64 body_first, uint64 body_last) -
     uint64 wb = b
     if wb == 0xFFFFFFFF { return 1 }
     if wb == 0xFFFFFFFE { return 0 }
+    wb = ir_bb_home(wb)
     if wb >= body_first && wb <= body_last { return 0 }
     return 1
 }
@@ -15854,6 +15898,8 @@ fn ir_opt_licm_one_pass() -> uint64 {
         // Walk insns by BB linked list, body BBs only — replaces the
         // original "walk all insns, filter by BB tag" loop which was
         // O(loops × all_insns) and prohibitive at self-host scale.
+        // (What the 32-bit legaliser cut off a body BB is not walked:
+        // nothing is hoisted from there.)
         uint64 cur_bb = body_first
         while cur_bb <= body_last {
             uint64 ii = ir_bb_first_insn(cur_bb)
