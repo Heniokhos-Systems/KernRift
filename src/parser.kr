@@ -1613,8 +1613,17 @@ fn parse_primary() -> uint64 {
     // Float literal
     if kind == 5 {
         uint64 tok = advance_tok()
-        // riscv32: no FPU — a float literal is rejected at the source.
-        tc_riscv32_reject_kind(96, tok)
+        // riscv32 supports RV32F f32 literals (trailing 'f'/'F'); f64 literals
+        // remain rejected on riscv32 and all float literals remain rejected on xtensa.
+        uint64 fl_kind = 96
+        uint64 fl_len = tok_text_len(tok)
+        if fl_len > 1 {
+            uint8 fl_last = 0
+            uint64 fl_end = cg_source + tok_text_start(tok) + fl_len - 1
+            unsafe { *(fl_end as uint8) -> fl_last }
+            if fl_last == 102 || fl_last == 70 { fl_kind = 95 }
+        }
+        tc_riscv32_reject_kind(fl_kind, tok)
         uint64 node = ast_alloc(46)
         uint32 t32 = tok
         ast_set_data1(node, t32)
@@ -3356,6 +3365,34 @@ fn parse_fn_decl() -> uint64 {
         if ret_kind_p == 95 { fn_ret_float_register(nt, 2) }
     }
 
+    // Record 64-bit integer param bitmask + return flag for 32-bit IR legalization.
+    if target_word_size() == 4 {
+        uint64 i64_pmask = 0
+        uint64 i64_pi = 0
+        uint64 wp_scan = params
+        while wp_scan != 0 {
+            if ast_kind(wp_scan) == 3 {
+                uint32 pt_tok = ast_data1(wp_scan)
+                uint64 ptk_s = tok_kind_at_raw(pt_tok)
+                if (ptk_s == 83 || ptk_s == 87 || ((target_arch == 2 || target_arch == 4 || target_arch == 5) && ptk_s == 96)) && i64_pi < 64 {
+                    i64_pmask = i64_pmask | (1 << i64_pi)
+                }
+                i64_pi = i64_pi + 1
+                uint32 pf_s = ast_data4(wp_scan)
+                if pf_s == 1 { i64_pi = i64_pi + 1 }
+            }
+            uint32 wp_nxt = ast_next(wp_scan)
+            wp_scan = wp_nxt
+        }
+        uint64 i64_ret = 0
+        uint32 rt_s = ast_data2(node)
+        if rt_s != 0 {
+            uint64 rtk_s = tok_kind_at_raw(rt_s)
+            if rtk_s == 83 || rtk_s == 87 || ((target_arch == 2 || target_arch == 4 || target_arch == 5) && rtk_s == 96) { i64_ret = 1 }
+        }
+        fn_i64_sig_register(nt, i64_pmask, i64_ret)
+    }
+
     // Body
     uint64 body = parse_block()
     uint32 b32 = body
@@ -4187,7 +4224,9 @@ fn parse_module() -> uint64 {
                 // 8-byte slot on every arch (byte-identity with the old literal 8);
                 // only pointer/unknown field types scale with the target word size.
                 uint64 fsize = 0
-                if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 } else { fsize = target_word_size() }
+                if wftk == 95 && target_word_size() == 4 { fsize = 4 }
+                else if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 }
+                else { fsize = target_word_size() }
                 if wftk == 80 { fsize = 1 }
                 if wftk == 81 { fsize = 2 }
                 if wftk == 82 { fsize = 4 }
@@ -4378,7 +4417,9 @@ fn parse_module() -> uint64 {
                 // scales with the target word size (same rule as struct/
                 // static/alias field defaults above).
                 uint64 fsize = 0
-                if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 } else { fsize = target_word_size() }
+                if wftk == 95 && target_word_size() == 4 { fsize = 4 }
+                else if wftk == 94 || wftk == 95 || wftk == 96 { fsize = 8 }
+                else { fsize = target_word_size() }
                 if wftk == 80 || wftk == 84 || wftk == 98 || wftk == 99 { fsize = 1 }
                 if wftk == 81 || wftk == 85 { fsize = 2 }
                 if wftk == 82 || wftk == 86 { fsize = 4 }

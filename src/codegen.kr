@@ -302,7 +302,7 @@ fn set_target_arch(uint64 v) { target_arch = v }
 // every parse_module (single-arch and each compile_fat slice alike).
 @export
 fn target_word_size() -> uint64 {
-    if target_arch == 2 { return 4 }
+    if target_arch == 2 || target_arch == 3 || target_arch == 4 || target_arch == 5 { return 4 }
     return 8
 }
 
@@ -430,6 +430,11 @@ static uint64 fn_ret_float_count = 0
 // [name_tok(4), signed(4)] × 512
 static uint64 fn_ret_signed_table = 0
 static uint64 fn_ret_signed_count = 0
+
+// 32-bit target i64 signature table: [name_tok u32, ret_i64 u32, param_mask u64] x 4096.
+// Lazily allocated only when target_word_size() == 4; zero cost on 64-bit targets.
+static uint64 fn_i64_sig_table = 0
+static uint64 fn_i64_sig_count = 0
 
 // Function return-type struct table: maps fn name_tok → struct index
 // [name_tok(4), struct_idx(4)] × 512
@@ -696,9 +701,9 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     str_fixup_count = 0
     str_fixup_cap = 4096
     a64_var_base = 32
-    win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     win_iat_fixup_count = 0
-    a64_win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    a64_win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     a64_win_iat_fixup_count = 0
     a64_digit_buf = cg_alloc_or_die(32, "a compiler table")
     type_alias_table = cg_alloc_or_die(64 * 8, "a compiler table")
@@ -713,6 +718,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_ret_float_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_signed_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_float_count = 0
+    fn_i64_sig_count = 0
     fn_ret_struct_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_struct_count = 0
     line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
@@ -1253,6 +1259,13 @@ fn emit_u16_le(uint64 val) {
     uint8 b1 = (val >> 8) & 0xFF
     emit_byte(b0)
     emit_byte(b1)
+}
+
+fn patch_u8(uint64 offset, uint64 val) {
+    if offset + 1 > out_len { codegen_flush_zeros() }
+    uint64 p = out_buf + offset
+    uint8 b0 = val & 0xFF
+    unsafe { *(p as uint8) = b0 }
 }
 
 fn patch_u32(uint64 offset, uint64 val) {
@@ -4411,40 +4424,6 @@ fn decl_struct_abi_tok(uint64 fn_node) -> uint64 {
     return 0
 }
 
-// #307: a riscv32 object (`-c` / `--emit=obj`, IR backend) passes structs by
-// KernRift's own convention (a pointer to a copy), not the ILP32 C ABI. Refuse
-// the functions C reaches on purpose -- an `extern fn` and an `@export` fn --
-// when one takes or returns a struct, instead of miscompiling the C side.
-// Planned for v2.11.2 (full ILP32 struct lowering).
-fn refuse_rv32_obj_struct_abi(uint64 mod_node) {
-    uint32 rc = ast_child(mod_node)
-    uint64 wrc = rc
-    while wrc != 0 {
-        if ast_kind(wrc) == 2 {
-            uint32 rfl = ast_data4(wrc)
-            if (rfl & 12) != 0 {
-                uint64 rtok = decl_struct_abi_tok(wrc)
-                if rtok != 0 {
-                    uint32 rname = ast_data1(wrc)
-                    uint64 wrname = rname
-                    diag_loc_head(rtok, 0)
-                    uint64 rm1 = "fn '"
-                    if (rfl & 8) != 0 { rm1 = "extern fn '" }
-                    write(2, rm1, str_len(rm1))
-                    write(2, cg_source + tok_text_start(wrname), tok_text_len(wrname))
-                    uint64 rm2 = "' takes or returns a struct by value; riscv32 objects do not follow the\n  ILP32 C ABI for struct arguments and returns yet (#307, planned for v2.11.2).\n  Pass a pointer to the struct instead.\n"
-                    if (rfl & 8) == 0 { rm2 = "' is @export and takes or returns a struct by value; riscv32 objects do not\n  follow the ILP32 C ABI for struct arguments and returns yet (#307, planned for\n  v2.11.2). Pass a pointer to the struct instead.\n" }
-                    write(2, rm2, str_len(rm2))
-                    diag_span_of(rtok)
-                    fatal_exit()
-                }
-            }
-        }
-        uint32 rnx = ast_next(wrc)
-        wrc = rnx
-    }
-}
-
 // Record an extern call site for later relocation emission.
 // code_off is the byte offset inside the .text section:
 //   x86_64: the start of the 4-byte disp32 (call site + 1)
@@ -4822,6 +4801,59 @@ fn fn_ret_signed_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// Register a function's 64-bit integer param bitmask + return flag (32-bit targets only).
+fn fn_i64_sig_register(uint64 name_tok, uint64 param_mask, uint64 ret_is_i64) {
+    if target_word_size() != 4 { return }
+    if param_mask == 0 && ret_is_i64 == 0 { return }
+    if fn_i64_sig_table == 0 {
+        fn_i64_sig_table = cg_alloc(4096 * 16)
+    }
+    if fn_i64_sig_count >= 4096 { return }
+    uint64 entry = fn_i64_sig_table + fn_i64_sig_count * 16
+    uint32 nt = name_tok
+    uint32 ri = ret_is_i64
+    unsafe { *(entry as uint32) = nt }
+    unsafe { *((entry + 4) as uint32) = ri }
+    unsafe { *((entry + 8) as uint64) = param_mask }
+    fn_i64_sig_count = fn_i64_sig_count + 1
+}
+
+fn fn_ret_i64_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint32 ri = 0
+            unsafe { *((entry + 4) as uint32) -> ri }
+            return ri
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fn_param_i64_mask_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint64 pm = 0
+            unsafe { *((entry + 8) as uint64) -> pm }
+            return pm
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 // Register a function's struct return type
 fn fn_ret_struct_register(uint64 name_tok, uint64 struct_idx) {
     if fn_ret_struct_count >= 512 {
@@ -5043,6 +5075,8 @@ fn asm_reg_try(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 1 { return a64_reg_code(name_tok) }
     if arch == 2 { return rv_reg_try(name_tok) }
     if arch == 3 { return xt_reg_try(name_tok) }
+    if arch == 4 { return a32_reg_try(name_tok) }
+    if arch == 5 { return x86_32_reg_try(name_tok) }
     return x86_reg_try(name_tok)
 }
 
@@ -5052,6 +5086,8 @@ fn asm_sp_code(uint64 arch) -> uint64 {
     if arch == 0 { return 4 }
     if arch == 2 { return 2 }
     if arch == 3 { return 1 }
+    if arch == 4 { return 13 }
+    if arch == 5 { return 4 }
     return 0xFFFF
 }
 
@@ -5446,8 +5482,8 @@ fn emit_mov_rdx_rax() {
 
 fn win_fixup_add(uint64 patch_off, uint64 slot) {
     pe_note_iat_slot(slot)
-    if win_iat_fixup_count >= 4096 {
-        cap_overflow("too many Windows import fixups", 4096, 0)
+    if win_iat_fixup_count >= 16384 {
+        cap_overflow("too many Windows import fixups", 16384, 0)
         fatal_exit()
     }
     uint64 entry = win_iat_fixups + win_iat_fixup_count * 8
@@ -17586,6 +17622,13 @@ fn target_arch_id() -> uint64 {
         if target_arch == 1 { arch_id = 10 }
         if target_arch == 2 { arch_id = 11 }
         if target_arch == 3 { arch_id = 12 }
+        if target_arch == 4 { arch_id = 13 }
+        if target_arch == 5 { arch_id = 15 }
+    } else if target_arch == 5 {
+        arch_id = 15
+    } else if target_arch == 4 {
+        arch_id = 13
+        if target_os == 3 { arch_id = 14 }
     } else if target_arch == 1 {
         arch_id = 2
         if target_os == 2 { arch_id = 4 }
@@ -22908,7 +22951,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
-// main.kr:5927 (esp32 image) call this directly and bypass
+// main.kr:5993 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -23575,6 +23618,8 @@ fn asm_arch_name(uint64 arch) -> uint64 {
     if arch == 0 { return "x86_64" }
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
+    if arch == 4 { return "arm32" }
+    if arch == 5 { return "x86" }
     return "xtensa"
 }
 

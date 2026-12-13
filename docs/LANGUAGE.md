@@ -2389,7 +2389,10 @@ the address to start at is file offset 0. All values are decimal.
 x86_64 images are fully RIP-relative and run at any address; arm64 images
 are position-independent modulo 4 KiB, so a non-4096-aligned `--load-addr`
 is refused on arm64 only. Requires `--target=none` (a hosted OS would put
-its syscalls in the blob), an explicit `--arch=x86_64|arm64` (riscv32/xtensa
+its syscalls in the blob), an explicit `--arch=x86_64|arm64|arm32|x86`
+(`arm32` and `x86` flat images are position-independent and require `< 2^32`;
+`arm32` supports `--image-header` ARM Linux zImage + VFPv3 `--stack-top=`, and
+`x86` supports 32-bit Multiboot1 + SSE2 `--stack-top=`; `riscv32`/`xtensa`
 already own their raw paths via `--freestanding`). `-g` is refused.
 **`--reset-vector` is the one exception to "required":** it *refuses*
 `--load-addr=` outright and reports `load=0` — see its own section below.
@@ -3591,36 +3594,33 @@ stack. Big dispatch functions with many mutually exclusive branches
 legitimately allocate slots across branches; the threshold is set high
 enough to let those pass.
 
-### Embedded targets: riscv32 and xtensa
+### 32-bit & embedded targets: arm32, x86, riscv32, and xtensa
 
 On x86_64 and arm64, `--freestanding` only removes the startup glue — the whole
-language is still available. On the 32-bit embedded backends
-(`--arch=riscv32`, `--arch=xtensa`) the *language itself* is a subset, and the
-restrictions are hard compile errors rather than silent miscompiles:
+language is still available. On the 32-bit targets (`--arch=arm32`,
+`--arch=x86`, `--arch=riscv32`, `--arch=xtensa`), the native word size is 4
+bytes (`sizeof(word) == 4`), 64-bit integers (`u64`/`i64`) are legalized into
+`(lo, hi)` 32-bit register pairs via `ir_legalize_i64()`, hardware `f32` works
+on all four targets, and hardware `f64` works on `arm32` (VFPv3-D16), `x86`
+(SSE2), and `riscv32` (RV32D). Remaining restrictions are hard compile errors:
 
-| Construct | riscv32 hosted | riscv32 `--freestanding` | xtensa |
-|---|---|---|---|
-| Arithmetic, control flow, calls, `device` blocks | Yes | Yes | Yes |
-| String literals, `str_len` / `str_eq` | Yes | Yes | Yes |
-| `static` globals, fixed arrays | Yes | Yes | Yes |
-| Structs, `alloc()` | Yes | **No** | **No** |
-| `f16` / `f32` / `f64` | **No** | **No** | **No** |
-| `u64` / `i64` | **No** | **No** | **No** |
-| `exit()`, `syscall_raw` | Yes | **No** | **No** |
+| Construct | `arm32` / `x86` hosted | `riscv32` hosted | `--freestanding` (`arm32`/`x86`/`riscv32`) | `xtensa` |
+|---|---|---|---|---|
+| Arithmetic, control flow, calls, `device` blocks | Yes | Yes | Yes | Yes |
+| `u64` / `i64` (IR legalized) | Yes | Yes | Yes | Yes |
+| Hardware atomics | Yes | Yes (RV32A) | Yes | Yes (`s32c1i`) |
+| Hardware `f32` (incl. `sqrt_f32`) | Yes | Yes (RV32F) | Yes | Yes (LX6 FPU) |
+| Hardware `f64` (incl. `sqrt_f64`) | Yes (VFPv3 / SSE2) | Yes (RV32D) | Yes | **No** |
+| `f16` | **No** | **No** | **No** | **No** |
+| Structs (≤ 4 KiB on stack when freestanding) | Yes | Yes | Yes | Yes |
+| `alloc()`, `exit()`, `syscall_raw` | Yes | Yes | **No** | **No** |
+| `-c` object C struct-by-value ABI | Yes (AAPCS32 / i386 SysV) | Yes (ILP32, #307 closed) | Yes | **No** |
+| `--emit=image` bare-metal flat binary | Yes (zImage / Multiboot1) | — (`--freestanding` raw) | Yes | `--target=esp32` |
 
-```
-error: 64-bit integers not supported on riscv32; use uint32
-error: float (f16/f32/f64) not supported on riscv32 (no hardware FPU)
-error: riscv32: IR op 70 not yet implemented        // IR_ALLOC: struct or alloc()
-```
-
-In a riscv32 object (`-c` / `--emit=obj`), an `extern fn` or `@export` fn
-cannot take or return a struct by value yet: that is a compile error (#307;
-planned for v2.11.2). Pass a pointer to the struct instead.
-
-The 64-bit restriction is the one that bites first when porting existing code,
-because `u64` is the language's integer default (§3). On these targets the word
-is 4 bytes; write `u32` (or `uint32`) everywhere.
+In `-c` / `--emit=obj` objects, `extern fn` and `@export` functions support
+struct-by-value parameters and returns following each platform's 32-bit C ABI
+(RV32 ILP32 **#307 closed**, ARM32 AAPCS32 softfp, x86 i386 SysV with `ret 4`
+sret), verified bidirectionally against `clang` + `ld.lld`.
 
 ### The `fn main() -> uint32` shape
 
@@ -3672,7 +3672,7 @@ fn wait_tx_ready() {
 
 For the ESP32 machine target (`--target=esp32`), its flash-image layout, and its
 IRAM/DRAM budget, see the
-[README](../README.md#embedded-targets-riscv32--xtensa--esp32) and the annotated
+[README](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32) and the annotated
 [`examples/esp32/hello.kr`](../examples/esp32/hello.kr).
 
 ---
@@ -3791,9 +3791,11 @@ members, 9–16 bytes of integer members, or larger than 16 bytes.
 Not yet: structs mixing `f64` and integer members in one 16-byte struct, `f64`
 HFAs of 3–4 members on arm64, and any struct with `f32`/`f16` members or
 alignment padding. Pass those by pointer; tracked as #315–#320, which will
-refuse the non-C-compatible ones at compile time. In a riscv32 object, an
-`extern fn` or `@export` function cannot take or return a struct by value yet
-(a compile error; #307, planned for v2.11.2): pass a pointer.
+refuse the non-C-compatible ones at compile time. In 32-bit objects
+(`riscv32` ILP32 **#307 closed**, `arm32` AAPCS32 softfp, `x86` i386 SysV with
+`ret 4` sret), `extern fn` and `@export` struct-by-value parameters and returns
+follow each platform's 32-bit C ABI (verified bidirectionally against `clang` +
+`ld.lld`).
 
 `extern fn` names shadow built-ins: if you declare `extern fn write(...)`,
 calls to `write` resolve to the libc symbol instead of the `write` syscall

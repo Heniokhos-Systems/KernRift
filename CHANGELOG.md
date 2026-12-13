@@ -2,7 +2,7 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
-## v2.11.1 (unreleased)
+## v2.12.1 (unreleased)
 
 ### Added
 
@@ -18,6 +18,22 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 6 slots later), a ws2_32 / bcrypt reference +96 (those slots also shift by 6). `--minimal-imports` is unaffected:
 the six are kernel32 imports.
 
+## v2.12.0 (2026-12-13)
+
+### Added
+
+**ARM32 backend (`--arch=arm32`, ARMv7-A A32 EABI5 + VFPv3-D16, self-hosting).** New IR backend (`src/ir_arm32.kr`, `src/codegen_arm32.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_ARM_CALL`), PIC `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), zero-Java `armeabi-v7a` Android APKs (standalone, `--apk-fat-arm32`, `--apk-fat-all`), labeled A32 `--emit=asm` disassembly, and bare-metal `--target=none --emit=image` PIC flat binaries with ARM Linux zImage `--image-header` (`0x016F2818`) + VFPv3-enabling `--stack-top=` boot stub. Full `u64`/`i64` arithmetic, hardware VFPv3-D16 `f32`/`f64`, `ldrex`/`strex` hardware atomics, 64-bit `time_ns()`, and bidirectional AAPCS32 softfp C struct-by-value ABI. Verified live on `qemu-arm`, `qemu-system-arm -M virt`, and **4 independent physical ARM32 SoCs** hitting a 3-stage bit-exact self-compilation fixed point (`krc_arm32 == krc3 == krc4`): Raspberry Pi (`3.10 s`), Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16, `3.65 s` + Bionic `dlopen()` + zero-Java APK), Motorola `moto g22` (`mt6765`, Android 12), and Lenovo `A6020a41` (`msm8916`, Android 5.1.1).
+
+**x86 32-bit backend (`--arch=x86`, IA-32 / i686 + SSE2, self-hosting on Linux & Win32).** New IR backend (`src/ir_x86.kr`, `src/codegen_x86.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`, native `dlopen()` verified), Android `x86` APKs (`--apk-fat-all`), labeled IA-32 `--emit=asm` disassembly, bare-metal `--target=none --emit=image` PIC flat binaries with 32-bit Multiboot1 + SSE2-enabling `--stack-top=` boot stub (booted live on `qemu-system-i386 -kernel`), and **Win32 PE32** (`--emit=pe`, `0x010B`, 12-import `KERNEL32.DLL` IAT with dynamic IAT fixups, `VirtualAlloc`/`VirtualFree`, file I/O, 64-bit `GetTickCount`, `GetModuleFileNameA`, and quote-aware `GetCommandLineA` CLI parser). Full `u64`/`i64` arithmetic, hardware SSE2 `f32`/`f64`, `lock` hardware atomics, and i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Verified with **3-stage bit-exact self-compilation fixed points** on native Linux IA-32 (`1.96 s`) and Win32 PE32 under Wine (`6.07 s`).
+
+**Target-independent 64-bit integer legalization (`ir_legalize_i64`) & 32-bit hardware `f64` (ops 149–154).** Splits 64-bit integers (`u64`/`i64`) and 32-bit `f64` vregs into `(lo, hi)` 32-bit register pairs right after function lowering, leaving 64-bit targets untouched. Adds `IR_MULHU (149)` (`umull`/`mul`/`mulhu`/`muluh`) on all four 32-bit targets and hardware `f64` (`150..154`) on `arm32` (VFPv3-D16), `x86` (SSE2), and `riscv32` (RV32D); `f64` on `xtensa` and `f16` on all four 32-bit targets remain hard compile errors. Includes full 64-bit `IR_TIME_NS` across `arm32`/`x86`/`riscv32` (eliminating 4.29 s 32-bit wraparound) and 2/3-tuple multi-return across all four 32-bit arches.
+
+**32-bit C struct-by-value ABI (#307 closed).** Replaced `refuse_rv32_obj_struct_abi` with shared `ir_c32_*` lowering in `src/ir.kr`: `riscv32` ILP32 (≤8 B in regs, >8 B by ptr/sret), `arm32` AAPCS32 softfp (even-slot alignment for 64-bit scalars/structs, ≤4 B in `r0`, >4 B sret), and `x86` i386 SysV (sret + callee `ret 4`), including `call_ptr` (`IR_CALL_IND`) and nested struct literals. Verified bidirectionally against `clang` + `ld.lld` across all three arches.
+
+**RISC-V 32 (RV32IMAFD) & Xtensa LX6 / ESP32 expansion.** Added RV32F (`f32`), RV32D (`f64`), RV32A hardware atomics (`amo*`/`lr.w`/`sc.w`), `SYS_clock_gettime64` `time_ns()`, and freestanding stack-allocated structs ≤ 4 KiB (`IR_STACK_ADDR`) on all four 32-bit targets. Added Xtensa LX6 hardware `f32` FPU (with IEEE-754 ±0.0f guards) and full `S32C1I` hardware atomics (`atomic_store`/`load`/`add`/`sub`/`and`/`or`/`xor`/`cas`), silicon-verified on ESP32, plus `examples/esp32/fpu_mandelbrot.kr`.
+
+**32-bit test infrastructure & CI (`make test-32bit`, `ci.yml` `test-32bit`).** Added 5 dedicated 32-bit test suites (137 tests total: `arm32`, `x86`, `rv32f_structs`, negative/stress, and `x86_64`-oracle differential + bidirectional C ABI parity) with automatic `qemu-i386`/`qemu-x86_64` fallback on non-x86 hosts, wired into `Makefile` (`make test-32bit`) and GitHub Actions (`test-32bit`, including 3-stage `x86` self-hosting fixed point and `qemu-system-arm`/`qemu-system-i386` bare-metal boot checks).
+
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
 `clflush [reg+disp]` (`0F AE /7`) takes any 64-bit base register and a 0..0x7FFFFFFF displacement
@@ -32,6 +48,8 @@ unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new
 `font_init_split_table_unchanged`, 5093 tests).
 
 ### Fixed — correctness
+
+**Nested struct literal fields copy by value (`StructLit`, IR).** Initializing a struct whose field is itself a struct (`Outer { Inner { ... }, ... }`) previously stored the inner struct's address rather than copying its bytes into the outer struct's field slot. `ir.kr` now emits `IR_MEMCPY` when `ftk >= 256`. Also fixed `IR_RET2`/`IR_RET3` register aliasing on `riscv32` (`t5`/`t6`) and `xtensa` (`a8`/`a9`/`a10`), 32-bit `call_ptr` (`IR_CALL_IND`) struct-by-value and 64-bit scalar arg lowering, and `krc --help` now lists `--minimal-imports`.
 
 **`exit()` ends the process on Linux / Android arm64 and riscv32 (#440).** Every process exit there used syscall
 93 (`exit`), which ends only the calling thread: with another thread alive (a thread library, a raw `clone`), the
@@ -335,7 +353,7 @@ precedence table and the four common traps worked out with values.
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
 - **A macOS executable calling an undefined `extern fn` is refused again, except on ARM64 with the IR
-  backend (#423)** — since the macOS ARM64 libSystem binding (unreleased), the "extern fn ... is never
+  backend (#423)** — since the macOS ARM64 libSystem binding, the "extern fn ... is never
   defined" check was skipped for every macOS executable, so macOS x86_64 (both backends) and ARM64
   `--legacy` built such a program (exit 0) whose extern call went nowhere: `--legacy` left a
   zero-displacement call, x86_64 IR called whatever function followed. Only ARM64 with the IR backend
