@@ -77,6 +77,11 @@ an unverifiable `InRelease`) leaving the live metadata byte-identical; no option
 skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
 wrapper.
 
+**A release says when it did not publish a channel (#455).** Without the `TAP_TOKEN` or `AUR_SSH_KEY` secret the
+Homebrew and AUR steps were skipped and shown as successful; v2.12.0 left both channels on 2.11.0. Each skip is now
+a warning on the run and a line in the job summary, with the version, the channel and what to publish by hand. The
+release still succeeds.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added

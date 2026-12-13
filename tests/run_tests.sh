@@ -33331,6 +33331,33 @@ else
     echo "FAIL: version_kr_binary_matches (build/kr-bin missing — run 'make kr-runner'; not skipping, the point is to check the built artifact)"
 fi
 
+# #455: without its secret, a publish step of release.yml printed one line into its own log and ended green: at
+# v2.12.0 the Homebrew tap and the AUR stayed on 2.11.0 and nothing said so. Each step, run here without the
+# secret, must still succeed, and leave a ::warning:: annotation and a job-summary line that name the channel, the
+# secret and the files to publish by hand. git and ssh are stubs that fail: a skip must not reach them.
+TOTAL=$((TOTAL + 1)); PKS_WHY=""; PKS_D=$SUITE_TMP/krc_pubskip_$$; mkdir -p "$PKS_D/bin"
+for PKS_T in git ssh ssh-keyscan; do printf '#!/bin/sh\necho "reached: %s" >&2; exit 97\n' $PKS_T > "$PKS_D/bin/$PKS_T"; chmod +x "$PKS_D/bin/$PKS_T"; done
+while IFS='|' read -r PKS_S PKS_K PKS_C PKS_F; do
+    awk -v s="      - name: $PKS_S" '$0 == s {on = 1; next} on && /^      - |^  [a-z]/ {exit} on && /^        run: \|/ {r = 1; next} r {sub(/^          /, ""); print}' \
+        "$DIR/../.github/workflows/release.yml" > "$PKS_D/step.sh"
+    [ -s "$PKS_D/step.sh" ] || { PKS_WHY="$PKS_WHY [no step '$PKS_S' with a run block]"; continue; }
+    : > "$PKS_D/sum"
+    ( cd "$PKS_D" && env -i PATH="$PKS_D/bin:$PATH" HOME="$PKS_D" GITHUB_REF_NAME=v9.9.9 GITHUB_STEP_SUMMARY="$PKS_D/sum" "$PKS_K=" bash step.sh > out 2>&1 ); PKS_RC=$?
+    [ $PKS_RC = 0 ] || PKS_WHY="$PKS_WHY [$PKS_C: exit $PKS_RC, want 0: a missing secret must not fail the release]"
+    grep '^::warning' "$PKS_D/out" > "$PKS_D/ann"
+    for PKS_T in "annotation:ann" "job summary:sum"; do
+        for PKS_W in "$PKS_C" "$PKS_K" 9.9.9 $PKS_F; do
+            grep -qF -- "$PKS_W" "$PKS_D/${PKS_T#*:}" || PKS_WHY="$PKS_WHY [$PKS_C: the ${PKS_T%:*} does not name $PKS_W]"
+        done
+    done
+done <<'PKS_EOF'
+Publish formula to the Homebrew tap|TAP_TOKEN|Homebrew|packaging/homebrew/kernrift.rb homebrew-kernrift
+Publish PKGBUILD to the AUR|AUR_SSH_KEY|AUR|packaging/aur/PKGBUILD packaging/aur/.SRCINFO aur.archlinux.org/kernrift.git
+PKS_EOF
+if [ -z "$PKS_WHY" ]; then PASS=$((PASS + 1)); echo "  release_publish_skip_is_visible: PASS (Homebrew, AUR: annotation and job summary, exit 0)"
+else FAIL=$((FAIL + 1)); echo "  release_publish_skip_is_visible: FAIL ($PKS_WHY)"; fi
+rm -rf "$PKS_D"
+
 # --- esp32 TWAI loopback example ---
 # Build guard for examples/esp32/twai_loopback.kr, which is hardware-validated
 # (sends ID 0x123 DLC 2 data AB CD through the GPIO matrix and receives all six
