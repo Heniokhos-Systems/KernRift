@@ -33,6 +33,9 @@ With `x` = 0x100000000, `if ok && x` was not taken and `if bad || x` was not eit
 operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition without a message: rebuild. The left
 operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well.
 
+**arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
+them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
+
 **riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
 slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
 with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot

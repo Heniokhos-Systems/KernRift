@@ -169,6 +169,20 @@ row "E18_wide_forms" "$FX/wide_forms.kr" 42 "" "$ALL"
 row "E18o_wide_forms_O0" "$FX/wide_forms.kr" 42 "" "x86 arm32" --O0
 row "E18n_wide_forms_no_coalesce" "$FX/wide_forms.kr" 42 "" "$ALL" --no-coalesce
 
+# E17. A file-backed mmap2 of page 1: descriptor and offset are arguments 5 and 6 (#463).
+{ head -c 4096 /dev/zero | tr '\0' A; head -c 4096 /dev/zero | tr '\0' B; } > "$TMP/pages.dat"
+E17_BAD=""
+for A in $ALL; do
+    NR=192; if [ "$A" = riscv32 ]; then NR=222; fi
+    for FL in "" --O0; do
+        sed -e "s/ = NR_MMAP/ = $NR/" -e "s/, PG_OFF)/, 1)/" -e "s#\"\.\./\.\./\.\./std/#\"$ROOT/std/#" "$FX/mmap_file.kr" > "$TMP/mmap_file.kr"
+        # shellcheck disable=SC2086
+        run_one "$A" "$TMP/mmap_file.kr" $FL
+        [ "$RC" = 42 ] || E17_BAD="$E17_BAD [$A $FL: rc $RC]"
+    done
+done
+if [ -z "$E17_BAD" ]; then ok "E17_six_syscall_arguments"; else fail "E17_six_syscall_arguments:$E17_BAD"; fi
+
 # E19. Without an OS: exit through a raw Linux syscall, so qemu-user or the host can run it.
 DONE_X86='s/DONE/asm { "0xB8 0x01 0x00 0x00 0x00"; "0xCD 0x80" } in(code -> ebx) clobbers(eax)/'
 DONE_ARM32='s/DONE/asm { "0xE3A07001"; "0xEF000000" } in(code -> r0)/'
