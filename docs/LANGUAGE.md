@@ -3724,7 +3724,7 @@ The compiler emits relocations in the native format of each target:
 **Windows executables need no linker for the built-in import table.** On a
 Windows build that produces an executable (`--target=windows --emit=pe`, and
 the two Windows slices of a fat build), an `extern fn` whose name is one of the
-imports every KernRift PE carries — the kernel32 set (`ExitProcess`,
+imports every x86_64 and ARM64 KernRift PE carries — the kernel32 set (`ExitProcess`,
 `GetStdHandle`, `WriteFile`, `CreateFileA`, `ReadFile`, `CloseHandle`,
 `VirtualAlloc`, `VirtualFree`, ..., and for threads `GetCurrentThread`,
 `GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`,
@@ -3754,9 +3754,13 @@ error saying it is bound through the IAT. Routing happens only when an
 executable is produced, so `--emit=asm` and `--emit=ir` dumps for
 `--target=windows` show the pre-routing form (a stub body for the extern and
 a direct call to it), while the `.exe` calls through the IAT; `--emit=obj`
-keeps ordinary linker relocations. Every PE lists all three DLLs; with
+keeps ordinary linker relocations. Every such PE lists all three DLLs; with
 `--minimal-imports` it lists ws2_32 and bcrypt only when the image calls one of
 their imports (on x86_64 and ARM64 alike, and per slice in a fat build).
+A 32-bit x86 PE (`--arch=x86 --emit=pe`) binds no `extern fn`: it imports only
+the kernel32 functions the compiler itself calls, and a called extern is
+refused there, whatever its name (importing `std/win32.kr` is fine as long as
+nothing in it is called).
 
 **macOS executables: ARM64 binds externs from libSystem, at load time.** A
 macOS ARM64 executable built with the default (IR) backend (`--target=macos`

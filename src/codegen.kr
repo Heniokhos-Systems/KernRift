@@ -4276,11 +4276,11 @@ fn extern_fn_lookup(uint64 name_tok) -> uint64 {
 // A call to `name_tok` that a Windows build binds through the PE import table
 // rather than a linker: returns its IAT slot, or PE_IMPORT_NO_SLOT.
 //
-// All FOUR conditions, and each one is load-bearing:
-//   target_os == 2 -- the OS gate. NOT cg_emit_mode == <pe>: compile_fat
-//     builds its two PE slices with target_os = 2 and never calls
-//     set_emit_mode, so a "mode is pe" gate would leave every fat build's
-//     Windows slices on the refusal path.
+// All FIVE conditions, and each one is load-bearing:
+//   target_os == 2 -- the OS gate, NOT cg_emit_mode == <pe>: compile_fat
+//     builds its two PE slices without ever calling set_emit_mode.
+//   target_arch <= 1 (x86_64, arm64) -- 32-bit x86's PE32 writer has its own
+//     small table and routes nothing: there the name is an undefined extern.
 //   the build is an EXECUTABLE (emit_mode_is_executable(cg_emit_mode)) --
 //     the converse exclusion, which compile_fat passes because cg_emit_mode
 //     stays 0 (elfexe) there. --target=windows --emit=obj runs the legacy
@@ -4309,7 +4309,7 @@ fn is_routed_win_import(uint64 name_tok) -> uint64 {
 // THIS, so there is still exactly one routing decision.
 @export
 fn routed_win_import_by_name(uint64 name_ptr, uint64 name_len) -> uint64 {
-    if target_os != 2 { return PE_IMPORT_NO_SLOT }
+    if target_os != 2 || target_arch > 1 { return PE_IMPORT_NO_SLOT }
     if emit_mode_is_executable(cg_emit_mode) == 0 { return PE_IMPORT_NO_SLOT }
     // Declared `extern fn` -- the by-name form of extern_fn_lookup.
     uint64 rw_declared = 0

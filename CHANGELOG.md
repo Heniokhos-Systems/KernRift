@@ -18,6 +18,13 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 6 slots later), a ws2_32 / bcrypt reference +96 (those slots also shift by 6). `--minimal-imports` is unaffected:
 the six are kernel32 imports.
 
+### Fixed
+
+**A called Windows import on `--arch=x86` is refused at its declaration.** A 32-bit PE binds no `extern fn`, but an
+extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was treated as bound and ended in `error: x86:
+undefined function call` (or `fn_addr target not found`), with no location and no name. It now gets the usual
+diagnostic at the `extern fn` line, as any other undefined extern does.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added
