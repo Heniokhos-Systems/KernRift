@@ -20046,6 +20046,25 @@ else PASS=$((PASS + 1)); echo "  no_debug_tag_writes_in_src: PASS ($(ls "$DIR"/.
 # lacked the asset / permission). It is now refused, naming the flag, the limit and the entry, and no APK is
 # written; 16 still build. One row per flag.
 AL_DIR=$SUITE_TMP/krc_apklim_$$; rm -rf "$AL_DIR"; mkdir -p "$AL_DIR"
+. "$DIR/helpers/apk_test_key.sh"; kr_apk_test_key "$AL_DIR/xdg"
+
+# #483-#486, #492: what an APK is signed with and what its manifest says. The signer against RFC 6979 and an independent
+# implementation; labels, package names and the certificate, whose bytes are pinned because no user could update an app
+# if they changed; and the user's own key, which krc makes once, privately, and never overwrites.
+for AL_P in sign identity key; do
+    TOTAL=$((TOTAL + 1)); mkdir -p "$AL_DIR/$AL_P"
+    if python3 "$DIR/apk/check_$AL_P.py" "$KRC" "$AL_DIR/$AL_P" > "$AL_DIR/$AL_P.log" 2>&1; then
+        PASS=$((PASS + 1)); echo "  apk_check_$AL_P: PASS ($(tail -1 "$AL_DIR/$AL_P.log"))"
+    else FAIL=$((FAIL + 1)); echo "  apk_check_$AL_P: FAIL"; tail -20 "$AL_DIR/$AL_P.log" | sed 's/^/    /'; fi
+done
+
+# #483: every APK built without --apk-key used to be signed with a private key in this source. 32 or more \x escapes in a
+# in format_apk.kr must be the PUBLIC key that krc warns about.
+TOTAL=$((TOTAL + 1))
+AL_HITS=$(grep -noE '"(\\x[0-9a-fA-F]{2}){32}"' "$DIR"/../src/format_apk.kr | grep -vF '"\x1e\x6f\xfe\x76')
+if grep -q 'apk_debug_priv32' "$DIR"/../src/*.kr || [ -n "$AL_HITS" ]; then
+    FAIL=$((FAIL + 1)); echo "  no_signing_key_in_src: FAIL ($AL_HITS)"
+else PASS=$((PASS + 1)); echo "  no_signing_key_in_src: PASS"; fi
 printf 'fn main() { exit(0) }\n' > "$AL_DIR/a.kr"; printf 'x' > "$AL_DIR/f.bin"
 for AL_R in "asset|--apk-asset=$AL_DIR/f.bin:assets/a@.bin" "perm|--apk-perm=PERM_@"; do
     AL_K=${AL_R%%|*}; AL_T=${AL_R#*|}; AL_N=apk_${AL_K}_limit_refused
@@ -20133,7 +20152,8 @@ ap_bad --apk-asset "the name in the APK is longer than 65489 bytes" "--apk-asset
 ap_bad --apk-asset "" "--apk-asset=$AL_DIR:assets/d"   # a directory: its size, or else the read, is refused
 ap_bad --apk-asset "the file must hold 1 to 16777216 bytes" "--apk-asset=/dev/null:assets/d"
 for AL_V in pkg label version-name perm; do
-    ap_bad --apk-$AL_V "longer than 32767 bytes" "--apk-$AL_V=.$(ap_rep 32767)"
+    AL_E="longer than 32767 UTF-16 units"; [ $AL_V = pkg ] && AL_E="longer than 127 characters"
+    ap_bad --apk-$AL_V "$AL_E" "--apk-$AL_V=a.$(ap_rep 32767)"
 done
 for AL_V in version-code min-sdk; do
     ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=2147483648"

@@ -38,6 +38,11 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
 ### APK signing
 
+- **Security: APKs are no longer signed with a private key that is in this source (#483).** That was the default without
+  `--apk-key`, so anyone could sign an update to such an app. `krc` now makes a key of your own on first use and keeps it
+  outside your projects (`~/.config/kernrift/apk-signing.key`, on Windows `%APPDATA%\KernRift`); back it up. With `CI` set
+  it never makes one. New: `--apk-keygen=<file>` and `--apk-key-info=<file>`. **An app already installed from an APK
+  with the old default key must be uninstalled once** before one signed with your key installs.
 - **An app can be renamed and still be updated (#484).** The signing certificate contained the app label, and Android
   refuses an update with another certificate. It now depends on the key alone. **The certificate of a given key
   changes once with this release**: to update an app published with v2.12.0, pass its old certificate with the new flag

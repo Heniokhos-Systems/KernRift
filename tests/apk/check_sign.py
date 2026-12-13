@@ -3,7 +3,9 @@
 
 The expected signatures come from the RFC (A.2.5) and from the independent implementation below, which is itself
 checked against the RFC and, when openssl is installed, verified by it."""
-import hashlib, hmac, os, random, shutil, subprocess, sys
+import hashlib, hmac, os, platform, random, shutil, subprocess, sys
+
+ARCH = {"aarch64": "arm64"}.get(platform.machine(), platform.machine())
 
 P = 2**256 - 2**224 + 2**192 + 2**96 - 1
 N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
@@ -89,7 +91,7 @@ def main():
     bad = [0, N, N + 5, 2**256 - 1]                                                        # not private keys
 
     probe, recs = os.path.join(tmp, "sign_probe"), os.path.join(tmp, "sign.recs")
-    subprocess.run([krc, "--arch=x86_64", "--target=linux", os.path.join(here, "sign_probe.kr"), "-o", probe],
+    subprocess.run([krc, "--arch=" + ARCH, "--target=linux", os.path.join(here, "sign_probe.kr"), "-o", probe],
                    check=True, stdout=subprocess.DEVNULL)
     open(recs, "wb").write(b"".join(b32(d) + h for d, h, _ in cases) + b"".join(b32(d) + sha(b"") for d in bad))
     out = subprocess.run([probe, recs], capture_output=True, check=True, text=True).stdout.split("\n")[:-1]

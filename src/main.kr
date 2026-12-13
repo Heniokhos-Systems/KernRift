@@ -11259,6 +11259,12 @@ fn main() {
                 apk_set_key_path(arg + 10)
             } else if str_starts_with(arg, "--apk-cert=", 11) != 0 {
                 apk_set_cert_path(arg + 11)
+            } else if str_starts_with(arg, "--apk-keygen=", 13) != 0 {
+                apk_cmd_keygen(arg + 13)
+                exit(0)
+            } else if str_starts_with(arg, "--apk-key-info=", 15) != 0 {
+                apk_cmd_key_info(arg + 15)
+                exit(0)
             } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
                 apk_set_icon_path(arg + 11)
             } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
@@ -11337,10 +11343,14 @@ fn main() {
                 write(1, h_apk6, str_len(h_apk6))
                 uint64 h_apk7 = "    --apk-v1                  also sign with the v1 (JAR / PKCS#7) scheme\n"
                 write(1, h_apk7, str_len(h_apk7))
-                uint64 h_apk8 = "    --apk-key=<file>          P-256 private key, 32 raw bytes or 64 hex chars (default: a built-in debug key)\n"
+                uint64 h_apk8 = "    --apk-key=<file>          P-256 private key, 32 raw bytes or 64 hex chars (default: your own, made on first use)\n"
                 write(1, h_apk8, str_len(h_apk8))
                 uint64 h_apk8c = "    --apk-cert=<file>         sign with this certificate (DER) of the key, to go on updating an older app\n"
                 write(1, h_apk8c, str_len(h_apk8c))
+                uint64 h_apk8g = "    --apk-keygen=<file>       make a new key file and stop (never overwrites)\n"
+                write(1, h_apk8g, str_len(h_apk8g))
+                uint64 h_apk8i = "    --apk-key-info=<file>     print the SHA-256 of a key's certificate and stop\n"
+                write(1, h_apk8i, str_len(h_apk8i))
                 uint64 h_apk9 = "    --apk-icon=<png>          app icon (res/drawable/icon.png + resources.arsc)\n"
                 write(1, h_apk9, str_len(h_apk9))
                 uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable, at most 16 (no '.' -> android.permission.<name>)\n"

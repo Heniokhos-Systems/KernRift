@@ -10,6 +10,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_I386="$(qemu_bin i386 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
+. "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 
 # Probe once whether this host kernel supports native 32-bit IA-32 execution.

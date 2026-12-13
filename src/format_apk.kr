@@ -228,10 +228,307 @@ fn apk_add_permission(uint64 s) {
     apk_cfg_perm_cnt = apk_cfg_perm_cnt + 1
 }
 
-// ---- Default KernRift Debug P-256 Private Key (32 bytes) ----
+// ---- The signing key ----
+//
+// An APK's key is its identity: whoever has it can publish an update to the app. So there is no key in this source.
+// (There was one until v2.12.0, and every APK built without --apk-key was signed with it, #483.) Without --apk-key,
+// krc uses a key of the user's own, made on first use and kept outside any project: see apk_default_key_path.
 
-fn apk_debug_priv32() -> uint64 {
-    return "\x06\x61\x48\x54\x90\xa1\xb8\xbf\x1b\x21\xe3\x06\xdf\xd8\x60\x5e\x7a\xec\x79\x87\xff\xb4\x79\x19\xc0\x55\x93\xe3\xbd\xce\x04\xd7"
+extern fn _kr_w32_BCryptGenRandom(u64 alg, u64 buf, u64 len, u64 flags) -> u64
+extern fn _kr_w32_GetEnvironmentVariableA(u64 name, u64 out, u64 cap) -> u64
+extern fn _kr_w32_CreateDirectoryA(u64 path, u64 sa) -> u64
+extern fn _kr_w32_CreateFileA(u64 path, u64 access, u64 share, u64 sa, u64 disp, u64 flags, u64 tmpl) -> u64
+extern fn _kr_w32_WriteFile(u64 h, u64 buf, u64 n, u64 done, u64 ovl) -> u64
+extern fn _kr_w32_CloseHandle(u64 h) -> u64
+extern fn _kr_w32_Sleep(u64 ms) -> u64
+
+fn apk_say(uint64 s) { write(2, s, str_len(s)) }
+
+// System calls by host. op: 0 open(at), 1 mkdir(at), 2 fsync, 3 unlink(at), 4 nanosleep (select on macOS).
+// 0 when this host has no table here: then krc makes no key and asks for --apk-key.
+fn apk_nr(uint64 op) -> uint64 {
+    uint64 a = get_arch_id()
+    if a == 1 || a == 8 { return apk_pick(op, 257, 258, 74, 263, 35) }          // x86_64 Linux, Android
+    if a == 2 || a == 7 { return apk_pick(op, 56, 34, 82, 35, 101) }            // arm64 Linux, Android
+    if a == 13          { return apk_pick(op, 322, 323, 118, 328, 162) }        // arm32 Linux
+    if a == 15          { return apk_pick(op, 295, 296, 118, 301, 162) }        // x86 Linux
+    if a == 6           { return apk_pick(op, 5, 136, 95, 10, 93) }             // arm64 macOS
+    if a == 5           { return 0x2000000 | apk_pick(op, 5, 136, 95, 10, 93) } // x86_64 macOS
+    return 0
+}
+
+fn apk_pick(uint64 op, uint64 n0, uint64 n1, uint64 n2, uint64 n3, uint64 n4) -> uint64 {
+    if op == 0 { return n0 }
+    if op == 1 { return n1 }
+    if op == 2 { return n2 }
+    if op == 3 { return n3 }
+    return n4
+}
+
+fn apk_env(uint64 name_eq) -> uint64 {
+    if get_target_os() == 2 {
+        if get_arch_id() == 15 {
+            return 0                             // 32-bit Windows: these imports are not in its table
+        } else {
+            uint64 nl = str_len(name_eq) - 1
+            uint64 nm = cg_alloc_or_die(nl + 1, "environment name")
+            memcpy(nm, name_eq, nl)
+            store8(nm + nl, 0)
+            uint64 v = cg_alloc_or_die(4096, "environment value")
+            uint64 n = _kr_w32_GetEnvironmentVariableA(nm, v, 4096) & 0xFFFFFFFF
+            if n == 0 || n >= 4096 { return 0 }
+            return v
+        }
+    } else {
+        return initial_env_value(name_eq, str_len(name_eq))
+    }
+}
+
+fn apk_mkdir(uint64 path) {                      // a failure shows when the file in it cannot be created
+    if get_target_os() == 2 {
+        if get_arch_id() != 15 { _kr_w32_CreateDirectoryA(path, 0) }
+    } else if get_target_os() == 1 {
+        syscall_raw(apk_nr(1), path, 0x1C0, 0, 0, 0, 0)
+    } else {
+        syscall_raw(apk_nr(1), 0 - 100, path, 0x1C0, 0, 0, 0)
+    }
+}
+
+fn apk_wait_50ms() {
+    if get_target_os() == 2 {
+        if get_arch_id() != 15 { _kr_w32_Sleep(50) }
+    } else {
+        u64[2] ts
+        store64(ts, 0); store64(ts + 8, 0)
+        if get_target_os() == 1 {
+            store32(ts + 8, 50000)               // struct timeval: 8-byte seconds, 4-byte microseconds
+            syscall_raw(apk_nr(4), 0, 0, 0, 0, ts, 0)
+        } else if get_arch_id() == 13 || get_arch_id() == 15 {
+            store32(ts + 4, 50000000)
+            syscall_raw(apk_nr(4), ts, 0, 0, 0, 0, 0)
+        } else {
+            store64(ts + 8, 50000000)
+            syscall_raw(apk_nr(4), ts, 0, 0, 0, 0, 0)
+        }
+    }
+}
+
+// Fills 32 bytes from the operating system's generator. There is no other source to fall back to: a key anyone can
+// guess is worse than no APK.
+fn apk_random32(uint64 out) -> uint64 {
+    if get_target_os() == 2 {
+        if get_arch_id() == 15 {
+            return 0
+        } else {
+            if (_kr_w32_BCryptGenRandom(0, out, 32, 2) & 0xFFFFFFFF) != 0 { return 0 }
+            return 1
+        }
+    } else {
+        uint64 fd = file_open("/dev/urandom", 0)
+        if fd > 0x7FFFFFFF { return 0 }
+        uint64 got = 0
+        while got < 32 {
+            uint64 n = file_read(fd, out + got, 32 - got)
+            if n == 0 || n > 32 - got { break }
+            got = got + n
+        }
+        file_close(fd)
+        if got == 32 { return 1 }
+        return 0
+    }
+}
+
+// Writes n bytes to a NEW file that only the user can read, through to the disk: an app signed with a key that a
+// power cut then loses can never be updated. Returns 1 = written, 0 = cannot, 2 = the file exists already.
+fn apk_create_secret(uint64 path, uint64 buf, uint64 n) -> uint64 {
+    if get_target_os() == 2 {
+        if get_arch_id() == 15 {
+            return 0
+        } else {
+            // GENERIC_WRITE, no sharing, CREATE_NEW, WRITE_THROUGH. %APPDATA% is private to the user already.
+            uint64 h = _kr_w32_CreateFileA(path, 0x40000000, 0, 0, 1, 0x80000080, 0)
+            if (h & 0xFFFFFFFF) == 0xFFFFFFFF {
+                uint64 there = file_open(path, 0)
+                if there > 0x7FFFFFFF { return 0 }
+                file_close(there)
+                return 2
+            }
+            u64[1] done
+            store64(done, 0)
+            uint64 ok = _kr_w32_WriteFile(h, buf, n, done, 0) & 0xFFFFFFFF
+            _kr_w32_CloseHandle(h)
+            if ok != 0 && load32(done) == n { return 1 }
+            return 0
+        }
+    } else {
+        uint64 fd = 0
+        if get_target_os() == 1 {
+            fd = syscall_raw(apk_nr(0), path, 0x1000A01, 0x180, 0, 0, 0)          // O_WRONLY O_CREAT O_EXCL O_CLOEXEC
+        } else {
+            fd = syscall_raw(apk_nr(0), 0 - 100, path, 0x800C1, 0x180, 0, 0)
+        }
+        if fd > 0x7FFFFFFF {
+            if ((0 - fd) & 0xFFFFFFFF) == 17 { return 2 }                           // EEXIST
+            return 0
+        }
+        uint64 ok2 = 0
+        if file_write(fd, buf, n) == n && syscall_raw(apk_nr(2), fd, 0, 0, 0, 0, 0) == 0 { ok2 = 1 }
+        file_close(fd)
+        if ok2 == 0 {
+            if get_target_os() == 1 { syscall_raw(apk_nr(3), path, 0, 0, 0, 0, 0) }
+            else { syscall_raw(apk_nr(3), 0 - 100, path, 0, 0, 0, 0) }
+        }
+        return ok2
+    }
+}
+
+// Makes a new private key file (64 hex characters and a line end). Returns as apk_create_secret.
+fn apk_make_key(uint64 path) -> uint64 {
+    if get_target_os() != 2 && apk_nr(0) == 0 { apk_refuse("--apk-keygen", "this host cannot make a key file", path) }
+    u8[32] k
+    uint64 tries = 0
+    while 1 == 1 {
+        // A value outside 1..n-1 is thrown away, not reduced, so every key is equally likely
+        if apk_random32(k) == 0 || tries > 100 {
+            apk_say("error: --emit=apk: the system's random number generator failed\n")
+            fatal_exit()
+        }
+        if apk_p256_key_ok(k) != 0 { break }
+        tries = tries + 1
+    }
+    u8[65] hex
+    uint64 i = 0
+    while i < 32 {
+        store8(hex + i * 2, load8("0123456789abcdef" + (load8(k + i) >> 4)))
+        store8(hex + i * 2 + 1, load8("0123456789abcdef" + (load8(k + i) & 15)))
+        i = i + 1
+    }
+    store8(hex + 64, 10)
+    return apk_create_secret(path, hex, 65)
+}
+
+fn apk_join(uint64 a, uint64 b) -> uint64 {
+    uint64 al = str_len(a)
+    uint64 bl = str_len(b)
+    uint64 o = cg_alloc_or_die(al + bl + 1, "apk key path")
+    memcpy(o, a, al)
+    memcpy(o + al, b, bl)
+    store8(o + al + bl, 0)
+    return o
+}
+
+// Where the user's own key is, with its directory created: $XDG_CONFIG_HOME/kernrift/apk-signing.key when that variable
+// holds an absolute path, else $HOME/.config/kernrift/apk-signing.key; on Windows %APPDATA%\KernRift\apk-signing.key.
+// 0 when there is no such directory.
+fn apk_default_key_path() -> uint64 {
+    if get_target_os() == 2 {
+        uint64 ad = apk_env("APPDATA=")
+        if ad == 0 { return 0 }
+        uint64 wd = apk_join(ad, "\\KernRift")
+        apk_mkdir(wd)
+        return apk_join(wd, "\\apk-signing.key")
+    }
+    if apk_nr(0) == 0 { return 0 }
+    uint64 base = apk_env("XDG_CONFIG_HOME=")
+    if base == 0 || load8(base) != 47 {
+        base = apk_env("HOME=")
+        if base == 0 || load8(base) != 47 { return 0 }
+        base = apk_join(base, "/.config")
+    }
+    apk_mkdir(base)
+    uint64 d = apk_join(base, "/kernrift")
+    apk_mkdir(d)
+    return apk_join(d, "/apk-signing.key")
+}
+
+// Without --apk-key: the user's own key, made now if there is none. Says which key signs, every time.
+fn apk_default_key(uint64 out32) {
+    uint64 path = apk_default_key_path()
+    if path == 0 {
+        apk_say("error: --emit=apk: no home directory to keep a signing key in; make a key with --apk-keygen=<file> and pass it with --apk-key=<file>\n")
+        fatal_exit()
+    }
+    uint64 fd = file_open(path, 0)
+    if fd > 0x7FFFFFFF {
+        uint64 ci = apk_env("CI=")
+        if ci != 0 {
+            if load8(ci) != 0 {
+                // A build server would make a new key, a new identity, on every run
+                apk_say("error: --emit=apk: CI is set and there is no signing key; pass one with --apk-key=<file> (made once with --apk-keygen=<file>)\n")
+                fatal_exit()
+            }
+        }
+        uint64 r = apk_make_key(path)
+        if r == 0 { apk_refuse("--emit=apk", "cannot create a signing key (pass one with --apk-key=<file>)", path) }
+        if r == 1 {
+            apk_say("note: created your APK signing key: ")
+            apk_say(path)
+            apk_say("\nnote: BACK IT UP. Without this file you cannot update the apps you sign with it; whoever has it can.\n")
+        } else {
+            // Another krc is making it at this moment: wait until it is complete
+            uint64 w = 0
+            while w < 40 {
+                uint64 f2 = file_open(path, 0)
+                if f2 <= 0x7FFFFFFF {
+                    uint64 sz = file_size(f2)
+                    file_close(f2)
+                    if sz == 65 { break }
+                }
+                apk_wait_50ms()
+                w = w + 1
+            }
+        }
+    } else {
+        file_close(fd)
+    }
+    apk_load_priv_key(path, out32)
+    apk_cfg_key_path = path
+}
+
+// The certificate's SHA-256, as Android's tools print it.
+fn apk_say_fingerprint(uint64 fd, uint64 cert, uint64 cert_len) {
+    u8[32] h
+    sha256_hash(cert, cert_len, h)
+    u8[65] hex
+    uint64 i = 0
+    while i < 32 {
+        store8(hex + i * 2, load8("0123456789abcdef" + (load8(h + i) >> 4)))
+        store8(hex + i * 2 + 1, load8("0123456789abcdef" + (load8(h + i) & 15)))
+        i = i + 1
+    }
+    store8(hex + 64, 10)
+    write(fd, hex, 65)
+}
+
+// --apk-keygen=<file>
+@export
+fn apk_cmd_keygen(uint64 path) {
+    uint64 r = apk_make_key(path)
+    if r == 2 { apk_refuse("--apk-keygen", "the file exists already; a key is never overwritten", path) }
+    if r == 0 { apk_refuse("--apk-keygen", "cannot create the file", path) }
+    apk_cmd_key_info(path)
+}
+
+// --apk-key-info=<file>: checks the key and prints the SHA-256 of its certificate
+@export
+fn apk_cmd_key_info(uint64 path) {
+    u8[32] k
+    u8[91] spki
+    u8[640] cert
+    apk_load_priv_key(path, k)
+    apk_build_spki(k, spki)
+    apk_say_fingerprint(1, cert, apk_build_x509_cert(k, spki, cert))
+}
+
+// The x coordinate of the public key that belongs to the private key krc's source contained up to v2.12.0.
+fn apk_is_public_key(uint64 spki) -> uint64 {
+    uint64 x = "\x1e\x6f\xfe\x76\x5c\x04\x4d\xe6\xab\x09\x69\xe5\x04\x64\x80\xe0\x54\x22\x12\xe0\xd7\xd2\xb3\x71\x51\x5d\x1d\x1e\xa9\xd3\xc2\xcd"
+    uint64 i = 0
+    while i < 32 {
+        if load8(spki + 27 + i) != load8(x + i) { return 0 }
+        i = i + 1
+    }
+    return 1
 }
 
 fn apk_hex_nibble(uint64 c) -> uint64 {
@@ -242,9 +539,9 @@ fn apk_hex_nibble(uint64 c) -> uint64 {
 }
 
 // Load 32-byte P-256 private key from file (accepts raw 32-byte binary OR 64-hex-char ASCII).
-fn apk_load_priv_key(uint64 path, uint64 out32) {
+fn apk_read_priv_key(uint64 path, uint64 out32) {
     uint64 fd = file_open(path, 0)
-    if fd >= 0xFFFFFFFF {
+    if fd > 0x7FFFFFFF {
         write(2, "error: --apk-key: cannot open key file: ", 40)
         write(2, path, str_len(path))
         write(2, "\n", 1)
@@ -293,9 +590,14 @@ fn apk_load_priv_key(uint64 path, uint64 out32) {
     }
 }
 
+fn apk_load_priv_key(uint64 path, uint64 out32) {
+    apk_read_priv_key(path, out32)
+    if apk_p256_key_ok(out32) == 0 { apk_refuse("--apk-key", "not a P-256 private key (it must be a number from 1 to n-1)", path) }
+}
+
 fn apk_read_file_all(uint64 flag, uint64 path, uint64 out_len_buf) -> uint64 {
     uint64 fd = file_open(path, 0)
-    if fd >= 0xFFFFFFFF { apk_refuse(flag, "cannot open file", path) }
+    if fd > 0x7FFFFFFF { apk_refuse(flag, "cannot open file", path) }
     uint64 sz = file_size(fd)
     if sz == 0 || sz > 16777216 {
         file_close(fd)
@@ -672,15 +974,12 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
 
     // Load private key & synthesize self-signed DER X.509v3 certificate + SPKI up front
     u8[32] priv32
+    uint64 own_key = 0
     if apk_cfg_key_path != 0 {
         apk_load_priv_key(apk_cfg_key_path, priv32)
-        if apk_p256_key_ok(priv32) == 0 {
-            apk_refuse("--apk-key", "not a P-256 private key (it must be a number from 1 to n-1)", apk_cfg_key_path)
-        }
     } else {
-        uint64 dk = apk_debug_priv32()
-        uint64 ki = 0
-        while ki < 32 { store8(priv32 + ki, load8(dk + ki)); ki = ki + 1 }
+        apk_default_key(priv32)
+        own_key = 1
     }
     u8[91] spki_der
     uint64 spki_len = apk_build_spki(priv32, spki_der)
@@ -697,6 +996,15 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     if spki_len == 0 || cert_len == 0 {
         write(2, "error: --emit=apk: cannot make the signing certificate\n", 55)
         fatal_exit()
+    }
+    if apk_is_public_key(spki_der) != 0 {
+        apk_say("warning: this signing key is public: it was in the source of krc up to v2.12.0, so anyone can publish an update to this app\n")
+    }
+    if own_key != 0 {
+        apk_say("note: signed with ")
+        apk_say(apk_cfg_key_path)
+        apk_say(", certificate SHA-256 ")
+        apk_say_fingerprint(2, cert_der, cert_len)
     }
 
     // Optional icon + resources.arsc
