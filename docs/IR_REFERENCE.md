@@ -128,7 +128,7 @@ nothing, i.e. that mode was already using the legacy backend.
 | `--emit=image`, `--emit=uefi` | **IR** | the gate excludes only modes 3 and 7; the usual "differs from `--legacy`" evidence is *unavailable* here — both require `--target=none`, and `--legacy` is refused under it (`t6_legacy_tnone_*`), so there is no legacy build to diff against |
 | `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11634`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
 | `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10355`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
-| `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these arches; `--legacy` is a silent no-op |
+| `--arch=arm32`, `--arch=x86`, `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these 32-bit arches; `--legacy` is a silent no-op |
 | `--emit=ir` | neither — lowering only | the `if emit_mode == 6` block in `compile()`, `src/main.kr` — exits before codegen |
 
 This table is per **emit mode** and all twelve modes (0–11) are listed. It
@@ -616,14 +616,17 @@ Four emitters, one dispatch function each:
 |---|---|---|---|
 | x86_64 | `ir_emit_x86_insn` | `src/ir.kr:10993` | `x86_nyi_op`, `src/ir.kr:10593` |
 | AArch64 | `ir_emit_arm64_insn` | `src/ir_aarch64.kr:1270` | `a64_nyi_op`, `src/ir_aarch64.kr:906` |
-| RV32IMC | `ir_emit_riscv_insn` | `src/ir_riscv.kr:1101` | `rv_nyi_op`, `src/ir_riscv.kr:133` |
+| ARM32 (ARMv7-A) | `ir_emit_arm32_insn` | `src/ir_arm32.kr` | `a32_nyi_op` |
+| x86 (IA-32) | `ir_emit_x86_32_insn` | `src/ir_x86.kr` | `x86_32_nyi_op` |
+| RV32IMAFD | `ir_emit_riscv_insn` | `src/ir_riscv.kr:1101` | `rv_nyi_op`, `src/ir_riscv.kr:133` |
 | Xtensa LX6 | `ir_emit_xtensa_insn` | `src/ir_xtensa.kr:1721` | `xt_nyi_op`, `src/ir_xtensa.kr:157` |
 
-All four NYI helpers write `error: <arch>: IR op <N> not yet implemented\n`
-to fd 2 and `exit(1)`. **There is never a silent fallback.** RISC-V has a
-second, earlier rejection: `rv_op_is_float` (`src/ir_riscv.kr:149`) covers
-20–27, 97–108, 118 and 125, and `rv_float_trap` (`src/ir_riscv.kr:144`)
-prints `error: float not supported on riscv32 (no hardware FPU)`.
+All six NYI helpers write `error: <arch>: IR op <N> not yet implemented\n`
+to fd 2 and `exit(1)`. **There is never a silent fallback.** All four 32-bit
+backends support `u64`/`i64` via `ir_legalize_i64()` and hardware `f32`; `arm32`
+(VFPv3-D16), `x86` (SSE2), and `riscv32` (RV32D) also support hardware `f64`
+via ops `150..154`. `f64` on `xtensa` and `f16` on all four 32-bit targets are
+refused in `type_check.kr`.
 
 **No emitter implements the whole set.** The old text's claim that "x86_64
 and AArch64 implement the whole set" is false in both directions.
@@ -673,22 +676,21 @@ function-level loop rather than the instruction dispatch.
 
 Consequences worth stating plainly:
 
-- **`IR_NEG` (12) and `IR_NOT` (13) are unimplemented on riscv32 and
-  xtensa**, and both *are* emitted by ordinary lowering, so `-x` and `~x` on
-  a non-constant operand are hard build failures on those targets.
-- **`IR_ALLOC` (70) is hosted-only on riscv32** (`src/ir_riscv.kr:2234`
+- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2234`
   opens `if freestanding != 0 { rv_nyi_op(op); return }`) **and absent on
-  xtensa entirely.** Since structs and local arrays over the stack threshold
-  lower to `IR_ALLOC`, they are unavailable on freestanding riscv32 and on
-  xtensa. Same shape for 71 and 85.
-- **Xtensa has `IR_ATOMIC_CAS` but none of the other atomics** — it has
-  `S32C1I` and nothing else. No other backend has that asymmetry.
-- riscv32 and xtensa additionally lack the whole process-control block
-  (113–115), the barrier/cache block (126–131), `IR_TIME_NS`, `IR_FMT_BOOL`,
-  and the 2/3-tuple return block.
+  `xtensa` entirely.** Under `--freestanding`, local structs and struct arrays
+  up to 4 KiB lower to stack `IR_STACK_ADDR` (op 32) instead of `IR_ALLOC`, so
+  they work on all four freestanding 32-bit targets; explicit `alloc()` remains
+  hosted-only.
+- **`IR_TIME_NS` (119)** returns a full 64-bit monotonic nanosecond counter
+  (legalized via `IR_EXTRACT_RDX`) on hosted `arm32`, `x86` (Linux & Win32),
+  and `riscv32` (`SYS_clock_gettime64`).
+- **Hardware atomics** (`90–93`, `109–112`) are implemented on all four 32-bit
+  targets: `arm32` (`ldrex`/`strex`), `x86` (`lock xadd`/`cmpxchg`), `riscv32`
+  (RV32A `amo*`/`lr.w`/`sc.w`), and `xtensa` (`s32c1i` CAS loops).
 
 See also the
-[embedded support matrix](../README.md#embedded-targets-riscv32--xtensa--esp32).
+[32-bit & embedded support matrix](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32).
 
 ---
 
