@@ -43041,7 +43041,7 @@ for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
     done; done
     ME_O=$(env -i A=1 XKRC_TEST__GUARD_ARENAS=2 $ME_Q $ME_D/k --version 2>&1); ME_RC=$?
     case "$ME_RC:$ME_O" in "0:krc "[0-9]*) : ;; *) ME_W="$ME_W not set: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
-    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (the variable is found first and last, with 1 and 4 arguments; absent is absent)"
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (the variable is found first and last, with 1 and 4 arguments; a longer name does not match)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
 rm -rf $ME_D
