@@ -24,7 +24,11 @@ box=""; bwrap --bind / / --dev /dev true > /dev/null 2>&1 && box=1
 [ -z "$box" ] && [ -n "$gpu" ] || run "as it is here" "$ran" env
 if [ -n "$gpu" ]; then run "no bwrap, a GPU" "126 *not started: bwrap does not work here*" env PATH="$D/nobox:$PATH"
 else run "no bwrap, no GPU" "$ran" env PATH="$D/nobox:$PATH"; fi
-[ -z "$box" ] || run "no bwrap, no GPU (in a bwrap)" "$ran" bwrap --bind / / --dev /dev env PATH="$D/nobox:$PATH"
+if [ -n "$box" ]; then   # the same in a /dev of our own: no GPU, then an empty directory or file for one
+    run "no bwrap, no GPU (made)" "$ran" bwrap --bind / / --dev /dev env PATH="$D/nobox:$PATH"
+    run "no bwrap, /dev/dri (made)" "126 *" bwrap --bind / / --dev /dev --dir /dev/dri env PATH="$D/nobox:$PATH"
+    run "no bwrap, /dev/kfd (made)" "126 *" bwrap --bind / / --dev /dev --ro-bind /dev/null /dev/kfd env PATH="$D/nobox:$PATH"
+fi
 
 ln -sf "$H/wine" "$D/link"
 for s in wine wineserver; do
