@@ -1315,12 +1315,20 @@ fn ir_emit_arm32_insn(uint64 ii) {
         uint64 nr_r = a32_resolve_src(s1_v, A32_T0)
         a32_mov(A32_T1, nr_r)              // r7 = nr
         // #463: arguments 5 and 6 travel in r4 and r5, which the allocator
-        // owns; IR_ARG left them at [sp] and [sp+4].
-        emit_u32_le(0xE92D0030)            // push {r4, r5}
-        a32_ldr_u12(4, A32_SP, 8)
-        a32_ldr_u12(5, A32_SP, 12)
+        // owns; IR_ARG left them at [sp] and [sp+4]. Their values wait in r12
+        // (scratch, free once nr is in r7) and lr (saved by the prologue),
+        // which the kernel preserves, and not on the stack: the child of a
+        // clone returns here with another sp. A @naked function has no
+        // prologue, so its own lr waits in s0 (staging only, never allocated).
+        if ir_frame_size == 0 { emit_u32_le(0xEE00EA10) }   // vmov s0, lr
+        a32_mov(A32_T0, 4)
+        a32_mov(A32_LR, 5)
+        a32_ldr_u12(4, A32_SP, 0)
+        a32_ldr_u12(5, A32_SP, 4)
         a32_svc0()
-        emit_u32_le(0xE8BD0030)            // pop {r4, r5}
+        a32_mov(4, A32_T0)
+        a32_mov(5, A32_LR)
+        if ir_frame_size == 0 { emit_u32_le(0xEE10EA10) }   // vmov lr, s0
         if dst_r != 0xFFFFFFFF && dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
         if dst_r == 0xFFFFFFFF { a32_store_spill(A32_R0, dest_v) }
         return

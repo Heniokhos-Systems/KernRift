@@ -184,6 +184,21 @@ for A in $ALL; do
 done
 if [ -z "$E17_BAD" ]; then ok "E17_six_syscall_arguments"; else fail "E17_six_syscall_arguments:$E17_BAD"; fi
 
+# E24, E25. syscall_raw may be a clone: nothing may be kept on the stack across it.
+E24_BAD=""
+for A in $ALL; do
+    case "$A" in
+        x86)     NRS="s/NR_EXIT/1/; s/NR_CLONE/120/; s/NR_MMAP/192/; s/GAP)/64)/" ;;
+        arm32)   NRS="s/NR_EXIT/1/; s/NR_CLONE/120/; s/NR_MMAP/192/; s/ - GAP)/)/" ;;
+        riscv32) NRS="s/NR_EXIT/93/; s/NR_CLONE/220/; s/NR_MMAP/222/; s/ - GAP)/)/" ;;
+    esac
+    sed "$NRS" "$FX/clone.kr" > "$TMP/clone.kr"
+    run_one "$A" "$TMP/clone.kr"
+    [ "$RC" = 42 ] || E24_BAD="$E24_BAD [$A: rc $RC]"
+done
+if [ -z "$E24_BAD" ]; then ok "E24_clone (the child has the parent's registers)"; else fail "E24_clone:$E24_BAD"; fi
+row "E25_naked_syscall_arm32" "$FX/naked_syscall.kr" 42 "" arm32
+
 # E19. Without an OS: exit through a raw Linux syscall, so qemu-user or the host can run it.
 DONE_X86='s/DONE/asm { "0xB8 0x01 0x00 0x00 0x00"; "0xCD 0x80" } in(code -> ebx) clobbers(eax)/'
 DONE_ARM32='s/DONE/asm { "0xE3A07001"; "0xEF000000" } in(code -> r0)/'
