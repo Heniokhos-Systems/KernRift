@@ -219,14 +219,20 @@ char bad = 97              // compile error — int literal not assignable
 - **Negative numbers on 32-bit targets.** `-E`, `~E`, `A - B`, and `+ * & | ^`
   and `<<` on one of those are computed in the width of their operands, and the
   high half is kept for a place that needs 64 bits: a `uint64`/`int64` variable,
-  argument, return or comparison gets the same value as on a 64-bit target
-  (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE, and so is `uint64 x = n - 2` with
-  `n` zero). Storing the number in a `uint32`, or passing it through a `uint32`
-  parameter or return, makes it that 32-bit value. Not covered: `>>`, `/` and
-  `%` of such a number, which see 32 bits: with `uint32 n = 1`,
-  `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit
-  target. Use a `uint64` or `int64` operand there. On `xtensa` a negative number
-  of 32-bit operands stays 32 bits wide throughout.
+  argument or return, or a comparison whose other side is 64 bits wide, gets the
+  same value as on a 64-bit target (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE, and
+  so is `uint64 x = n - 2` with `n` zero). A comparison with a 32-bit value or a
+  small literal is done in 32 bits: with `uint32 now = 0x10` and
+  `uint32 start = 0xFFFFFFF0`, `now - start < 100` is true on a 32-bit target and
+  false on a 64-bit one. Storing the number in a `uint32`, or passing it through
+  a `uint32` parameter or return, makes it that 32-bit value. For counters that
+  can wrap around write `(now - start) & 0xFFFFFFFF`, which is 0x20 here on every
+  target; `uint64 d = now - start` is 0xFFFFFFFF00000020, and on a 64-bit target
+  a `uint32 d` keeps those upper bits too. Not covered: `>>`, `/` and `%` of such
+  a number, which see 32 bits: with `uint32 n = 1`, `uint64 x = (n - 3) / 2` is
+  0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Use a `uint64` or
+  `int64` operand there. On `xtensa` a negative number of 32-bit operands stays
+  32 bits wide throughout.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - Char: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\x41'` —

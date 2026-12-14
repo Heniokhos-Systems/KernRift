@@ -27,9 +27,14 @@ unchanged.
   x86_64; return `uint32` or store it in one.
 - **Behaviour change:** adding up unchecked results. `off = off + file_read(...)` with a `uint64 off` moves back by the errno
   when the read fails, as on x86_64; it used to jump ahead by almost 4 GiB. Check the result first.
-- Still 32 bits wide: `call_ptr(f)` and tuple results stored in a `uint64` (#466), and `>>`, `/` or `%` of a negative number:
-  with `uint32 n = 1`, `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Such a value no
-  longer equals a failed result.
+- **Behaviour change:** the difference of two `uint32` counters that wrapped around. With `now` = 0x10 and `start` =
+  0xFFFFFFF0, `uint64 d = now - start` was 0x20 and is 0xFFFFFFFF00000020 now, as on x86_64. Write
+  `(now - start) & 0xFFFFFFFF`, which is 0x20 on every target; a `uint32` variable is enough on a 32-bit target only.
+- Still 32 bits wide: a `call_ptr(f)` result stored in a `uint64` (#466), and `>>`, `/` or `%` of a negative number: with
+  `uint32 n = 1`, `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Such a value no longer
+  equals a failed result.
+- Tuple results are still passed as 32-bit values (#466). Stored in `uint64` variables, only their low halves are right: the
+  high half of the first one can be the low half of the second. Store them in `uint32` variables.
 - `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
   `r` in a `uint32` first.
 
@@ -39,9 +44,13 @@ there a `uint32` argument stayed 32 bits wide for a `uint64` parameter and the o
 parameter kept the high half of a 64-bit argument. Arguments and results now have the declared width and sign, so a
 function gives the same number whether it is inlined or not.
 
-**32-bit targets: a `type` alias of `uint64` or `int64` is 64 bits wide (#451).** With `type Big = uint64`, a parameter,
-result, variable, `static` or field declared `Big` had 32 bits and lost the high half, without a message. Rebuild
-programs that use such an alias; a struct with one has another layout and size now.
+**32-bit targets: a `type` alias of `uint64`, `int64`, `f64` or `f32` is that type (#451).** With `type Big = uint64`, a
+parameter, result, variable, `static` or field declared `Big` had 32 bits and lost the high half, without a message. An
+alias of `int64` is signed now: with `type Sg = int64` and `Sg a` = −5, `a < 0` is true, and `>>` and `/` keep the sign. An
+alias of `f32` or `f64` was an integer: a `static` or field of type `Real` (`type Real = f64`) lost half of its bits, and
+`a > 2.0` in an exported function with a parameter `Real a` was false for 3.5. The checks for `f32` and `f64` apply to
+their aliases as well, so `Real x = 1` is refused as `f64 x = 1` is. Rebuild programs that use such an alias; a struct with
+one has another layout and size now.
 
 **32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
 the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
