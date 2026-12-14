@@ -165,7 +165,7 @@ their own documented failure modes.
 
 ## Optimizer guarantees
 
-The IR optimizer (`--O1`, default) performs:
+The IR optimizer (on by default, off with `--O0`) performs:
 
 - **Constant folding** — pure arithmetic on compile-time constants.
 - **DCE** — dead value elimination for pure ops. A memory read (`load*`, a

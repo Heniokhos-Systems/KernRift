@@ -3,7 +3,7 @@ set -euo pipefail
 
 # KernRift 32-bit Differential & Parity Test Suite
 # Compiles identical programs for x86_64 (oracle), arm32, x86 (native + qemu-i386), and riscv32
-# across -O1 (default), -O0, and --no-coalesce, asserting byte-identical stdout & exit codes.
+# across the default, --O0, and --no-coalesce, asserting byte-identical stdout & exit codes.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
@@ -372,7 +372,7 @@ for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_alg
 
     for OPT_NAME in O1 O0 nocoal; do
         OPT_FLAG=""
-        if [ "$OPT_NAME" = "O0" ]; then OPT_FLAG="-O0"; fi
+        if [ "$OPT_NAME" = "O0" ]; then OPT_FLAG="--O0"; fi
         if [ "$OPT_NAME" = "nocoal" ]; then OPT_FLAG="--no-coalesce"; fi
 
         for ARCH in arm32 x86 riscv32; do

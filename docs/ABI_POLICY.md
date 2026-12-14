@@ -98,7 +98,7 @@ Currently frozen: all helpers documented in `docs/ERROR_HANDLING.md`
 | `--target=<name>`        | Stable — selects the OS and, absent `--emit=`, its container (ELF, Mach-O, PE, Android PIE; with `--freestanding`, macOS/Windows keep the ELF carrier) |
 | `--legacy`               | Stable during the IR migration; may become a no-op later. |
 | `--coalesce` / `--no-coalesce` | Stable surface — the heuristic may change. |
-| `--O0` / `--O1`          | Stable surface — the underlying optimizations may change. |
+| `--O0`                   | Stable surface — the underlying optimizations may change. |
 | `--check=<list>`         | Experimental — not yet present; reserved. |
 
 `--target=` takes a **name**, not an LLVM-style triple. The accepted values
@@ -132,7 +132,7 @@ executables). A combination that would silently drop a typed flag is refused
 (exit 1) rather than built; LANGUAGE.md §20 has the rules.
 
 Removing or renaming a flag requires a minor-version bump. Changing the
-*default* value of a flag (e.g., `--O1` becoming `--O2`) also requires a
+*default* value of a flag (e.g., `--coalesce` becoming `--no-coalesce`) also requires a
 minor-version bump.
 
 ## Versioning scheme

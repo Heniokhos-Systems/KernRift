@@ -265,7 +265,7 @@ fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
     __android_log_write(4, "KernRift32", "armeabi-v7a NativeActivity")
 }
 EOF
-if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-name="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
+if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-label="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
     APK_OK=1
     unzip -l "$TMP/kr32.apk" | pipe_has "lib/armeabi-v7a/libmain.so" || APK_OK=0
     unzip -p "$TMP/kr32.apk" "lib/armeabi-v7a/libmain.so" > "$TMP/extracted_libmain.so"
@@ -446,7 +446,7 @@ else
 fi
 
 # 11. Tri-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64, v2 signed)
-if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-name="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
+if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-label="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
     TRI_OK=1
     unzip -l "$TMP/kr_tri.apk" | pipe_has "lib/arm64-v8a/libmain.so" || TRI_OK=0
     unzip -l "$TMP/kr_tri.apk" | pipe_has "lib/armeabi-v7a/libmain.so" || TRI_OK=0
