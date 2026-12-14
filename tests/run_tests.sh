@@ -18556,12 +18556,16 @@ rm -f $SUITE_TMP/krc_lz4_$$.kr $SUITE_TMP/krc_lz4_$$.krbo
 # Builds a .krbo, a kr runner binary, and runs the .krbo through it.
 # The runner must decompress the real LZ4 block and produce the right
 # output. Skipped if we can't rebuild a matching runner.
+# Arguments after the program are the program's; before it, kr refuses an option it does not know (#533).
 echo ""
 echo "--- fat binary round-trip via kr runner (regression) ---"
 TOTAL=$((TOTAL + 1))
 cat > $SUITE_TMP/krc_rt_$$.kr <<'KREOF'
+static u64 cli_argc
+static u64 cli_argv
 fn main() {
     println("roundtrip-ok")
+    if cli_argc > 1 { println_str(load64(cli_argv + 8)) }
     exit(123)
 }
 KREOF
@@ -18581,12 +18585,15 @@ else
     chmod +x $SUITE_TMP/krc_rt_kr_$$
     out=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ $SUITE_TMP/krc_rt_$$.krbo 2>&1)
     code=$?
-    if [ "$out" = "roundtrip-ok" ] && [ "$code" = "123" ]; then
+    RT_ARG=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ $SUITE_TMP/krc_rt_$$.krbo --bogus 2>&1 | tr '\n' ' ')
+    RT_OPT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ --vfoo $SUITE_TMP/krc_rt_$$.krbo 2>&1; echo "exit $?")
+    if [ "$out" = "roundtrip-ok" ] && [ "$code" = "123" ] && [ "$RT_ARG" = "roundtrip-ok --bogus " ] \
+       && [ "$RT_OPT" = "error: unknown option '--vfoo'"$'\n'"exit 1" ]; then
         PASS=$((PASS + 1))
         echo "  krbo_roundtrip: PASS"
     else
         FAIL=$((FAIL + 1))
-        echo "  krbo_roundtrip: FAIL (out='$out' code=$code)"
+        echo "  krbo_roundtrip: FAIL (out='$out' code=$code; with --bogus after the program '$RT_ARG'; kr --vfoo '$RT_OPT')"
     fi
 fi
 # Keep the runner this row built: custom_fat_single below uses it (no other
