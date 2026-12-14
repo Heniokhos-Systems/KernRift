@@ -7764,7 +7764,7 @@ fn resolve_fnaddr_fixups_a64() {
             unsafe { *(add_addr as uint32) -> old_add }
             uint64 wadd = old_add
             patch_u32(wpo + 4, (wadd & 0xFFC003FF) | ((target_va & 0xFFF) << 10))
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1

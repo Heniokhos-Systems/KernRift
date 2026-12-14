@@ -17338,7 +17338,7 @@ fn resolve_fnaddr_fixups() {
             // LEA uses RIP-relative: disp = target - (patch_off + 4)
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1
@@ -17512,9 +17512,8 @@ fn dce_add(uint64 name_tok) -> uint64 {
     return 0
 }
 
-// Add a function name by string (for fn_addr string literals)
-// str_tok is a string literal token — content is between quotes
-fn dce_add_by_str(uint64 str_tok) {
+// The name token of the program's function that a string literal token names, 0xFFFFFFFF when there is none.
+fn dce_fn_by_str(uint64 str_tok) -> uint64 {
     uint64 sstart = tok_text_start(str_tok)
     uint64 slen = tok_text_len(str_tok)
     // Skip quotes: "name" -> name
@@ -17543,13 +17542,30 @@ fn dce_add_by_str(uint64 str_tok) {
                 ci = ci + 1
             }
             if eq != 0 {
-                dce_add(wfn)
-                return
+                return wfn
             }
         }
         i = i + 1
     }
+    return 0xFFFFFFFF
+}
+
+// Add a function name by string (for fn_addr string literals)
+// str_tok is a string literal token — content is between quotes
+fn dce_add_by_str(uint64 str_tok) {
+    uint64 wfn = dce_fn_by_str(str_tok)
     // Not found in function map — might be a builtin, ignore
+    if wfn != 0xFFFFFFFF { dce_add(wfn) }
+}
+
+// Does fn_addr("name") name a function of the program that is not compiled? Then only an arm that never runs takes its
+// address, and the address stays unresolved, like a call there (resolve_fixups, #430).
+@export
+fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
+    uint64 wfn = dce_fn_by_str(str_tok)
+    if wfn == 0xFFFFFFFF { return 0 }
+    if dce_is_live(wfn) != 0 { return 0 }
+    return 1
 }
 
 // Register a function in the DCE function map. Grows by doubling — this used

@@ -13,7 +13,7 @@ All notable changes to `kernriftc` are documented in this file.
 
 **An in-bounds array access under `--debug` no longer makes a syscall on arm64 (#456).** In IR-backend `--debug` builds for Linux, Android and macOS, the branch that skips the bounds-check trap landed on its `svc`, so every access that was *in* bounds repeated the last syscall: a `write` followed by one array store and one load wrote twice more. Present since v2.8.14, when the check was added. `--legacy` and non-`--debug` builds were not affected.
 
-**`--legacy` builds a program whose function is called only in the arm of an OS or architecture test that never runs.** It stopped with "undefined function", although the function was there.
+**`--legacy` builds a program whose function is called, or has its address taken, only in the arm of an OS or architecture test that never runs.** It stopped with "undefined function", although the function was there.
 
 ### Correctness fixes that stop a program from building
 
