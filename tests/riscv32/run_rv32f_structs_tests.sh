@@ -285,7 +285,7 @@ for P in "2 14 0" "218 14 1" "219 14 0" "219 14 1" "400 14 0" "600 100 0"; do
     rm -f "$TMP/09_sp"
     if "$KRC" --arch=riscv32 "$TMP/09_sp.kr" -o "$TMP/09_sp" >/dev/null 2>"$TMP/09.err"; then
         set +e
-        "$QEMU_RV32" "$TMP/09_sp" >/dev/null 2>&1
+        timeout 60 "$QEMU_RV32" "$TMP/09_sp" >/dev/null 2>&1
         RC9=$?
         set -e
         [ "$RC9" -eq 42 ] || SP_BAD="$SP_BAD [$P: rc=$RC9]"
@@ -333,8 +333,8 @@ for SP in "11_sha256 sha256_test" "12_gzip gzip_stored"; do
         if [ -z "$SP_WHY" ]; then
             set +e
             # shellcheck disable=SC2086
-            $X64_RUN "$TMP/$ROW.x64" < "$TMP/11.in" > "$TMP/$ROW.want"; RCW=$?
-            "$QEMU_RV32" "$TMP/$ROW.rv" < "$TMP/11.in" > "$TMP/$ROW.got"; RCG=$?
+            timeout 60 $X64_RUN "$TMP/$ROW.x64" < "$TMP/11.in" > "$TMP/$ROW.want"; RCW=$?
+            timeout 60 "$QEMU_RV32" "$TMP/$ROW.rv" < "$TMP/11.in" > "$TMP/$ROW.got"; RCG=$?
             set -e
             if [ ! -s "$TMP/$ROW.want" ]; then SP_WHY="x86_64 printed nothing"
             elif [ "$RCW" -ne "$RCG" ] || ! cmp -s "$TMP/$ROW.want" "$TMP/$ROW.got"; then

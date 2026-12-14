@@ -17,24 +17,45 @@ x86_64 and arm64. 0xFFFFF001 to 0xFFFFFFFF counts as an error, as in libc; a hig
 
 **Negative numbers keep their sign on 32-bit targets (#461, #480).** `uint64 x = 0 - 2`, `return 0 - 38` from a
 `uint64` function, and `-E`, `~E`, `N - E` and sums of them, gave a value with a zero high half. They are now widened as on
-a 64-bit target, also without an operating system: `uint64 x = ~0` is 64 ones, and `addr & ~0xFFF` no longer clears the
-high half of `addr`. `xtensa` is unchanged.
+a 64-bit target, and so is every `A - B` below zero (`uint64 i = n - 1` with `n` zero equals `0 - 1`), also without an
+operating system: `uint64 x = ~0` is 64 ones, and `addr & ~0xFFF` no longer clears the high half of `addr`. `xtensa` is
+unchanged.
 - **Behaviour change:** some comparisons that were true are false now. Against a failed result `r`: `r == 0xFFFFFFFE`, as
   on x86_64, and `r == u` where `u` is a `uint32` copy of the result, which really is the 32-bit number here (compare two
-  `uint32`s, or test `is_errno(r)`). Against `0 - 1`: a `uint64` that holds 0xFFFFFFFF, as on x86_64.
-- Still 32 bits wide: `call_ptr(f)` and tuple results stored in a `uint64` (#466), a shift, `/` or `%` of a negative number,
-  and `E - N` below zero. Such a value no longer equals a failed result.
+  `uint32`s, or test `is_errno(r)`). Against `0 - 1`: a `uint64` that holds 0xFFFFFFFF, as on x86_64. `return ~k` from a
+  `uint64` function with a `uint32 k`: a CRC computed that way no longer equals 0xCBF43926 but has 32 ones above it, as on
+  x86_64; return `uint32` or store it in one.
+- **Behaviour change:** adding up unchecked results. `off = off + file_read(...)` with a `uint64 off` moves back by the errno
+  when the read fails, as on x86_64; it used to jump ahead by almost 4 GiB. Check the result first.
+- Still 32 bits wide: `call_ptr(f)` and tuple results stored in a `uint64` (#466), and `>>`, `/` or `%` of a negative number:
+  with `uint32 n = 1`, `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Such a value no
+  longer equals a failed result.
 - `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
   `r` in a `uint32` first.
+
+**32-bit targets: an inlined call converts like a real one (#451).** Small functions are compiled into their caller, and
+there a `uint32` argument stayed 32 bits wide for a `uint64` parameter and the other way round: with
+`fn half(uint64 a) -> uint64 { return a / 2 }`, `half(-2)` was 0x7FFFFFFF instead of 0x7FFFFFFFFFFFFFFF, and a `uint32`
+parameter kept the high half of a 64-bit argument. Arguments and results now have the declared width and sign, so a
+function gives the same number whether it is inlined or not.
+
+**32-bit targets: a `type` alias of `uint64` or `int64` is 64 bits wide (#451).** With `type Big = uint64`, a parameter,
+result, variable, `static` or field declared `Big` had 32 bits and lost the high half, without a message. Rebuild
+programs that use such an alias; a struct with one has another layout and size now.
 
 **32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
 the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
 With `x` = 0x100000000, `if ok && x` was not taken and `if bad || x` was not either, although `x` is not zero; an `f64` right
 operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition without a message: rebuild. The left
-operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well.
+operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well. A signed
+right operand keeps its sign: `int64 v = ok && s` with `int32 s` = −7 was 4294967289.
 
 **arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
 them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
+
+**x86: a `clone` through `syscall_raw` no longer crashes the new thread (#463).** Four registers were kept on the stack
+during the call, and the child, which returns on its own stack, read them from above the top of it. Leave some room there
+all the same: on x86 a call made by the child writes its arguments at the stack pointer.
 
 **x86 Windows: the import address table is declared at its full size (#457).** The PE32 header gave 44 bytes for a table of
 12 functions and its terminator, which is 52. Programs ran (checked under wine); a tool that goes by the directory missed the
@@ -2835,7 +2856,7 @@ Major language expansion — pointers, arrays, and MMIO made first-class.
 - **Windows install script**: `install.ps1` now downloads from GitHub releases (was looking for local `dist/` binary that doesn't exist).
 - **Release CI**: Bootstraps from previous release binary instead of outdated Rust `kernriftc`.
 
-## v2.12.1 (unreleased)
+## Unreleased
 
 ### Added
 - **Kernel-first features**: 10 features for bare-metal and kernel development:
