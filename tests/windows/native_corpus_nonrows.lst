@@ -82,6 +82,8 @@ windows
 windowsBANANA
 wine
 winedbg
+wine_helper_check
+wine_start
 wineserver
 
 # SKIP-only labels: printed only when a Linux tool is missing; when they run, these rows report under other names (cpw_* rows, uefi_win64_call_ptr_placement)

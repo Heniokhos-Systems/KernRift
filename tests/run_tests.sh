@@ -368,7 +368,7 @@ if [ "${KR_WINE+set}" = set ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [
     KR_WINE_BAD="KR_WINE='${KR_WINE}' is not an executable regular file"
 fi
 KR_WINE_RUN=""
-if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi
+if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi   # WINE-START-OK
 if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
     if [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" = "$(realpath -- "$DIR/helpers/wine/wine")" ]; then
         KR_WINE_BAD="KR_WINE, or the first wine in PATH, is tests/helpers/wine/wine itself; it must be a real Wine"; KR_WINE_RUN=""
@@ -17955,7 +17955,7 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
         return acc   # SKIP-TRIPWIRE-OWN-LINE
     }   # SKIP-TRIPWIRE-OWN-LINE
     function skipword(t) { t = tolower(t); return t ~ /(^|[^a-z_])skip(ped|ping|s)?([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE
-    function legword(t)  { t = tolower(t); return t ~ /(^|[^a-z_])(missing|absent|not installed|not found|unavailable|did not run|not run|no (qemu|wine|python3?|gcc|objdump|readelf|xxd|emulator|runner|device))([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE
+    function legword(t)  { t = tolower(t); return t ~ /(^|[^a-z_])(missing|absent|not installed|not found|unavailable|did not run|not run|no (qemu|wine|python3?|gcc|objdump|readelf|xxd|emulator|runner|device))([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE WINE-START-OK
     function passinc(l)  { if (!code(l)) return 0; l = substr(l, 1, length(skel(l))) " "; return (l ~ /(^|[^A-Za-z0-9_$])PASS[ \t]*[-+*\/%]?=([^=]|$)/) || (l ~ /(\+\+|--)[ \t]*PASS[^A-Za-z0-9_]/) || (l ~ /(^|[^A-Za-z0-9_$])PASS[ \t]*(\+\+|--)/) || (l ~ /printf[ \t]+-v[ \t]*"?PASS[^A-Za-z0-9_]/) || (l ~ /(^|[^A-Za-z0-9_])(let|read|declare|typeset|local|export|readonly)[ \t]([^|;&]*[^A-Za-z0-9_$])?PASS[^A-Za-z0-9_]/) }   # SKIP-TRIPWIRE-OWN-LINE
     function redir(sk,   r) {   # SKIP-TRIPWIRE-OWN-LINE
         while (match(sk, /(^|[^0-9&<>])>>?[ \t]*/)) {   # SKIP-TRIPWIRE-OWN-LINE
@@ -18034,11 +18034,11 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
 # the workflows, and says what it does not see; first a file with the spellings
 # it must report (marked REPORT) and those it must leave alone.
 TOTAL=$((TOTAL + 1))
-PGQ_A="$DIR/helpers/pipefail_grep_q.awk"; PGQ_F="$DIR/fixtures/pipefail_grep_q.txt"
+PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F="$DIR/fixtures/pipefail_grep_q.txt"
 PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "$PGQ_F")
-PGQ_FIX=$(diff <(awk -f "$PGQ_A" "$PGQ_F") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "$PGQ_F") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
 PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
-PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk -f "$PGQ_A" <<< "$PGQ_LIST" 2>&1)
+PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk "${PGQ_A[@]}" <<< "$PGQ_LIST" 2>&1)
 if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"
 elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
     PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS ($(wc -l <<< "$PGQ_LIST") files)"
@@ -18047,11 +18047,15 @@ else
 fi
 # helpers/wine/wine is the only way a test starts Wine: never with a display or
 # a GPU device in /dev. helpers/wine_helper_check.sh tries it with a stand-in for
-# Wine; then no other script may look Wine up or start it.
+# Wine; then no other script may look Wine up or start it (helpers/wine_start.awk
+# says what that does not see).
 TOTAL=$((TOTAL + 1))
 NDG_D=$(mktemp -d "$SUITE_TMP/ndg.XXXXXX")
 NDG_WHY=$("$DIR/helpers/wine_helper_check.sh" "$NDG_D" "${KR_WINE_REAL-}" 2>&1 | tr '\n' ' '); NDG_WHY=${NDG_WHY:+ $NDG_WHY}
-NDG_H=$(cd "$DIR/.." && grep -rnE --include='*.sh' --include='*.py' '(timeout( -k [0-9]+)? [0-9]+|exec|&&|=-all) +"?wine"?( |$)|[(`]command -v wine|which wine' tests scripts packaging | grep -vE '^tests/helpers/wine/|^[^:]*:[0-9]+: *#|:KR_WINE_RUN=|:if .*KR_WINE_RUN=|grep -rnE')
+NDG_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/wine_start.awk"); NDG_F="$DIR/fixtures/wine_start.txt"
+NDG_FIX=$(diff <(awk "${NDG_A[@]}" "$NDG_F") <(awk '/# REPORT/ { print FILENAME ":" FNR }' "$NDG_F") | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+[ -z "$NDG_FIX" ] || NDG_WHY="$NDG_WHY [wine_start.awk on its fixture, < reported and > not reported by mistake: $NDG_FIX]"
+NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name Makefile \) -print0 | xargs -0 awk "${NDG_A[@]}" 2>&1)
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
 if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
