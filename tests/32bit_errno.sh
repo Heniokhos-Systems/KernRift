@@ -130,6 +130,8 @@ for A in x86 arm32; do
         if command -v python3 > /dev/null; then
             # shellcheck disable=SC2046
             python3 "$ROOT/tests/check_options.py" "$TMP/krc_$A" "$TMP" $(emu "$A") > "$TMP/err" 2>&1 || WHY="$WHY [options: $(head -n 3 "$TMP/err" | tr '\n' ' ')]"
+            # shellcheck disable=SC2046
+            python3 "$ROOT/tests/apk/check_backup.py" "$TMP/krc_$A" "$TMP" --like "$KRC" $(emu "$A") > "$TMP/err" 2>&1 || WHY="$WHY [backup rules: $(head -n 3 "$TMP/err" | tr '\n' ' ')]"
         fi
     fi
     if [ -z "$WHY" ]; then ok "E7_krc_on_$A"; else fail "E7_krc_on_$A:$WHY"; fi

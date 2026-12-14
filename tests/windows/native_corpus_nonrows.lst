@@ -11,6 +11,7 @@ a64_win_exec_words
 a64_win_frame_scan
 a64_win_legacy_fold_scan
 a64_win_shape_codes
+apk_backup_windows_            # the same, apk_backup_windows_$AL_V
 apk_windows_text_              # the prefix of apk_windows_text_$AL_V, whose rows are in the corpus
 unknown_option_refused_windows_  # the same, unknown_option_refused_windows_$AL_V
 c7_leaf_harness

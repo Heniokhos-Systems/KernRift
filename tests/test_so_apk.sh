@@ -265,9 +265,10 @@ with zipfile.ZipFile(apk_path, "r") as z:
 print(f"  PASS: --apk-media-service (DEX v035 {len(dex)}B, 3 classes, FGS AXML) + --apk-asset= verified!")
 PY
 
-echo "[6/6] Testing APK signing (RFC 6979) + manifest strings, package names and certificates, the user's key..."
+echo "[6/6] Testing APK signing (RFC 6979) + manifest strings, package names and certificates, the user's key, backup rules..."
 python3 "$ROOT/tests/apk/check_sign.py" "$KRC" "$TMP"
 python3 "$ROOT/tests/apk/check_identity.py" "$KRC" "$TMP"
 python3 "$ROOT/tests/apk/check_key.py" "$KRC" "$TMP"
+python3 "$ROOT/tests/apk/check_backup.py" "$KRC" "$TMP"
 
 echo "ALL --emit=so AND --emit=apk REGRESSION GATES PASSED!"

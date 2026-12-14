@@ -4,6 +4,14 @@ All notable changes to `kernriftc` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+**What Android backs up of an app (`--emit=apk`).** `--apk-backup-exclude=<path>` keeps a file or directory in `files/` out of
+Android's backup, `--apk-backup-secret=<path>` backs one file outside `files/` up, but only encrypted, and
+`--apk-backup-secret-transfer` also sends that file to a new phone in a direct transfer. With any of them only `files/` and
+the secret are backed up: no databases, shared preferences or external files. Without them an APK is the same as before,
+byte for byte.
+
 ### Fixed
 
 **An unknown option is an error (#533).** `krc` took every argument it did not know for the source file, and the next one

@@ -11267,6 +11267,12 @@ fn main() {
                 apk_add_asset(arg + 12, apk_arg_text(i, 12))
             } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
                 apk_add_permission(apk_arg_text(i, 11))
+            } else if str_starts_with(arg, "--apk-backup-exclude=", 21) != 0 {
+                apk_add_backup_exclude(apk_arg_text(i, 21))
+            } else if str_starts_with(arg, "--apk-backup-secret=", 20) != 0 {
+                apk_set_backup_secret(apk_arg_text(i, 20))
+            } else if str_eq_full(arg, "--apk-backup-secret-transfer") != 0 {
+                apk_set_backup_transfer(1)
             } else if str_eq_full(arg, "--apk-fat") != 0 {
                 apk_set_fat(1)
             } else if str_eq_full(arg, "--apk-fat-arm32") != 0 {
@@ -11345,6 +11351,12 @@ fn main() {
                 write(1, h_apk10, str_len(h_apk10))
                 uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable, at most 16; <path> at most 65489 bytes (DEFLATE when smaller)\n"
                 write(1, h_apk11, str_len(h_apk11))
+                uint64 h_apk14 = "    --apk-backup-exclude=<path>  keep this file or directory in files/ out of Android's backup, repeatable, at most 8\n"
+                write(1, h_apk14, str_len(h_apk14))
+                uint64 h_apk15 = "    --apk-backup-secret=<path>   back up this file in the data directory, outside files/, but only encrypted (Android 9 and later)\n"
+                write(1, h_apk15, str_len(h_apk15))
+                uint64 h_apk16 = "    --apk-backup-secret-transfer also send it to a new device in a direct transfer. With any of these three options only files/ and the secret are backed up: no databases, shared preferences or external files\n"
+                write(1, h_apk16, str_len(h_apk16))
                 uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
                 write(1, h_apk12, str_len(h_apk12))
                 uint64 h_apk12a = "    --apk-fat-arm32           three slices: those of --apk-fat and armeabi-v7a\n"
@@ -11676,6 +11688,7 @@ fn main() {
     // fat-vs-single (R1, R2, R9's derivation, R5) -- see resolve_os_container.
     uint64 c1_res = resolve_os_container(emit_mode, emit_set, arch, arch_set, target_arg_kind, target_arg_str)
     emit_mode = c1_res & 0xFF
+    if mode == 0 && emit_mode == 13 { apk_check_backup(1) } else { apk_check_backup(0) }
     arch = (c1_res >> 8) & 0xFF
 
     if c7_dump_parser_path != 0 || c7_dump_quoter_path != 0 {

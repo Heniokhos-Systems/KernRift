@@ -20129,8 +20129,8 @@ AL_USER_WAS=$(ls -li "$AL_USER_KEY" 2> /dev/null)
 
 # #483-#486, #492: what an APK is signed with and what its manifest says. The signer against RFC 6979 and an independent
 # implementation; labels, package names and the certificate, whose bytes are pinned because no user could update an app
-# if they changed; and the user's own key, which krc makes once, privately, and never overwrites.
-for AL_P in sign identity key; do
+# if they changed; the user's own key, which krc makes once, privately, and never overwrites; and the backup rules.
+for AL_P in sign identity key backup; do
     TOTAL=$((TOTAL + 1)); mkdir -p "$AL_DIR/$AL_P"
     if ! command -v python3 > /dev/null 2>&1 || ! command -v openssl > /dev/null 2>&1; then skip_row apk_check_$AL_P "needs python3 and openssl"
     elif python3 "$DIR/apk/check_$AL_P.py" "$KRC" "$AL_DIR/$AL_P" > "$AL_DIR/$AL_P.log" 2>&1; then
@@ -20283,6 +20283,14 @@ for AL_V in x86_64 arm64; do
         ap_row "unknown_option_refused_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
 done
+# ... and a krc on another host writes the same backup rules.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_backup_same_on_arm64 "needs python3"
+elif ! arch_runner arm64; then skip_row apk_backup_same_on_arm64 "$ARCH_NORUN"
+else
+    python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc_arm64" "$AL_DIR" --like "$KRC_RAW_CC" $ARCH_RUNNER > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+    ap_row apk_backup_same_on_arm64 "$(tail -1 "$AL_DIR/err2")"
+fi
 
 # A Windows krc gets its arguments in the ANSI code page; what goes into the APK is taken from the UTF-16 command line.
 AL_W=$(wine_path)
@@ -20301,6 +20309,13 @@ for AL_V in x86_64 x86; do
     else
         WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/check_options.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "unknown_option_refused_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "apk_backup_windows_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_backup_windows_$AL_V" "needs python3"
+    else
+        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc.exe" "$AL_DIR" --like "$KRC_RAW_CC" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "apk_backup_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
 done
 [ -z "$AL_W" ] || [ ! -x "$(dirname "$AL_W")/wineserver" ] || WINEPREFIX="$AL_DIR/pfx" "$(dirname "$AL_W")/wineserver" -k > /dev/null 2>&1

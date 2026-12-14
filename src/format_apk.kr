@@ -3,6 +3,7 @@
 // Emits a complete, installable, v2-signed Android APK with zero Java/Gradle/NDK/aapt2/apksigner/openssl:
 //   - AndroidManifest.xml (binary AXML via format_axml.kr; custom pkg, label, version, perms, icon)
 //   - Optional resources.arsc + res/drawable/icon.png (--apk-icon=...)
+//   - Optional resources.arsc + res/xml*/*.xml, the rules of Android's backup (--apk-backup-...)
 //   - lib/arm64-v8a/libmain.so and/or lib/x86_64/libmain.so (STORE, 16 KiB zip-aligned; supports dual-ABI fat APKs)
 //   - APK Signature Scheme v2 ("APK Sig Block 42", ID 0x7109871a, 1 MiB chunked SHA-256 + ECDSA P-256)
 //   - Pure-KernRift RFC 5280 self-signed X.509v3 DER certificate of the --apk-key= key
@@ -26,6 +27,10 @@ static uint64 apk_cfg_perm_cnt = 0
 static uint64 apk_cfg_asset_src = 0
 static uint64 apk_cfg_asset_dst = 0
 static uint64 apk_cfg_asset_cnt = 0
+static uint64 apk_cfg_bk_excl  = 0        // 8 paths in files/
+static uint64 apk_cfg_bk_excl_cnt = 0
+static uint64 apk_cfg_bk_secret = 0
+static uint64 apk_cfg_bk_transfer = 0
 
 @export
 fn apk_set_pkg(uint64 s) { apk_cfg_pkg = s }
@@ -402,6 +407,92 @@ fn apk_add_permission(uint64 s) {
     }
     store64(apk_cfg_perms + apk_cfg_perm_cnt * 8, final_s)
     apk_cfg_perm_cnt = apk_cfg_perm_cnt + 1
+}
+
+// A path in the backup rules. Android drops a rule whose path has `..` or `//` in it, without a word; the signs that are
+// refused would be read in another way by the tools that show these files as text.
+fn apk_check_backup_path(uint64 flag, uint64 s) {
+    uint64 n = str_len(s)
+    if n == 0 { apk_refuse(flag, "the path is empty", s) }
+    if n > 200 { apk_refuse(flag, "longer than 200 bytes", s) }
+    uint64 part = 0          // where this part of the path starts
+    uint64 i = 0
+    while i <= n {
+        uint64 c = load8(s + i)
+        if i < n && (c < 32 || c > 126 || c == 60 || c == 62 || c == 38 || c == 34 || c == 39 || c == 92) {
+            apk_refuse(flag, "only printable ASCII characters other than < > & \" ' \\ are allowed", s)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i <= n {
+        uint64 c = load8(s + i)
+        uint64 bad = 0
+        if c == 46 && load8(s + i + 1) == 46 { bad = 1 }
+        if c == 47 || c == 0 {
+            if i == part { bad = 1 }
+            if i == part + 1 && load8(s + part) == 46 { bad = 1 }
+            part = i + 1
+        }
+        if bad == 1 { apk_refuse(flag, "the path must be relative, without `.`, `..`, `//` or a `/` at its end", s) }
+        i = i + 1
+    }
+}
+
+@export
+fn apk_add_backup_exclude(uint64 s) {
+    uint64 flag = "--apk-backup-exclude"
+    apk_check_backup_path(flag, s)
+    if apk_cfg_bk_excl == 0 { apk_cfg_bk_excl = cg_alloc_or_die(8 * 8, "apk backup excludes") }
+    uint64 i = 0
+    while i < apk_cfg_bk_excl_cnt {
+        if str_eq_full(load64(apk_cfg_bk_excl + i * 8), s) != 0 { apk_refuse(flag, "this path is excluded already", s) }
+        i = i + 1
+    }
+    if apk_cfg_bk_excl_cnt >= 8 { apk_refuse(flag, "at most 8 paths; refusing the 9th", s) }
+    store64(apk_cfg_bk_excl + apk_cfg_bk_excl_cnt * 8, s)
+    apk_cfg_bk_excl_cnt = apk_cfg_bk_excl_cnt + 1
+}
+
+// 1 when `s` is the directory `dir` or lies in it
+fn apk_path_in(uint64 s, uint64 dir) -> uint64 {
+    uint64 n = str_len(dir)
+    if str_starts_with(s, dir, n) == 0 { return 0 }
+    if load8(s + n) == 0 || load8(s + n) == 47 { return 1 }
+    return 0
+}
+
+@export
+fn apk_set_backup_secret(uint64 s) {
+    uint64 flag = "--apk-backup-secret"
+    apk_check_backup_path(flag, s)
+    if apk_cfg_bk_secret != 0 { apk_refuse(flag, "there can be only one", s) }
+    if (apk_path_in(s, "files") | apk_path_in(s, "no_backup") | apk_path_in(s, "cache") | apk_path_in(s, "code_cache") | apk_path_in(s, "lib")) != 0 {
+        apk_refuse(flag, "Android backs up files/ by other rules, and no_backup/, cache/, code_cache/ and lib/ never", s)
+    }
+    apk_cfg_bk_secret = s
+}
+
+@export
+fn apk_set_backup_transfer(uint64 v) { apk_cfg_bk_transfer = v }
+
+fn apk_has_backup() -> uint64 {
+    if apk_cfg_bk_excl_cnt != 0 || apk_cfg_bk_secret != 0 || apk_cfg_bk_transfer != 0 { return 1 }
+    return 0
+}
+
+// After the last argument. Ignored, these options would leave a secret unprotected.
+@export
+fn apk_check_backup(uint64 is_apk) {
+    if apk_has_backup() == 0 { return }
+    if is_apk == 0 {
+        apk_say("error: --apk-backup-exclude, --apk-backup-secret and --apk-backup-secret-transfer are only for --emit=apk\n")
+        fatal_exit()
+    }
+    if apk_cfg_bk_transfer != 0 && apk_cfg_bk_secret == 0 {
+        apk_say("error: --apk-backup-secret-transfer needs --apk-backup-secret\n")
+        fatal_exit()
+    }
 }
 
 // ---- The signing key ----
@@ -1303,7 +1394,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         apk_say_fingerprint(2, cert_der, cert_len)
     }
 
-    // Optional icon + resources.arsc
+    // Optional icon, backup rules, and the resources.arsc for them
     uint64 has_icon = 0
     uint64 icon_buf = 0
     uint64 icon_len = 0
@@ -1313,9 +1404,20 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         u64[1] ilen_box
         icon_buf = apk_read_file_all("--apk-icon", apk_cfg_icon_path, ilen_box)
         icon_len = load64(ilen_box)
-        arsc_ptr = axml_build_arsc(pkg)
-        arsc_sz  = axml_get_arsc_len()
         has_icon = 1
+    }
+    uint64 has_backup = apk_has_backup()
+    u64[3] bk_buf
+    u64[3] bk_len
+    uint64 bi = 0
+    while bi < 3 && has_backup != 0 {
+        store64(bk_buf + bi * 8, axml_build_backup(bi, apk_cfg_bk_excl, apk_cfg_bk_excl_cnt, apk_cfg_bk_secret, apk_cfg_bk_transfer))
+        store64(bk_len + bi * 8, axml_get_len())
+        bi = bi + 1
+    }
+    if has_icon != 0 || has_backup != 0 {
+        arsc_ptr = axml_build_arsc(pkg, has_icon, has_backup)
+        arsc_sz  = axml_get_arsc_len()
     }
 
     // Auto-add required permissions when --apk-media-service is enabled
@@ -1327,12 +1429,12 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
 
     // Build binary AndroidManifest.xml
-    uint64 axml_buf = axml_build_manifest(pkg, label, "main", vcode, vname, min_sdk,
+    uint64 axml_buf = axml_build_manifest(pkg, label, vcode, vname, min_sdk,
                                           apk_cfg_perms, apk_cfg_perm_cnt, has_icon,
-                                          apk_cfg_media_svc)
+                                          apk_cfg_media_svc, has_backup)
     uint64 axml_len = axml_get_len()
 
-    // Collect up to 32 ZIP entries (at most 27: manifest, dex, arsc, icon, 4 .so, 16 assets, 3 META-INF v1 entries)
+    // Collect up to 32 ZIP entries (at most 30: manifest, dex, arsc, icon, 3 backup rules, 4 .so, 16 assets, 3 META-INF v1 entries)
     u64[32] e_name
     u64[32] e_nlen
     u64[32] e_data
@@ -1369,7 +1471,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         n_ent = n_ent + 1
     }
 
-    if has_icon != 0 {
+    if arsc_sz != 0 {
         store64(e_name  + n_ent * 8, "resources.arsc")
         store64(e_nlen  + n_ent * 8, 14)
         store64(e_data  + n_ent * 8, arsc_ptr)
@@ -1377,7 +1479,9 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_crc   + n_ent * 8, apk_crc32(arsc_ptr, arsc_sz))
         store64(e_align + n_ent * 8, 4)
         n_ent = n_ent + 1
+    }
 
+    if has_icon != 0 {
         store64(e_name  + n_ent * 8, "res/drawable/icon.png")
         store64(e_nlen  + n_ent * 8, 21)
         store64(e_data  + n_ent * 8, icon_buf)
@@ -1385,6 +1489,24 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         store64(e_crc   + n_ent * 8, apk_crc32(icon_buf, icon_len))
         store64(e_align + n_ent * 8, 4)
         n_ent = n_ent + 1
+    }
+
+    if has_backup != 0 {
+        u64[3] bk_name
+        store64(bk_name, "res/xml/backup.xml")
+        store64(bk_name + 8, "res/xml-v28/backup.xml")
+        store64(bk_name + 16, "res/xml/extraction.xml")
+        bi = 0
+        while bi < 3 {
+            store64(e_name  + n_ent * 8, load64(bk_name + bi * 8))
+            store64(e_nlen  + n_ent * 8, str_len(load64(bk_name + bi * 8)))
+            store64(e_data  + n_ent * 8, load64(bk_buf + bi * 8))
+            store64(e_dlen  + n_ent * 8, load64(bk_len + bi * 8))
+            store64(e_crc   + n_ent * 8, apk_crc32(load64(bk_buf + bi * 8), load64(bk_len + bi * 8)))
+            store64(e_align + n_ent * 8, 4)
+            n_ent = n_ent + 1
+            bi = bi + 1
+        }
     }
 
     if len_arm64 > 0 {
@@ -1470,7 +1592,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
         uint64 mp = 0
         mp = apk_buf_bytes(mf_buf, mp, "Manifest-Version: 1.0\r\nCreated-By: KernRift\r\n\r\n", 47)
 
-        // Track each MANIFEST.MF section [start, len] for CERT.SF
+        // Track each MANIFEST.MF section [start, len] for CERT.SF; at most 27 payload entries
         u64[28] sec_start
         u64[28] sec_len
         u8[32] fh

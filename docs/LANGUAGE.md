@@ -3922,6 +3922,9 @@ X.509v3 certificate). Its options:
 | `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
 | `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
 | `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
+| `--apk-backup-exclude=<path>` | Keep this file or directory out of Android's backup; the path is relative to the app's `files/`. Repeatable, at most 8. See below | none |
+| `--apk-backup-secret=<path>` | Back this file up only in encrypted form; the path is relative to the app's data directory, and outside `files/`. One | none |
+| `--apk-backup-secret-transfer` | The secret also goes along when the user moves from one device to another directly; needs `--apk-backup-secret` | off |
 | `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
 
 On Windows, the text that goes into the APK is read from the UTF-16 command line, so every letter arrives. A file path
@@ -3960,6 +3963,25 @@ inside a letter. `apksigner`, from Android's build tools, prints it in both case
 ```bash
 apksigner verify --print-certs-pem old.apk | sed -n '/BEGIN/,/END/p' | grep -v CERTIFICATE | base64 -d > app.der
 ```
+
+**Android's backup.** Unless the user turns it off, Android copies an app's data to the user's Google account and, when they
+change phones, to the new one. Without options, an APK made by `krc` leaves that as it is: everything except the cache and
+`no_backup/`, encrypted or not. Any of the three options above writes rules into the APK:
+
+```bash
+krc --emit=apk --apk-backup-exclude=downloads --apk-backup-secret=private/login.key --apk-backup-secret-transfer app.kr -o app.apk
+```
+
+- **Only `files/`, without the excluded paths, and the secret are backed up then.** Databases, shared preferences and files
+  on external storage are not any more.
+- The secret goes into a cloud backup only when that is encrypted with the user's screen lock. On Android 9 to 11 an
+  unencrypted backup leaves the secret out. From Android 12 on the app has no cloud backup at all without encryption. Android
+  6 to 8.1 cannot tell the difference, so the secret is never backed up there.
+- A secret in `files/` would be backed up like the rest of it, and one in `no_backup/`, `cache/`, `code_cache/` or `lib/`
+  never, so both are errors: give it a directory of its own in the data directory.
+- A path is at most 200 printable ASCII characters, without `<`, `>`, `&`, `"`, `'`, `\` and `..`.
+- The rules are in `res/xml/backup.xml`, `res/xml-v28/backup.xml` and `res/xml/extraction.xml`. A phone maker's own transfer
+  app may not follow them. A transfer to another platform (Android 17) takes nothing.
 
 Signatures use the deterministic nonce of RFC 6979, so the same input gives the same APK.
 
