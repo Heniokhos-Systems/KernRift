@@ -69,6 +69,17 @@ operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition
 operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well. A signed
 right operand keeps its sign: `int64 v = ok && s` with `int32 s` = −7 was 4294967289.
 
+**32-bit targets: printing a `uint64` or `int64` prints all of it (#451).** On `x86`, `arm32`, `riscv32` and `xtensa`,
+`print`, `println`, `print_int`, f-strings and `fmt_uint` used the low 32 bits only: 0x500000001 was printed as 1,
+2^64 − 1 as 4294967295, and an `int64` below −2^31 wrongly as well. They give the same digits as on a 64-bit
+target now, also with `--target=none`.
+- `fmt_uint` of a `uint64` writes up to 20 bytes now; a buffer of 10 was enough on a 32-bit target before.
+- With `--target=none` on these targets, the program's own `write` and `alloc` got their arguments in the wrong places when
+  declared with `uint64` parameters, as the reference has them: `println` wrote nothing or crashed. `uint32` parameters worked.
+- Each printed 64-bit value takes more code (about 370 bytes on x86), and a function that prints very many of them can be
+  refused where it was not: on riscv32 with `spill offset exceeds imm12 range`, from 80 to 500 values in one function
+  depending on its other variables; on x86 and arm32 with `IR basic block overflow`, from about 450. Split it.
+
 **arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
 them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
 
@@ -81,6 +92,9 @@ all the same: on x86 a call made by the child writes its arguments at the stack 
 last entries.
 
 **The message for an unsupported target pair names `x86` and `arm32` (#452).** It listed only the other four architectures.
+
+**`--target=android` for `x86` and `arm32` names the right architecture.** An executable is refused there; the message said
+that `riscv32` was not implemented.
 
 **`--arch=x86 --target=windows --emit=obj` is an error (#459).** There is no 32-bit COFF writer; the compiler wrote a Linux ELF
 object instead and exited 0.

@@ -242,6 +242,27 @@ row "E22n_type_or_name" "$FX/alias_names.kr" 42 "36766 1666646 626 " "$ALL"
 row "E22s_alias_after_a_statement" "$FX/alias_statements.kr" 42 "765537 5558 5529 61055 " "$ALL"
 row "E22f_alias_in_the_first_declaration" "$FX/alias_first.kr" 42 "" "$ALL"
 row "E22h_alias_in_the_first_declaration_f32" "$FX/alias_first_f32.kr" 42 "" "$ALL"
+row "E22o_loop_variable_or_struct_named_like_an_alias" "$FX/alias_for.kr" 42 "1 2 3 1 2 3 1 2 3 1 1 1 2 2 2 12 0 5 " "$ALL"
+
+# E22t. Telling a type from a name takes time in proportion to the length of the function: 24000
+# declarations with an alias against the plain type. The error at the end stops after the parser.
+long_fn() {   # TYPE FILE
+    awk -v t="$1" 'BEGIN { print "type Big = uint64\ntype W = uint32\nfn main() {"
+        for (i = 0; i < 12000; i++) print "W k"
+        for (i = 0; i < 12000; i++) print t " b\nW j"
+        print ")" }' > "$2"
+}
+parse_ms() {
+    local s e
+    s=$(date +%s%N); timeout 60 "$KRC" --arch=x86 --target=linux "$1" -o "$TMP/prog" > /dev/null 2> "$TMP/err" || true
+    e=$(date +%s%N); echo $(((e - s) / 1000000))
+}
+long_fn uint64 "$TMP/long_plain.kr"; long_fn Big "$TMP/long_alias.kr"
+MS_P=$(parse_ms "$TMP/long_plain.kr"); MS_A=$(parse_ms "$TMP/long_alias.kr")
+if ! grep -q "unexpected ')'" "$TMP/err"; then fail "E22t_alias_time (no parse error: $(head -n 1 "$TMP/err"))"
+elif [ "$MS_A" -le $((MS_P * 2 + 500)) ]; then ok "E22t_alias_time"
+else fail "E22t_alias_time ($MS_A ms, plain type $MS_P ms)"; fi
+
 # E22g. A type parameter with the name of an alias is not the alias. `100`: an inlined 64-bit
 # argument is passed on whole, a called generic takes one word.
 row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 4294967280 4294967280 111 100 1155 55 " "$ALL"
@@ -250,6 +271,59 @@ row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 429496728
 row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "42 0 " "$ALL"
 row "E23o_subtraction_below_zero_O0" "$FX/sub_wide.kr" 42 "42 0 " "$ALL" --O0
 row "E23n_subtraction_no_coalesce" "$FX/sub_wide.kr" 42 "42 0 " "$ALL" --no-coalesce
+
+# E26. A printed uint64 or int64 has all its digits.
+P64="21474836481 -5 -9223372036854775808 18446744073709551615 9223372036854775807 21474836481"
+P64="$P64  21474836481|-5|-7|4294967294|18446744073709551615 21474836481 -5 4294967294 21474836481 0 7158278827 -576460752303423488 -3 0 "
+row "E26_print_64bit" "$FX/print64.kr" 42 "$P64" "$ALL"
+row "E26o_print_64bit_O0" "$FX/print64.kr" 42 "$P64" "$ALL" --O0
+row "E26n_print_64bit_no_coalesce" "$FX/print64.kr" 42 "$P64" "$ALL" --no-coalesce
+if ! "$KRC" --arch=x86 --target=windows "$FX/print64.kr" -o "$TMP/p64.exe" > /dev/null 2> "$TMP/err"; then
+    fail "E26w_print_64bit_pe32 (build: $(head -n 1 "$TMP/err"))"
+elif command -v wine > /dev/null 2>&1; then
+    RC=0
+    (cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 60 "$WINE_RUN" ./p64.exe) > "$TMP/out" 2> /dev/null || RC=$?
+    OUT="$(tr -d '\r' < "$TMP/out" | tr '\n' ' ')"
+    if [ "$RC" = 42 ] && [ "$OUT" = "$P64" ]; then ok "E26w_print_64bit_pe32"; else fail "E26w_print_64bit_pe32 (rc $RC: $OUT)"; fi
+else
+    skip "E26w_print_64bit_pe32 (builds; wine not installed)"
+fi
+
+# E26b. Without an operating system, through the program's own `write` and `alloc`.
+E26_BAD=""
+bare_print() {   # ARCH BODY-OF-done: builds $TMP/bp
+    sed "s/DONE/$2/" "$FX/print64_bare.kr" > "$TMP/bp.kr"; rm -f "$TMP/bp"; RC=build
+    if "$KRC" --arch="$1" --target=none "$TMP/bp.kr" -o "$TMP/bp" > /dev/null 2>&1; then chmod +x "$TMP/bp"; RC=0; fi
+}
+bare_print x86 "${DONE_X86:7:-1}"
+if [ "$RC" = 0 ]; then timeout 20 $QEMU_I386 "$TMP/bp" > /dev/null 2>&1 || RC=$?; fi
+[ "$RC" = 42 ] || E26_BAD="$E26_BAD [x86: rc $RC]"
+bare_print arm32 "${DONE_ARM32:7:-1}"
+if [ "$RC" = 0 ]; then timeout 20 "$QEMU_ARM" "$TMP/bp" > /dev/null 2>&1 || RC=$?; fi
+[ "$RC" = 42 ] || E26_BAD="$E26_BAD [arm32: rc $RC]"
+sed -i 's/fn write(uint64 fd/fn write(uint32 fd/' "$TMP/bp.kr"; RC=build     # the pair after it starts at an even slot
+if "$KRC" --arch=arm32 --target=none "$TMP/bp.kr" -o "$TMP/bp" > /dev/null 2>&1; then RC=0; timeout 20 "$QEMU_ARM" "$TMP/bp" > /dev/null 2>&1 || RC=$?; fi
+[ "$RC" = 42 ] || E26_BAD="$E26_BAD [arm32, uint32 fd: rc $RC]"
+if command -v qemu-system-riscv32 > /dev/null 2>&1; then    # the board's test device ends qemu
+    bare_print riscv32 'unsafe { *(0x100000 as uint32) = (code << 16) | 0x3333 }'
+    if [ "$RC" = 0 ]; then timeout 20 qemu-system-riscv32 -machine virt -nographic -bios "$TMP/bp" > /dev/null 2>&1 || RC=$?; fi
+    [ "$RC" = 42 ] || E26_BAD="$E26_BAD [riscv32: rc $RC]"
+else skip "E26b_print_64bit_bare_metal on riscv32 (qemu-system-riscv32 not installed)"; fi
+if command -v qemu-system-xtensa > /dev/null 2>&1; then
+    bare_print xtensa 'exit(code)'
+    if [ "$RC" = 0 ]; then xt_boot 20 "$TMP/bp" > /dev/null 2>&1 || RC=$?; fi
+    [ "$RC" = 42 ] || E26_BAD="$E26_BAD [xtensa: rc $RC]"
+else skip "E26b_print_64bit_bare_metal on xtensa (qemu-system-xtensa not installed)"; fi
+if [ -z "$E26_BAD" ]; then ok "E26b_print_64bit_bare_metal"; else fail "E26b_print_64bit_bare_metal:$E26_BAD"; fi
+
+# E27. The message names the architecture that was asked for.
+E27_BAD=""
+for A in x86 arm32; do
+    rm -f "$TMP/prog"; RC=0
+    "$KRC" --arch="$A" --target=android "$TMP/hello.kr" -o "$TMP/prog" > /dev/null 2> "$TMP/err" || RC=$?
+    if [ "$RC" = 0 ] || [ -e "$TMP/prog" ] || ! grep -q "android.*for $A;" "$TMP/err"; then E27_BAD="$E27_BAD [$A: rc $RC: $(grep -m1 error "$TMP/err" || true)]"; fi
+done
+if [ -z "$E27_BAD" ]; then ok "E27_android_message"; else fail "E27_android_message:$E27_BAD"; fi
 
 echo "=== Summary: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ "$FAIL" -eq 0 ]

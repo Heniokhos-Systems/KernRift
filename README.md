@@ -196,15 +196,15 @@ krc check module.kr
 krc lc program.kr
 ```
 
-### Self-compilation (about 500 000 tokens, 320 000 AST nodes, 4.4 MiB of source)
+### Self-compilation (about 510 000 tokens, 320 000 AST nodes, 4.4 MiB of source)
 
 The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5213 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.12.0 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
-| linux   x86_64 ELF    |  ~453 ms / 2.9 MiB | ~654 ms / 1.8 MiB | **−36 %** size |
+| linux   x86_64 ELF    |  ~453 ms / 2.9 MiB | ~654 ms / 1.9 MiB | **−36 %** size |
 | linux   arm64  ELF    |  ~440 ms / 2.6 MiB | ~663 ms / 1.6 MiB | **−39 %** size |
-| **Fat binary (all 8)**| — | **~4.07 s / 7.0 MiB** | (IR all 8 slices) |
+| **Fat binary (all 8)**| — | **~4.07 s / 7.1 MiB** | (IR all 8 slices) |
 
 The IR path now produces smaller binaries than legacy on both architectures. Two things landed since v2.8.8 to flip the size story: a partial used-callee-save prologue + cross-register spill-reload peephole (v2.8.21 RA work), and v2.8.24's Briggs/George copy coalescer. The function inliner (v2.8.24) also folds pure single-expression callees so DCE can drop the originals.
 
@@ -449,8 +449,8 @@ bindings `--emit=apk` programs use), and are
 | `std/fixedpoint.kr` | 16.16 fixed-point math |
 | `std/memfast.kr` | Fast block memory ops |
 | `std/fb.kr` | Framebuffer primitives |
-| `std/font.kr` | 8x16 bitmap font renderer |
-| `std/widget.kr` | UI widgets: panel, label, button, progress bar, text field |
+| `std/font.kr` | 8x16 bitmap font renderer. Does not compile for `arm32`, `x86` and `riscv32`. |
+| `std/widget.kr` | UI widgets: panel, label, button, progress bar, text field. Does not compile for `arm32`, `x86` and `riscv32`. |
 | `std/time.kr` | `time_now`, `time_sleep_ns`, `time_sleep_ms`, `time_elapsed` |
 | `std/log.kr` | `log_set_level`, `log_debug`, `log_info`, `log_warn`, `log_error`, `log_info_kv`, `log_error_int` |
 | `std/math_float.kr` | `sqrt`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `floor`, `ceil`, `abs_f`, `fmt_f64`, `fmt_f32`, `f64_pi`, `f64_e` |
@@ -487,7 +487,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 104 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.6 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5213 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.12.0 either).
+About 104 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.9 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.6 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5213 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.12.0 either).
 
 | File | Purpose |
 |------|---------|
@@ -577,7 +577,7 @@ The remaining limitations are hard compile errors, not silent miscompiles:
 - **64-bit integers (`u64` / `i64`):** Legalized target-independently via
   `ir_legalize_i64()` into `(lo, hi)` 32-bit register pairs (plus 1-instruction
   `IR_MULHU`) on all four 32-bit backends, with zero impact on 64-bit codegen.
-  Because `u64` is no longer refused, 40 or 41 of the 56 `std/` modules compile for
+  Because `u64` is no longer refused, 40 to 41 of the 56 `std/` modules compile for
   `arm32`, `x86` and `riscv32` ([table](#standard-library)).
 - **No `alloc()` when freestanding (structs ≤ 4 KiB work on the stack).** Local
   structs, struct literals, and struct arrays up to 4096 bytes lower to

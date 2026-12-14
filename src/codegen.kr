@@ -17714,7 +17714,7 @@ fn target_arch_id() -> uint64 {
 
 // The compile-time value of a zero-argument get_target_os()/get_arch_id()
 // Call node, or 0xFFFFFFFFFFFFFFFF if `node` is not such a call (every real
-// value is 0..12, so the sentinel cannot collide). Returns exactly what the IR
+// value is 0..15, so the sentinel cannot collide). Returns exactly what the IR
 // lowering emits for the call: target_os verbatim, and target_arch_id() --
 // the same function the lowering calls. A @builtin_override of either name
 // makes the lowering skip the builtin and call the user's fn, so the value is
@@ -23020,8 +23020,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1899 (asm listing) and
-// main.kr:6058 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1910 (asm listing) and
+// main.kr:6069 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
