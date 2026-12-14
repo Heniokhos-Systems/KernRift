@@ -60,6 +60,7 @@ fn apk_arg_text(uint64 idx, uint64 skip) -> uint64 {
 // ("MZ", and "PE" where it says) below it and lists its exports by name. An address inside that list is not code but the
 // name of a function of another DLL.
 // No assembler for this: --emit=obj and --emit=asm compile every function for every target.
+@export
 fn apk_wide_fn32() -> uint64 {
     uint64 m = 0x400000
     m = m + load32(m + load32(m + 0x3C) + 0x80)                 // the first import descriptor: kernel32
@@ -87,8 +88,11 @@ fn apk_wide_fn32() -> uint64 {
     return 0
 }
 
+// @export here, on apk_wide_fn32 and on apk_wide_arg: they are only called in a Windows arm. CI and the release build
+// compile this source with `krc --legacy` of v2.11.0 first, and that one wants such functions without having kept them.
 // The process's command line in UTF-16. The 64-bit PEs reach GetCommandLineW through GetProcAddress: it has no import
 // slot.
+@export
 fn apk_wide_cmdline() -> uint64 {
     uint64 w = 0
     if get_target_os() == 2 {
@@ -124,6 +128,7 @@ static uint64 apk_wide_same = 0
 // Argument `idx` of the UTF-16 command line `w`, in UTF-8; "" when there are fewer. Sets apk_wide_same to 1 when argv
 // has as many arguments, and each is the same up to its first quote, backslash or letter outside ASCII. Half a surrogate
 // pair becomes three bytes that are no UTF-8, and is refused as such later.
+@export
 fn apk_wide_arg(uint64 w, uint64 idx) -> uint64 {
     uint64 units = 0
     while load16(w + units * 2) != 0 { units = units + 1 }
