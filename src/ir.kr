@@ -2402,6 +2402,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             uint64 rhs_si = 0xFFFFFFFF
             uint64 wlhs_n = lhs_node
             uint64 wrhs_n = rhs_node
+            // A struct passed to an integer parameter of an inlined function.
+            if ast_kind(wlhs_n) == 58 { wlhs_n = ast_child(wlhs_n) }
+            if ast_kind(wrhs_n) == 58 { wrhs_n = ast_child(wrhs_n) }
             if wlhs_n != 0 {
                 uint32 lk = ast_kind(wlhs_n)
                 if lk == 32 {
@@ -2420,8 +2423,8 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             }
             if lhs_si != 0xFFFFFFFF && rhs_si != 0xFFFFFFFF {
                 // Struct comparison: memcmp both pointers
-                uint64 lhs = ir_lower_expr(lhs_node)
-                uint64 rhs = ir_lower_expr(rhs_node)
+                uint64 lhs = ir_lower_expr(wlhs_n)
+                uint64 rhs = ir_lower_expr(wrhs_n)
                 uint64 ssize = struct_total_size(lhs_si)
                 uint64 eq_v = ir_new_vreg()
                 ir_emit(IR_MEMCMP, eq_v, lhs, rhs, ssize, ir_current_bb)
@@ -4358,19 +4361,19 @@ fn ir_lower_expr(uint64 node) -> uint64 {
 
     // IntCoerce (58): the conversion a call would have made where the inliner
     // put an argument, a body local or a result. The COPY narrows, or fills the
-    // high half from the value's sign or widening rule (ir_legalize_i64). A
-    // value that already has the type keeps its vreg: the rotation matcher
-    // wants to see both uses of `x`.
+    // high half from the value's sign or widening rule (ir_legalize_i64); a
+    // float becomes its bits, as in a call. A value that already has the type
+    // keeps its vreg: the rotation matcher wants to see both uses of `x`.
     if kind == 58 {
         uint64 cw = ast_data1(node)
         uint64 cs = ast_data2(node)
         uint64 v = ir_lower_expr(ast_child(node))
         uint64 vfk = ir_vreg_fkind_get(v)
-        if ir_fkind_is_float(vfk) != 0 { return v }
-        if ir_vreg_i64_get(v) == cw && ir_vreg_signed_get(v) == cs && ir_vreg_wide_get(v) == 0 { return v }
+        uint64 vfl = ir_fkind_is_float(vfk)
+        if vfl == 0 && ir_vreg_i64_get(v) == cw && ir_vreg_signed_get(v) == cs && ir_vreg_wide_get(v) == 0 { return v }
         uint64 dest = ir_new_vreg()
         ir_emit(IR_COPY, dest, v, 0, 0, ir_current_bb)
-        if vfk != 0 { ir_vreg_fkind_set(dest, vfk) }      // bool/char: how print formats it
+        if vfl == 0 { ir_vreg_fkind_set(dest, vfk) }      // bool/char: how print formats it
         if cw != 0 { ir_vreg_i64_set(dest, 1) }
         if cs != 0 { ir_vreg_signed_set(dest, 1) }
         return dest
@@ -6848,33 +6851,31 @@ fn ir_l64_emit_divmod(uint64 op, uint64 d_lo, uint64 d_hi, uint64 a_lo, uint64 a
 
 // Which kept high halves does the loop in ir_legalize_i64 read? An operand's is
 // read when the result or the other operand is 64 bits wide, and the result
-// counts as that when its own high half is needed, so repeat until nothing
-// changes. An instruction not listed counts as reading both operands: too many
-// marks cost a few instructions, one too few is the internal error above.
+// counts as that when its own high half is needed. A tagged vreg is a temporary
+// that is only used after it is written, so one pass from the end is enough. An
+// instruction not listed counts as reading both operands: too many marks cost a
+// few instructions, one too few is the internal error in ir_wide_hi.
 fn ir_wide_mark_needs() {
-    uint64 news = ir_wide_rules_on()
-    while news != 0 {
-        news = 0
-        uint64 i = ir_insn_count
-        while i > 0 {
-            i = i - 1
-            uint64 op = ir_insn_opcode(i)
-            uint64 d = ir_insn_dest(i)
-            uint64 a = ir_insn_src1(i)
-            uint64 b = ir_insn_src2(i)
-            if op == 0 || op == IR_LOAD || op == IR_CALL || op == IR_CALL_IND { continue }
-            if op == IR_STORE {
-                if d == 8 { news = news + ir_wide_need(b) }
-                continue
-            }
-            if op == IR_RET {
-                if ir_cur_fn_ret_i64 != 0 { news = news + ir_wide_need(a) }
-                continue
-            }
-            if (ir_vreg_i64_get(d) | ir_wide_needed(d) | ir_vreg_i64_get(a) | ir_vreg_i64_get(b)) == 0 { continue }
-            news = news + ir_wide_need(a)
-            if op != IR_SHL && op != IR_SHR && op != IR_SAR { news = news + ir_wide_need(b) }
+    uint64 i = 0
+    if ir_wide_rules_on() != 0 { i = ir_insn_count }
+    while i > 0 {
+        i = i - 1
+        uint64 op = ir_insn_opcode(i)
+        uint64 d = ir_insn_dest(i)
+        uint64 a = ir_insn_src1(i)
+        uint64 b = ir_insn_src2(i)
+        if op == 0 || op == IR_LOAD || op == IR_CALL || op == IR_CALL_IND { continue }
+        if op == IR_STORE {
+            if d == 8 { ir_wide_need(b) }
+            continue
         }
+        if op == IR_RET {
+            if ir_cur_fn_ret_i64 != 0 { ir_wide_need(a) }
+            continue
+        }
+        if (ir_vreg_i64_get(d) | ir_wide_needed(d) | ir_vreg_i64_get(a) | ir_vreg_i64_get(b)) == 0 { continue }
+        ir_wide_need(a)
+        if op != IR_SHL && op != IR_SHR && op != IR_SAR { ir_wide_need(b) }
     }
     ir_wide_marked = 1
 }

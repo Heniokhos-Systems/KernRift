@@ -2,6 +2,8 @@
 // as on a 64-bit target, except for the rows with `n`: a uint32 variable is not cut to 32 bits there.
 import "../../../std/io.kr"
 static uint64 bad = 0
+static uint64 g = 0
+struct P { uint64 x  uint32 y }
 static uint64 n_ck = 0
 @export fn ck(uint64 got, uint64 want) {
     n_ck = n_ck + 1
@@ -70,6 +72,12 @@ fn main() -> uint32 {
     uint64 v4 = (e - 1) && neg                ck(v4, 0)
     uint64 v5 = e ? neg : big                 ck(v5, 0 - 7)
     uint64 v6 = (e - 1) ? neg : big           ck(v6, 0xFFFFFFF0)
+    uint64[2] cell
+    store64(cell, e - 3)                      ck(load64(cell), 0 - 2)
+    cell[1] = e - 4                           ck(cell[1], 0 - 3)
+    P pair  pair.x = e - 5  pair.y = 9        ck(pair.x, 0 - 4)
+    unsafe { *(cell as uint64) = (e - 6) }    ck(cell[0], 0 - 5)
+    g = e - 7                                 ck(g, 0 - 6)
     print(n_ck) print_str(" ") print(bad) println_str("")
     return bad == 0 ? 42 : 1
 }

@@ -29,27 +29,31 @@ import sys
 root, tmp = sys.argv[1:]
 PARAM = "uint8 uint16 uint32 uint64 int8 int16 int32 int64 bool Wide Wide2 Word Sint Swide".split()
 RES = ["uint32", "uint64", "uint8", "bool", "Wide", "Word", "Swide"]
-# Each parameter once; `rot` is the three-statement shape the inliner takes as well.
+# Each parameter once; `rot` is the three-statement shape the inliner takes as well, `rotu` the same with
+# uint32 locals.
 BODY = {
     "id": "a", "add": "a + b", "sub": "a - b", "neg": "0 - a", "not": "~a", "mul": "a * b",
     "and": "a && b", "or": "a || b", "andlit": "a && (0 - 2)", "lt": "a < b", "eq": "a == b",
     "eqlit": "a == 0xFFFFFFFE", "shr": "a >> 1", "shl": "a << 4", "div": "a / 3",
-    "mix": "(a ^ 5) - (b | 1)", "rot": None,
+    "mix": "(a ^ 5) - (b | 1)", "rot": None, "rotu": None,
 }
 # argument pairs: variables of each width and sign, literals, and expressions that widen
 ARGS = [("uw", "e"), ("ud", "e"), ("sw", "e"), ("sd", "uw"), ("sd", "sw"), ("e - 3", "ud"),
         ("0 - 2", "0xFFFFFFFE"), ("-2", "e"), ("~e", "-e"), ("0x1FFFFFFFF", "0 - 1"),
-        ("e && sw", "e || ud"), ("e && (0 - 2)", "e - 2"), ("uw", "ud + 1"), ("id32(ud)", "id64(sw)")]
+        ("e && sw", "e || ud"), ("e && (0 - 2)", "e - 2"), ("uw", "ud + 1"), ("id32(ud)", "id64(sw)"),
+        ("fs", "fd"), ("fd", "e")]
 TRIVIAL = [("uw", "e"), ("ud", "e"), ("sw", "e"), ("id32(ud)", "e"), ("0x1FFFFFFFF", "4")]
 
 cases = [(p, r, b) for b in BODY for p in PARAM for r in RES]
 def fn(prefix, n, p, r, b):
     ret = f" -> {r}"
-    two = b == "rot" or "b" in BODY[b].replace("0b", "")
+    rot = b in ("rot", "rotu")
+    two = rot or "b" in BODY[b].replace("0b", "")
     sig = f"{p} a, {p} b" if two else f"{p} a"
     head = ("@export " if prefix == "c" else "") + f"fn {prefix}_{n}({sig}){ret} "
-    if b == "rot":
-        return head + f"{{\n    {p} lo = (a >> b) & 0xFFFFFFFF\n    {p} hi = (a << (32 - b)) & 0xFFFFFFFF\n" \
+    if rot:
+        t = p if b == "rot" else "uint32"
+        return head + f"{{\n    {t} lo = (a >> b) & 0xFFFFFFFF\n    {t} hi = (a << (32 - b)) & 0xFFFFFFFF\n" \
                       f"    return (lo | hi) & 0xFFFFFFFF\n}}\n", two
     return head + f"{{ return {BODY[b]} }}\n", two
 PER = 120
@@ -68,7 +72,7 @@ for start in range(0, len(cases), PER):
         f, two = fn("i", n, p, r, b); g, _ = fn("c", n, p, r, b)
         out += [f, g]
         calls = []
-        for k, (x, y) in enumerate(TRIVIAL if b == "rot" else ARGS):
+        for k, (x, y) in enumerate(TRIVIAL if b.startswith("rot") else ARGS):
             a = f"{x}, {y}" if two else x
             calls.append(f"    chk({n * 100 + k}, i_{n}({a}), c_{n}({a}))\n")
             # the result in an expression that shows its width and its sign
@@ -77,7 +81,7 @@ for start in range(0, len(cases), PER):
         # several functions: a riscv32 branch reaches 4 KiB
         for k in range(0, len(calls), 4):
             out.append(f"@export fn t_{n}_{k}(uint32 e) {{\n    uint32 uw = 0 - e - 1  int32 sw = 0 - 7 * e  uint64 big = 0\n"
-                       "    uint64 ud = one(1) * 0x5FFFFFFF0  int64 sd = 0 - one(9)\n" + "".join(calls[k:k + 4]) + "}\n")
+                       "    uint64 ud = one(1) * 0x5FFFFFFF0  int64 sd = 0 - one(9)  f64 fd = 1.5  f32 fs = 2.5f\n" + "".join(calls[k:k + 4]) + "}\n")
             mains.append(f"    t_{n}_{k}(e)\n")
     out.append("fn main() -> uint32 {\n    uint32 e = one(1)\n" + "".join(mains) +
                "    if bad != 0 { print(bad) println_str(\" differ\")  return 1 }\n    return 42\n}\n")
@@ -87,10 +91,10 @@ for start in range(0, len(cases), PER):
     files += 1
 open(f"{tmp}/count", "w").write(f"{files} {len(cases)}\n")
 PYGEN
-# fixture NAME FILE WANT: the same output on every target
+# fixture NAME FILE WANT [ARCHES]: the same output on every target
 fixture() {
     local a rc why=""
-    for a in x86 arm32 riscv32; do
+    for a in ${4:-x86 arm32 riscv32}; do
         rm -f "$TMP/prog"; rc=0
         "$KRC" --arch="$a" --target=linux "$ROOT/tests/fixtures/errno32/$2" -o "$TMP/prog" > /dev/null 2> "$TMP/err" || { why="$why [$a: build]"; continue; }
         timeout 60 $(emu "$a") "$TMP/prog" > "$TMP/out" 2> /dev/null || rc=$?
@@ -121,6 +125,7 @@ done
 
 fixture "T2_inline (conversions at an inlined call)" inline.kr \
     "111 2147483647:4294967295 0:3 0:4294967294 0:4294967294 0:4294967294 0:4294967294 "
+fixture "T3_struct (a struct given to an integer parameter)" inline_struct.kr "10" "arm32 riscv32"
 
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

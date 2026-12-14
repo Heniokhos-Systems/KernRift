@@ -236,9 +236,9 @@ row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 " "$ALL"
 
 # E23. `n - 1` with n = 0 is the number `0 - 1` is, however it gets to 64 bits.
-row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "37 0 " "$ALL"
-row "E23o_subtraction_below_zero_O0" "$FX/sub_wide.kr" 42 "37 0 " "$ALL" --O0
-row "E23n_subtraction_no_coalesce" "$FX/sub_wide.kr" 42 "37 0 " "$ALL" --no-coalesce
+row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "42 0 " "$ALL"
+row "E23o_subtraction_below_zero_O0" "$FX/sub_wide.kr" 42 "42 0 " "$ALL" --O0
+row "E23n_subtraction_no_coalesce" "$FX/sub_wide.kr" 42 "42 0 " "$ALL" --no-coalesce
 
 echo "=== Summary: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ "$FAIL" -eq 0 ]
