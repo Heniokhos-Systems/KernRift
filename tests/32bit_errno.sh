@@ -233,8 +233,8 @@ xt_row "E20sx_and_or_signed_xtensa" "$FX/logic_signed.kr"
 bare_row "E20b_and_or_64bit_bare_metal" "$FX/bare_logic.kr"
 row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 
-# E22. A type alias resolved by size: one word for an alias of uint64.
-row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 " "$ALL"
+# E22. A type alias resolved by size: one word for an alias of uint64, an integer for one of f64.
+row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 11111 " "$ALL"
 
 # E23. `n - 1` with n = 0 is the number `0 - 1` is, however it gets to 64 bits.
 row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "42 0 " "$ALL"

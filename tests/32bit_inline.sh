@@ -44,7 +44,24 @@ ARGS = [("uw", "e"), ("ud", "e"), ("sw", "e"), ("sd", "uw"), ("sd", "sw"), ("e -
         ("fs", "fd"), ("fd", "e")]
 TRIVIAL = [("uw", "e"), ("ud", "e"), ("sw", "e"), ("id32(ud)", "e"), ("0x1FFFFFFFF", "4")]
 
+# Floats: (type, its names, a literal, argument pairs). The result has the type of the parameters, or is a
+# comparison. Here the twin is declared with the type itself, not its alias, and a third function is the
+# @export twin with the alias: an alias that is taken for an integer gives the same wrong value in both.
+FLOAT = [("f64", ["f64", "Real", "Real2"], "2.0", [("fd", "fe"), ("fe", "fd"), ("3.5", "fd"), ("fe", "0.5")]),
+         ("f32", ["f32", "Half", "Half2"], "2.0f", [("fs", "ft"), ("ft", "fs"), ("3.5f", "fs"), ("ft", "0.5f")])]
+FBODY = {"fid": "a", "fadd": "a + b", "fsub": "a - b", "fmul": "a * LIT"}
+FCMP = {"flt": "a < b", "fgt": "a > LIT", "fneg": "a < ZERO", "fsum": "a + b > LIT"}
+
 cases = [(p, r, b) for b in BODY for p in PARAM for r in RES]
+for base, names, lit, args in FLOAT:
+    cases += [(p, r, b) for b in FBODY for p in names for r in names]
+    cases += [(p, r, b) for b in FCMP for p in names for r in ("uint32", "uint64", "bool")]
+def ffn(prefix, n, p, r, b):
+    base, names, lit, args = [f for f in FLOAT if p in f[1]][0]
+    body = {**FBODY, **FCMP}[b].replace("LIT", lit).replace("ZERO", lit.replace("2", "0"))
+    if prefix == "c": p = base; r = base if r in names else r
+    two = " b" in body
+    return ("" if prefix == "i" else "@export ") + f"fn {prefix}_{n}({p} a{f', {p} b' if two else ''}) -> {r} {{ return {body} }}\n", two, args
 def fn(prefix, n, p, r, b):
     ret = f" -> {r}"
     rot = b in ("rot", "rotu")
@@ -61,6 +78,7 @@ files = 0
 for start in range(0, len(cases), PER):
     out = [f'import "{root}/std/io.kr"\n',
            "type Wide2 = Wide\ntype Wide = uint64\ntype Word = uint32\ntype Sint = int32\ntype Swide = int64\n",
+           "type Real2 = Real\ntype Real = f64\ntype Half2 = Half\ntype Half = f32\n",
            "static uint64 bad = 0\n",
            "fn id32(uint32 v) -> uint32 { return v }\nfn id64(uint64 v) -> uint64 { return v }\n",
            "@export fn chk(uint64 n, uint64 x, uint64 y) {\n    if x == y { return }\n    bad = bad + 1\n"
@@ -69,10 +87,17 @@ for start in range(0, len(cases), PER):
            "@export fn one(uint64 k) -> uint64 { uint64 i = 0  while i < k { i = i + 1 }  return i }\n"]
     mains = []
     for n, (p, r, b) in enumerate(cases[start:start + PER], start):
-        f, two = fn("i", n, p, r, b); g, _ = fn("c", n, p, r, b)
-        out += [f, g]
         calls = []
-        for k, (x, y) in enumerate(TRIVIAL if b.startswith("rot") else ARGS):
+        if b in FBODY or b in FCMP:
+            f, two, args = ffn("i", n, p, r, b)
+            out += [f, ffn("c", n, p, r, b)[0], ffn("x", n, p, r, b)[0]]
+            for k, (x, y) in enumerate(args):
+                a = f"{x}, {y}" if two else x
+                calls.append(f"    chk({n * 100 + k}, i_{n}({a}), c_{n}({a}))\n    chk({n * 100 + k + 50}, x_{n}({a}), c_{n}({a}))\n")
+        else:
+            f, two = fn("i", n, p, r, b); g, _ = fn("c", n, p, r, b)
+            out += [f, g]
+        for k, (x, y) in enumerate([] if calls else TRIVIAL if b.startswith("rot") else ARGS):
             a = f"{x}, {y}" if two else x
             calls.append(f"    chk({n * 100 + k}, i_{n}({a}), c_{n}({a}))\n")
             # the result in an expression that shows its width and its sign
@@ -81,7 +106,8 @@ for start in range(0, len(cases), PER):
         # several functions: a riscv32 branch reaches 4 KiB
         for k in range(0, len(calls), 4):
             out.append(f"@export fn t_{n}_{k}(uint32 e) {{\n    uint32 uw = 0 - e - 1  int32 sw = 0 - 7 * e  uint64 big = 0\n"
-                       "    uint64 ud = one(1) * 0x5FFFFFFF0  int64 sd = 0 - one(9)  f64 fd = 1.5  f32 fs = 2.5f\n" + "".join(calls[k:k + 4]) + "}\n")
+                       "    uint64 ud = one(1) * 0x5FFFFFFF0  int64 sd = 0 - one(9)  f64 fd = 1.5  f32 fs = 2.5f\n"
+                       "    f64 fe = 0.0 - 3.25  f32 ft = 0.0f - 3.25f\n" + "".join(calls[k:k + 4]) + "}\n")
             mains.append(f"    t_{n}_{k}(e)\n")
     out.append("fn main() -> uint32 {\n    uint32 e = one(1)\n" + "".join(mains) +
                "    if bad != 0 { print(bad) println_str(\" differ\")  return 1 }\n    return 42\n}\n")

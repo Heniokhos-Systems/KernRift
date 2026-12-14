@@ -1,4 +1,4 @@
-// An alias of a 64-bit type is 64 bits wide on a 32-bit target, wherever it is used (#451).
+// On a 32-bit target an alias of a 64-bit type is 64 bits wide, and one of f32 or f64 a float (#451).
 import "../../../std/io.kr"
 type Big = uint64
 type Big2 = Big
@@ -9,6 +9,11 @@ struct S { Big a  uint32 b  Big2 c }
 static Big g = 0
 static Late2 g2 = 0
 static Big[4] ga
+type Real = f64
+type Half = f32
+struct F { Real x  Half y  Real z }
+static Real gr
+static Real[3] gar
 
 fn one(uint64 k) -> uint64 { uint64 i = 0  while i < k { i = i + 1 }  return i }
 fn p(uint64 v) { print(v >> 32) print_str(":") print(v & 0xFFFFFFFF) print_str(" ") }
@@ -33,6 +38,9 @@ fn main() -> uint32 {
     p(l)
     Off o = off(one(3))
     print(o < 0) print_str(" ") print(sizeof(Big) + sizeof(Late2))
+    F f  f.x = 2.1  f.y = 1.5f  f.z = 3.3
+    gr = 2.1  gar[1] = 4.7
+    print_str(" ") print(gr == 2.1) print(gar[1] == 4.7) print(f.x == 2.1) print(f.y == 1.5f) print(f.z == 3.3)
     println_str("")
     return 42
 }
