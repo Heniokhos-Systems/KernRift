@@ -361,12 +361,18 @@ rb_timed_out() {
 # a missing wine is a SKIP through skip_row (wine_na), so a REQUIRE_FULL_RUN=1 run fails
 # and names wine. KR_WINE set but empty or not an executable
 # file is a misconfiguration: wine_path yields nothing and wine_na FAILS, so a mistyped
-# path cannot turn the Windows-run rows into a green SKIP.
+# path cannot turn the Windows-run rows into a green SKIP. A real Wine is never started
+# directly but through helpers/wine/wine: no display, and where bwrap works no GPU.
 KR_WINE_BAD=""
 if [ "${KR_WINE+set}" = set ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
     KR_WINE_BAD="KR_WINE='${KR_WINE}' is not an executable regular file"
 fi
-wine_path() { [ -n "$KR_WINE_BAD" ] && return 0; echo "${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; }
+KR_WINE_RUN=""
+if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi
+if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
+    export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"
+fi
+wine_path() { echo "$KR_WINE_RUN"; }
 wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_WINE is wrong
     if [ -n "$KR_WINE_BAD" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($KR_WINE_BAD)"
     else skip_row "$1" "no wine; set KR_WINE=<path to wine>"; fi
@@ -18037,6 +18043,25 @@ elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
 else
     FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (use pipe_has; fixture, < reported and > not reported by mistake: ${PGQ_FIX:-ok}; scripts: $(tr '\n' ' ' <<< "$PGQ_HITS"))"
 fi
+# helpers/wine/wine is the only way a test starts Wine: never with a display, and
+# with no GPU device in /dev where bwrap works. A stand-in for Wine says what it
+# was given, with bwrap and with one that cannot run; then no other script may
+# look Wine up or start it.
+TOTAL=$((TOTAL + 1))
+NDG_D=$(mktemp -d "$SUITE_TMP/ndg.XXXXXX"); NDG_WHY=""; mkdir "$NDG_D/bin"
+printf '#!/bin/bash\necho "[${DISPLAY-}${WAYLAND_DISPLAY-}] $XDG_RUNTIME_DIR $* $(cat) $(ls -d /dev/dri /dev/kfd 2> /dev/null)"; exit 42\n' > "$NDG_D/stand-in"
+printf '#!/bin/bash\nexit 1\n' > "$NDG_D/bin/bwrap"; chmod +x "$NDG_D/stand-in" "$NDG_D/bin/bwrap"
+for NDG_B in "" "$NDG_D/bin:"; do
+    NDG_O=$(echo in | PATH="$NDG_B$PATH" DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0 KR_WINE_REAL="$NDG_D/stand-in" "$DIR/helpers/wine/wine" a "b  c"); NDG_RC=$?
+    NDG_W="[] /nonexistent a b  c in "
+    if [ -n "$NDG_B" ] || ! bwrap --bind / / --dev /dev true > /dev/null 2>&1; then NDG_W="$NDG_W$(ls -d /dev/dri /dev/kfd 2> /dev/null)"; fi
+    [ "$NDG_RC $NDG_O" = "42 $NDG_W" ] || NDG_WHY="$NDG_WHY [${NDG_B:+no bwrap: }rc $NDG_RC '$NDG_O', want 42 '$NDG_W']"
+done
+NDG_H=$(cd "$DIR/.." && grep -rnE --include='*.sh' --include='*.py' '(timeout( -k [0-9]+)? [0-9]+|exec|&&|=-all) +"?wine"?( |$)|[(`]command -v wine|which wine' tests scripts packaging | grep -vE '^[^:]*:[0-9]+: *#|:KR_WINE_RUN=|:if .*KR_WINE_RUN=|grep -rnE')
+[ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
+if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
 if [ -z "$SKP_HITS" ]; then   # SKIP-TRIPWIRE-OWN-LINE
@@ -45456,11 +45481,8 @@ rm -rf "$RXP_D"
 # the load.
 rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
     TOTAL=$((TOTAL + 1))
-    RWS_WINE="${KR_WINE-$(command -v wine 2>/dev/null || true)}"
-    if [ -n "${KR_WINE+set}" ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
-        FAIL=$((FAIL + 1)); echo "FAIL: $1 (KR_WINE='$KR_WINE' is not an executable regular file)"
-    elif [ -z "$RWS_WINE" ]; then
-        skip_row $1 "no wine; set KR_WINE=<path to wine>"
+    RWS_WINE=$(wine_path)
+    if [ -z "$RWS_WINE" ]; then wine_na $1
     else
         RWS_D=$(mktemp -d "$SUITE_TMP/krc_rws.XXXXXX")
         RWS_WHY=""
@@ -45561,11 +45583,8 @@ rws_row runner_windows_slots_are_claimed ""
 # the file and holds until .\kr-release exists; no kr-held within 60 s is an
 # inconclusive FAIL and the probe is not run.
 TOTAL=$((TOTAL + 1))
-LSH_WINE="${KR_WINE-$(command -v wine 2>/dev/null || true)}"
-if [ -n "${KR_WINE+set}" ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
-    FAIL=$((FAIL + 1)); echo "FAIL: legacy_file_open_write_holds_the_file_wine (KR_WINE='$KR_WINE' is not an executable regular file)"
-elif [ -z "$LSH_WINE" ]; then
-    skip_row legacy_file_open_write_holds_the_file_wine "no wine; set KR_WINE=<path to wine>"
+LSH_WINE=$(wine_path)
+if [ -z "$LSH_WINE" ]; then wine_na legacy_file_open_write_holds_the_file_wine
 else
     LSH_D=$(mktemp -d "$SUITE_TMP/krc_lsh.XXXXXX")
     LSH_WHY=""

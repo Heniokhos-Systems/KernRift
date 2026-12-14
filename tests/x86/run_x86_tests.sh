@@ -10,6 +10,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_I386="$(qemu_bin i386 || true)"
+WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
 . "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
@@ -672,7 +673,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.exe" >/dev/null 2>"$TMP/14.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
         RC14=$?
         set -e
         if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
@@ -681,7 +682,7 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.
             fail "14_pe32_fileio (wine rc=$RC14 out='$OUT14')"
         fi
     else
-        ok "14_pe32_fileio (Win32 PE32 compiled; wine not installed for runtime check)"
+        ok "14_pe32_fileio (Win32 PE32 compiled, but NOT RUN: wine is not installed)"
     fi
 else
     fail "14_pe32_fileio (compile failed: $(cat "$TMP/14.err"))"
@@ -820,7 +821,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >/dev/null 2>"$TMP/17.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
+        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
         RC17=$?
         set -e
         if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
@@ -829,7 +830,7 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >
             fail "17_pe32_cli (wine rc=$RC17 out='$OUT17')"
         fi
     else
-        ok "17_pe32_cli (Win32 PE32 CLI compiled; wine not installed for runtime check)"
+        ok "17_pe32_cli (Win32 PE32 CLI compiled, but NOT RUN: wine is not installed)"
     fi
 else
     fail "17_pe32_cli (compile failed: $(cat "$TMP/17.err"))"
