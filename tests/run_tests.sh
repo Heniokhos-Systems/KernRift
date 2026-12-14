@@ -18022,24 +18022,21 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
 '   # SKIP-TRIPWIRE-OWN-LINE
 # A script with pipefail must not pipe into `grep -q`: the writer can die of
 # SIGPIPE and the check then fails on a correct output (tests/helpers/
-# pipe_has.sh). The fixture first: the scan has to see both spellings.
-pipefail_grep_q() {
-    awk 'FNR == 1 { on = 0 }
-         /^[ \t]*set .*pipefail/ { on = 1 }
-         on && !/^[ \t]*#/ && /\|[ \t]*[ef]?grep[ \t]+([^|;&"]*[ \t])?(-[A-Za-z]*q|--quiet|--silent)/ { print FILENAME ":" FNR }' "$@"
-}
+# pipe_has.sh). helpers/pipefail_grep_q.awk scans every shell script in git and
+# the workflows, and says what it does not see; first a file with the spellings
+# it must report (marked REPORT) and those it must leave alone.
 TOTAL=$((TOTAL + 1))
-PGQ_D=$(mktemp -d "$SUITE_TMP/pgq.XXXXXX")
-printf '%s\n' 'set -euo pipefail' 'a | grep -q x' 'a |grep -E -qi x' 'a | grep --quiet x' '# a | grep -q x' 'a | grep x' 'grep -q x f' > "$PGQ_D/bad.sh"
-printf '%s\n' 'set -u' 'a | grep -q x' > "$PGQ_D/good.sh"
-PGQ_FIX=$(pipefail_grep_q "$PGQ_D/bad.sh" "$PGQ_D/good.sh" | sed 's#.*/##' | tr '\n' ' ')
-PGQ_HITS=$(find "$DIR" "$DIR/../scripts" -name '*.sh' -type f | sort | while IFS= read -r PGQ_F; do pipefail_grep_q "$PGQ_F"; done)
-if [ "$PGQ_FIX" = "bad.sh:2 bad.sh:3 bad.sh:4 " ] && [ -z "$PGQ_HITS" ]; then
-    PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS"
+PGQ_A="$DIR/helpers/pipefail_grep_q.awk"; PGQ_F="$DIR/fixtures/pipefail_grep_q.txt"
+PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "$PGQ_F")
+PGQ_FIX=$(diff <(awk -f "$PGQ_A" "$PGQ_F") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
+PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk -f "$PGQ_A" <<< "$PGQ_LIST" 2>&1)
+if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"
+elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
+    PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS ($(wc -l <<< "$PGQ_LIST") files)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (use pipe_has; fixture: $PGQ_FIX; scripts: $(printf '%s' "$PGQ_HITS" | tr '\n' ' '))"
+    FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (use pipe_has; fixture, < reported and > not reported by mistake: ${PGQ_FIX:-ok}; scripts: $(tr '\n' ' ' <<< "$PGQ_HITS"))"
 fi
-rm -rf "$PGQ_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
 if [ -z "$SKP_HITS" ]; then   # SKIP-TRIPWIRE-OWN-LINE

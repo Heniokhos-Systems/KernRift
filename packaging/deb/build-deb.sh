@@ -30,7 +30,7 @@ if [ "${1:-}" = "--local" ]; then
 else
     VERSION="${1:?usage: build-deb.sh VERSION | build-deb.sh --local DIST_DIR VERSION}"
 fi
-printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "ERROR: bad version '$VERSION'" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: bad version '$VERSION'" >&2; exit 1; }
 BASE="https://github.com/$REPO/releases/download/v$VERSION"
 RAW="https://raw.githubusercontent.com/$REPO/v$VERSION"
 
@@ -75,7 +75,7 @@ build_deb() {
     local host_m=""
     case "$(uname -m)" in x86_64) host_m=62 ;; aarch64|arm64) host_m=183 ;; esac
     if [ "$host_m" = "$want_machine" ]; then
-        "$PKG/usr/bin/krc" --version 2>/dev/null | grep -q "^krc $VERSION " \
+        grep -q "^krc $VERSION " <<< "$("$PKG/usr/bin/krc" --version 2>/dev/null)" \
             || die "$arch: usr/bin/krc --version does not report $VERSION ($("$PKG/usr/bin/krc" --version 2>&1 | head -1))"
     fi
 
@@ -121,7 +121,7 @@ EOF
 
     dpkg-deb --build --root-owner-group "$PKG" "$OUT/$name.deb" > /dev/null
     rm -rf "$OUT/tree.$arch"
-    dpkg-deb -f "$OUT/$name.deb" Provides | grep -qx 'krc, kr' || die "$name.deb: no 'Provides: krc, kr'"
+    [ "$(dpkg-deb -f "$OUT/$name.deb" Provides)" = 'krc, kr' ] || die "$name.deb: no 'Provides: krc, kr'"
 }
 
 echo "=== KernRift $VERSION .deb packages${LOCAL:+ (local build from $LOCAL -- not publishable)} ===" >&2

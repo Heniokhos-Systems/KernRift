@@ -234,7 +234,7 @@ jobs:
           for b in krc kr kr-bin; do
             [ -x "$BIN/$b" ] || { echo "FAIL: $BIN/$b is not executable"; exit 1; }
           done
-          head -1 "$BIN/kr" | grep -q bash || { echo "FAIL: bin/kr is not the kr.sh wrapper"; exit 1; }
+          grep -q bash <<< "$(head -1 "$BIN/kr")" || { echo "FAIL: bin/kr is not the kr.sh wrapper"; exit 1; }
 
   update-packaging:
     # AUR, Homebrew and Scoop manifests are hand-maintained files in this repo,

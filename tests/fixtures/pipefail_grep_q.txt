@@ -1,0 +1,60 @@
+a | grep -q x
+set -euo pipefail
+a | grep -q x               # REPORT
+a |grep -E -qi x            # REPORT
+a | grep --quiet x          # REPORT
+a 2>&1 | fgrep x -q         # REPORT
+a |
+    grep -q x               # REPORT
+a | # why
+
+    # more
+    grep -q x               # REPORT
+a \
+    | grep -q x             # REPORT
+a | \
+    grep -q x               # REPORT
+a | LC_ALL=C grep -q x      # REPORT
+a | command grep -q x       # REPORT
+a |& grep -q x              # REPORT
+a | { grep -q x; }          # REPORT
+a | (grep -q x)             # REPORT
+a | grep -e "x y" -q        # REPORT
+a | grep 'it''s' -q         # REPORT
+a "$b" | grep -q "^$b;"     # REPORT
+b=$(a | grep -q x && echo y)        # REPORT
+b="$(a | grep -q x && echo y)"      # REPORT
+if ! a | grep -q x; then b; fi      # REPORT
+a || b | grep -q x                  # REPORT
+# a | grep -q x
+a || grep -q x f
+a || b || grep -q x f
+a && grep -q x f | b
+a | grep x
+a | grep x # not -q
+a | grep x; grep -q y f
+a | grep x | b -q
+a | pipe_has x
+a | grep -- '-q'
+echo 'a | grep -q x'
+echo "a | grep -q x"
+echo "a \" | grep -q x"
+echo \" | grep x
+grep -q x f
+grep -q 'a|b' f
+set +o pipefail
+a | grep -q x
+true; set -euo pipefail
+a | grep -q x               # REPORT
+set +euo pipefail
+a | grep -q x
+[ a = b ] && set -o pipefail
+a | grep -q x               # REPORT
+shopt -uo pipefail
+a | grep -q x
+shopt -so pipefail
+a | grep -q x               # REPORT
+      - name: a workflow
+        run: |
+          a | grep -q x
+          set -euo pipefail; a | grep -q x      # REPORT

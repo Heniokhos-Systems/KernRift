@@ -16,9 +16,9 @@ kr_apk_verify() {
     _kav=$(command -v apksigner || true)
     for _kav_d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME:-}/android-sdk"; do
         [ -z "$_kav" ] && [ -d "$_kav_d/build-tools" ] || continue
-        for _kav_t in "$_kav_d"/build-tools/*/apksigner; do
+        while IFS= read -r _kav_t; do      # -V: 34.0.0 is newer than 9.0.0
             if [ -x "$_kav_t" ]; then _kav=$_kav_t; fi
-        done
+        done <<< "$(printf '%s\n' "$_kav_d"/build-tools/*/apksigner | sort -V)"
     done
     APK_SIG="signature not checked: no apksigner"
     [ -n "$_kav" ] || return 0
