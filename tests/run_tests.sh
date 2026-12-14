@@ -19035,6 +19035,26 @@ else
     PASS=$((PASS + 1))
     echo "  os_prune_dead_windows_arm: PASS"
 fi
+#     A function of the program that only that arm calls is not compiled, and
+#     --legacy, which keeps the arm (#430), said "undefined function". A call
+#     that can run and has no function is still refused.
+TOTAL=$((TOTAL + 1))
+OSP_WHY=""
+for OSP_F in "" --legacy; do
+    rm -f "$OSP_BIN"
+    $KRC $KRC_FLAGS $OSP_F --target=linux --emit=elfexe "$DIR/fixtures/os_prune_own_fn.kr" -o "$OSP_BIN" > /dev/null 2>&1
+    chmod +x "$OSP_BIN" 2>/dev/null; "$OSP_BIN" > /dev/null 2>&1; OSP_RC=$?
+    [ $OSP_RC = 7 ] || OSP_WHY="$OSP_WHY [${OSP_F:-IR}: exit $OSP_RC, want 7]"
+    for OSP_A in x86_64 arm64; do
+        $KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$DIR/fixtures/os_prune_own_fn.kr" -o "$OSP_BIN" > /dev/null 2>&1 || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: refused]"
+        sed 's/== 2 { w = only_os2/== 0 { w = no_such_fn/' "$DIR/fixtures/os_prune_own_fn.kr" > "$OSP_BIN.kr"
+        OSP_ERR=$($KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$OSP_BIN.kr" -o "$OSP_BIN" 2>&1 >/dev/null) && OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: a live call of no function builds]"
+        [[ $OSP_ERR == *"undefined function 'no_such_fn'"* ]] || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: no message for it]"
+    done
+done
+rm -f "$OSP_BIN.kr"
+if [ -z "$OSP_WHY" ]; then PASS=$((PASS + 1)); echo "  os_prune_own_function: PASS (IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "  os_prune_own_function: FAIL ($OSP_WHY)"; fi
 # (2) UNKNOWN stays UNKNOWN. Each fixture is a condition const_os_cond must
 #     NOT decide, with the Windows-only extern in its then-arm: both arms stay
 #     live, so the Linux executable build must refuse the extern BY NAME. A

@@ -17259,7 +17259,8 @@ fn resolve_fixups() {
             uint64 wpo = patch_off
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
-        } else {
+        } else if dce_is_live(wtt) != 0 {
+            // Not live: only called in an arm that never runs here (const_os_cond), and left like an extern's (#430)
             diag_loc_head(wtt, 0)
             write(2, "undefined function '", 20)
             uint64 ts = tok_text_start(wtt)
