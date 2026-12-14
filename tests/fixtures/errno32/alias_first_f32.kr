@@ -1,0 +1,9 @@
+// The alias is the second token of the program, for a float (#451).
+static Half
+s = 1.5
+fn main() -> uint32 {
+    f32 t = s
+    if t == 1.5f { return 42 }
+    return 1
+}
+type Half = f32

@@ -238,6 +238,9 @@ row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:
 
 # E22l. The alias on one line, the name it declares on the next; and an alias used as a name.
 row "E22l_alias_on_its_own_line" "$FX/alias_lines.kr" 42 "156555 15551555551 023 615738 " "$ALL"
+row "E22n_type_or_name" "$FX/alias_names.kr" 42 "36766 1666646 626 " "$ALL"
+row "E22f_alias_in_the_first_declaration" "$FX/alias_first.kr" 42 "" "$ALL"
+row "E22h_alias_in_the_first_declaration_f32" "$FX/alias_first_f32.kr" 42 "" "$ALL"
 # E22g. A type parameter with the name of an alias is not the alias. `100`: an inlined 64-bit
 # argument is passed on whole, a called generic takes one word.
 row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 4294967280 4294967280 111 100 1155 55 " "$ALL"
