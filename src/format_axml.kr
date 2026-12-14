@@ -59,13 +59,60 @@ fn axml_patch_u32(uint64 off, uint64 v) {
     store8(axml_buf + off + 3, (v >> 24) & 0xFF)
 }
 
-fn axml_emit_utf16_str(uint64 s) {
-    uint64 slen = str_len(s)
-    axml_u16(slen)
-    uint64 i = 0
-    while i < slen {
-        axml_u16(load8(s + i))
+// The character at `p` in a NUL-terminated UTF-8 string: its value to *cp, its length (1..4) returned, or 0 when the
+// bytes are not UTF-8 (a stray or missing continuation, an overlong form, a surrogate, a value above U+10FFFF).
+fn utf8_char(uint64 p, uint64 cp) -> uint64 {
+    uint64 c = load8(p)
+    uint64 n = 0
+    uint64 v = 0
+    uint64 least = 0
+    if c < 0x80 { store64(cp, c); return 1 }
+    if c >= 0xC2 && c <= 0xDF { n = 2; v = c & 0x1F; least = 0x80 }
+    if c >= 0xE0 && c <= 0xEF { n = 3; v = c & 0x0F; least = 0x800 }
+    if c >= 0xF0 && c <= 0xF4 { n = 4; v = c & 0x07; least = 0x10000 }
+    if n == 0 { return 0 }
+    uint64 i = 1
+    while i < n {
+        uint64 t = load8(p + i)           // the final NUL is no continuation byte, so this never reads past it
+        if (t & 0xC0) != 0x80 { return 0 }
+        v = (v << 6) | (t & 0x3F)
         i = i + 1
+    }
+    if v < least || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) { return 0 }
+    store64(cp, v)
+    return n
+}
+
+// The number of UTF-16 units a UTF-8 string takes, or 0xFFFFFFFF when it is not UTF-8.
+@export
+fn axml_utf16_units(uint64 s) -> uint64 {
+    u64[1] cp
+    uint64 units = 0
+    while load8(s) != 0 {
+        uint64 n = utf8_char(s, cp)
+        if n == 0 { return 0xFFFFFFFF }
+        units = units + 1
+        if load64(cp) > 0xFFFF { units = units + 1 }
+        s = s + n
+    }
+    return units
+}
+
+// A string pool entry: the unit count, the units (little-endian), a zero unit. The caller has checked the string.
+fn axml_emit_utf16_str(uint64 s) {
+    u64[1] cp
+    axml_u16(axml_utf16_units(s))
+    while load8(s) != 0 {
+        uint64 n = utf8_char(s, cp)
+        if n == 0 { break }
+        uint64 v = load64(cp)
+        if v > 0xFFFF {
+            axml_u16(0xD800 + ((v - 0x10000) >> 10))
+            axml_u16(0xDC00 + ((v - 0x10000) & 0x3FF))
+        } else {
+            axml_u16(v)
+        }
+        s = s + n
     }
     axml_u16(0)
 }
@@ -122,42 +169,8 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
                        uint64 media_svc) -> uint64 {
     axml_len = 0
 
-    // Base string pool (32 strings) + perm_count permission strings:
-    // Indices 0..11 correspond 1:1 with ResXMLTree_resourceMap (ascending android.R.attr IDs):
-    //   0:  "label"             -> 0x01010001
-    //   1:  "icon"              -> 0x01010002
-    //   2:  "name"              -> 0x01010003
-    //   3:  "hasCode"           -> 0x0101000c
-    //   4:  "exported"          -> 0x01010010
-    //   5:  "configChanges"     -> 0x0101001f
-    //   6:  "value"             -> 0x01010024
-    //   7:  "minSdkVersion"     -> 0x0101020c
-    //   8:  "versionCode"       -> 0x0101021b
-    //   9:  "versionName"       -> 0x0101021c
-    //   10: "targetSdkVersion"  -> 0x01010270
-    //   11: "extractNativeLibs" -> 0x010104ea
-    // Non-resource strings (12..31):
-    //   12: "android"
-    //   13: "http://schemas.android.com/apk/res/android"
-    //   14: "manifest"
-    //   15: "package"
-    //   16: pkg_name
-    //   17: ver_name
-    //   18: "uses-sdk"
-    //   19: "uses-permission"
-    //   20: "application"
-    //   21: app_label
-    //   22: "activity"
-    //   23: "android.app.NativeActivity"
-    //   24: "meta-data"
-    //   25: "android.app.lib_name"
-    //   26: lib_name
-    //   27: "intent-filter"
-    //   28: "action"
-    //   29: "android.intent.action.MAIN"
-    //   30: "category"
-    //   31: "android.intent.category.LAUNCHER"
-    //   32..32+perm_count-1: permission strings
+    // The string pool: 36 fixed entries, then the permissions. Entries 0..13 are attribute names and must stay in
+    // this order: they correspond one to one with the resource map written below.
     uint64 base_strs = 36
     uint64 n_strs = base_strs + perm_count
     uint64 strs = cg_alloc_or_die(n_strs * 8, "axml string table")
@@ -225,7 +238,7 @@ fn axml_build_manifest(uint64 pkg_name, uint64 app_label, uint64 lib_name,
     while i < n_strs {
         axml_u32(cur_str_off)
         uint64 s = load64(strs + i * 8)
-        cur_str_off = cur_str_off + 2 + str_len(s) * 2 + 2
+        cur_str_off = cur_str_off + 2 + axml_utf16_units(s) * 2 + 2
         i = i + 1
     }
     i = 0
@@ -418,8 +431,7 @@ fn axml_build_arsc(uint64 pkg_name) -> uint64 {
     off = arsc_u32(arsc_buf, off, 0x7f)  // package id = 0x7f
 
     // uint16 name[128] (256 bytes UTF-16LE null-padded)
-    uint64 plen = str_len(pkg_name)
-    if plen > 127 { plen = 127 }
+    uint64 plen = str_len(pkg_name)      // at most 127 ASCII characters (apk_check_pkg)
     uint64 i = 0
     while i < 128 {
         if i < plen {

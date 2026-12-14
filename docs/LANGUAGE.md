@@ -1948,9 +1948,9 @@ value is a handle from `file_open`. A Windows failure is reported as −5 (EIO)
 whatever its cause; `sys_last_errno` (`std/sys.kr`) gives the cause, mapped to a
 Linux errno, if called immediately after the failing builtin.
 
-**macOS caveat:** a failing system call on macOS currently returns a
-**positive** errno (Darwin sets the carry flag; the builtins do not negate it),
-so `is_errno` does not recognise it there. This is a known defect (#164).
+**macOS:** the result is −errno too (since v2.12.1, #164), but the NUMBERS are
+Darwin's: 1 to 34 (`ENOENT`, `EBADF`, `EACCES`, ...) are the same as Linux's
+except 11 (`EDEADLK`; `EAGAIN` is 35), and higher ones differ (`ENOSYS` 78, not 38).
 
 **f-strings** (v2.8.3): `f"x = {x}, pi ≈ {3.14}"` interpolates each
 `{expr}` with the same type-directed formatter `print` uses. The literal
@@ -2029,17 +2029,17 @@ signed_le(a, b)    signed_ge(a, b)
 | `exit(code)` | Terminate the process with an exit code. |
 | `get_target_os()` | Target OS: `0`=Linux, `1`=macOS, `2`=Windows, `3`=Android, `4`=none (bare metal, `--target=none`). |
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa. |
-| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. |
+| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. If the program declares `static u64 exec_errno`, a failed `execve` (Linux, Android, macOS) returns with −errno in it. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
 | `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
-| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
+| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The number is passed as it is; a failure is −errno on every Unix target, macOS included. |
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
-**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including that extern's call, left unresolved (#430) — harmless (the branch is never taken; no relocation, import or binding is made for it), but portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
+**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend, and functions that only that arm calls, or takes the address of with `fn_addr`, are not compiled. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including those calls (to an extern left unresolved, to a function of the program a trap instruction) and addresses (#430) — harmless (the branch is never taken; no relocation, import or binding is made for it), but portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
 
 ### Function pointers
 
@@ -2263,6 +2263,8 @@ krc <file.kr>                        # compile to <stem>.krbo (fat binary, all 8
 krc <file.kr> -o out                 # specify output name
 krc <file.kr> --arch=x86_64 -o out   # single-arch native ELF
 krc <file.kr> --arch=arm64 -o out    # single-arch ARM64 ELF
+krc <file.kr> --arch=arm32 -o out    # 32-bit ARM (ARMv7-A) ELF
+krc <file.kr> --arch=x86 -o out      # 32-bit x86 (IA-32) ELF; --emit=pe for a Win32 .exe
 krc <file.kr> --targets=linux-x64,macos-arm64 -o out.krbo   # custom fat subset (v2.8.x)
 
 # Single target (one platform, host or cross) instead of a fat binary,
@@ -2282,7 +2284,7 @@ krc <file.kr> --target=android -o out            # Android PIE ELF, arm64
 #   lkm                                                 → Linux kernel module (.ko) — see docs/LKM.md
 #   asm                                                 → annotated assembly listing (to -o path)
 #   ir                                                  → IR dump per function (to stdout; not SSA -- linear three-address code, see src/ir.kr)
-#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
+#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 or arm32 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
 #   uefi                                                → UEFI application (PE32+) that firmware loads and enters directly
 #   fatimage                                            → ONE boot image with several boot paths: x86_64 multiboot + UEFI and arm64 Image in one file (needs --arch=x86_64,arm64 — see below)
 krc <file.kr> --emit=pe -o out.exe
@@ -2360,14 +2362,14 @@ Emits a raw flat binary: there is no container, and nothing is truncated
 prefixed, and this format has **three** such front-of-file forms, never more
 than one at a time:
 
-* **arm64, `--image-header`** (below) — the 64-byte Linux `Image` header.
-* **x86_64, `--stack-top=`** (below) — a multiboot header.
+* **arm64 and arm32, `--image-header`** (below) — the 64-byte Linux `Image` header, or on arm32 the zImage header.
+* **x86_64 and x86, `--stack-top=`** (below) — a multiboot header.
 * **x86_64, `--reset-vector`** (below) — not a header at all but a whole
   16→32→64-bit stage, several hundred bytes of it, with the compiler's
   payload placed *after* it.
 
 They occupy the same slot and cannot combine: `--image-header` is refused on
-x86_64, and `--reset-vector` is refused on arm64 and never emits
+x86_64 and x86, and `--reset-vector` is refused on arm64 and never emits
 `--stack-top=`'s multiboot stub. So at most one thing ever precedes code.
 The build prints a report line the boot tooling parses:
 
@@ -2420,6 +2422,10 @@ self-sufficient:
   loads a 64-bit GDT, sets RSP and calls the entry function, then `hlt; jmp .`.
   The header carries the load and entry addresses, so
   `qemu-system-x86_64 -kernel` is the whole command line.
+* **arm32** — masks interrupts, enables VFPv3 (CPACR and FPEXC), loads the stack
+  top into `sp`, calls the entry function, then `b .`.
+* **x86** — a multiboot header, then a 32-bit stub that enables SSE, loads `%esp`
+  and calls the entry function, then parks.
 
 **Floating point in a bare image.** Both stubs enable the FP/SIMD unit before
 the entry function runs, so `f32`/`f64` code — and any function the compiler
@@ -2466,8 +2472,10 @@ below:
 |---|---|---|
 | **arm64** | 16-byte aligned, below 2^32 | 4096-aligned (unchanged by this flag) |
 | **x86_64** | **at most `0x40000000`**, and **at most `0x1000` or at least `0x4008`** | **`0x4000` … below `0x40000000`** |
+| **arm32** | 8-byte aligned, below 2^32 | 4-byte aligned, below 2^32 (with or without this flag) |
+| **x86** | 16-byte aligned, below 2^32 | below 2^32 (with or without this flag) |
 
-Both arches additionally refuse a stack top that starts **inside the image**
+All four arches additionally refuse a stack top that starts **inside the image**
 (again, this section's stubs only — `--reset-vector` refuses `--load-addr=`,
 so there is no load address for this rule to be computed from and it is not
 applied there):
@@ -2557,7 +2565,8 @@ Without the flag no byte of the output changes.
 `--image-header` requires all three of:
 
 * `--emit=image` — a flat image is the only thing to prefix.
-* `--arch=arm64` — the header is arm64's Linux `Image` format; x86_64
+* `--arch=arm64` (or `--arch=arm32`, which gets the ARM Linux zImage header, magic
+  `0x016f2818`, instead) — the header is arm64's Linux `Image` format; x86_64
   `--emit=image` already has its own front-of-file forms — the multiboot
   header `--stack-top=` adds, and the stage `--reset-vector` adds — so
   `--image-header` there has nothing to attach to.
@@ -3276,6 +3285,7 @@ krc --no-coalesce <file.kr>          # disable Briggs/George copy coalescing (de
 krc --coalesce <file.kr>             # ...and its explicit positive form (the default)
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
+krc -w <file.kr>                     # suppress warnings (errors are unaffected)
 krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
@@ -3297,7 +3307,7 @@ krc lc --deprecate <name>            # mark a proposal as deprecated
 krc lc --reject <name>               # revert a proposal to experimental
 krc --emit=ir <file.kr>              # dump the IR per function, not SSA
 krc --version                        # print the compiler version
-krc --help                           # usage info
+krc --help                           # usage info (also -h)
 ```
 
 For debugging — `-g` DWARF in gdb, the `--debug` trap table, and the
@@ -3771,8 +3781,9 @@ with a hint (use `--emit=obj` and link with the system linker; on ARM64, drop
 **What an object file holds.** `static` variables live in a writable data
 section of the object — `.data` in ELF and COFF, `__DATA,__data` in Mach-O —
 reached through relocations, so a linked program can read and write them.
-Zero-initialised statics are stored as zero bytes there too (there is no
-`.bss`). Every `@export` function is an external symbol in all three formats;
+Zero-initialised statics go to the zero-fill section instead — `.bss` in ELF
+and COFF, `__DATA,__bss` in Mach-O — which takes no bytes in the object file
+(#401). Every `@export` function is an external symbol in all three formats;
 the others are local (riscv32 objects export every function). String literals
 stay in the code section.
 
@@ -3818,7 +3829,7 @@ fn main() {
 
 ## 25. Binary formats
 
-All twelve `--emit=` modes, and the two formats that are reached by other flags:
+All fourteen `--emit=` modes, and the two formats that are reached by other flags:
 
 | Format | Produced by | Use |
 |---|---|---|
@@ -3830,6 +3841,8 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
+| ELF shared library | `--emit=so` | A dynamic `.so` (x86_64, arm64, arm32 or x86; Linux or Android) exporting every `@export` fn; see below |
+| Android APK | `--emit=apk` | A signed, installable Android package; see below |
 | Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
 | IR dump | `--emit=ir` | Text on **stdout**; no file is written |
@@ -3837,6 +3850,79 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | UEFI application | `--emit=uefi` | PE32+ image firmware loads and enters — needs `--target=none` |
 | Fat boot image | `--emit=fatimage` | ONE file, several boot paths (x86_64 multiboot + UEFI, arm64 `Image`) — needs `--target=none` and `--arch=x86_64,arm64` |
 | ESP32 flash image | `--arch=xtensa --freestanding --target=esp32` | Not an `--emit=` mode: the machine target selects it |
+
+### `--emit=so` and `--emit=apk`
+
+`--emit=so` writes a dynamic ELF shared library (`ET_DYN`). Every `@export` function is a dynamic symbol; each
+`extern fn` it calls is bound by the dynamic linker through a GOT slot (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT` /
+`R_ARM_GLOB_DAT` / `R_386_GLOB_DAT`) and an indirect stub. `DT_NEEDED` names libc; on Android only the libraries the code references (libdl,
+libandroid, liblog).
+
+`--emit=apk` writes a complete, signed, installable Android APK: a binary AXML manifest, the program as
+`lib/<abi>/libmain.so` (`x86_64`, `arm64-v8a`, `armeabi-v7a` or `x86`), a 16 KiB-aligned ZIP and an APK signature scheme v2 block (ECDSA P-256 over a self-signed
+X.509v3 certificate). Its options:
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--apk-pkg=<name>` | The package name: two or more parts joined by dots, each a letter followed by letters, digits or `_`, at most 127 characters. Another name is an error: no device would install the APK | `org.heniokhos.app` |
+| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units) | `KernRiftApp` |
+| `--apk-label-file=<file>` | The label from a file: one line of UTF-8 | |
+| `--apk-version-name=<text>` | `versionName`, at most 32767 UTF-16 units | `1.0` |
+| `--apk-version-code=<n>` | `versionCode`, decimal, 1 to 2147483647 | `1` |
+| `--apk-min-sdk=<n>` | `minSdkVersion`, decimal, 1 to 2147483647; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
+| `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
+| `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | your own key, see below |
+| `--apk-cert=<file>` | The certificate to sign with, in DER form; it must belong to the key. See below | one made from the key |
+| `--apk-keygen=<file>` | Make a new key file, print the SHA-256 of its certificate and stop. An existing file is never overwritten | |
+| `--apk-key-info=<file>` | Check a key file, print the SHA-256 of its certificate and stop | |
+| `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
+| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front; at most 32767 UTF-16 units. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-asset=<host path>:<apk path>` | Bundle a file of 1 to 16777216 bytes (DEFLATE-compressed when smaller). The path in the APK is at most 65489 bytes, and not one the APK has already. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
+| `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
+| `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
+| `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
+
+On Windows, the text that goes into the APK is read from the UTF-16 command line, so every letter arrives. A file path
+is not: it goes through the ANSI code page, where a letter the page lacks becomes another one, so `krc` can read another
+file than the one you named. Use paths of ASCII letters there. When a letter turned into a quote or a blank, the
+arguments are no longer the ones you wrote, and `krc` stops.
+
+**The signing key** is the app's identity: you need the same key for every update, and whoever has it can publish one.
+Without `--apk-key`, `krc` signs with a key of your own, which it makes on the first `--emit=apk` and keeps for all your
+projects in `$XDG_CONFIG_HOME/kernrift/apk-signing.key` (`~/.config/kernrift/apk-signing.key` when that variable is not
+set, `%APPDATA%\KernRift\apk-signing.key` on Windows), readable only by you. 32-bit Windows and riscv32 builds of `krc` cannot
+make a key; make it elsewhere. Every such build prints the key's path and
+its certificate's SHA-256. **Back the file up**, and never commit it to a repository. When the environment variable `CI`
+is set, `krc` uses an existing key but does not make one, since a build server would make a different one on every run:
+make a key with `--apk-keygen`, store it as a secret and pass it with `--apk-key`.
+
+Up to v2.12.0, APKs built without `--apk-key` were signed with a private key that is part of the published source. Anyone
+can sign an update to such an app. Publish it again with your own key: Android refuses to install that over the old app,
+so its users must uninstall the old one first, which deletes its data. (You can still update it as it is, with that
+public key and `--apk-cert` as below, but so can anyone else.) `krc` warns when it is given that key.
+
+**Updating an app.** Android installs an update only if it carries the same certificate as the installed app, byte for
+byte: the same key is not enough. `krc` makes the certificate from the key alone, so as long as you keep the key, every
+APK you build with it can update the previous one, whatever its label, version or package name. Up to v2.12.0 the
+certificate also contained the label. To go on updating an app published with one of those versions, take its
+certificate out of the old APK once and pass it on every build:
+
+```bash
+unzip -p old.apk META-INF/CERT.EC | openssl pkcs7 -inform DER -print_certs | openssl x509 -outform DER -out app.der
+krc --emit=apk --apk-key=my.key --apk-cert=app.der ... app.kr -o new.apk
+```
+
+An APK without v1 signing has no `CERT.EC`, and `openssl` cannot read the certificate of an app whose label was cut
+inside a letter. `apksigner`, from Android's build tools, prints it in both cases:
+
+```bash
+apksigner verify --print-certs-pem old.apk | sed -n '/BEGIN/,/END/p' | grep -v CERTIFICATE | base64 -d > app.der
+```
+
+Signatures use the deterministic nonce of RFC 6979, so the same input gives the same APK.
+
+`std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.
 
 ### `--emit=arxmod` and its three flags
 
@@ -4005,6 +4091,8 @@ process, as bionic's and glibc's `exit` do. riscv32 has no `--debug`
 traps. `syscall_raw` is never remapped: the number you pass is the syscall
 made, so `syscall_raw` with Linux's `exit` number (60 x86_64, 93 arm64 and
 riscv32) ends only the calling thread — the threads library relies on it.
+Its RESULT is −errno on failure on macOS too, where the kernel itself reports
+a positive errno and the carry flag; a trap typed in inline `asm` stays raw.
 
 ### Linux x86_64
 
@@ -4111,11 +4199,12 @@ compiles (the `--legacy` backend does not prune such arms and refuses it).
 
 A relocatable object file (`.o` on Linux/macOS, `.obj` on Windows) produced
 by `--emit=obj` contains the minimum set of sections the platform linker
-needs. No `.rodata` and no `.bss`: string literals are placed at the end of
-`.text` and referenced PC-relatively; `static` variables (zero-initialised ones
-included, as zero bytes) live in a writable data section and are reached through
-relocations (v2.11.1: they used to sit in `.text`, so a write faulted, #294 #149
-#301).
+needs. No `.rodata`: string literals are placed at the end of `.text` and
+referenced PC-relatively. `static` variables live in a writable data section
+(`.data`; Mach-O `__DATA,__data`) and are reached through relocations (v2.12.0:
+they used to sit in `.text`, so a write faulted, #294 #149 #301); zero-initialised
+ones go to the zero-fill section (`.bss`; Mach-O `__DATA,__bss`), with no file
+bytes (#401). An object with no zero static has no zero-fill section.
 
 ### Linux x86_64 / arm64 (ELF)
 

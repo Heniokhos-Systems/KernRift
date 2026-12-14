@@ -887,6 +887,19 @@ fn emit_x86_syscall_insn(uint64 what) {
     }
     emit_byte(0x0F)
     emit_byte(0x05)
+    if target_os == 1 && what != 0 { emit_x86_darwin_errno_fixup() }
+}
+
+// Darwin reports a failed syscall with CF set and a POSITIVE errno in rax;
+// every consumer (std's is_errno, `fd > 0xFFFFFFFF` tests, user code) expects
+// Linux's -errno. So each trap the compiler injects for macOS is followed by
+// `jae +3 ; neg rax` (#164). The errno NUMBERS stay Darwin's. A trap typed in
+// inline asm (what == 0) stays raw.
+// CF survives: on success nothing runs; on failure rax is non-zero, so `neg`
+// sets CF again. alloc's `jc` (emit_x86_alloc_fail_jcc) relies on that.
+fn emit_x86_darwin_errno_fixup() {
+    emit_byte(0x73); emit_byte(0x03)                        // jae +3 (CF = 0)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
 // ---------------------------------------------------------------------------
@@ -913,15 +926,15 @@ fn emit_x86_syscall_insn(uint64 what) {
 // THREE failure conventions, deliberately NOT unified:
 //
 //   Linux/Android  rax in [-4095, -1]        cmp rax,-4096 ; ja
-//   macOS          CF set, POSITIVE errno    jc
+//   macOS          CF set (rax = -errno)     jc
 //   Windows        VirtualAlloc returns NULL test rax,rax ; jz
 //
-// Darwin is the one that cannot share the Linux test: its BSD syscall ABI
-// reports failure with the carry flag and a POSITIVE errno, so `mmap` failure
-// leaves rax = 12 and the errno-range compare reads that as SUCCESS — the
-// header store would then write to address 12. Nothing that writes EFLAGS may
-// be emitted between the SYSCALL and this call; POP does not touch EFLAGS, so
-// the IR path's stack rebalance may legally precede it.
+// Darwin's BSD syscall ABI reports failure with the carry flag and a POSITIVE
+// errno. emit_x86_darwin_errno_fixup, right after the SYSCALL, has already made
+// that -errno and leaves CF as the kernel set it, so the carry is still the
+// direct test here. Nothing else that writes EFLAGS may be emitted between the
+// SYSCALL and this call; POP does not touch EFLAGS, so the IR path's stack
+// rebalance may legally precede it.
 fn emit_x86_alloc_fail_jcc() -> uint64 {
     if target_os == 2 {
         emit_byte(0x48); emit_byte(0x85); emit_byte(0xC0)   // test rax, rax
@@ -17246,6 +17259,10 @@ fn resolve_fixups() {
             uint64 wpo = patch_off
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
+        } else if dead_arm_fn(wtt) != 0 {
+            // E8 rel32 -> ud2; ud2; nop: a call of the next instruction is one that unwind data cannot describe
+            uint64 dead = out_buf + patch_off - 1
+            if load8(dead) == 0xE8 { store32(dead, 0x0B0F0B0F); store8(dead + 4, 0x90) }
         } else {
             diag_loc_head(wtt, 0)
             write(2, "undefined function '", 20)
@@ -17324,7 +17341,7 @@ fn resolve_fnaddr_fixups() {
             // LEA uses RIP-relative: disp = target - (patch_off + 4)
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1
@@ -17498,9 +17515,8 @@ fn dce_add(uint64 name_tok) -> uint64 {
     return 0
 }
 
-// Add a function name by string (for fn_addr string literals)
-// str_tok is a string literal token — content is between quotes
-fn dce_add_by_str(uint64 str_tok) {
+// The name token of the program's function that a string literal token names, 0xFFFFFFFF when there is none.
+fn dce_fn_by_str(uint64 str_tok) -> uint64 {
     uint64 sstart = tok_text_start(str_tok)
     uint64 slen = tok_text_len(str_tok)
     // Skip quotes: "name" -> name
@@ -17529,13 +17545,38 @@ fn dce_add_by_str(uint64 str_tok) {
                 ci = ci + 1
             }
             if eq != 0 {
-                dce_add(wfn)
-                return
+                return wfn
             }
         }
         i = i + 1
     }
+    return 0xFFFFFFFF
+}
+
+// Add a function name by string (for fn_addr string literals)
+// str_tok is a string literal token — content is between quotes
+fn dce_add_by_str(uint64 str_tok) {
+    uint64 wfn = dce_fn_by_str(str_tok)
     // Not found in function map — might be a builtin, ignore
+    if wfn != 0xFFFFFFFF { dce_add(wfn) }
+}
+
+// Is the function not compiled because only an arm that never runs here (const_os_cond) uses it? --legacy still emits
+// such an arm (#430); there a call becomes a trap and an address stays unresolved. The IR backend emits no such arm, so
+// what it cannot resolve is an error.
+@export
+fn dead_arm_fn(uint64 name_tok) -> uint64 {
+    if emit_ir_mode != 0 { return 0 }
+    if dce_is_live(name_tok) != 0 { return 0 }
+    return 1
+}
+
+// The same for fn_addr("name"); a name that no function of the program has is not one.
+@export
+fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
+    uint64 wfn = dce_fn_by_str(str_tok)
+    if wfn == 0xFFFFFFFF { return 0 }
+    return dead_arm_fn(wfn)
 }
 
 // Register a function in the DCE function map. Grows by doubling — this used
@@ -22950,8 +22991,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
-// main.kr:5993 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1899 (asm listing) and
+// main.kr:6058 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

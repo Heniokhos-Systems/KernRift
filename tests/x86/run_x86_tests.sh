@@ -6,10 +6,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/pipe_has.sh"
 . "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_I386="$(qemu_bin i386 || true)"
+WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
+. "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 
 # Probe once whether this host kernel supports native 32-bit IA-32 execution.
@@ -46,11 +49,11 @@ run_x86_test() {
         fail "$name (compile failed: $(cat "$TMP/$name.err"))"
         return
     fi
-    if ! readelf -h "$bin" | grep -q "Class:.*ELF32"; then
+    if ! readelf -h "$bin" | pipe_has "Class:.*ELF32"; then
         fail "$name (not ELF32)"
         return
     fi
-    if ! readelf -h "$bin" | grep -q "Machine:.*Intel 80386"; then
+    if ! readelf -h "$bin" | pipe_has "Machine:.*Intel 80386"; then
         fail "$name (not EM_386)"
         return
     fi
@@ -406,9 +409,9 @@ EOF
 if "$KRC" --arch=x86 -c "$TMP/08_lib.kr" -o "$TMP/08_lib.o" >/dev/null 2>"$TMP/08.err" && \
    "$KRC" --arch=x86 -c "$TMP/08_main.kr" -o "$TMP/08_main.o" >/dev/null 2>>"$TMP/08.err"; then
     OBJ_OK=1
-    readelf -h "$TMP/08_main.o" | grep -q "Type:.*REL" || OBJ_OK=0
-    readelf -h "$TMP/08_main.o" | grep -q "Machine:.*Intel 80386" || OBJ_OK=0
-    readelf -r "$TMP/08_main.o" | grep -q "R_386_PC32.*ext_calc" || OBJ_OK=0
+    readelf -h "$TMP/08_main.o" | pipe_has "Type:.*REL" || OBJ_OK=0
+    readelf -h "$TMP/08_main.o" | pipe_has "Machine:.*Intel 80386" || OBJ_OK=0
+    readelf -r "$TMP/08_main.o" | pipe_has "R_386_PC32.*ext_calc" || OBJ_OK=0
     OBJ_DESC="ET_REL, R_386_PC32 (no ld.lld)"
     if [ "$OBJ_OK" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
         ld.lld -m elf_i386 -e main "$TMP/08_main.o" "$TMP/08_lib.o" -o "$TMP/08_linked" 2>>"$TMP/08.err" || OBJ_OK=0
@@ -456,16 +459,16 @@ fn kr_ext_len(u32 s) -> u32 {
 EOF
 if "$KRC" --arch=x86 --emit=so "$TMP/09_so.kr" -o "$TMP/libkrx86.so" >/dev/null 2>"$TMP/09_so.err"; then
     SO_OK=1
-    readelf -h "$TMP/libkrx86.so" | grep -q "Class:.*ELF32" || SO_OK=0
-    readelf -h "$TMP/libkrx86.so" | grep -q "Type:.*DYN" || SO_OK=0
-    readelf -h "$TMP/libkrx86.so" | grep -q "Machine:.*Intel 80386" || SO_OK=0
-    readelf -l "$TMP/libkrx86.so" | grep -q "GNU_STACK.*RW" || SO_OK=0
-    readelf -d "$TMP/libkrx86.so" | grep -q "SYMENT.*16" || SO_OK=0
-    readelf -d "$TMP/libkrx86.so" | grep -q "RELENT.*8" || SO_OK=0
-    readelf -d "$TMP/libkrx86.so" | grep -q "BIND_NOW" || SO_OK=0
-    readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_add" || SO_OK=0
-    readelf --dyn-syms "$TMP/libkrx86.so" | grep -q "kr_ext_len" || SO_OK=0
-    readelf -r --use-dynamic "$TMP/libkrx86.so" | grep -q "R_386_GLOB_DAT.*strlen" || SO_OK=0
+    readelf -h "$TMP/libkrx86.so" | pipe_has "Class:.*ELF32" || SO_OK=0
+    readelf -h "$TMP/libkrx86.so" | pipe_has "Type:.*DYN" || SO_OK=0
+    readelf -h "$TMP/libkrx86.so" | pipe_has "Machine:.*Intel 80386" || SO_OK=0
+    readelf -l "$TMP/libkrx86.so" | pipe_has "GNU_STACK.*RW" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | pipe_has "SYMENT.*16" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | pipe_has "RELENT.*8" || SO_OK=0
+    readelf -d "$TMP/libkrx86.so" | pipe_has "BIND_NOW" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkrx86.so" | pipe_has "kr_add" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkrx86.so" | pipe_has "kr_ext_len" || SO_OK=0
+    readelf -r --use-dynamic "$TMP/libkrx86.so" | pipe_has "R_386_GLOB_DAT.*strlen" || SO_OK=0
     DL_TAG="readelf"
     if [ "$SO_OK" -eq 1 ] && [ -e /lib32/libc.so.6 ] && command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
         cat > "$TMP/09_dl_host.c" << EOFC
@@ -523,16 +526,14 @@ fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
 EOF
 if "$KRC" --arch=x86 --emit=apk --apk-pkg=org.heniokhos.krx86test --apk-name="KRX86" "$TMP/10_apk.kr" -o "$TMP/krx86.apk" >/dev/null 2>"$TMP/10_apk.err"; then
     APK_OK=1
-    unzip -l "$TMP/krx86.apk" | grep -q "lib/x86/libmain.so" || APK_OK=0
+    unzip -l "$TMP/krx86.apk" | pipe_has "lib/x86/libmain.so" || APK_OK=0
     unzip -p "$TMP/krx86.apk" "lib/x86/libmain.so" > "$TMP/extracted_x86_libmain.so"
-    readelf -h "$TMP/extracted_x86_libmain.so" | grep -q "Machine:.*Intel 80386" || APK_OK=0
-    readelf -d "$TMP/extracted_x86_libmain.so" | grep -q "liblog.so" || APK_OK=0
-    readelf -W --dyn-syms "$TMP/extracted_x86_libmain.so" | grep -q "ANativeActivity_onCreate" || APK_OK=0
-    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
-        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/krx86.apk" >/dev/null 2>&1 || APK_OK=0
-    fi
+    readelf -h "$TMP/extracted_x86_libmain.so" | pipe_has "Machine:.*Intel 80386" || APK_OK=0
+    readelf -d "$TMP/extracted_x86_libmain.so" | pipe_has "liblog.so" || APK_OK=0
+    readelf -W --dyn-syms "$TMP/extracted_x86_libmain.so" | pipe_has "ANativeActivity_onCreate" || APK_OK=0
+    kr_apk_verify "$TMP/krx86.apk" || APK_OK=0
     if [ "$APK_OK" -eq 1 ]; then
-        ok "10_x86_apk (lib/x86/libmain.so, liblog.so, v2 signed)"
+        ok "10_x86_apk (lib/x86/libmain.so, liblog.so, $APK_SIG)"
     else
         fail "10_x86_apk (verification failed)"
     fi
@@ -543,15 +544,13 @@ fi
 # 11. Quad-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64 + x86, v2 signed)
 if "$KRC" --emit=apk --apk-fat-all --apk-pkg=org.heniokhos.krquad --apk-name="KR QuadABI" "$TMP/10_apk.kr" -o "$TMP/kr_quad.apk" >/dev/null 2>"$TMP/11_quad.err"; then
     QUAD_OK=1
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/arm64-v8a/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/armeabi-v7a/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86_64/libmain.so" || QUAD_OK=0
-    unzip -l "$TMP/kr_quad.apk" | grep -q "lib/x86/libmain.so" || QUAD_OK=0
-    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
-        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_quad.apk" >/dev/null 2>&1 || QUAD_OK=0
-    fi
+    unzip -l "$TMP/kr_quad.apk" | pipe_has "lib/arm64-v8a/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | pipe_has "lib/armeabi-v7a/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | pipe_has "lib/x86_64/libmain.so" || QUAD_OK=0
+    unzip -l "$TMP/kr_quad.apk" | pipe_has "lib/x86/libmain.so" || QUAD_OK=0
+    kr_apk_verify "$TMP/kr_quad.apk" || QUAD_OK=0
     if [ "$QUAD_OK" -eq 1 ]; then
-        ok "11_quad_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64 + x86, v2 signed)"
+        ok "11_quad_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64 + x86, $APK_SIG)"
     else
         fail "11_quad_abi_fat_apk (verification failed)"
     fi
@@ -572,7 +571,7 @@ fn main() -> u32 {
 EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/12_win32.kr" -o "$TMP/12_win32.exe" >/dev/null 2>"$TMP/12_pe.err"; then
     PE_OK=1
-    file "$TMP/12_win32.exe" | grep -q "PE32 executable.*Intel.*386" || PE_OK=0
+    file "$TMP/12_win32.exe" | pipe_has "PE32 executable.*Intel.*386" || PE_OK=0
     if command -v llvm-objdump >/dev/null 2>&1; then
         llvm-objdump -p "$TMP/12_win32.exe" > "$TMP/12_pe.dump" 2>>"$TMP/12_pe.err" || PE_OK=0
         grep -q "DLL Name: KERNEL32.DLL" "$TMP/12_pe.dump" || PE_OK=0
@@ -674,7 +673,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.exe" >/dev/null 2>"$TMP/14.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
         RC14=$?
         set -e
         if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
@@ -683,7 +682,7 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.
             fail "14_pe32_fileio (wine rc=$RC14 out='$OUT14')"
         fi
     else
-        ok "14_pe32_fileio (Win32 PE32 compiled; wine not installed for runtime check)"
+        ok "14_pe32_fileio (Win32 PE32 compiled, but NOT RUN: wine is not installed)"
     fi
 else
     fail "14_pe32_fileio (compile failed: $(cat "$TMP/14.err"))"
@@ -790,7 +789,7 @@ if "$KRC" --arch=x86 --target=none --emit=image --load-addr=0x100000 "$TMP/16_ba
         set +e
         OUT16="$(timeout 3 qemu-system-i386 -kernel "$TMP/16_mb1.img" -nographic -serial stdio -monitor none -no-reboot </dev/null 2>/dev/null)"
         set -e
-        if printf '%s' "$OUT16" | grep -q "X86-BM:2000000016:F64:1414213562"; then
+        if printf '%s' "$OUT16" | pipe_has "X86-BM:2000000016:F64:1414213562"; then
             ok "16_baremetal_mb1 (PIC flat image + Multiboot1 stub + SSE2 f64 live boot on qemu-system-i386)"
         else
             fail "16_baremetal_mb1 (qemu-system-i386 serial='$OUT16')"
@@ -822,7 +821,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >/dev/null 2>"$TMP/17.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
+        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
         RC17=$?
         set -e
         if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
@@ -831,7 +830,7 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >
             fail "17_pe32_cli (wine rc=$RC17 out='$OUT17')"
         fi
     else
-        ok "17_pe32_cli (Win32 PE32 CLI compiled; wine not installed for runtime check)"
+        ok "17_pe32_cli (Win32 PE32 CLI compiled, but NOT RUN: wine is not installed)"
     fi
 else
     fail "17_pe32_cli (compile failed: $(cat "$TMP/17.err"))"

@@ -255,7 +255,7 @@ fn inline_is_rotation_shape(uint64 body, uint64 fn_node) -> uint64 {
     uint32 hi_tok = ast_data2(vd2)
     // VarDecl init = AND(SHR(x, n), 0xFFFFFFFF)
     uint32 init1 = ast_child(vd1)
-    if init1 == 0 || ast_kind(init1) != 33 { write(2, "[rot] init1 not BinOp\n", 22); return 0 }
+    if init1 == 0 || ast_kind(init1) != 33 { return 0 }
     uint64 op1_kind = tok_kind_at_raw(ast_data1(init1))
     if op1_kind != 23 { return 0 }
     uint32 lhs1 = ast_child(init1)

@@ -77,7 +77,7 @@ feature. The natural escape hatch, `@naked` on a value-returning function, is
 also blocked — the all-paths-return check runs before naked-ness is
 considered, so `@naked fn f() -> uint64 {...}` fails "may not return a value
 on all paths" even when the body is one asm block that sets the return
-register (`docs/CHEATSHEET.md:257` shows only the void form). Net effect: no
+register (`docs/CHEATSHEET.md:269` shows only the void form). Net effect: no
 supported way to read an arm64 system register into a KernRift variable —
 `arch/arm64/a64_sysreg.kr` in ApexRift works around it by storing the
 register to memory from asm and reading it back with `load64`, an unchecked

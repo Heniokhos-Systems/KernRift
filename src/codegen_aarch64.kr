@@ -399,7 +399,7 @@ fn emit_a64_cmp(uint64 rn, uint64 rm) {
 // unconditionally, so an allocation failure segfaulted inside alloc.
 //
 // Call with the raw result in x0 and NOTHING flag-writing emitted since the
-// SVC. Non-`S` MOVZ/MOVK/STR/ADD leave NZCV alone, but the macOS arm is a
+// SVC. Non-`S` MOVZ/MOVK/STR/ADD/CNEG leave NZCV alone, but the macOS arm is a
 // bare B.CS so this is emitted first regardless. Emit the success block, then
 // close with emit_a64_alloc_fail_tail(), which appends `b .done` /
 // `.fail: mov x0, #0` and patches both displacements — so the success block
@@ -418,9 +418,9 @@ fn emit_a64_alloc_fail_bcond(uint64 scratch) -> uint64 {
         return af_w
     }
     if target_os == 1 {
-        // macOS: `svc #0x80` reports failure with the C flag set and a
-        // POSITIVE errno in x0, so the Linux errno-range compare would read
-        // failure as success and store the header to address 12. B.CS .fail
+        // macOS: a failed `svc` sets the C flag. emit_a64_svc_word's fixup has
+        // already turned x0 into -errno, and CNEG does not write NZCV, so the
+        // carry is still the kernel's own answer. B.CS .fail
         uint64 af_m = out_len
         emit_a64(0x54000002)
         return af_m
@@ -487,9 +487,14 @@ fn emit_a64_cset(uint64 rd, uint64 cond) {
 //
 // `word` rather than a bare SVC #0 because the encodings genuinely differ and
 // must be preserved byte-for-byte: emit_a64_svc picks SVC #0x80 on macOS,
-// while several direct sites emit SVC #0 unconditionally (harmless on Darwin
-// arm64, where XNU takes the syscall number from x16 and ignores the SVC
-// immediate). Normalising them is a macOS behaviour change and is NOT done here.
+// while several direct sites emit SVC #0 unconditionally. That works on Darwin
+// arm64: XNU takes the number from x16 and ignores the immediate (checked on
+// macos-26: execve, chmod and exit through `svc #0`, #164). Cosmetic, #447.
+//
+// On macOS the trap is followed by `cneg x0, x0, hs` (#164): Darwin reports a
+// failure with C set and a POSITIVE errno, and every consumer expects Linux's
+// -errno. CNEG leaves NZCV alone. It is emitted HERE, not in emit_a64_svc,
+// because the direct sites need it too. See emit_x86_darwin_errno_fixup.
 //
 // Inline `asm { "svc #N" }` never reaches this function: the asm string
 // matcher (codegen.kr) assembles the word itself, so it still emits an SVC
@@ -502,6 +507,7 @@ fn emit_a64_svc_word(uint64 word, uint64 what) {
         bare_metal_trap_refused(a64svc, what)
     }
     emit_a64(word)
+    if target_os == 1 { emit_a64(0xDA803400) }              // cneg x0, x0, hs
 }
 
 // SVC #0 (supervisor call, Linux syscall) / SVC #0x80 (macOS)
@@ -7595,6 +7601,8 @@ fn resolve_fixups_a64() {
             uint64 disp = target_off - wpo
             // Patch BL instruction: BL rel26
             patch_u32(wpo, 0x94000000 | a64_check_b26(disp))
+        } else if dead_arm_fn(wtt) != 0 {
+            patch_u32(patch_off, 0xD4200000)    // BL -> BRK #0: see resolve_fixups
         } else {
             // Undefined function — mirror the x86 resolver. Without this the
             // BL keeps its placeholder (BL #0 = branch to self) and the binary
@@ -7758,7 +7766,7 @@ fn resolve_fnaddr_fixups_a64() {
             unsafe { *(add_addr as uint32) -> old_add }
             uint64 wadd = old_add
             patch_u32(wpo + 4, (wadd & 0xFFC003FF) | ((target_va & 0xFFF) << 10))
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1

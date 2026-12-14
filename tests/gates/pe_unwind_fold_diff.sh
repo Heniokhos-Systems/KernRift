@@ -28,8 +28,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KRC="$(readlink -f "${1:-$ROOT/build/krc2}")"
 OUT="${2:-$HOME/.cache/pe_unwind/gates/A19d/fold_diff}"
 FX="$ROOT/tests/fixtures/win_fold_diff"
-WINE="$(command -v wine || true)"
-[ -n "$WINE" ] || { echo "needs wine" >&2; exit 2; }
+command -v wine > /dev/null || { echo "needs wine" >&2; exit 2; }
+WINE="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 [ -x "$KRC" ] || { echo "compiler not executable: $KRC" >&2; exit 2; }
 mkdir -p "$OUT/pfx"; OUT="$(cd "$OUT" && pwd)"
 BAD=""

@@ -1,0 +1,15 @@
+// only_os2 is called, and the address of only_os2_addr is taken, only in an arm that never runs on Linux, so they are
+// not compiled there. The loop keeps only_os2 from being inlined.
+fn only_os2(uint64 x) -> uint64 {
+    uint64 n = 0
+    while x != 0 { n = n + x; x = x - 1 }
+    return n
+}
+fn only_os2_addr(uint64 x) -> uint64 { return x }
+fn pick() -> uint64 {
+    uint64 w = 0
+    if get_target_os() == 2 { w = only_os2(3) }
+    if get_target_os() == 2 { w = call_ptr(fn_addr("only_os2_addr"), w) }
+    return w + 7
+}
+fn main() { exit(pick()) }

@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${1:-$ROOT/krc}"
 TMP="$(mktemp -d -t kr_apk_gate.XXXXXX)"
+. "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "[1/4] Testing --emit=so (x86_64 live ctypes + extern GLOB_DAT + RW statics)..."
@@ -263,5 +264,10 @@ with zipfile.ZipFile(apk_path, "r") as z:
 
 print(f"  PASS: --apk-media-service (DEX v035 {len(dex)}B, 3 classes, FGS AXML) + --apk-asset= verified!")
 PY
+
+echo "[6/6] Testing APK signing (RFC 6979) + manifest strings, package names and certificates, the user's key..."
+python3 "$ROOT/tests/apk/check_sign.py" "$KRC" "$TMP"
+python3 "$ROOT/tests/apk/check_identity.py" "$KRC" "$TMP"
+python3 "$ROOT/tests/apk/check_key.py" "$KRC" "$TMP"
 
 echo "ALL --emit=so AND --emit=apk REGRESSION GATES PASSED!"

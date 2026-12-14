@@ -2,6 +2,136 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
+## v2.12.1 (unreleased)
+
+### Fixed
+
+**A failing builtin syscall returns −errno on macOS, and `krc` works there again (#164).** Darwin reports a failure with the carry flag and a *positive* errno, and the builtins handed that on: a failed `file_open` returned 2, which looks like a valid fd, and `is_errno` never fired. `krc` itself took a `std/io.kr` that was not beside the source for fd 2, closed its own stderr and exited 1 without a word, so on macOS no installed `krc`, Homebrew's included, could compile a program that imports `std/` (a copy of `std/` beside the source hid it). Every trap the compiler emits for macOS is now followed by a negate-on-carry, on both arches and both backends, in objects and in the macOS slices of fat binaries.
+- **Behaviour change on macOS:** `syscall_raw` and `exec_errno` follow the same rule, so code that tested for a *positive* errno there must test for a negative one. The numbers are Darwin's: 1 to 34 are the same as Linux's except 11 (`EDEADLK` there, `EAGAIN` on Linux), higher ones differ (`EAGAIN` is 35). A `syscall` / `svc` typed in inline `asm` is unchanged.
+- `krc` finds `$HOME/.local/share/kernrift` on macOS, where `install.sh` puts the stdlib. It read `HOME` from `/proc/self/environ`, which macOS does not have.
+- The arm64 `--debug` divide and modulo traps end the process with status 1 on macOS. They loaded the exit number into the wrong register, repeated the last syscall instead, and the program went on.
+
+**An in-bounds array access under `--debug` no longer makes a syscall on arm64 (#456).** In IR-backend `--debug` builds for Linux, Android and macOS, the branch that skips the bounds-check trap landed on its `svc`, so every access that was *in* bounds repeated the last syscall: a `write` followed by one array store and one load wrote twice more. Present since v2.8.14, when the check was added. `--legacy` and non-`--debug` builds were not affected.
+
+**`--legacy` builds a program whose function is called, or has its address taken, only in the arm of an OS or architecture test that never runs.** It stopped with "undefined function", although the function was there.
+
+### Correctness fixes that stop a program from building
+
+Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
+
+- **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
+  was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
+  and the refused entry, and no APK is written. The limit is the same for every `--apk-fat*` form.
+- **An APK's buffer is the size of its contents (#454)** — the entries were written to a buffer of their data plus
+  a fixed 65536 bytes. `--apk-fat-all --apk-min-sdk=21` with an icon of some sizes wrote about 1000 bytes past it,
+  and with one 800-letter asset name as well the result was an APK with a broken `META-INF/CERT.EC` and exit
+  code 0. APKs that were correct are byte-identical.
+- **Long names and strings no longer break an APK (#453)** — the central directory, `MANIFEST.MF` and `CERT.SF`
+  were fixed buffers of 8192 bytes: 16 asset names of 3000 bytes overran them and the APK was broken, with exit
+  code 0. They are now sized from the entries. What the format cannot hold is an error that names the flag, and no
+  APK is written: a name of more than 65489 bytes in the APK, an `--apk-pkg`, `--apk-label`, `--apk-version-name`
+  or `--apk-perm` of more than 32767 bytes (its length was cut to 16 bits), and an `--apk-version-code` or
+  `--apk-min-sdk` above 2147483647 (it was cut to 32 bits). The errors about an asset file name `--apk-asset`, not
+  `--apk-icon`. APKs that were correct are byte-identical.
+
+- **APK labels are read as UTF-8 (#486)** — each byte of `--apk-label`, `--apk-version-name` and `--apk-perm` became one
+  character, so `Καφές` came out garbled. Bytes that are not UTF-8 are an error. On Windows `krc` now takes this text,
+  the package name and the names of assets in the APK from the UTF-16 command line: in the ANSI code page `Ω` had
+  become `O` and `日本` `??`. When a letter became a quote or a blank there, so that the arguments are split elsewhere, it
+  stops. The new `--apk-label-file=<file>` takes the label from a UTF-8 file, on every system.
+- **More APK inputs that gave a wrong result with exit 0 are errors** — two files of one name in the APK (two
+  `--apk-asset`s, or one named like a file `krc` writes itself), an asset name that is not UTF-8, and an
+  `--apk-version-code` or `--apk-min-sdk` that is not a decimal number (`12abc` was 12, an empty value the default) or is
+  0 (it was replaced by the default, #498). A key file must hold one whole key: half a hex key was taken for a raw one,
+  and what followed 64 hex characters was ignored. `krc` warns when others can read the file.
+- **`--apk-asset` takes a Windows path with a drive** — `C:\art\a.png:assets/a.png` was read as the file `C`.
+- **`--apk-pkg` must be a package name Android accepts (#492)** — others gave an APK that no device installs, with exit 0.
+
+### APK signing
+
+- **Security: APKs are no longer signed with a private key that is in this source (#483).** That was the default without
+  `--apk-key`, so anyone could sign an update to such an app. `krc` now makes a key of your own on first use and keeps it
+  outside your projects (`~/.config/kernrift/apk-signing.key`, on Windows `%APPDATA%\KernRift`); back it up. With `CI` set
+  it never makes one. New: `--apk-keygen=<file>` and `--apk-key-info=<file>`. **An app already installed from an APK
+  with the old default key must be uninstalled once** before one signed with your key installs.
+- **An app can be renamed and still be updated (#484).** The signing certificate contained the app label, and Android
+  refuses an update with another certificate. It now depends on the key alone. **The certificate of a given key
+  changes once with this release**: to update an app published with v2.12.0, pass its old certificate with the new flag
+  `--apk-cert=<file>` (LANGUAGE.md section 25 has the command).
+- **The signature nonce is the one of RFC 6979 (#485)**; it was a hash of the key and the digest. A key file holding 0
+  or a number not below the curve order is an error that says so.
+
+### Diagnostics
+
+**No debug line on stderr from a clean compile (#255).** A function with two parameters, two variable declarations
+and a return printed `[rot] init1 not BinOp` when its first initialiser was not a binary operator -- 8 times in a
+fat build, and for every program that imports `std/gc_init.kr`. The output is unchanged.
+
+### Documentation and `--help`
+
+**`krc --help` and LANGUAGE.md list the shared-library, APK and 32-bit forms.** `--help` named neither
+`--emit=so` nor `--emit=apk` nor any `--apk-*` flag, and `--arch=`, `--emit=image`, `--stack-top=` and
+`--image-header` left out `arm32` and `x86`; LANGUAGE.md section 25 listed neither `--emit=so` nor `--emit=apk`.
+Both now describe them, with every `--apk-*` flag (`--apk-fat-arm32` and `--apk-fat-all` included), its default
+and its limit. LANGUAGE.md also said that zero-initialised statics of an object file are stored as zero bytes;
+they go to the zero-fill section (#401).
+
+**Figures re-measured.** README and STDLIB.md counted 55 modules and 731 functions in `std/`: there are 56 and
+781 (`std/android.kr` joined it). ABI_POLICY.md names the current release.
+
+**Which `std/` modules compile for which architecture is measured.** `scripts/std-arch-table.py` compiles each module
+with every function kept: 56 of 56 for x86_64, 43 for arm64 (the other 13 use x86_64 registers in inline assembly),
+40 for arm32, 41 for x86 and 38 for riscv32. README and STDLIB.md carry its table, and the row
+`std_arch_table_matches_docs` compares them with a fresh run. They said that `std/` as a whole targets 64-bit hosts,
+and that `std/sha256.kr` compiles for no 32-bit target; it does for arm32 and x86.
+
+**A row compares `--help` and LANGUAGE.md with the flags the compiler parses.** The existing rows compare the two
+texts with each other, so a flag missing from both passed; the new row (`parsed_flags_are_documented`) reads the
+list from main.kr. 118 line citations of IR_REFERENCE.md and of source comments that had drifted point at the
+lines they name again.
+
+### Packaging and installation
+
+**One install layout in every POSIX package (#395).** The `.deb`, the AUR package and the Homebrew formula now
+install what `make install` does: `kr` is the wrapper `packaging/kr.sh` and the runner is `kr-bin` beside it. They
+used to install the runner itself as `kr`, without the wrapper. Each depends on bash (the wrapper is a bash
+script). The manifests come from the
+same generator as before (`scripts/update-packaging.sh`), which now emits the layout. Scoop and winget still
+install `kr.exe`: the wrapper is a POSIX script.
+
+**The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
+script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
+(Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
+`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS` and its `kr` the tag's `packaging/kr.sh`, the
+`Packages` index lists every `.deb` with its real Size and SHA256, `Packages.gz` is `Packages` gzipped, and
+`Release` matches them with the live `Release`'s header. The signing key must be exactly one secret key whose
+fingerprint is the one key of the live `kernrift-archive-keyring.gpg` -- a wrong or ambiguous `--key=` is refused,
+and the published public-key files are never rewritten. It builds and signs in a staging directory, verifies both
+signatures with `gpgv` against the live keyring, and only then renames the files into place: a failure leaves the
+published metadata as it was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
+builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
+refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
+with fewer than 30 stdlib modules -- both packages or neither.
+
+**The release installs and tests the Homebrew formula on macOS.** A release job (read-only; arm64 and Intel
+runners, every step with a time limit) installs the generated formula through a local tap and runs `brew test`
+(`krc` builds a program that imports `std/`; `krc --version`; `kr --version` through the wrapper). The manifests
+are committed and published only after it passes.
+
+Twenty-two rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
+against the live keyring, the other key, an ambiguous and an unknown one refused, a live keyring holding two keys
+or none refused, a `Packages.gz` of other content refused (in staging and by `--check-only`), a `kr` that is not
+the tag's `kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
+an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
+skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
+wrapper.
+
+**A release says when it did not publish a channel (#455).** Without the `TAP_TOKEN` or `AUR_SSH_KEY` secret the
+Homebrew and AUR steps were skipped and shown as successful; v2.12.0 left both channels on 2.11.0. Each skip is now
+a warning on the run and a line in the job summary, with the version, the channel and what to publish by hand. The
+release still succeeds.
+
 ## v2.12.0 (2026-12-13)
 
 ### Added

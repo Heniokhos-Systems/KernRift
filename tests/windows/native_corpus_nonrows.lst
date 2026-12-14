@@ -11,8 +11,10 @@ a64_win_exec_words
 a64_win_frame_scan
 a64_win_legacy_fold_scan
 a64_win_shape_codes
+apk_windows_text_              # the prefix of apk_windows_text_$AL_V, whose rows are in the corpus
 c7_leaf_harness
 c7_wine_child
+check_windows                  # tests/apk/check_windows.py
 win_builtin_set_check
 win_frame_classes
 win_frame_classes_check
@@ -80,6 +82,8 @@ windows
 windowsBANANA
 wine
 winedbg
+wine_helper_check
+wine_start
 wineserver
 
 # SKIP-only labels: printed only when a Linux tool is missing; when they run, these rows report under other names (cpw_* rows, uefi_win64_call_ptr_placement)
