@@ -57,7 +57,7 @@ fn shifts(int64 a, uint32 by) {
 }
 static uint32 g = 1
 @export
-fn three(uint32 a, uint32 b, uint32 c) -> uint32 {       // all three are too far at once
+fn three(uint32 a, uint32 b, uint32 c) -> uint32 {       // at least two of the branches are too far at once
     uint32 r = 0
     if a == 0 {
         g = (g ^ 70000) * 33
