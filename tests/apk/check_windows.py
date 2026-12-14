@@ -133,6 +133,8 @@ for name, line, must_build, want in (
     ("two assets become one", "krc {} --apk-asset=a.bin:＂x --apk-asset=b.bin:y＂ --apk-asset=z.bin:WANTED", False,
      dict(assets=[("＂x", "a.bin"), ("y＂", "b.bin"), ("WANTED", "z.bin")])),
     ("flags inside a label", "krc {} --apk-label=＂x --apk-v1 --apk-perm=p.P --apk-version-name=2＂", False, dict(label="＂x", version="2＂", perms=["p.P"])),
+    # two arguments become one and one becomes two, so each flag is the next one's beginning; never a correct line
+    ("flags move up by one", "krc {} --apk-label=a＂ ＂ --apk-fat --apk-fat-all --apk-fat-all　--apk-fat-all", False, dict(label="(an error)")),
     # as many arguments, but others: one shorter, one as long, one the beginning of the other
     *((f"{x} and {y} change places", f'krc --apk-perm=a.＂x {x} --apk-label=b＂ {y} "--apk-label=c＂ {y} ＂" {{}}', False,
        dict(label=f"c＂ {y} ＂", perms=["a.＂x"])) for x, y in (("--apk-fat", "--apk-v1"), ("--apk-v1", "--legacy"), ("--apk-fat", "--apk-fat-all"))),
