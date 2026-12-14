@@ -122,9 +122,9 @@ if [ -z "$NEAR_BAD" ]; then ok "x86_windows_obj_neighbours_build"; else fail "x8
 PAIRS="$(sed -n 's/.*not a supported target pair: \(.*\) (--emit.*/\1/p' "$TMP/pair.err" | tr -d '.' | tr ';' '\n')"
 PAIR_BAD=""
 for ARCH in x86_64 arm64 arm32 x86 riscv32 xtensa; do
-    LINE="$(echo "$PAIRS" | grep -E "(^| )$ARCH( |$).* for " || true)"
+    LINE="$(echo "$PAIRS" | grep -E "(^| )$ARCH( |$).* for " || true)"; WORDS="${LINE##* for }"
     for OS in linux macos windows android none; do
-        SAID=no; if echo "${LINE##* for }" | tr -d ',' | tr ' ' '\n' | grep -qx "$OS"; then SAID=yes; fi
+        SAID=no; case " ${WORDS//,/} " in *" $OS "*) SAID=yes ;; esac
         BUILDS=yes
         "$KRC" --arch="$ARCH" --target="$OS" "$TMP/ok_min.kr" -o "$TMP/pair.out" > /dev/null 2> "$TMP/pair.err" || true
         if grep -q "not a supported target pair" "$TMP/pair.err"; then BUILDS=no; fi

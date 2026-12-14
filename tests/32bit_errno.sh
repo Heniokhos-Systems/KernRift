@@ -10,6 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KRC="${1:?usage: $0 <path-to-krc>}"
 KRC="$(realpath "$KRC")"
 FX="$ROOT/tests/fixtures/errno32"
+WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_errno.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -102,7 +103,7 @@ if ! "$KRC" --arch=x86 --target=windows "$TMP/pe.kr" -o "$TMP/pe.exe" > /dev/nul
 elif command -v wine > /dev/null 2>&1; then
     truncate -s 4294965248 "$TMP/sparse.dat"
     RC=0
-    (cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 60 wine ./pe.exe) > /dev/null 2>&1 || RC=$?
+    (cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 60 "$WINE_RUN" ./pe.exe) > /dev/null 2>&1 || RC=$?
     if [ "$RC" = 42 ]; then ok "E5_pe32 (failed file_open and file_size are -1; a size above 2 GiB is not)"; else fail "E5_pe32 (rc $RC)"; fi
 else
     skip "E5_pe32 (builds; wine not installed)"

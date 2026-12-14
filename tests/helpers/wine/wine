@@ -1,0 +1,19 @@
+#!/bin/bash
+# Wine for the tests. Every script that runs a Windows program goes through
+# this one: Wine with a display opens windows on the desktop of whoever runs
+# the suite, and looks for a GPU, which must never be touched by a test.
+#
+#   KR_WINE_REAL=<path>   the Wine to run (default: `wine` from PATH)
+#
+# No X11 and no Wayland display (the runtime directory is where Wayland's
+# default socket would still be found; unset, libwayland complains), and where bwrap works a /dev that has no
+# /dev/dri and no /dev/kfd. The rest is the caller's own system: its files,
+# its network, and one wineserver for all programs of a prefix. Without a
+# working bwrap (a container, say) Wine runs as it is, still without display.
+real=${KR_WINE_REAL:-$(command -v wine)}
+[ -n "$real" ] || { echo "tests/helpers/wine/wine: no wine" >&2; exit 127; }
+unset DISPLAY WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR=/nonexistent
+box=(bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent)
+if "${box[@]}" true > /dev/null 2>&1 < /dev/null; then exec "${box[@]}" "$real" "$@"; fi
+exec "$real" "$@"
