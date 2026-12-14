@@ -19,12 +19,13 @@ def check(name, got, want=True):
 def run(*args, argv0=None):
     """(exit status, first line of stderr, files written) of krc run in a directory with three sources"""
     shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
+    os.makedirs(os.path.join(tmp, "b=1"))
     for n, text in SOURCES.items(): open(os.path.join(tmp, n), "w").write(text)
     r = subprocess.run([*runner, krc, *args] if argv0 is None else [argv0, *args], executable=None if argv0 is None else krc,
                        cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
     err = [l for l in r.stderr.decode(errors="replace").splitlines() if l.startswith("error: ")]
-    return r.returncode, err[0] if err else "", sorted(set(os.listdir(tmp)) - set(SOURCES))
+    files = {os.path.relpath(os.path.join(d, n), tmp) for d, _, names in os.walk(tmp) for n in names}
+    return r.returncode, err[0] if err else "", sorted(files - set(SOURCES))
 
 
 def finish():
@@ -66,11 +67,13 @@ for a, b in (("--apk-keygen=1.key", "--apk-keygen=2.key"), ("--apk-keygen=1.key"
     refused(f"{a} {b}", "--apk-keygen= and --apk-key-info= work on one key file at a time", a, b)
 refused("check of two sources", "more than one source file: 'bad.kr' and 'a.kr'", "check", "bad.kr", "a.kr")
 refused("a source twice", "more than one source file: 'a.kr' and 'a.kr'", ARCH, "a.kr", "-o", "out", "a.kr")
-for opt in ("-output=o", "-o=o", "-oa=b"):
+for opt in ("-output=o", "-o=o", "-oa=b", "-oa=b/c"):
     refused(opt, f"unknown option '{opt}'; write -o <path> to name the output", ARCH, opt, "a.kr")
 
 # what must go on working
-for name, args, out in [("-o file", ("-o", "out"), "out"), ("-ofile", ("-oout",), "out"), ("-o with = in the name", ("-o", "a=b"), "a=b")]:
+for name, args, out in [("-o file", ("-o", "out"), "out"), ("-ofile", ("-oout",), "out"), ("-o with = in the name", ("-o", "a=b"), "a=b"),
+                        ("-o./ with = in the name", ("-o./a=b",), "a=b"), ("-o./ with = in a directory", ("-o./b=1/out",), "b=1/out"),
+                        ("-o.\\ with = in the name", ("-o.\\a=b",), ".\\a=b")]:
     check(name, run(ARCH, "a.kr", *args), (0, "", [out]))
 check("./ in front of a dash", run(ARCH, "./-x.kr", "-o", "out"), (0, "", ["out"]))
 check("--help=anything", run("--help=x", "a.kr")[0], 0)

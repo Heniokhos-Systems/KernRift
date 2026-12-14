@@ -20,7 +20,8 @@ key. It now stops with `unknown option '--legcy'` and exit status 1, and writes 
 - **Behaviour change:** options that take no value are matched whole. `--debug=1`, `--irx`, `-g2` and `--promoted` used to
   work as `--debug`, `--ir`, `-g` and `--promote`. `--help=anything` still prints the help.
 - **Behaviour change:** a second source file is refused; `krc check bad.kr good.kr` checked only the last one and said OK.
-  So are an empty argument, `-`, `--`, and `-output=x`, which wrote a file named `utput=x`. `-ofile` still works.
+  So are an empty argument, `-`, `--`, and `-output=x`, which wrote a file named `utput=x`. `-ofile` and `-o./a=b` still
+  work; a bare name with `=` in it needs a space: `-o a=b`.
 - `--apk-keygen=` and `--apk-key-info=` run after all arguments have been read, and one of them can be given.
 - Write `./-name.kr` for a source file whose name starts with `-`.
 - `kr` refuses an option of its own that it does not know (`--vfoo` printed the version). The program's arguments are not
