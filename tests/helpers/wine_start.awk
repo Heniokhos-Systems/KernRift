@@ -37,13 +37,13 @@ function starts(c,   w, n, i, wrap) {   # does the simple command c start Wine?
     return 0
 }
 function bare(v) {   # the default in ${W:-wine}
-    if (v ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+].*\}$/) { sub(/^[^-=+]*[-=+]/, "", v); sub(/\}$/, "", v) }
+    while (v ~ /^\$\{[A-Za-z0-9_]+:?[-=+].*\}$/) { sub(/^[^-=+]*[-=+]/, "", v); sub(/\}$/, "", v) }
     return v
 }
 function named(c,   w, n, i, v) {   # does c put Wine's name into a variable: W=wine, W=${WINE:-wine}, : ${W:=wine}, for w in wine wine64? RUNNER=wine says which one ran
     n = split(c, w, /[ \t]+/); i = 1
     while (i <= n && (w[i] == "" || w[i] ~ /^(then|do|else|\{|export|local|declare|typeset|readonly|-.*)$/)) i++
-    if (w[i] == ":") { for (i++; i <= n; i++) if (w[i] ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*:?=/ && bare(w[i]) ~ ("^([^ \t]*/)?" NAME "$") && bare(w[i]) !~ /helpers\/wine\/wine$/) return 1; return 0 }
+    if (w[i] == ":") { for (i++; i <= n; i++) if (w[i] ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*:?=/ && w[i] !~ /^\$\{[A-Za-z0-9_]*RUNNER/ && bare(w[i]) ~ ("^([^ \t]*/)?" NAME "$") && bare(w[i]) !~ /helpers\/wine\/wine$/) return 1; return 0 }
     if (w[i] == "for" && w[i + 2] == "in") { for (i += 3; i <= n; i++) if (w[i] ~ WINE) return 1; return 0 }
     for (; i <= n && w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/; i++) {
         v = bare(substr(w[i], index(w[i], "=") + 1))

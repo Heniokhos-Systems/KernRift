@@ -897,7 +897,7 @@ fn rv_relax_branches(uint64 start) {
                 uint32 raw = 0
                 unsafe { *(fp as uint32) -> site }
                 unsafe { *((fp + 4) as uint32) -> raw }
-                if site >= off { break }
+                if site + 4 > off { break }          // the branch itself is moved whole
                 if (raw & 0x40000000) != 0 { added = added + 4 }
                 fi = fi + 1
             }

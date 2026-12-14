@@ -317,7 +317,7 @@ else skip "E26b_print_64bit_bare_metal on xtensa (qemu-system-xtensa not install
 if [ -z "$E26_BAD" ]; then ok "E26b_print_64bit_bare_metal"; else fail "E26b_print_64bit_bare_metal:$E26_BAD"; fi
 
 # E28. A branch over more than 4 KiB of code, which riscv32 has no single instruction for.
-FARSUM="rc 42 a26d6820b89d6239"   # what the 64-bit targets print
+FARSUM="rc 42 23f378df851e4b1f"   # what the 64-bit targets print
 far() {   # ARCH FLAGS...: the checksum of what the program prints
     local a=$1; shift
     rm -f "$TMP/prog"
@@ -330,6 +330,10 @@ E28_BAD=""
 for A in $ALL; do for F in "" --O0 --no-coalesce; do
     GOT="$(far "$A" $F)"
     [ "$GOT" = "$FARSUM" ] || E28_BAD="$E28_BAD [$A $F: $GOT]"
+    [ "$A" = riscv32 ] || continue
+    # `beq reg, x0, +8` before `jal x0` is how such a branch looks.
+    GOT="$(python3 -I -c 'import re, sys; print(len(re.findall(rb"(?s)\x63[\x04\x84][\x00-\x0f]\x00[\x6f\xef].", open(sys.argv[1], "rb").read())))' "$TMP/prog")"
+    [ "$GOT" -ge 2 ] || E28_BAD="$E28_BAD [$A $F: only $GOT long branches]"
 done; done
 if [ -z "$E28_BAD" ]; then ok "E28_far_branches"; else fail "E28_far_branches:$E28_BAD"; fi
 

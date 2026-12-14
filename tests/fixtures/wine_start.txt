@@ -1,3 +1,6 @@
+W=${1:-wine}                                # REPORT
+W="${A:-${B:-wine}}"                        # REPORT
+: ${RUNNER:=wine}
 "${WINE:-wine}" a.exe                       # REPORT
 ${WINE:-wine64} a.exe                       # REPORT
 "${WINE:-$ROOT/tests/helpers/wine/wine}" a.exe
