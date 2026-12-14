@@ -246,7 +246,7 @@ yay -S kernrift
 brew install heniokhos-systems/kernrift/kernrift
 ```
 
-Packages built after the v2.12.0 release (apt, AUR, Homebrew) install the `make install` layout: `kr` is a small
+From v2.12.1 the packages (apt, AUR, Homebrew) install the `make install` layout: `kr` is a small
 bash wrapper (`packaging/kr.sh`) that runs the runner, `kr-bin`, installed beside it. The Windows packages install
 `kr.exe`.
 
