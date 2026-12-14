@@ -41,7 +41,9 @@ for s in wine wineserver; do   # WINE-START-OK
         [ $rc = 126 ] && [[ $out == *"is this helper"* ]] || bad "$s with KR_WINE_REAL='$r' and itself in PATH: rc $rc '${out:0:80}', want an error"
     done
 done
-out=$(KR_WINE_REAL="$D/stand-in" "$D/link" a < /dev/null 2>&1); [ $? = 42 ] || bad "through a link: '$out'"
+want=42; [ -n "$box" ] || [ -z "$gpu" ] || want=126     # not started: no bwrap, a GPU
+out=$(KR_WINE_REAL="$D/stand-in" "$D/link" a < /dev/null 2>&1); rc=$?
+[ $rc = $want ] || bad "through a link: $rc '$out', want $want"
 
 if [ -z "$box$gpu" ] || { [ -n "$box" ] && setpriv --pdeathsig KILL true 2> /dev/null; }; then
     for s in KILL TERM; do
