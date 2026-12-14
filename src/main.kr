@@ -5452,7 +5452,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16101 / codegen_aarch64.kr:6895).
+                    // early-return, codegen.kr:16130 / codegen_aarch64.kr:6895).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -12731,8 +12731,15 @@ fn main() {
         uint64 xo2 = " --target="
         write(2, xo2, str_len(xo2))
         write(2, xo_o, str_len(xo_o))
-        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
+        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
         write(2, xo3, str_len(xo3))
+        fatal_exit()
+    }
+
+    // #459: there is no i386 COFF writer; without this an ELF object comes out.
+    if arch == 5 && target_os == 2 && emit_mode == 3 {
+        uint64 co_m = "error: --emit=obj (-c) has no COFF writer for --arch=x86 --target=windows; build the executable (--emit=pe), or drop --target=windows for an ELF object\n"
+        write(2, co_m, str_len(co_m))
         fatal_exit()
     }
 

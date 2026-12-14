@@ -1,0 +1,16 @@
+// && and || give their right operand; a signed one widens with its sign (#479).
+@export fn one(uint32 k) -> uint32 { uint32 i = 0  while i < k { i = i + 1 }  return i }
+fn main() {
+    uint32 e = one(1)
+    uint32 z = one(0)
+    int32 s = 0 - one(7)
+    int64 a = e && s
+    if a >= 0 { exit(1) }
+    int64 b = z || s
+    if b >= 0 || b + 7 != 0 { exit(2) }
+    int64 c = z && s
+    if c != 0 { exit(3) }
+    int64 d = e || s
+    if d != 1 { exit(4) }
+    exit(42)
+}

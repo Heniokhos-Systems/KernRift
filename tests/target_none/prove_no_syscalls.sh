@@ -386,6 +386,10 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   --debug bounds check branches past its trap instead of onto it (Linux,
 #   Android, macOS). Against TN_PIN the three rows not already listed are the
 #   last three lines of the list.
+# #451, #461, #480: on the 32-bit targets a syscall result and a negative number
+#   keep 64 bits. Measured against v2.12.0 (TN_BASE=967f47fd): the hosted
+#   riscv32 rows echo_argv, heap and hello move, exit statuses unchanged. All
+#   three are listed above already.
 G1_MOVED="krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir

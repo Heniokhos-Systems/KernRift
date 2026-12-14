@@ -15,6 +15,90 @@ All notable changes to `kernriftc` are documented in this file.
 
 **`--legacy` builds a program whose function is called, or has its address taken, only in the arm of an OS or architecture test that never runs.** It stopped with "undefined function", although the function was there.
 
+**A failed system call on a 32-bit target is an errno (#451).** On `x86`, `arm32` and `riscv32` the result of
+`file_open`, `file_read`, `file_write`, `file_close`, `file_size`, `read`, `write` and `syscall_raw` arrived as a
+32-bit number and was zero-extended, so a failed open gave 4294967294 instead of −2: `is_errno` was false, `get_errno`
+0, and code that checks for errors carried on with a bad descriptor. The result is now the same 64-bit −errno as on
+x86_64 and arm64. 0xFFFFF001 to 0xFFFFFFFF counts as an error, as in libc; a high `mmap` address is still an address.
+- On x86 Windows a failed `file_open` and `file_size` are −1 as a 64-bit value. riscv32 `file_size` returns all 64 bits
+  of a size above 4 GiB, and −errno when it fails.
+- `krc` running on a 32-bit host reports a missing import again instead of `out of memory reading import`.
+
+**Negative numbers keep their sign on 32-bit targets (#461, #480).** `uint64 x = 0 - 2`, `return 0 - 38` from a
+`uint64` function, and `-E`, `~E`, `N - E` and sums of them, gave a value with a zero high half. They are now widened as on
+a 64-bit target, and so is every `A - B` below zero (`uint64 i = n - 1` with `n` zero equals `0 - 1`), also without an
+operating system: `uint64 x = ~0` is 64 ones, and `addr & ~0xFFF` no longer clears the high half of `addr`. `xtensa` is
+unchanged.
+- **Behaviour change:** some comparisons that were true are false now. Against a failed result `r`: `r == 0xFFFFFFFE`, as
+  on x86_64, and `r == u` where `u` is a `uint32` copy of the result, which really is the 32-bit number here (compare two
+  `uint32`s, or test `is_errno(r)`). Against `0 - 1`: a `uint64` that holds 0xFFFFFFFF, as on x86_64. `return ~k` from a
+  `uint64` function with a `uint32 k`: a CRC computed that way no longer equals 0xCBF43926 but has 32 ones above it, as on
+  x86_64; return `uint32` or store it in one.
+- **Behaviour change:** adding up unchecked results. `off = off + file_read(...)` with a `uint64 off` moves back by the errno
+  when the read fails, as on x86_64; it used to jump ahead by almost 4 GiB. Check the result first.
+- **Behaviour change:** the difference of two `uint32` counters that wrapped around. With `now` = 0x10 and `start` =
+  0xFFFFFFF0, `uint64 d = now - start` was 0x20 and is 0xFFFFFFFF00000020 now, as on x86_64. Write
+  `(now - start) & 0xFFFFFFFF`, which is 0x20 on every target; a `uint32` variable is enough on a 32-bit target only.
+- Still 32 bits wide: a `call_ptr(f)` result stored in a `uint64` (#466), and `>>`, `/` or `%` of a negative number: with
+  `uint32 n = 1`, `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Such a value no longer
+  equals a failed result.
+- Tuple results are still passed as 32-bit values (#466). Stored in `uint64` variables, only their low halves are right: the
+  high half of the first one can be the low half of the second. Store them in `uint32` variables.
+- `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
+  `r` in a `uint32` first.
+
+**32-bit targets: an inlined call converts like a real one (#451).** Small functions are compiled into their caller, and
+there a `uint32` argument stayed 32 bits wide for a `uint64` parameter and the other way round: with
+`fn half(uint64 a) -> uint64 { return a / 2 }`, `half(-2)` was 0x7FFFFFFF instead of 0x7FFFFFFFFFFFFFFF, and a `uint32`
+parameter kept the high half of a 64-bit argument. Arguments and results now have the declared width and sign, so a
+function gives the same number whether it is inlined or not.
+
+**32-bit targets: a `type` alias of `uint64`, `int64`, `f64` or `f32` is that type (#451).** With `type Big = uint64`, a
+parameter, result, variable, `static` or field declared `Big` had 32 bits and lost the high half, without a message. An
+alias of `int64` is signed now: with `type Sg = int64` and `Sg a` = −5, `a < 0` is true, and `>>` and `/` keep the sign. An
+alias of `f32` or `f64` was an integer: a `static` or field of type `Real` (`type Real = f64`) lost half of its bits, and
+`a > 2.0` in an exported function with a parameter `Real a` was false for 3.5. The checks for `f32` and `f64` apply to
+their aliases as well, so `Real x = 1` is refused as `f64 x = 1` is. The alias may stand on the line before the name, and a
+type parameter `T` of a generic function is not an alias `T`. Rebuild programs that use such an alias; a struct with one has
+another layout and size now.
+
+**32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
+the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
+With `x` = 0x100000000, `if ok && x` was not taken and `if bad || x` was not either, although `x` is not zero; an `f64` right
+operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition without a message: rebuild. The left
+operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well. A signed
+right operand keeps its sign: `int64 v = ok && s` with `int32 s` = −7 was 4294967289.
+
+**arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
+them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
+
+**x86: a `clone` through `syscall_raw` no longer crashes the new thread (#463).** Four registers were kept on the stack
+during the call, and the child, which returns on its own stack, read them from above the top of it. Leave some room there
+all the same: on x86 a call made by the child writes its arguments at the stack pointer.
+
+**x86 Windows: the import address table is declared at its full size (#457).** The PE32 header gave 44 bytes for a table of
+12 functions and its terminator, which is 52. Programs ran (checked under wine); a tool that goes by the directory missed the
+last entries.
+
+**The message for an unsupported target pair names `x86` and `arm32` (#452).** It listed only the other four architectures.
+
+**`--arch=x86 --target=windows --emit=obj` is an error (#459).** There is no 32-bit COFF writer; the compiler wrote a Linux ELF
+object instead and exited 0.
+
+**riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
+slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
+with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot
+per vreg that is really spilled, and only one that spills more than 496 is refused. `std/sha256.kr` and
+`std/gzip.kr` build for riscv32 as a result. Functions that were accepted before keep their frame and their bytes.
+
+**32-bit targets: wrong code in loops next to a 64-bit shift or division (#490).** On `x86`, `arm32`, `riscv32`
+and `xtensa`, a 64-bit `<<`, `>>`, `/` or `%` with both halves in use is compiled into several blocks. Loop-invariant code
+motion still used the block numbers from before that: in an outer loop it could move a computation above the
+assignment it depends on, or take a value that changes on every pass for a constant one. Nothing was reported. A
+loop nest with such an operation in it could compute wrong values or crash; `std/gzip.kr` wrote corrupt output for any
+non-empty input, and a SHA-256 benchmark crashed. `--O0` was not affected, nor were the 64-bit targets. Rebuild
+32-bit programs made with v2.12.0.
+
 ### Correctness fixes that stop a program from building
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
@@ -81,9 +165,9 @@ they go to the zero-fill section (#401).
 
 **Which `std/` modules compile for which architecture is measured.** `scripts/std-arch-table.py` compiles each module
 with every function kept: 56 of 56 for x86_64, 43 for arm64 (the other 13 use x86_64 registers in inline assembly),
-40 for arm32, 41 for x86 and 38 for riscv32. README and STDLIB.md carry its table, and the row
+40 for arm32, 41 for x86 and 40 for riscv32. README and STDLIB.md carry its table, and the row
 `std_arch_table_matches_docs` compares them with a fresh run. They said that `std/` as a whole targets 64-bit hosts,
-and that `std/sha256.kr` compiles for no 32-bit target; it does for arm32 and x86.
+and that `std/sha256.kr` compiles for no 32-bit target; it does for arm32, x86 and riscv32.
 
 **A row compares `--help` and LANGUAGE.md with the flags the compiler parses.** The existing rows compare the two
 texts with each other, so a flag missing from both passed; the new row (`parsed_flags_are_documented`) reads the

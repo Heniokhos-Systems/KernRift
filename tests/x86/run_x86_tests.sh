@@ -5,6 +5,7 @@ set -euo pipefail
 # Runs every compiled binary BOTH natively (Linux IA32 emulation) and under qemu-i386.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 . "$ROOT/tests/helpers/test_tmp.sh"
 . "$ROOT/tests/helpers/pipe_has.sh"
 . "$ROOT/tests/helpers/qemu_bin.sh"
@@ -589,6 +590,31 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/12_win32.kr" -o "$TMP/12_win32.exe" >/dev/n
 else
     fail "12_win32_pe32 (compile failed: $(cat "$TMP/12_pe.err"))"
 fi
+
+# 12b. The IAT directory covers every thunk and the null one that ends the table (#457)
+u32_at() { od -An -v -tu4 -j "$2" -N 4 "$1" | tr -d ' '; }
+IAT_WHY="no PE32 image"
+if [ -s "$TMP/12_win32.exe" ]; then
+    PE_F="$TMP/12_win32.exe"
+    PE_OPT=$(($(u32_at "$PE_F" 60) + 24))
+    IAT_RVA=$(u32_at "$PE_F" $((PE_OPT + 192)))
+    IAT_SIZE=$(u32_at "$PE_F" $((PE_OPT + 196)))
+    IAT_WHY="no section holds RVA $IAT_RVA"
+    for S in 0 1 2 3; do
+        SEC=$((PE_OPT + 224 + S * 40))
+        SEC_RVA=$(u32_at "$PE_F" $((SEC + 12)))
+        SEC_RAW=$(u32_at "$PE_F" $((SEC + 16)))
+        if [ "$IAT_RVA" -ge "$SEC_RVA" ] && [ "$IAT_RVA" -lt $((SEC_RVA + SEC_RAW)) ]; then
+            IAT_OFF=$(($(u32_at "$PE_F" $((SEC + 20))) + IAT_RVA - SEC_RVA))
+            N=0
+            while [ "$(u32_at "$PE_F" $((IAT_OFF + N * 4)))" != 0 ]; do N=$((N + 1)); done
+            IAT_WHY="$N thunks, directory size $IAT_SIZE, want $(((N + 1) * 4))"
+            [ "$N" -lt 12 ] || [ "$IAT_SIZE" != $(((N + 1) * 4)) ] || IAT_WHY=""
+            break
+        fi
+    done
+fi
+if [ -z "$IAT_WHY" ]; then ok "12b_pe32_iat_directory_size"; else fail "12b_pe32_iat_directory_size ($IAT_WHY)"; fi
 
 # 13. Structs, methods, struct arrays, vload/vstore, sqrt_f32, and freestanding structs
 cat > "$TMP/13_structs_vload.kr" << 'EOF'

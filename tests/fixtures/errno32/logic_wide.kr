@@ -1,0 +1,29 @@
+// E21: a right operand of && or || that is an f64, a failed result or a negative number (#479).
+// Exit code as in logic64.kr.
+fn one() -> uint64 { uint64 i = 0  while i < 1 { i = i + 1 }  return i }
+fn half() -> f64 { f64 k = 0.5  uint64 i = 0  while i < 1 { i = i + 1 }  return k }
+fn ck(uint32 id, uint32 good) { if good == 0 { exit(id) } }
+fn floats(uint64 a, f64 d) {
+    uint32 t = 0
+    if a == 1 && d { t = 1 }
+    ck(1, t)
+    t = 0
+    if a == 2 || d { t = 1 }
+    ck(2, t)
+    f64 z = d - d
+    t = 1
+    if a == 1 && z { t = 0 }
+    ck(3, t)
+}
+fn results(uint64 a, uint32 e) {
+    uint64 bad = file_close(77)
+    uint64 v = a == 1 && file_close(77)
+    ck(4, v == bad)
+    v = a == 2 || file_close(77)
+    ck(5, v == bad)
+    v = a == 1 && 0 - 9
+    ck(6, v == bad)
+    v = a == 2 || -e
+    ck(7, v == bad)
+}
+fn main() { floats(one(), half())  results(one(), 9)  exit(42) }

@@ -1,0 +1,14 @@
+// A struct variable given to an integer parameter of an inlined function compares as a struct, as on
+// a 64-bit target. arm32 and riscv32 only: == on structs gives a wrong answer on x86, inlined or not.
+import "../../../std/io.kr"
+struct S { uint64 a }
+fn same(uint64 a, uint64 b) -> uint32 { return a == b }
+fn main() -> uint32 {
+    S p  p.a = 1
+    S q  q.a = 1
+    print(same(p, q))
+    q.a = 2
+    print(same(p, q))
+    println_str("")
+    return 42
+}

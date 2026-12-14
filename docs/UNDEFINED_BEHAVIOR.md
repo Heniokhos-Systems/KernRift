@@ -133,7 +133,7 @@ deliberately not unified:
 | Linux, Android (x86_64, arm64) | `mmap` returns `-errno` | unsigned `> 0xFFFFFFFFFFFFF000` |
 | macOS (x86_64, arm64) | BSD ABI: **carry flag set** (and a positive errno, already negated) | `jc` / `b.cs` |
 | Windows (x86_64, arm64) | `VirtualAlloc` returns NULL | `test`/`jz`, `cbz` |
-| Linux riscv32 | `mmap2` returns `-errno` in a **32-bit** register | unsigned `> 0xFFFFF000` |
+| Linux riscv32, arm32, x86 | `mmap2` returns `-errno` in a **32-bit** register | unsigned `> 0xFFFFF000` |
 
 On macOS the kernel leaves a positive `12` (`ENOMEM`) in `rax`/`x0`. The code
 emitted after every trap there turns it into −errno (#164) and leaves the carry

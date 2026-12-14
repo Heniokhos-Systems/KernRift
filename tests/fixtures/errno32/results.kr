@@ -1,0 +1,40 @@
+// E1: every builtin that returns a syscall result fails once, then succeeds once (#451)
+import "../../../std/io.kr"
+import "../../../std/sys.kr"
+static uint64 bad = 0
+fn chk(uint64 id, uint64 r, uint64 want) {
+    if r != 0 - want { print(id); print_str(" got "); print(r >> 32); print_str(":"); println(r & 0xFFFFFFFF); bad = bad + 1 }
+    if is_errno(r) != 1 { print(id); println_str(" is_errno=0"); bad = bad + 1 }
+    if get_errno(r) != want { print(id); println_str(" get_errno"); bad = bad + 1 }
+    if sys_last_errno(r) != want { print(id); println_str(" sys_last_errno"); bad = bad + 1 }
+}
+fn direct() -> uint64 { return file_open("/nonexistent/x", 0) }
+fn main() -> uint32 {
+    uint8[16] b
+    uint64 fd = file_open("/nonexistent/x", 0)
+    if fd < 0xFFFFFFFF { println_str("open < 0xFFFFFFFF"); bad = bad + 1 }
+    if file_open("/nonexistent/x", 0) < 0xFFFFFFFF { println_str("direct open < 0xFFFFFFFF"); bad = bad + 1 }
+    chk(1, fd, 2)
+    chk(2, direct(), 2)
+    chk(3, file_read(77, b, 1), 9)
+    chk(4, read(77, b, 1), 9)
+    chk(5, file_write(77, b, 1), 9)
+    chk(6, write(77, b, 1), 9)
+    chk(7, file_close(77), 9)
+    chk(8, file_size(77), 9)
+    chk(9, syscall_raw(9999, 0, 0, 0, 0, 0, 0), 38)
+    int64 s = file_open("/nonexistent/x", 0)
+    if s >= 0 { println_str("int64 not negative"); bad = bad + 1 }
+    int32 s3 = file_open("/nonexistent/x", 0)
+    if s3 != 0 - 2 { println_str("int32"); bad = bad + 1 }
+    uint32 u3 = file_open("/nonexistent/x", 0)
+    if u3 != 0xFFFFFFFE { println_str("uint32"); bad = bad + 1 }
+    uint64 ok = file_open("/proc/self/exe", 0)
+    uint64 sz = file_size(ok)
+    if is_errno(ok) != 0 || ok > 100 || sz < 500 || sz > 10000000 { println_str("good open/size"); bad = bad + 1 }
+    if file_read(ok, b, 4) != 4 { println_str("good read"); bad = bad + 1 }
+    if file_close(ok) != 0 { println_str("good close"); bad = bad + 1 }
+    println(bad)
+    if bad != 0 { return 1 }
+    return 42
+}

@@ -36,7 +36,7 @@ sign the count is broken.
 | `arm64` | 43 of 56 | 13 | — |
 | `arm32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
 | `x86` | 41 of 56 | 13 | `font`, `widget` |
-| `riscv32` | 38 of 56 | 13 | `font`, `gc_init`, `gzip`, `sha256`, `widget` |
+| `riscv32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
 
 x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
 
@@ -564,10 +564,9 @@ A dependency-free SHA-256 (FIPS 180-4) with a streaming API. Verified against
 the standard test vectors, including the 56-byte case whose padding spills into
 a second block.
 
-> **32-bit targets.** It compiles for `arm32` and `x86`. It does not for `riscv32`
-> (`spill offset exceeds imm12 range`). Every declaration is `u64`, which a 32-bit
-> target carries in two registers, although the algorithm never needs a 64-bit
-> quantity. The ESP32 image hash is computed at compile time, on the host, by the
+> **32-bit targets.** It compiles for `arm32`, `x86` and `riscv32`. Every
+> declaration is `u64`, which a 32-bit target carries in two registers, although
+> the algorithm never needs a 64-bit quantity. The ESP32 image hash is computed at compile time, on the host, by the
 > compiler; nothing hashes on the device.
 
 The context is a caller-provided flat byte buffer of `SHA256_CTX_SIZE`
