@@ -196,13 +196,13 @@ krc check module.kr
 krc lc program.kr
 ```
 
-### Self-compilation (about 510 000 tokens, 320 000 AST nodes, 4.4 MiB of source)
+### Self-compilation (about 510 000 tokens, 320 000 AST nodes, 4.5 MiB of source)
 
 The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5221 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.12.0 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
-| linux   x86_64 ELF    |  ~453 ms / 2.9 MiB | ~654 ms / 1.9 MiB | **−36 %** size |
+| linux   x86_64 ELF    |  ~453 ms / 3.0 MiB | ~654 ms / 1.9 MiB | **−36 %** size |
 | linux   arm64  ELF    |  ~440 ms / 2.6 MiB | ~663 ms / 1.6 MiB | **−39 %** size |
 | **Fat binary (all 8)**| — | **~4.07 s / 7.1 MiB** | (IR all 8 slices) |
 
