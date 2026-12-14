@@ -1,0 +1,55 @@
+#!/bin/bash
+# wine_helper_check.sh SCRATCH [WINE]: prints what is wrong with helpers/wine/wine and
+# helpers/wine/wineserver, nothing when they are right. Real Wine is not started:
+# a stand-in says what it was given. With WINE, its wineserver must be found.
+D=$1; H=$(dirname "$(realpath -- "$0")")/wine
+bad() { echo "[$1]"; }
+mkdir -p "$D/nobox" "$D/opt/bin" "$D/deb/bin" "$D/deb/lib/arch/wine" "$D/none"
+cat > "$D/stand-in" <<'S'
+#!/bin/bash
+[ "$1" != sleep ] || { echo $$ > "$2"; exec sleep 100; }
+echo "[${DISPLAY-}${WAYLAND_DISPLAY-}] $XDG_RUNTIME_DIR $* $(cat) $(ls -d /dev/dri /dev/kfd 2> /dev/null)"; exit 42
+S
+printf '#!/bin/bash\nexit 1\n' > "$D/nobox/bwrap"; chmod +x "$D/stand-in" "$D/nobox/bwrap"
+export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0 KR_WINE_REAL="$D/stand-in"
+
+ran="42 [] /nonexistent a b  c in "
+run() {   # NAME WANT COMMAND...: the status and output of the helper
+    local name=$1 want=$2 out; shift 2
+    out=$(echo in | "$@" "$H/wine" a "b  c" 2>&1); out="$? $out"
+    [[ $out == $want ]] || bad "$name: '$out', want '$want'"
+}
+gpu=$(ls -d /dev/dri /dev/kfd 2> /dev/null)
+box=""; bwrap --bind / / --dev /dev true > /dev/null 2>&1 && box=1
+[ -z "$box" ] && [ -n "$gpu" ] || run "as it is here" "$ran" env
+if [ -n "$gpu" ]; then run "no bwrap, a GPU" "126 *not started: bwrap does not work here*" env PATH="$D/nobox:$PATH"
+else run "no bwrap, no GPU" "$ran" env PATH="$D/nobox:$PATH"; fi
+[ -z "$box" ] || run "no bwrap, no GPU (in a bwrap)" "$ran" bwrap --bind / / --dev /dev env PATH="$D/nobox:$PATH"
+
+ln -sf "$H/wine" "$D/link"
+for s in wine wineserver; do
+    for r in "$H/wine" "$H/../wine/wine" "$D/link" ""; do
+        out=$(PATH="$H:$PATH" KR_WINE_REAL=$r timeout 10 "$H/$s" x 2>&1); rc=$?
+        [ $rc = 126 ] && [[ $out == *"is this helper"* ]] || bad "$s with KR_WINE_REAL='$r' and itself in PATH: rc $rc '${out:0:80}', want an error"
+    done
+done
+out=$(KR_WINE_REAL="$D/stand-in" "$D/link" a < /dev/null 2>&1); [ $? = 42 ] || bad "through a link: '$out'"
+
+if [ -z "$box$gpu" ] || { [ -n "$box" ] && setpriv --pdeathsig KILL true 2> /dev/null; }; then
+    for s in KILL TERM; do
+        rm -f "$D/pid"; timeout -s $s 1 "$H/wine" sleep "$D/pid" > /dev/null 2>&1; p=$(cat "$D/pid" 2> /dev/null)
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "${p:-0}" 2> /dev/null || break; sleep 0.2; done
+        if [ -z "$p" ]; then bad "timeout -s $s: the program did not start"
+        elif kill -0 "$p" 2> /dev/null; then bad "timeout -s $s leaves the program running"; kill -9 "$p"; fi
+    done
+fi
+
+for d in opt/bin deb/bin none; do printf '#!/bin/bash\n' > "$D/$d/wine"; chmod +x "$D/$d/wine"; done
+printf '#!/bin/bash\necho "server $*"; exit 3\n' > "$D/opt/bin/wineserver"; chmod +x "$D/opt/bin/wineserver"; cp "$D/opt/bin/wineserver" "$D/deb/lib/arch/wine/"
+ln -sf "$D/deb/bin/wine" "$D/wine"
+for c in "opt/bin/wine|-k|3 server -k" "deb/bin/wine|-w|3 server -w" "wine|-k|3 server -k" "none/wine|-k|127 *no wineserver found for $D/none/wine"; do
+    IFS='|' read -r w a want <<< "$c"
+    out=$(KR_WINE_REAL="$D/$w" "$H/wineserver" "$a" 2>&1); out="$? $out"
+    [[ $out == $want ]] || bad "wineserver $a for $w: '$out', want '$want'"
+done
+if [ -n "$2" ]; then out=$(KR_WINE_REAL=$2 "$H/wineserver" --version 2>&1) || bad "wineserver of $2: $out"; fi

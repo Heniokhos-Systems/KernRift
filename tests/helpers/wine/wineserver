@@ -1,6 +1,13 @@
 #!/bin/bash
-# The wineserver beside the real Wine (see wine in this directory), for a row
-# that waits for it or stops it; nothing when there is none.
-real=${KR_WINE_REAL:-$(command -v wine)}
-server=$(dirname "${real:-.}")/wineserver
-[ ! -x "$server" ] || exec "$server" "$@"
+# The wineserver of the real Wine (see wine in this directory), for a row that
+# waits for it or stops it: beside wine, or in the lib directory next to its bin
+# (Debian and Ubuntu: /usr/lib/x86_64-linux-gnu/wine). A wait ends after a minute.
+. "$(dirname "$(realpath -- "$0")")/real.sh"
+bin=$(dirname "$(realpath -- "$real")")
+for server in "$(dirname "$real")/wineserver" "$bin"/wineserver "$bin"/../lib{/*,,64,32}/wine/wineserver; do
+    [ -x "$server" ] || continue
+    [ "${1-}" != -w ] || exec timeout 60 "$server" "$@"
+    exec "$server" "$@"
+done
+echo "$me: no wineserver found for $real" >&2
+exit 127
