@@ -362,15 +362,17 @@ rb_timed_out() {
 # and names wine. KR_WINE set but empty or not an executable
 # file is a misconfiguration: wine_path yields nothing and wine_na FAILS, so a mistyped
 # path cannot turn the Windows-run rows into a green SKIP. A real Wine is never started
-# directly but through helpers/wine/wine: no display, and where bwrap works no GPU.
+# directly but through helpers/wine/wine: no display and no GPU.
 KR_WINE_BAD=""
 if [ "${KR_WINE+set}" = set ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
     KR_WINE_BAD="KR_WINE='${KR_WINE}' is not an executable regular file"
 fi
 KR_WINE_RUN=""
-if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi
+if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi   # WINE-START-OK
 if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
-    export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"
+    if [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" = "$(realpath -- "$DIR/helpers/wine/wine")" ]; then
+        KR_WINE_BAD="KR_WINE, or the first wine in PATH, is tests/helpers/wine/wine itself; it must be a real Wine"; KR_WINE_RUN=""
+    else export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"; fi
 fi
 wine_path() { echo "$KR_WINE_RUN"; }
 wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_WINE is wrong
