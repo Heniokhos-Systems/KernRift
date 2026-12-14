@@ -17259,8 +17259,11 @@ fn resolve_fixups() {
             uint64 wpo = patch_off
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
-        } else if dce_is_live(wtt) != 0 {
-            // Not live: only called in an arm that never runs here (const_os_cond), and left like an extern's (#430)
+        } else if dead_arm_fn(wtt) != 0 {
+            // E8 rel32 -> ud2; ud2; nop: a call of the next instruction is one that unwind data cannot describe
+            uint64 dead = out_buf + patch_off - 1
+            if load8(dead) == 0xE8 { store32(dead, 0x0B0F0B0F); store8(dead + 4, 0x90) }
+        } else {
             diag_loc_head(wtt, 0)
             write(2, "undefined function '", 20)
             uint64 ts = tok_text_start(wtt)
@@ -17558,14 +17561,22 @@ fn dce_add_by_str(uint64 str_tok) {
     if wfn != 0xFFFFFFFF { dce_add(wfn) }
 }
 
-// Does fn_addr("name") name a function of the program that is not compiled? Then only an arm that never runs takes its
-// address, and the address stays unresolved, like a call there (resolve_fixups, #430).
+// Is the function not compiled because only an arm that never runs here (const_os_cond) uses it? --legacy still emits
+// such an arm (#430); there a call becomes a trap and an address stays unresolved. The IR backend emits no such arm, so
+// what it cannot resolve is an error.
+@export
+fn dead_arm_fn(uint64 name_tok) -> uint64 {
+    if emit_ir_mode != 0 { return 0 }
+    if dce_is_live(name_tok) != 0 { return 0 }
+    return 1
+}
+
+// The same for fn_addr("name"); a name that no function of the program has is not one.
 @export
 fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
     uint64 wfn = dce_fn_by_str(str_tok)
     if wfn == 0xFFFFFFFF { return 0 }
-    if dce_is_live(wfn) != 0 { return 0 }
-    return 1
+    return dead_arm_fn(wfn)
 }
 
 // Register a function in the DCE function map. Grows by doubling — this used

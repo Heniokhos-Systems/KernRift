@@ -7601,7 +7601,9 @@ fn resolve_fixups_a64() {
             uint64 disp = target_off - wpo
             // Patch BL instruction: BL rel26
             patch_u32(wpo, 0x94000000 | a64_check_b26(disp))
-        } else if dce_is_live(wtt) != 0 {    // see resolve_fixups
+        } else if dead_arm_fn(wtt) != 0 {
+            patch_u32(patch_off, 0xD4200000)    // BL -> BRK #0: see resolve_fixups
+        } else {
             // Undefined function — mirror the x86 resolver. Without this the
             // BL keeps its placeholder (BL #0 = branch to self) and the binary
             // hangs at runtime instead of failing to compile.
