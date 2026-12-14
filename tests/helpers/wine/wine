@@ -24,6 +24,12 @@ tie=(setpriv --pdeathsig KILL)
 "${tie[@]}" true > /dev/null 2>&1 || tie=()
 box=(bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent)
 no_gpu=(bash -c 'for d in /dev/dri /dev/kfd /dev/dxg /dev/nvidia*; do [ ! -e "$d" ] || exit 1; done')
-if "${box[@]}" "${tie[@]}" "${no_gpu[@]}" > /dev/null 2>&1 < /dev/null; then exec "${box[@]}" "${tie[@]}" "$real" "$@"; fi
-"${no_gpu[@]}" || { echo "tests/helpers/wine/wine: not started: bwrap does not work here, and without it Wine could use the GPU (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*)" >&2; exit 126; }
-exec "$real" "$@"
+# With a GPU here, bwrap gets more tries: it also fails when another program unmounts something while it goes through
+# the mounts.
+for try in 1 2 3 4 5; do
+    if why=$("${box[@]}" "${tie[@]}" "${no_gpu[@]}" 2>&1 < /dev/null); then exec "${box[@]}" "${tie[@]}" "$real" "$@"; fi
+    if "${no_gpu[@]}"; then exec "$real" "$@"; fi
+    sleep "0.$try"
+done
+echo "tests/helpers/wine/wine: not started: bwrap does not work here, and without it Wine could use the GPU (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*): $why" >&2
+exit 126

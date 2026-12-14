@@ -24,6 +24,10 @@ box=""; bwrap --bind / / --dev /dev true > /dev/null 2>&1 && box=1
 [ -z "$box" ] && [ -n "$gpu" ] || run "as it is here" "$ran" env
 if [ -n "$gpu" ]; then run "no bwrap, a GPU" "126 *not started: bwrap does not work here*" env PATH="$D/nobox:$PATH"
 else run "no bwrap, no GPU" "$ran" env PATH="$D/nobox:$PATH"; fi
+if [ -n "$box" ]; then   # bwrap that fails twice and then works
+    mkdir -p "$D/late"; printf '#!/bin/bash\necho >> "%s"; [ $(wc -l < "%s") -gt 2 ] || exit 1\nexec %q "$@"\n' "$D/late/n" "$D/late/n" "$(command -v bwrap)" > "$D/late/bwrap"; chmod +x "$D/late/bwrap"
+    run "bwrap works the third time" "$ran" env PATH="$D/late:$PATH"
+fi
 if [ -n "$box" ]; then   # the same in a /dev of our own: no GPU, then an empty directory or file for one
     run "no bwrap, no GPU (made)" "$ran" bwrap --bind / / --dev /dev env PATH="$D/nobox:$PATH"
     run "no bwrap, /dev/dri (made)" "126 *" bwrap --bind / / --dev /dev --dir /dev/dri env PATH="$D/nobox:$PATH"

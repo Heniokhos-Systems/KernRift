@@ -28396,7 +28396,7 @@ fi
 #    "document this", the other says "the manual describes a flag that is gone".
 TOTAL=$((TOTAL + 1))
 hd_stale=""
-for hd_f in $(hd_flags "$HD_DOC"); do
+for hd_f in $(hd_flags <(grep -v '^apksigner ' "$HD_DOC")); do   # a command of another program
     grep -qF -- "$hd_f" "$HD_HELP" || hd_stale="$hd_stale $hd_f"
 done
 if [ -z "$hd_stale" ]; then
