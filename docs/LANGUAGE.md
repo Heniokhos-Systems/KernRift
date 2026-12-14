@@ -3883,6 +3883,11 @@ X.509v3 certificate). Its options:
 | `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
 | `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
 
+On Windows, the text that goes into the APK is read from the UTF-16 command line, so every letter arrives. A file path
+is not: it goes through the ANSI code page, where a letter the page lacks becomes another one, so `krc` can read another
+file than the one you named. Use paths of ASCII letters there. When a letter turned into a quote or a blank, the
+arguments are no longer the ones you wrote, and `krc` stops.
+
 **The signing key** is the app's identity: you need the same key for every update, and whoever has it can publish one.
 Without `--apk-key`, `krc` signs with a key of your own, which it makes on the first `--emit=apk` and keeps for all your
 projects in `$XDG_CONFIG_HOME/kernrift/apk-signing.key` (`~/.config/kernrift/apk-signing.key` when that variable is not

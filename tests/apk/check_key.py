@@ -103,6 +103,7 @@ check("CI without a key", (rc, "CI is set" in err, os.path.exists(f("6.apk")),
 rc, _, err = build("6.apk", HOME=home, CI="true")
 check("CI with a key", (rc, sha(err)), (0, one))
 
+slow = 1.9 if not runner else 60       # krc gives another krc 2 seconds to finish writing a key
 # a damaged key is an error and is never replaced
 for name, bad in (("empty", ""), ("cut short", text[:40]), ("not hex", "x" * 65), ("zero", "0" * 64 + "\n")):
     h = f("bad")
@@ -113,6 +114,21 @@ for name, bad in (("empty", ""), ("cut short", text[:40]), ("not hex", "x" * 65)
     rc, _, err = build("7.apk", HOME=h)
     check(f"damaged key, {name}", (rc, open(p).read() == bad, os.path.exists(f("7.apk")), p in err), (1, True, False, True))
     if len(bad) < 64: check(f"damaged key, {name}: what to do", "put your backup in its place" in err)
+# no key at all: nothing to wait for, and no advice to delete it
+for name in ("a raw key and a line end", "a directory"):
+    os.remove(p)
+    if name == "a directory": os.mkdir(p)
+    else: open(p, "wb").write(raw + b"\n")
+    t = time.time()
+    rc, _, err = build("7.apk", HOME=h)
+    check(f"{name}: not a key", (rc, "this is not a signing key" in err, "delete" in err, p in err, time.time() - t < slow), (1, True, False, True, True))
+os.rmdir(p)
+h2 = f("filedir")
+os.makedirs(h2 + "/.config")
+open(h2 + "/.config/kernrift", "w").close()
+t = time.time()
+rc, _, err = build("7.apk", HOME=h2)
+check("~/.config/kernrift is a file", (rc, "is not a directory" in err, h2 + "/.config/kernrift/" in err, time.time() - t < slow), (1, True, True, True))
 open(p, "wb").write(raw)
 rc, _, err = build("7.apk", HOME=h)
 check("a raw key, as --apk-key takes", (rc, sha(err)), (0, raw_fp))

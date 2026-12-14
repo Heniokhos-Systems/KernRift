@@ -20256,10 +20256,11 @@ for AL_V in x86_64 x86; do
     elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_windows_text_$AL_V" "needs python3"
     else
         krc_raw --arch=$AL_V --target=windows --emit=pe "$DIR/../src/main.kr" -o "$AL_DIR/krc.exe" > "$AL_DIR/err" 2>&1
-        WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "apk_windows_text_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
 done
+[ -z "$AL_W" ] || [ ! -x "$(dirname "$AL_W")/wineserver" ] || WINEPREFIX="$AL_DIR/pfx" "$(dirname "$AL_W")/wineserver" -k > /dev/null 2>&1
 rm -rf "$AL_DIR"
 
 echo ""

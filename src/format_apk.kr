@@ -38,16 +38,17 @@ fn apk_set_label(uint64 s) { apk_cfg_label = s; apk_cfg_label_file = 0 }
 // On Windows krc's arguments are in the ANSI code page, in which a letter that the page lacks has become `?` or a
 // letter that looks like it, so the text is taken from the UTF-16 command line. It is split by the rules that made
 // argv (UCRT's: see spec C7 in ir.kr). File paths stay in the code page: that is what CreateFileA takes.
+//
+// A letter that became `"` or a blank splits the line elsewhere, and so does `\"` on 32-bit Windows, whose splitter
+// does not know it (#499). Then the flags before and after this one cannot be trusted either, so krc stops unless argv
+// has the same arguments (apk_wide_same). A correct line always passes: an empty argument, a blank in quotes, `""` in
+// quotes and a quoted program name are split alike.
 @export
 fn apk_arg_text(uint64 idx, uint64 skip) -> uint64 {
     uint64 ansi = cli_argv_at(idx)
     if get_target_os() == 2 {
         uint64 u = apk_wide_arg(apk_wide_cmdline(), idx)
-        uint64 i = 0
-        while i < skip {
-            if load8(u + i) != load8(ansi + i) { apk_refuse("krc", "cannot read this argument exactly: it or one before it holds a quote, or a letter that Windows turned into one", ansi) }
-            i = i + 1
-        }
+        if apk_wide_same == 0 { apk_refuse("krc", "cannot read the arguments exactly: one of them holds a quote, or a letter that Windows turned into a quote or a blank", ansi) }
         return u + skip
     }
     return ansi + skip
@@ -98,8 +99,11 @@ fn apk_put_utf8(uint64 o, uint64 c) -> uint64 {
     return o + 4
 }
 
-// Argument `idx` of the UTF-16 command line `w`, in UTF-8; "" when there are fewer. Half a surrogate pair becomes three
-// bytes that are no UTF-8, and is refused as such later.
+static uint64 apk_wide_same = 0
+
+// Argument `idx` of the UTF-16 command line `w`, in UTF-8; "" when there are fewer. Sets apk_wide_same to 1 when argv
+// has as many arguments, and each is the same up to its first quote, backslash or letter outside ASCII. Half a surrogate
+// pair becomes three bytes that are no UTF-8, and is refused as such later.
 fn apk_wide_arg(uint64 w, uint64 idx) -> uint64 {
     uint64 units = 0
     while load16(w + units * 2) != 0 { units = units + 1 }
@@ -113,14 +117,18 @@ fn apk_wide_arg(uint64 w, uint64 idx) -> uint64 {
         w = w + 2
         c = load16(w)
     }
+    store8(o, 0)
+    uint64 same = 1
     uint64 n = 1
-    while n <= idx {
+    while 1 == 1 {
         while c == 32 || c == 9 { w = w + 2; c = load16(w) }
         if c == 0 { break }
         q = 0
-        o = out
+        uint64 a = 0                  // where argument n of argv is compared next, 0 when it no longer is
+        if n < cli_argc { a = cli_argv_at(n) }
         while 1 == 1 {
             uint64 bs = 0
+            if c == 92 { a = 0 }
             while c == 92 { bs = bs + 1; w = w + 2; c = load16(w) }
             uint64 literal = 1
             if c == 34 {
@@ -129,22 +137,28 @@ fn apk_wide_arg(uint64 w, uint64 idx) -> uint64 {
                 }
                 bs = bs >> 1
             }
-            while bs != 0 { store8(o, 92); o = o + 1; bs = bs - 1 }
+            while bs != 0 { if n == idx { store8(o, 92); o = o + 1 }; bs = bs - 1 }
             if c == 0 || (q == 0 && (c == 32 || c == 9)) { break }
             if literal == 1 {
+                if c == 34 || c >= 0x80 { a = 0 }
+                if a != 0 {
+                    if load8(a) == c { a = a + 1 } else { same = 0; a = 0 }
+                }
                 if (c & 0xFC00) == 0xD800 && (load16(w + 2) & 0xFC00) == 0xDC00 {
                     c = 0x10000 + ((c & 0x3FF) << 10) + (load16(w + 2) & 0x3FF)
                     w = w + 2
                 }
-                o = apk_put_utf8(o, c)
+                if n == idx { o = apk_put_utf8(o, c) }
             }
             w = w + 2
             c = load16(w)
         }
+        if a != 0 { if load8(a) != 0 { same = 0 } }
+        if n == idx { store8(o, 0) }
         n = n + 1
     }
-    if n <= idx { o = out }
-    store8(o, 0)
+    if n != cli_argc { same = 0 }
+    apk_wide_same = same
     return out
 }
 
@@ -314,6 +328,7 @@ fn apk_add_asset(uint64 spec, uint64 text) {
         write(2, "error: --apk-asset requires <host_path>:<apk_path>\n", 51)
         fatal_exit()
     }
+    if axml_utf16_units(text + tcolon + 1) == 0xFFFFFFFF { apk_refuse("--apk-asset", "the name in the APK is not valid UTF-8", text + tcolon + 1) }
     // A ZIP directory record -- 46 bytes and the name -- is at most 65535 bytes long (#453).
     if str_len(text + tcolon + 1) > 65489 {
         apk_refuse("--apk-asset", "the name in the APK is longer than 65489 bytes, the most a ZIP entry holds", text + tcolon + 1)
@@ -631,27 +646,39 @@ fn apk_default_key_path() -> uint64 {
     return apk_join(d, "/apk-signing.key")
 }
 
-// The size of the file, or 0xFFFFFFFF when it cannot be opened.
-fn apk_key_size(uint64 path) -> uint64 {
+// What is at the path of the key. 0: as long as a key is. 1: shorter, and all of it hex characters (or nothing), as a
+// key that another krc is writing at this moment, or that was cut off. 2: not a key (a directory, say). 3: it cannot be
+// opened.
+fn apk_key_state(uint64 path) -> uint64 {
     uint64 fd = file_open(path, 0)
-    if fd > 0x7FFFFFFF { return 0xFFFFFFFF }
+    if fd > 0x7FFFFFFF { return 3 }
     uint64 n = file_size(fd)
+    if n > 64 { n = 64 }
+    u8[64] b
+    uint64 got = file_read(fd, b, n)
     file_close(fd)
-    if n > 0xFFFFFFFE { return 0 }
-    return n
+    if got > n { return 2 }                                // the read failed
+    if n == 32 || n == 64 { return 0 }                     // 32: a raw key, as --apk-key takes
+    uint64 i = 0
+    while i < got {
+        if apk_hex_nibble(load8(b + i)) == 0xFF { return 2 }
+        i = i + 1
+    }
+    return 1
 }
 
-// 1 when there is no such file, 0 when it is there or that cannot be told (no permission, say).
-fn apk_key_absent(uint64 path) -> uint64 {
+// Why the file cannot be opened. 0: it can. 1: there is none. 2: a directory of its path is a file. 3: something else
+// (no permission, say).
+fn apk_key_missing(uint64 path) -> uint64 {
     uint64 fd = file_open(path, 0)
     if fd <= 0x7FFFFFFF { file_close(fd); return 0 }
     uint64 e = (0 - fd) & 0xFFFFFFFF
     if get_target_os() == 2 {
         if get_arch_id() != 15 { e = _kr_w32_GetLastError() & 0xFFFFFFFF }
         if e == 3 { return 1 }                             // PATH_NOT_FOUND
-    }
+    } else if e == 20 { return 2 }                         // ENOTDIR
     if e == 2 { return 1 }                                 // ENOENT, FILE_NOT_FOUND
-    return 0
+    return 3
 }
 
 // Without --apk-key: the user's own key, made now if there is none. Says which key signs, every time.
@@ -669,8 +696,9 @@ fn apk_default_key(uint64 out32) {
         apk_say("error: --emit=apk: no home directory to keep a signing key in; make a key with --apk-keygen=<file> and pass it with --apk-key=<file>\n")
         fatal_exit()
     }
-    uint64 sz = apk_key_size(path)
-    if apk_key_absent(path) != 0 {
+    uint64 gone = apk_key_missing(path)
+    if gone == 2 { apk_refuse("--emit=apk", "the directory for your signing key is not a directory (pass a key with --apk-key=<file>)", path) }
+    if gone == 1 {
         uint64 ci = apk_env("CI=")
         if ci != 0 {
             if load8(ci) != 0 {
@@ -682,20 +710,21 @@ fn apk_default_key(uint64 out32) {
         uint64 r = apk_make_key(path)
         if r == 0 { apk_refuse("--emit=apk", "cannot create a signing key (pass one with --apk-key=<file>)", path) }
         if r == 1 {
-            sz = 65
             apk_say("note: created your APK signing key: ")
             apk_say(path)
             apk_say("\nnote: BACK IT UP. Without this file you cannot update the apps you sign with it; whoever has it can.\n")
         }
     }
     uint64 w = 0
-    while w < 40 && (sz == 0xFFFFFFFF || (sz < 64 && sz != 32)) {      // 32: a raw key, as --apk-key takes
+    uint64 state = apk_key_state(path)
+    while w < 40 && (state == 1 || state == 3) {
         apk_wait_50ms()
-        sz = apk_key_size(path)
+        state = apk_key_state(path)
         w = w + 1
     }
-    if sz == 0xFFFFFFFF { apk_refuse("--emit=apk", "cannot read your signing key", path) }
-    if sz < 64 && sz != 32 {
+    if state == 3 { apk_refuse("--emit=apk", "cannot read your signing key", path) }
+    if state == 2 { apk_refuse("--emit=apk", "this is not a signing key (a file of 64 hex characters or of 32 raw bytes)", path) }
+    if state == 1 {
         apk_refuse("--emit=apk", "your signing key is cut off: put your backup in its place, or delete it if you never signed an app with it", path)
     }
     apk_load_priv_key(path, out32)

@@ -80,6 +80,10 @@ def main():
                       ("too large", b"\xf4\x90\x80\x80"), ("latin-1", b"caf\xe9")]:
         rc, err = apk(b"--apk-label=" + raw)
         check(f"not UTF-8, {name}", (rc, "--apk-label: not valid UTF-8" in err, os.path.exists(f("o.apk"))), (1, True, False))
+        rc, err = apk(b"--apk-asset=" + os.fsencode(f("icon.png")) + b":assets/" + raw)
+        check(f"asset name not UTF-8, {name}", (rc, "--apk-asset: the name in the APK is not valid UTF-8" in err, os.path.exists(f("o.apk"))), (1, True, False))
+    rc, err = apk("--apk-asset=" + f("icon.png") + ":assets/Ωμέγα 🚀")
+    check("asset name in UTF-8", (rc, "assets/Ωμέγα 🚀".encode() in open(f("o.apk"), "rb").read()), (0, True))
     for what, label, ok in [("32767 letters", "a" * 32767, True), ("32768 letters", "a" * 32768, False),
                             ("16383 emoji", "🚀" * 16383, True), ("16384 emoji", "🚀" * 16384, False),
                             ("32767 Greek letters", "Ω" * 32767, True)]:
@@ -97,8 +101,12 @@ def main():
         rc, err = apk("--apk-label-file=" + f("label"))
         if want is None: check(f"label file, {name}", (rc, "--apk-label-file: " in err, os.path.exists(f("o.apk"))), (1, True, False))
         else: check(f"label file, {name}", (rc, rc == 0 and strings()[23]), (0, want))
-    open(f("label"), "wb").write("Ω".encode("utf-16"))
-    check("label file, UTF-16: what to do", "save it as UTF-8" in apk("--apk-label-file=" + f("label"))[1])
+    for order in "le", "be":
+        open(f("label"), "wb").write("\ufeffΩ".encode("utf-16-" + order))
+        check(f"label file, UTF-16 {order}: what to do", "save it as UTF-8" in apk("--apk-label-file=" + f("label"))[1])
+    open(f("label"), "w").write("One")
+    rc, err = apk("--apk-label-file=" + f("label"), b"--apk-label=\xff")
+    check("--apk-label after --apk-label-file", (rc, "--apk-label: " in err), (1, True))
     rc, err = apk("--apk-label-file=" + f("none"))
     check("label file, missing", (rc, "cannot open file" in err), (1, True))
 

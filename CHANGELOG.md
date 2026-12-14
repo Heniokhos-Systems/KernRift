@@ -35,11 +35,13 @@ Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 - **APK labels are read as UTF-8 (#486)** — each byte of `--apk-label`, `--apk-version-name` and `--apk-perm` became one
   character, so `Καφές` came out garbled. Bytes that are not UTF-8 are an error. On Windows `krc` now takes this text,
   the package name and the names of assets in the APK from the UTF-16 command line: in the ANSI code page `Ω` had
-  become `O` and `日本` `??`. The new `--apk-label-file=<file>` takes the label from a UTF-8 file, on every system.
+  become `O` and `日本` `??`. When a letter became a quote or a blank there, so that the arguments are split elsewhere, it
+  stops. The new `--apk-label-file=<file>` takes the label from a UTF-8 file, on every system.
 - **More APK inputs that gave a wrong result with exit 0 are errors** — two files of one name in the APK (two
-  `--apk-asset`s, or one named like a file `krc` writes itself), and an `--apk-version-code` or `--apk-min-sdk` that is
-  not a decimal number (`12abc` was 12, an empty value the default) or is 0 (it was replaced by the default, #498). A key file must hold one whole key: half a hex key
-  was taken for a raw one, and what followed 64 hex characters was ignored. `krc` warns when others can read the file.
+  `--apk-asset`s, or one named like a file `krc` writes itself), an asset name that is not UTF-8, and an
+  `--apk-version-code` or `--apk-min-sdk` that is not a decimal number (`12abc` was 12, an empty value the default) or is
+  0 (it was replaced by the default, #498). A key file must hold one whole key: half a hex key was taken for a raw one,
+  and what followed 64 hex characters was ignored. `krc` warns when others can read the file.
 - **`--apk-asset` takes a Windows path with a drive** — `C:\art\a.png:assets/a.png` was read as the file `C`.
 - **`--apk-pkg` must be a package name Android accepts (#492)** — others gave an APK that no device installs, with exit 0.
 
