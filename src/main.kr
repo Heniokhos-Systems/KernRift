@@ -11681,6 +11681,7 @@ fn main() {
     }
 
     // After the loop, so that an argument krc does not know stops them too
+    if apk_keygen_path != 0 || apk_info_path != 0 { apk_check_backup(0) }
     if apk_keygen_path != 0 { apk_cmd_keygen(apk_keygen_path); exit(0) }
     if apk_info_path != 0 { apk_cmd_key_info(apk_info_path); exit(0) }
 

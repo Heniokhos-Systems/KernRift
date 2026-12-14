@@ -272,7 +272,7 @@ for flags in (MOST, [*MORE, "--apk-v1"], MORE):
     check(f"signatures and ZIP structure, {len(flags)} options", r.stdout, "OK\n")
 
 # ---- paths ----
-for p in ("files2/key", "cache2/x", "filesx", "library", "shared_prefs/x.xml", ".hidden", "a.b/.c", "x" * 200): check(f"secret {p[:20]}", apk(SECRET + p), (0, "", True))
+for p in ("files2/key", "cache2/x", "filesx", "library", "shared_prefs/x.xml", "databases/x", "databases2", "shared_prefs2", ".hidden", "a.b/.c", "x" * 200): check(f"secret {p[:20]}", apk(SECRET + p), (0, "", True))
 for p in ("files", ".hidden", "a.b", "a/.b/c.", "x" * 200): check(f"exclude {p[:20]}", apk(EX + p), (0, "", True))
 REL = "the path must be relative, without `.`, `..`, `//` or a `/` at its end"
 SIGNS = "only printable ASCII characters other than < > & \" ' \\ are allowed"
@@ -280,11 +280,15 @@ for opt in (EX, SECRET):
     bad = [("", "the path is empty"), ("x" * 201, "longer than 200 bytes")]
     bad += [(p, REL) for p in ("/a", "/", ".", "./a", "a/.", "a/./b", "..", "../a", "a/..", "a/../b", "a..b", "..a", "a//b", "a/")]
     bad += [(p, SIGNS) for p in ("a<", "a>", "a&b", 'a"', "a'", "a\\b", "a\tb", "a\nb", "a\x7f", "é", "Ω/x")]
+    bad += [(p, "Android takes `*` for a part of the name, not for a wildcard") for p in ("*", "*.apk", "a/*", "a*b")]
     for p, why in bad:
         rc, err, out = apk(opt + p)
         check(f"{opt}{p[:20]!r}", (rc, err.startswith(f"error: {opt[:-1]}: {why}"), out), (1, True, False))
 for p in ("files", "files/a", "no_backup/k", "no_backup", "cache/x", "code_cache/x", "lib", "lib/x"):
     check(f"secret {p}", apk(SECRET + p), (1, f"error: --apk-backup-secret: Android backs up files/ by other rules, and no_backup/, cache/, code_cache/ and lib/ never: '{p}'", False))
+for p in ("databases", "shared_prefs"):
+    check(f"secret {p}", apk(SECRET + p), (1, f"error: --apk-backup-secret: Android does not back up this directory as a whole; name a file in it: '{p}'", False))
+    check(f"exclude {p}", apk(EX + p), (0, "", True))
 
 # ---- options ----
 ONLY = "error: --apk-backup-exclude, --apk-backup-secret and --apk-backup-secret-transfer are only for --emit=apk"
@@ -300,6 +304,9 @@ for o in (EX + "std", SECRET + "a"):
     check(f"{o}: check", run("check", o, "a.kr"), (1, ONLY, False))
     check(f"{o}: check --emit=apk", run("check", "--emit=apk", o, "a.kr"), (1, ONLY, False))
     check(f"{o}: a fat binary", run(o, "a.kr", "-o", "o.apk"), (1, ONLY, False))
+for o in (EX + "std", SECRET + "a", MOVE):
+    check(f"{o}: a new key", run("--apk-keygen=new.key", o, out="new.key"), (1, ONLY, False))
+    check(f"{o}: a key's certificate", run("--emit=apk", o, "--apk-key-info=key"), (1, ONLY, False))
 check("the transfer alone, not an APK", run("--arch=arm64", MOVE, "a.kr", "-o", "o.apk"), (1, ONLY, False))
 
 # ---- names ----

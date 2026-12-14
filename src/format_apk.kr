@@ -422,6 +422,7 @@ fn apk_check_backup_path(uint64 flag, uint64 s) {
         if i < n && (c < 32 || c > 126 || c == 60 || c == 62 || c == 38 || c == 34 || c == 39 || c == 92) {
             apk_refuse(flag, "only printable ASCII characters other than < > & \" ' \\ are allowed", s)
         }
+        if c == 42 { apk_refuse(flag, "Android takes `*` for a part of the name, not for a wildcard", s) }
         i = i + 1
     }
     i = 0
@@ -469,6 +470,9 @@ fn apk_set_backup_secret(uint64 s) {
     if apk_cfg_bk_secret != 0 { apk_refuse(flag, "there can be only one", s) }
     if (apk_path_in(s, "files") | apk_path_in(s, "no_backup") | apk_path_in(s, "cache") | apk_path_in(s, "code_cache") | apk_path_in(s, "lib")) != 0 {
         apk_refuse(flag, "Android backs up files/ by other rules, and no_backup/, cache/, code_cache/ and lib/ never", s)
+    }
+    if (str_eq_full(s, "databases") | str_eq_full(s, "shared_prefs")) != 0 {
+        apk_refuse(flag, "Android does not back up this directory as a whole; name a file in it", s)
     }
     apk_cfg_bk_secret = s
 }

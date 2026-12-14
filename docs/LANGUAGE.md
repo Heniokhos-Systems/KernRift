@@ -3977,9 +3977,12 @@ krc --emit=apk --apk-backup-exclude=downloads --apk-backup-secret=private/login.
 - The secret goes into a cloud backup only when that is encrypted with the user's screen lock. On Android 9 to 11 an
   unencrypted backup leaves the secret out. From Android 12 on the app has no cloud backup at all without encryption. Android
   6 to 8.1 cannot tell the difference, so the secret is never backed up there.
+- Android 5 knows no such rules: `adb backup` copies everything there, `no_backup/` included.
 - A secret in `files/` would be backed up like the rest of it, and one in `no_backup/`, `cache/`, `code_cache/` or `lib/`
-  never, so both are errors: give it a directory of its own in the data directory.
-- A path is at most 200 printable ASCII characters, without `<`, `>`, `&`, `"`, `'`, `\` and `..`.
+  never, so both are errors: give it a directory of its own in the data directory. `databases` and `shared_prefs` as a
+  whole are errors too, since Android does not back them up by this rule; a file in them is fine.
+- A path is at most 200 printable ASCII characters, without `<`, `>`, `&`, `"`, `'`, `\` and `..`. There are no wildcards:
+  Android would look for a file named `*.apk`, so a `*` is an error.
 - The rules are in `res/xml/backup.xml`, `res/xml-v28/backup.xml` and `res/xml/extraction.xml`. A phone maker's own transfer
   app may not follow them. A transfer to another platform (Android 17) takes nothing.
 
