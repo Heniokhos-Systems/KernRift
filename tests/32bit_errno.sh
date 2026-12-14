@@ -236,6 +236,12 @@ row "E21_and_or_float_errno_negative" "$FX/logic_wide.kr" 42 - "$ALL"
 # E22. A type alias resolved by size: one word for an alias of uint64, an integer for one of f64.
 row "E22_wide_alias" "$FX/alias.kr" 42 "5:7 5:7 5:7 5:7 0:9 5:8 10:15 5:7 0:7 0:0 5:7 0:0 5:7 1 16 11111 " "$ALL"
 
+# E22l. The alias on one line, the name it declares on the next; and an alias used as a name.
+row "E22l_alias_on_its_own_line" "$FX/alias_lines.kr" 42 "156555 15551555551 023 615738 " "$ALL"
+# E22g. A type parameter with the name of an alias is not the alias. `100`: an inlined 64-bit
+# argument is passed on whole, a called generic takes one word.
+row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 4294967280 4294967280 111 100 1155 55 " "$ALL"
+
 # E23. `n - 1` with n = 0 is the number `0 - 1` is, however it gets to 64 bits.
 row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "42 0 " "$ALL"
 row "E23o_subtraction_below_zero_O0" "$FX/sub_wide.kr" 42 "42 0 " "$ALL" --O0

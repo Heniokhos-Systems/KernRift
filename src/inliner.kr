@@ -477,11 +477,19 @@ fn inline_param_index(uint64 fn_node, uint64 pname_tok) -> uint64 {
 // a width: a call cuts a 64-bit argument down to a uint32 parameter, widens a
 // 32-bit one to a uint64 parameter, and does the same to its result. Wrap
 // `expr` so that the inlined copy converts where the call would have.
-// Floats and structs are not integers and pass through unchanged.
+// Floats and structs are not integers and pass through unchanged. So do a type
+// parameter, which has no width, and an alias of a 64-bit or float type that the
+// parser left as a name (p_wide_aliases retags the uses it recognises): better
+// not converted than cut.
 fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok) -> uint64 {
     if target_word_size() != 4 || expr == 0 { return expr }
     if kind >= 94 && kind <= 96 { return expr }
     if kind == 1 && struct_lookup(type_tok) != 0xFFFFFFFF { return expr }
+    if kind == 1 {
+        if p_is_type_param(type_tok) != 0 { return expr }
+        uint64 ak = type_alias_kind(type_tok)
+        if ak == 83 || ak == 87 || (ak >= 94 && ak <= 96) { return expr }
+    }
     uint64 w = ast_alloc(AstKind.IntCoerce)
     if w == 0 { return 0 }
     uint32 child = expr

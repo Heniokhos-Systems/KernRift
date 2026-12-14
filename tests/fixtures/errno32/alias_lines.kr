@@ -1,0 +1,88 @@
+// An alias and the name it declares may stand on different lines (#451).
+import "../../../std/io.kr"
+type Real = f64
+type Big = uint64
+fn over(
+    Real
+    t) -> uint32 { return t > 2.0 }
+fn hi(
+    Big
+    t) -> uint32 { return t >> 32 }
+fn hi2(uint32 k, Late
+    t) -> uint32 { return (t >> 32) + k }
+@export fn xhi(
+    Big
+    t) -> uint32 { return t >> 32 }
+fn back(uint64 a)
+    ->
+    Big
+{ return a }
+fn builtin(addr
+    t) -> uint32 { return t >> 32 }
+struct S { uint32 b
+    Big
+    c
+    Late
+    d }
+static Real
+    g
+static Late
+    h
+const Big
+    C = 0x500000001
+static Big
+    [2] a1
+static Big[2]
+    a2
+// Here the alias is the NAME, after a type at the end of a line.
+struct N { uint32 z  uint32
+    Real
+    Real2 q }
+type Real2 = f64
+enum E { Big Real
+    Late
+    Last }
+struct P { uint32 k }
+struct M { uint32 z  P
+    Real
+    Real2 q }
+
+fn main() -> uint32 {
+    Real
+    x = 3.5
+    uint32 one = x > 2.0
+    Big
+    y = 0x500000001
+    print(over(3.5)) print(hi(y)) print(hi2(1, y)) print(xhi(y)) print(back(y) >> 32) print(builtin(y))
+    S s  s.c = y  s.d = y
+    g = 2.1  h = y  a1[1] = y  a2[1] = y
+    print_str(" ") print(one) print(y >> 32) print(s.c >> 32) print(s.d >> 32) print(g == 2.1) print(h >> 32)
+    print(C >> 32) print(a1[1] >> 32) print(a2[1] >> 32)
+    N n  n.Real = 6  n.q = 4.5
+    M m  m.Real.k = 5  m.q = 4.5
+    print(m.Real.k) print(m.q == 4.5)
+    uint64 w = a1[1]
+    Big
+    z = w
+    // A variable with the name of an alias that is declared further down: an expression, then an assignment.
+    uint64 Late = 3
+    uint64 v = 1
+    Late
+    v = Late + 4
+    print_str(" ") print(E.Big) print(E.Late) print(E.Last) print_str(" ") print(n.Real) print(n.q == 4.5) print(z >> 32) print(v)
+    // `Big2` is the name here as well.
+    uint32
+    Big2
+    v = 9
+    Big2 = 3
+    uint32[2]
+    Real2
+    v = 8
+    uint64 pa = Real2
+    unsafe { *((pa + 4) as uint32) = v }
+    print(Big2) print(Real2[1])
+    println_str("")
+    return 42
+}
+type Late = uint64
+type Big2 = uint64

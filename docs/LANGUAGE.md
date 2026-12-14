@@ -160,6 +160,13 @@ except in an explicit type position such as `f"{sizeof(byte)}"`. The limits:
   statement on the same line (`addr  x = 1`) reads as a declaration (measured:
   a `redefinition` error, or a new variable with the same value). Such a
   statement does nothing; put the next statement on its own line.
+
+A `type` alias of your own (`type Big = uint64`) may stand on one line and the
+name it declares on the next, as a built-in type may. In a function body, once
+the alias is declared, its name followed by another name is always a
+declaration, line break or not: `Big` on a line and `x = 1` on the next declare
+`x`, even where a variable is called `Big` too.
+
 Floating-point types keep their declared width (f32 in 32-bit slots, f64 in
 64-bit slots) and are tracked through the IR with a per-vreg "fkind" tag so
 the emitter picks the right load/store/convert instructions.
@@ -726,7 +733,9 @@ every scalar is a 64-bit slot, so `T` is effectively `u64` at codegen
 time. There is no monomorphization and no type checking across
 instantiations — `max_t(3, 42)` and `max_t(struct_ptr_a, struct_ptr_b)`
 compile to the same machine code. Use the syntax when it makes the
-caller clearer; don't rely on it for type safety.
+caller clearer; don't rely on it for type safety. In its function, a type
+parameter hides a `type` alias of the same name. On a 32-bit target a generic
+that is called takes and returns one 32-bit word per `T`.
 
 ### Tuple return and destructure (2 or 3 elements)
 

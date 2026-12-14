@@ -49,8 +49,9 @@ parameter, result, variable, `static` or field declared `Big` had 32 bits and lo
 alias of `int64` is signed now: with `type Sg = int64` and `Sg a` = −5, `a < 0` is true, and `>>` and `/` keep the sign. An
 alias of `f32` or `f64` was an integer: a `static` or field of type `Real` (`type Real = f64`) lost half of its bits, and
 `a > 2.0` in an exported function with a parameter `Real a` was false for 3.5. The checks for `f32` and `f64` apply to
-their aliases as well, so `Real x = 1` is refused as `f64 x = 1` is. Rebuild programs that use such an alias; a struct with
-one has another layout and size now.
+their aliases as well, so `Real x = 1` is refused as `f64 x = 1` is. The alias may stand on the line before the name, and a
+type parameter `T` of a generic function is not an alias `T`. Rebuild programs that use such an alias; a struct with one has
+another layout and size now.
 
 **32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
 the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
