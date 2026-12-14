@@ -77,6 +77,17 @@ run: wine a.exe                             # REPORT
 #py subprocess.run("wine a.exe", shell=True)        # REPORT
 #py os.execvp("wine", argv)                 # REPORT
 #py w = shutil.which("wine")                # REPORT
+W=/usr/bin/wine; $W a.exe                   # REPORT
+W="/usr/bin/wine64"                         # REPORT
+export W=wine                               # REPORT
+a && W=wine                                 # REPORT
+for w in wine wine64; do $w a.exe; done     # REPORT
+for w in "$a" /opt/wine/bin/wine; do b; done        # REPORT
+function run { wine a.exe; }                # REPORT
+function run() { wine a.exe; }              # REPORT
+run() { wine a.exe; }                       # REPORT
+coproc wine a.exe                           # REPORT
+coproc W { wine a.exe; }                    # REPORT
 # wine a.exe
 echo "wine a.exe"
 echo 'a; wine a.exe'
@@ -85,6 +96,10 @@ echo "no wine"; a
 [ -z "$KR_WINE" ] && a
 [ "$RUNNER" = wine ] && a
 RUNNER=wine
+T10_RUNNER=wine a
+for w in a b; do wine_na; done
+W=$D/wine/a
+function wine_na { a; }
 export KR_WINE="$x"
 if command -v wine > /dev/null 2>&1; then a; fi
 command -v wine > /dev/null || exit 2

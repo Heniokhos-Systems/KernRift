@@ -8,7 +8,7 @@ mkdir -p "$D/nobox" "$D/opt/bin" "$D/deb/bin" "$D/deb/lib/arch/wine" "$D/none"
 cat > "$D/stand-in" <<'S'
 #!/bin/bash
 [ "$1" != sleep ] || { echo $$ > "$2"; exec sleep 100; }
-echo "[${DISPLAY-}${WAYLAND_DISPLAY-}] $XDG_RUNTIME_DIR $* $(cat) $(ls -d /dev/dri /dev/kfd 2> /dev/null)"; exit 42
+echo "[${DISPLAY-}${WAYLAND_DISPLAY-}] $XDG_RUNTIME_DIR $* $(cat) $(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null)"; exit 42
 S
 printf '#!/bin/bash\nexit 1\n' > "$D/nobox/bwrap"; chmod +x "$D/stand-in" "$D/nobox/bwrap"
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0 KR_WINE_REAL="$D/stand-in"
@@ -19,7 +19,7 @@ run() {   # NAME WANT COMMAND...: the status and output of the helper
     out=$(echo in | "$@" "$H/wine" a "b  c" 2>&1); out="$? $out"
     [[ $out == $want ]] || bad "$name: '$out', want '$want'"
 }
-gpu=$(ls -d /dev/dri /dev/kfd 2> /dev/null)
+gpu=$(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null)
 box=""; bwrap --bind / / --dev /dev true > /dev/null 2>&1 && box=1
 [ -z "$box" ] && [ -n "$gpu" ] || run "as it is here" "$ran" env
 if [ -n "$gpu" ]; then run "no bwrap, a GPU" "126 *not started: bwrap does not work here*" env PATH="$D/nobox:$PATH"
@@ -27,12 +27,12 @@ else run "no bwrap, no GPU" "$ran" env PATH="$D/nobox:$PATH"; fi
 if [ -n "$box" ]; then   # the same in a /dev of our own: no GPU, then an empty directory or file for one
     run "no bwrap, no GPU (made)" "$ran" bwrap --bind / / --dev /dev env PATH="$D/nobox:$PATH"
     run "no bwrap, /dev/dri (made)" "126 *" bwrap --bind / / --dev /dev --dir /dev/dri env PATH="$D/nobox:$PATH"
-    run "no bwrap, /dev/kfd (made)" "126 *" bwrap --bind / / --dev /dev --ro-bind /dev/null /dev/kfd env PATH="$D/nobox:$PATH"
+    for d in kfd dxg nvidia0; do run "no bwrap, /dev/$d (made)" "126 *" bwrap --bind / / --dev /dev --ro-bind /dev/null /dev/$d env PATH="$D/nobox:$PATH"; done
 fi
 
 ln -sf "$H/wine" "$D/link"
-for s in wine wineserver; do
-    for r in "$H/wine" "$H/../wine/wine" "$D/link" ""; do
+for s in wine wineserver; do   # WINE-START-OK
+    for r in "$H/wine" "$H/../wine/wine" "$D/link" wine ""; do   # WINE-START-OK
         out=$(PATH="$H:$PATH" KR_WINE_REAL=$r timeout 10 "$H/$s" x 2>&1); rc=$?
         [ $rc = 126 ] && [[ $out == *"is this helper"* ]] || bad "$s with KR_WINE_REAL='$r' and itself in PATH: rc $rc '${out:0:80}', want an error"
     done
