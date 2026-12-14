@@ -1,18 +1,19 @@
 # Prints file:line of every line of a shell script, Python script, workflow or
-# Makefile that starts Wine, or looks it up to start it, without
-# tests/helpers/wine/wine. Run it with shell_strip.awk before it. Row
+# Makefile that starts Wine, looks it up to start it, or puts its name into a
+# variable for that, without tests/helpers/wine/wine. Run it with shell_strip.awk before it. Row
 # no_display_no_gpu_for_pe_programs; the spellings it must and must not report
 # are in tests/fixtures/wine_start.txt. A line that may is marked WINE-START-OK.
 #
 # A filter over lines, not a parser. What it does not see: wine in a string that
-# is run later (eval, sh -c "...", a one-line Python command string that does not
+# is run later (eval, trap, sh -c "...", a one-line Python command string that does not
 # begin with it), a name put together from parts, a Python list over several
-# lines, a command that begins with a wrapper that is not in WRAP, and other
+# lines, a variable that gets its value with read, printf -v or from an array or
+# another file, a command that begins with a wrapper that is not in WRAP, and other
 # programs of Wine (wineboot, wineconsole, winecfg).
 BEGIN {
     Q = "[\"']"; NAME = "wine(64|32)?(-stable|-staging|-development)?"
     WINE = "^(([^ \t]*/)?" NAME "|\\$\\{?KR_WINE(_REAL)?([:}].*)?)$"
-    WORD = "^(if|while|until|then|do|else|elif|!|\\{|run:|[A-Za-z_][A-Za-z0-9_]*\\+?=.*|[0-9&]*[<>].*)$"
+    WORD = "^(if|while|until|then|do|else|elif|coproc|!|\\{|run:|[A-Za-z_][A-Za-z0-9_]*\\+?=.*|[0-9&]*[<>].*)$"
     WRAP = "^(([^ \t]*/)?(timeout|env|nice|setsid|stdbuf|nohup|sudo|xargs|xvfb-run|setpriv|strace)|time|exec|command|builtin)$"
     ARG = "^(-.*|[0-9.]+[smhd]?|[A-Z]+[0-9]*)$"   # of a wrapper: an option, a duration, a signal
 }
@@ -35,6 +36,14 @@ function starts(c,   w, n, i, wrap) {   # does the simple command c start Wine?
     }
     return 0
 }
+function named(c,   w, n, i) {   # does c put Wine's name into a variable: W=wine, for w in wine wine64? RUNNER=wine says which one ran
+    n = split(c, w, /[ \t]+/); i = 1
+    while (i <= n && (w[i] == "" || w[i] ~ /^(then|do|else|\{|export|local|declare|readonly|-.*)$/)) i++
+    if (w[i] == "for" && w[i + 2] == "in") { for (i += 3; i <= n; i++) if (w[i] ~ WINE) return 1; return 0 }
+    for (; i <= n && w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/; i++)
+        if (w[i] !~ /^[A-Za-z0-9_]*RUNNER[A-Za-z0-9_]*=/ && substr(w[i], index(w[i], "=") + 1) ~ ("^([^ \t]*/)?" NAME "$") && w[i] !~ /helpers\/wine\/wine$/) return 1
+    return 0
+}
 /WINE-START-OK/ { next }
 FILENAME ~ /\.py$/ || /^#py / {
     sub(/^#py /, "")
@@ -46,8 +55,9 @@ FILENAME ~ /\.py$/ || /^#py / {
 {
     line = strip(unquote($0)); sub(/^[ \t]*[-@+]+/, "", line)
     hit = line ~ /(^|[^A-Za-z0-9_])which wine|[(`][ \t]*(command -v|type -[pP]) wine/
+    gsub(/(function|coproc)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+\{/, "\n", line)
     gsub(/[<>]&|&>/, ">", line); gsub(/[<>]+[ \t]+/, ">", line); gsub(/\$?\(|`|\)[^ \t;|&]*|;|\||&/, "\n", line)
     n = split(line, cmd, "\n")
-    for (k = 1; k <= n; k++) if (starts(cmd[k])) hit = 1
+    for (k = 1; k <= n; k++) if (starts(cmd[k]) || named(cmd[k])) hit = 1
     if (hit) print FILENAME ":" FNR
 }

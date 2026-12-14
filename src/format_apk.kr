@@ -56,20 +56,31 @@ fn apk_arg_text(uint64 idx, uint64 skip) -> uint64 {
 
 // The address of GetCommandLineW on 32-bit Windows, 0 when it is not found. krc imports neither it nor GetProcAddress
 // there, so this reads the headers in memory: krc's import table (its image has no relocations and is at 0x400000) has
-// the address of a function of kernel32 (or kernelbase, which has it too). That DLL begins at the next "MZ" below it and
-// lists its exports by name.
+// the address of GetCommandLineA in kernel32 (or kernelbase, which has both too). That DLL begins at the next header
+// ("MZ", and "PE" where it says) below it and lists its exports by name. An address inside that list is not code but the
+// name of a function of another DLL.
 // No assembler for this: --emit=obj and --emit=asm compile every function for every target.
 fn apk_wide_fn32() -> uint64 {
     uint64 m = 0x400000
     m = m + load32(m + load32(m + 0x3C) + 0x80)                 // the first import descriptor: kernel32
-    m = load32(0x400000 + load32(m + 16)) & 0xFFFF0000
-    while load16(m) != 0x5A4D { m = m - 0x10000 }
-    uint64 e = m + load32(m + load32(m + 0x3C) + 0x78)          // the export directory
+    m = load32(0x400000 + load32(m + 16) + 40) & 0xFFFF0000     // slot 10, as in codegen_x86.kr
+    uint64 hdr = 0
+    while hdr == 0 {
+        if load16(m) == 0x5A4D {
+            hdr = load32(m + 0x3C)
+            if hdr < 0x1000 && load32(m + hdr) == 0x4550 { break }
+            hdr = 0
+        }
+        m = m - 0x10000
+    }
+    uint64 e = m + load32(m + hdr + 0x78)                       // the export directory
     uint64 n = load32(e + 24)
     uint64 i = 0
     while i < n {
         if str_eq(m + load32(m + load32(e + 32) + i * 4), "GetCommandLineW") != 0 {
-            return m + load32(m + load32(e + 28) + load16(m + load32(e + 36) + i * 2) * 4)
+            uint64 f = m + load32(m + load32(e + 28) + load16(m + load32(e + 36) + i * 2) * 4)
+            if f >= e && f < e + load32(m + hdr + 0x7C) { return 0 }
+            return f
         }
         i = i + 1
     }
