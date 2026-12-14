@@ -196,7 +196,7 @@ The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
 | linux   x86_64 ELF    |  ~453 ms / 2.9 MiB | ~654 ms / 1.8 MiB | **−36 %** size |
-| linux   arm64  ELF    |  ~440 ms / 2.5 MiB | ~663 ms / 1.5 MiB | **−39 %** size |
+| linux   arm64  ELF    |  ~440 ms / 2.6 MiB | ~663 ms / 1.6 MiB | **−39 %** size |
 | **Fat binary (all 8)**| — | **~4.07 s / 6.9 MiB** | (IR all 8 slices) |
 
 The IR path now produces smaller binaries than legacy on both architectures. Two things landed since v2.8.8 to flip the size story: a partial used-callee-save prologue + cross-register spill-reload peephole (v2.8.21 RA work), and v2.8.24's Briggs/George copy coalescer. The function inliner (v2.8.24) also folds pure single-expression callees so DCE can drop the originals.
@@ -458,7 +458,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 103 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.5 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5147 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
+About 104 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.6 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5147 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
 
 | File | Purpose |
 |------|---------|

@@ -1955,6 +1955,17 @@ fn riscv32_nyi(uint64 what) {
     fatal_exit()
 }
 
+// An Android executable (--target=android without --emit=apk or --emit=so) is
+// written for x86_64 and arm64 only.
+fn android_exe_nyi(uint64 a) {
+    if a == 2 { riscv32_nyi("Android image emission") }
+    if a == 3 { xtensa_nyi("Android image emission") }
+    uint64 m = "error: --target=android: no executable for x86; use --emit=apk or --emit=so, or --arch=x86_64 or arm64\n"
+    if a == 4 { m = "error: --target=android: no executable for arm32; use --emit=apk or --emit=so, or --arch=x86_64 or arm64\n" }
+    write(2, m, str_len(m))
+    fatal_exit()
+}
+
 // xtensa (arch==3) backend is a stub during Milestone 1: every arch-dispatch
 // site routes arch==3 here explicitly instead of silently falling through
 // to the riscv32 or x86_64/arm64 arm of a binary if/else. See task 1 audit.
@@ -5043,7 +5054,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 1 {
             emit_elf_header_android_a64()
         } else {
-            riscv32_nyi("Android image emission")
+            android_exe_nyi(arch)
         }
         header_size = 1024
     } else if emit_mode == 5 {
@@ -7317,7 +7328,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             resolve_static_fixups_a64(a_dfoff)
         } else {
             // arch==2 unreachable (Android header site already refused).
-            riscv32_nyi("Android image emission")
+            android_exe_nyi(arch)
         }
         // Patch PT_LOAD RW @288: p_offset, p_vaddr, p_paddr, p_filesz, p_memsz
         patch_u32(296, a_dfoff & 0xFFFFFFFF)
