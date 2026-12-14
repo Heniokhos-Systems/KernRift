@@ -19046,6 +19046,8 @@ for OSP_F in "" --legacy; do
     [ $OSP_RC = 7 ] || OSP_WHY="$OSP_WHY [${OSP_F:-IR}: exit $OSP_RC, want 7]"
     for OSP_A in x86_64 arm64; do
         $KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$DIR/fixtures/os_prune_own_fn.kr" -o "$OSP_BIN" > /dev/null 2>&1 || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: refused]"
+        sed 's/only_os2(3)/no_such_fn(3)/; s/"only_os2_addr"/"no_such_fn"/' "$DIR/fixtures/os_prune_own_fn.kr" > "$OSP_BIN.kr"   # the arm does not count
+        $KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$OSP_BIN.kr" -o "$OSP_BIN" > /dev/null 2>&1 || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: names that no function has, in the arm that never runs, are refused]"
         for OSP_X in 's/== 2 { w = only_os2/== 0 { w = no_such_fn/' 's/== 2 { w = call_ptr(fn_addr("only_os2_addr/== 0 { w = call_ptr(fn_addr("no_such_fn/'; do
             sed "$OSP_X" "$DIR/fixtures/os_prune_own_fn.kr" > "$OSP_BIN.kr"
             OSP_ERR=$($KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$OSP_BIN.kr" -o "$OSP_BIN" 2>&1 >/dev/null) && OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: a live ${OSP_X##*/== 0 { w = } builds]"

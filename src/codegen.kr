@@ -17557,8 +17557,8 @@ fn dce_fn_by_str(uint64 str_tok) -> uint64 {
 // str_tok is a string literal token — content is between quotes
 fn dce_add_by_str(uint64 str_tok) {
     uint64 wfn = dce_fn_by_str(str_tok)
-    // Not found in function map — might be a builtin, ignore
-    if wfn != 0xFFFFFFFF { dce_add(wfn) }
+    // No function of the program: the string, quotes and all, so that fnaddr_is_dead knows that an arm that runs uses it
+    if wfn != 0xFFFFFFFF { dce_add(wfn) } else { dce_add(str_tok) }
 }
 
 // Is the function not compiled because only an arm that never runs here (const_os_cond) uses it? --legacy still emits
@@ -17571,11 +17571,11 @@ fn dead_arm_fn(uint64 name_tok) -> uint64 {
     return 1
 }
 
-// The same for fn_addr("name"); a name that no function of the program has is not one.
+// The same for fn_addr("name"), also when no function of the program has that name.
 @export
 fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
     uint64 wfn = dce_fn_by_str(str_tok)
-    if wfn == 0xFFFFFFFF { return 0 }
+    if wfn == 0xFFFFFFFF { return dead_arm_fn(str_tok) }
     return dead_arm_fn(wfn)
 }
 
