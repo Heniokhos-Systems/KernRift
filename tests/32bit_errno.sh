@@ -316,6 +316,28 @@ if command -v qemu-system-xtensa > /dev/null 2>&1; then
 else skip "E26b_print_64bit_bare_metal on xtensa (qemu-system-xtensa not installed)"; fi
 if [ -z "$E26_BAD" ]; then ok "E26b_print_64bit_bare_metal"; else fail "E26b_print_64bit_bare_metal:$E26_BAD"; fi
 
+# E28. A branch over more than 4 KiB of code, which riscv32 has no single instruction for.
+FARSUM="rc 42 a26d6820b89d6239"   # what the 64-bit targets print
+far() {   # ARCH FLAGS...: the checksum of what the program prints
+    local a=$1; shift
+    rm -f "$TMP/prog"
+    "$KRC" --arch="$a" --target=linux "$@" "$FX/far_branches.kr" -o "$TMP/prog" > /dev/null 2>&1 || { echo build; return; }
+    chmod +x "$TMP/prog"; RC=0
+    timeout 60 $(emu "$a") "$TMP/prog" > "$TMP/out" 2> /dev/null || RC=$?
+    echo "rc $RC $(sha256sum < "$TMP/out" | cut -c1-16)"
+}
+E28_BAD=""
+for A in $ALL; do for F in "" --O0 --no-coalesce; do
+    GOT="$(far "$A" $F)"
+    [ "$GOT" = "$FARSUM" ] || E28_BAD="$E28_BAD [$A $F: $GOT]"
+done; done
+if [ -z "$E28_BAD" ]; then ok "E28_far_branches"; else fail "E28_far_branches:$E28_BAD"; fi
+
+# E29. The sign of a printed int64 takes no basic blocks of its own, so 600 in one function fit.
+{ echo 'fn main() {'; echo '    int64 a = 0 - 5000000000'; for _ in $(seq 600); do echo '    println(a)'; done; echo '    exit(42)'; echo '}'; } > "$TMP/signed600.kr"
+run_one x86 "$TMP/signed600.kr"
+if [ "$RC" = 42 ] && [ "$(sort -u "$TMP/out")" = -5000000000 ] && [ "$(wc -l < "$TMP/out")" = 600 ]; then ok "E29_many_signed_prints"; else fail "E29_many_signed_prints (rc $RC: $(head -c 100 <<< "$OUT"))"; fi
+
 # E27. The message names the architecture that was asked for.
 E27_BAD=""
 for A in x86 arm32; do

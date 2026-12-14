@@ -78,7 +78,8 @@ target now, also with `--target=none`.
   declared with `uint64` parameters, as the reference has them: `println` wrote nothing or crashed. `uint32` parameters worked.
 - Each printed 64-bit value takes more code (about 370 bytes on x86), and a function that prints very many of them can be
   refused where it was not: on riscv32 with `spill offset exceeds imm12 range`, from 80 to 500 values in one function
-  depending on its other variables; on x86 and arm32 with `IR basic block overflow`, from about 450. Split it.
+  depending on its other variables; on x86 and arm32 with `IR basic block overflow`, from about 1000. Split it.
+- riscv32: a branch over more than 4 KiB of code is no longer refused with `B-type branch displacement out of range`.
 
 **arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
 them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.

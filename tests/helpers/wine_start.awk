@@ -21,7 +21,7 @@ function unquote(s,   out, w) {   # "$KR_WINE", "wine", '/usr/bin/wine' without 
     out = ""
     while (match(s, /"[^" \t'`(]*"|'[^' \t"`(]*'/)) {
         w = substr(s, RSTART + 1, RLENGTH - 2)
-        out = out substr(s, 1, RSTART - 1) (w ~ WINE ? w : substr(s, RSTART, RLENGTH)); s = substr(s, RSTART + RLENGTH)
+        out = out substr(s, 1, RSTART - 1) (bare(w) ~ WINE ? w : substr(s, RSTART, RLENGTH)); s = substr(s, RSTART + RLENGTH)
     }
     return out s
 }
@@ -32,16 +32,23 @@ function starts(c,   w, n, i, wrap) {   # does the simple command c start Wine?
         if (wrap == "command" && w[i] ~ /^-[vV]/) return 0
         if (w[i] ~ WRAP) { wrap = w[i]; continue }
         if (wrap != "" && w[i] ~ ARG) continue
-        return w[i] ~ WINE && w[i] !~ /helpers\/wine\/wine$/
+        return bare(w[i]) ~ WINE && bare(w[i]) !~ /helpers\/wine\/wine$/
     }
     return 0
 }
-function named(c,   w, n, i) {   # does c put Wine's name into a variable: W=wine, for w in wine wine64? RUNNER=wine says which one ran
+function bare(v) {   # the default in ${W:-wine}
+    if (v ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+].*\}$/) { sub(/^[^-=+]*[-=+]/, "", v); sub(/\}$/, "", v) }
+    return v
+}
+function named(c,   w, n, i, v) {   # does c put Wine's name into a variable: W=wine, W=${WINE:-wine}, : ${W:=wine}, for w in wine wine64? RUNNER=wine says which one ran
     n = split(c, w, /[ \t]+/); i = 1
-    while (i <= n && (w[i] == "" || w[i] ~ /^(then|do|else|\{|export|local|declare|readonly|-.*)$/)) i++
+    while (i <= n && (w[i] == "" || w[i] ~ /^(then|do|else|\{|export|local|declare|typeset|readonly|-.*)$/)) i++
+    if (w[i] == ":") { for (i++; i <= n; i++) if (w[i] ~ /^\$\{[A-Za-z_][A-Za-z0-9_]*:?=/ && bare(w[i]) ~ ("^([^ \t]*/)?" NAME "$") && bare(w[i]) !~ /helpers\/wine\/wine$/) return 1; return 0 }
     if (w[i] == "for" && w[i + 2] == "in") { for (i += 3; i <= n; i++) if (w[i] ~ WINE) return 1; return 0 }
-    for (; i <= n && w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/; i++)
-        if (w[i] !~ /^[A-Za-z0-9_]*RUNNER[A-Za-z0-9_]*=/ && substr(w[i], index(w[i], "=") + 1) ~ ("^([^ \t]*/)?" NAME "$") && w[i] !~ /helpers\/wine\/wine$/) return 1
+    for (; i <= n && w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/; i++) {
+        v = bare(substr(w[i], index(w[i], "=") + 1))
+        if (w[i] !~ /^[A-Za-z0-9_]*RUNNER[A-Za-z0-9_]*\+?=/ && v ~ ("^([^ \t]*/)?" NAME "$") && v !~ /helpers\/wine\/wine$/) return 1
+    }
     return 0
 }
 /WINE-START-OK/ { next }

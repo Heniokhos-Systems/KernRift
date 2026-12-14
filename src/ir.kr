@@ -6656,6 +6656,15 @@ fn ir_l64_relink(uint64 bb, uint64 idx) {
     unsafe { *((dead_b + 12) as uint32) = z32 }
 }
 
+// Is the newest instruction of bb `v = 63`? ir_legalize_i64 moves what it keeps
+// to new slots, so that is where the constant of the shift now being lowered is.
+fn ir_l64_last_is_63(uint64 v, uint64 bb) -> uint64 {
+    uint64 i = ir_bb_last_insn(bb)
+    if i == 0xFFFFFFFF { return 0 }
+    if ir_insn_opcode(i) == IR_CONST && ir_insn_dest(i) == v && ir_insn_imm(i) == 63 { return 1 }
+    return 0
+}
+
 fn ir_l64_get_hi(uint64 v, uint64 bb) -> uint64 {
     if ir_vreg_i64_get(v) != 0 { return ir_i64_hi(v) }
     uint64 wh = ir_wide_hi(v, bb)
@@ -7109,9 +7118,8 @@ fn ir_legalize_i64() {
                 uint64 th  = ir_new_vreg(); ir_emit(IR_ADD, th, h01, h2, 0, cur_bb)
                 ir_emit(IR_COPY, dest, tl, 0, 0, cur_bb)
                 ir_emit(IR_COPY, d_hi, th, 0, 0, cur_bb)
-            } else if op == IR_SAR && s1_64 != 0 && ir_insn_opcode(idx - 1) == IR_CONST && ir_insn_dest(idx - 1) == s2 && ir_insn_imm(idx - 1) == 63 {
-                // The sign of a printed value (ir_i64_like): its constant is the
-                // instruction before, and no blocks are needed.
+            } else if op == IR_SAR && s1_64 != 0 && ir_l64_last_is_63(s2, cur_bb) != 0 {
+                // The sign of a printed value (ir_i64_like): no blocks are needed.
                 uint64 d_hi = ir_i64_hi(dest)
                 uint64 a_hi = ir_l64_get_hi(s1, cur_bb)
                 uint64 c31 = ir_new_vreg(); ir_emit(IR_CONST, c31, 0, 0, 31, cur_bb)

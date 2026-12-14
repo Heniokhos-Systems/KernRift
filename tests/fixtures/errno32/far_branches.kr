@@ -1,0 +1,70 @@
+// E28: branches over more than 4 KiB of code, both ways and one inside the other, with calls, strings, statics and
+// the address of a function after them; and shifts of an int64 by 63 and by other counts.
+static uint32 calls = 0
+static uint64 last = 7
+fn twice(uint32 x) -> uint32 { calls = calls + 1  return x * 2 }
+@export
+fn many(uint64 u, uint32 skip, uint32 inner) -> uint64 {
+    uint64 n = last
+    uint64 s = " "
+    if skip == 0 {
+        n = n + u + 0  println(n, u)
+        n = n + u + 1  println(n, u)
+        n = n + u + 2  println(n, u)
+        n = n + u + 3  println(n, u)
+        n = n + u + 4  println(n, u)
+        n = n + u + 5  println(n, u)
+        n = n + u + 6  println(n, u)
+        n = n + u + 7  println(n, u)
+        n = n + u + 8  println(n, u)
+        n = n + u + 9  println(n, u)
+        n = n + u + 10  println(n, u)
+        n = n + u + 11  println(n, u)
+        n = n + u + 12  println(n, u)
+        n = n + u + 13  println(n, u)
+        calls = calls + 100
+    } else {
+        n = n + twice(skip)
+    }
+    uint32 i = 0
+    while i < 2 {
+        i = i + 1
+        if i == 2 && inner == 0 { continue }
+        n = n ^ (u << 1)  print(n); print_str(s)
+        n = n ^ (u << 2)  print(n); print_str(s)
+        n = n ^ (u << 3)  print(n); print_str(s)
+        n = n ^ (u << 4)  print(n); print_str(s)
+        n = n ^ (u << 5)  print(n); print_str(s)
+        n = n ^ (u << 1)  print(n); print_str(s)
+        n = n ^ (u << 2)  print(n); print_str(s)
+        n = n ^ (u << 3)  print(n); print_str(s)
+        n = n ^ (u << 4)  print(n); print_str(s)
+        n = n ^ (u << 5)  print(n); print_str(s)
+        n = n ^ (u << 1)  print(n); print_str(s)
+        n = n ^ (u << 2)  print(n); print_str(s)
+        n = n ^ (u << 3)  print(n); print_str(s)
+        n = n ^ (u << 4)  print(n); print_str(s)
+        n = n + twice(i)
+    }
+    uint64 f = fn_addr("twice")
+    n = n + call_ptr(f, 4)
+    last = n
+    return n
+}
+@export
+fn shifts(int64 a, uint32 by) {
+    println(f"{a >> 63} {a >> 5} {a >> by} {a >> 33}")
+}
+fn main() {
+    uint64 u = 1
+    u = (u << 33) + 5
+    println(many(u, 0, 0))
+    println(many(u, 3, 1))
+    println(many(u, 0, 1))
+    println(many(u, 3, 0))
+    println(last, calls)
+    shifts(0 - 1000, 63)
+    shifts(0x500000000, 31)
+    shifts(0 - 0x500000000, 32)
+    exit(42)
+}

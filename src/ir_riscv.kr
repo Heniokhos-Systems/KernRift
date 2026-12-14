@@ -425,9 +425,9 @@ fn rv_sp_add(uint64 n) {
 // range-check, exactly like rv_check_j21 below. Returns the checked,
 // fully-encoded instruction word — the fixup patcher hands it straight to
 // patch_u32 (same check-then-encode shape as arm64's a64_check_b19).
-// Overflow is a HARD ERROR for milestone 1 (small functions): the
-// invert-condition + jal trampoline is a documented future enhancement —
-// never silently truncate a displacement.
+// Overflow is a HARD ERROR, never a truncated displacement: the branches inside
+// one lowering are short, and rv_relax_branches has already turned a branch
+// between blocks that is too far into an inverted one over a jal.
 fn rv_b_checked(uint64 disp, uint64 rs2, uint64 rs1, uint64 f3, uint64 op) -> uint64 {
     uint64 biased = disp + 0x1000
     if biased >= 0x2000 {
@@ -653,19 +653,20 @@ fn rv_in_noc(uint64 off) -> uint64 {
 
 // Translate one pre-compression code offset (which MUST be a 4-byte
 // instruction boundary inside [start, old_end]) to its post-compression
-// offset via the map built by rv_compress_function. A miss here means a
+// offset via the map built by rv_compress_function (unit 4: one entry per
+// instruction word) or rv_relax_branches (unit 2). A miss here means a
 // recorded offset the relayout didn't cover — hard error, never a silent
 // wrong branch.
-fn rv_c_remap(uint64 map, uint64 start, uint64 nwords, uint64 old) -> uint64 {
+fn rv_c_remap(uint64 map, uint64 start, uint64 entries, uint64 unit, uint64 old) -> uint64 {
     if old < start {
         rv_err("error: riscv32: compression remap below function start\n")
     }
     uint64 delta = old - start
-    if (delta & 3) != 0 {
+    if (delta & (unit - 1)) != 0 {
         rv_err("error: riscv32: compression remap on unaligned offset\n")
     }
-    uint64 idx = delta / 4
-    if idx > nwords {
+    uint64 idx = delta / unit
+    if idx > entries {
         rv_err("error: riscv32: compression remap beyond function end\n")
     }
     uint64 mp = map + idx * 4
@@ -678,14 +679,12 @@ fn rv_c_remap(uint64 map, uint64 start, uint64 nwords, uint64 old) -> uint64 {
 // emitted (step 8) and BEFORE branch/ret fixup patching (steps 9-10), so
 // every displacement is computed exactly once, on the final layout.
 //   start      = out_len at function entry (== fn_register offset)
-//   fix_start  = fixup_count at function entry (call sites this fn added)
-//   line_start = line_table_count at function entry (-g line records)
 // Compaction is in place: the write cursor never passes the read cursor
 // (2-or-4 bytes written per 4 read). out_buf is not resized (the stream
 // only shrinks). With the C extension, 32-bit instructions may land on
 // 2-byte boundaries (IALIGN=16) — legal on any RVC hart, and patch_u32/
 // patch_u16 are byte-wise so unaligned patch sites are safe host-side.
-fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint64 strfx_start, uint64 statfx_start, uint64 fnaddrfx_start, uint64 extfx_start) {
+fn rv_compress_function(uint64 start) {
     if out_len <= start { return }
     uint64 nwords = (out_len - start) / 4
     // map[i] = new ABSOLUTE offset of the instruction that was at
@@ -722,10 +721,22 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     uint32 eo = wr_off
     unsafe { *(mpe as uint32) = eo }
     out_len = wr_off
+    rv_remap_offsets(map, start, nwords, 4)
+    dealloc(map)
+}
 
-    // --- Remap EVERY structure that recorded a code offset during this
-    // --- function. (Function START offsets need no remap: fn_register
-    // --- ran before emission and compression never moves `start`.)
+// How many entries the shared tables had when the current function began.
+static uint64 rv_fix_start = 0       // call sites
+static uint64 rv_line_start = 0      // -g line records
+static uint64 rv_strfx_start = 0
+static uint64 rv_statfx_start = 0
+static uint64 rv_fnaddrfx_start = 0
+static uint64 rv_extfx_start = 0
+
+// Remap EVERY structure that recorded a code offset during this function.
+// (Function START offsets need no remap: fn_register ran before emission and
+// `start` never moves.)
+fn rv_remap_offsets(uint64 map, uint64 start, uint64 entries, uint64 unit) {
 
     // 1. Block offsets (u64 entries) — branch fixup targets resolve
     //    through these in step 9.
@@ -734,7 +745,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint64 bop = ir_block_offsets + bi * 8
         uint64 bo = 0
         unsafe { *(bop as uint64) -> bo }
-        uint64 nb = rv_c_remap(map, start, nwords, bo)
+        uint64 nb = rv_c_remap(map, start, entries, unit, bo)
         unsafe { *(bop as uint64) = nb }
         bi = bi + 1
     }
@@ -745,7 +756,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint32 po = 0
         unsafe { *(fp as uint32) -> po }
         uint64 wpo = po
-        uint32 np = rv_c_remap(map, start, nwords, wpo)
+        uint32 np = rv_c_remap(map, start, entries, unit, wpo)
         unsafe { *(fp as uint32) = np }
         fi = fi + 1
     }
@@ -757,7 +768,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint32 rpo = 0
         unsafe { *(rfp as uint32) -> rpo }
         uint64 wrp = rpo
-        uint32 nr = rv_c_remap(map, start, nwords, wrp)
+        uint32 nr = rv_c_remap(map, start, entries, unit, wrp)
         unsafe { *(rfp as uint32) = nr }
         ri = ri + 1
     }
@@ -765,13 +776,13 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //    fixup_table (auipc offsets; resolve_fixups_riscv patches the
     //    auipc at site and the jalr at site+4 — both stay 4-byte and
     //    adjacent because 0x17/0x67 are never compressed).
-    uint64 ci = fix_start
+    uint64 ci = rv_fix_start
     while ci < fixup_count {
         uint64 fentry = fixup_table + ci * 8
         uint32 co = 0
         unsafe { *(fentry as uint32) -> co }
         uint64 wco = co
-        uint32 nc = rv_c_remap(map, start, nwords, wco)
+        uint32 nc = rv_c_remap(map, start, entries, unit, wco)
         unsafe { *(fentry as uint32) = nc }
         ci = ci + 1
     }
@@ -782,13 +793,13 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //      — remap only the u32 code_off through the compaction map, exactly
     //      like the internal call fixups above (the auipc/jalr stay 4-byte and
     //      adjacent, 0x17/0x67 never compress).
-    uint64 xci = extfx_start
+    uint64 xci = rv_extfx_start
     while xci < extern_call_count {
         uint64 xentry = extern_call_sites + xci * 16
         uint32 xco = 0
         unsafe { *(xentry as uint32) -> xco }
         uint64 wxco = xco
-        uint32 nxc = rv_c_remap(map, start, nwords, wxco)
+        uint32 nxc = rv_c_remap(map, start, entries, unit, wxco)
         unsafe { *(xentry as uint32) = nxc }
         xci = xci + 1
     }
@@ -796,52 +807,138 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //     SHARED str_fixups table (auipc offsets of pcrel pairs recorded by
     //     IR_STR_CONST). Same {u32 patch_off; u32 payload} shape as the call
     //     table above — remap the u32 patch site through the compaction map.
-    uint64 sfi = strfx_start
+    uint64 sfi = rv_strfx_start
     while sfi < str_fixup_count {
         uint64 sfe = str_fixups + sfi * 8
         uint32 sfo = 0
         unsafe { *(sfe as uint32) -> sfo }
         uint64 wsfo = sfo
-        uint32 nsf = rv_c_remap(map, start, nwords, wsfo)
+        uint32 nsf = rv_c_remap(map, start, entries, unit, wsfo)
         unsafe { *(sfe as uint32) = nsf }
         sfi = sfi + 1
     }
     // 4c. Static-data address fixup sites (IR_STATIC_ADDR/LOAD/STORE).
-    uint64 dfi = statfx_start
+    uint64 dfi = rv_statfx_start
     while dfi < static_fixup_count {
         uint64 dfe = static_fixups + dfi * 8
         uint32 dfo = 0
         unsafe { *(dfe as uint32) -> dfo }
         uint64 wdfo = dfo
-        uint32 ndf = rv_c_remap(map, start, nwords, wdfo)
+        uint32 ndf = rv_c_remap(map, start, entries, unit, wdfo)
         unsafe { *(dfe as uint32) = ndf }
         dfi = dfi + 1
     }
     // 4d. Function-address fixup sites (IR_FN_ADDR).
-    uint64 afi = fnaddrfx_start
+    uint64 afi = rv_fnaddrfx_start
     while afi < fnaddr_fixup_count {
         uint64 afe = fnaddr_fixup_table + afi * 8
         uint32 afo = 0
         unsafe { *(afe as uint32) -> afo }
         uint64 wafo = afo
-        uint32 naf = rv_c_remap(map, start, nwords, wafo)
+        uint32 naf = rv_c_remap(map, start, entries, unit, wafo)
         unsafe { *(afe as uint32) = naf }
         afi = afi + 1
     }
     // 5. DWARF line-table entries recorded during this function's body
     //    (-g only; the count doesn't move when debug_info_mode == 0).
     //    The fn-entry record predates line_start and sits at `start`.
-    uint64 li = line_start
+    uint64 li = rv_line_start
     while li < line_table_count {
         uint64 entry = line_table + li * 16
         uint32 lo = 0
         unsafe { *(entry as uint32) -> lo }
         uint64 wlo = lo
-        uint32 nl = rv_c_remap(map, start, nwords, wlo)
+        uint32 nl = rv_c_remap(map, start, entries, unit, wlo)
         unsafe { *(entry as uint32) = nl }
         li = li + 1
     }
-    dealloc(map)
+}
+
+// A conditional branch reaches 4 KiB, which a function with a few prints of
+// 64-bit values is longer than. One that is too far becomes
+//     beq cond, x0, +8 ; jal x0, target
+// The inserted jal moves what follows, so look again until nothing changes.
+// Runs after rv_compress_function, on final instruction sizes: the code of a
+// function whose branches all reach stays as it is.
+fn rv_relax_branches(uint64 start) {
+    while 1 == 1 {
+        uint64 far = 0
+        uint64 fi = 0
+        while fi < ir_br_fixup_count {
+            uint64 fp = ir_br_fixups + fi * 8
+            uint32 site = 0
+            uint32 raw = 0
+            unsafe { *(fp as uint32) -> site }
+            unsafe { *((fp + 4) as uint32) -> raw }
+            if (raw & 0x80000000) != 0 {
+                uint64 target = 0
+                unsafe { *((ir_block_offsets + (raw & 0x3FFFFFFF) * 8) as uint64) -> target }
+                if target - site + 0x1000 >= 0x2000 {
+                    uint32 marked = raw | 0x40000000
+                    unsafe { *((fp + 4) as uint32) = marked }
+                    far = far + 1
+                }
+            }
+            fi = fi + 1
+        }
+        if far == 0 { return }
+
+        // map[i] = the new offset of start + i*2. The fixups are in code order.
+        uint64 entries = (out_len - start) / 2
+        uint64 map = cg_alloc((entries + 1) * 4)
+        uint64 added = 0
+        fi = 0
+        uint64 i = 0
+        while i <= entries {
+            uint64 off = start + i * 2
+            while fi < ir_br_fixup_count {
+                uint64 fp = ir_br_fixups + fi * 8
+                uint32 site = 0
+                uint32 raw = 0
+                unsafe { *(fp as uint32) -> site }
+                unsafe { *((fp + 4) as uint32) -> raw }
+                if site >= off { break }
+                if (raw & 0x40000000) != 0 { added = added + 4 }
+                fi = fi + 1
+            }
+            uint32 no = off + added
+            unsafe { *((map + i * 4) as uint32) = no }
+            i = i + 1
+        }
+        i = 0
+        while i < far { emit_u32_le(0); i = i + 1 }
+        i = entries
+        while i > 0 {
+            i = i - 1
+            uint32 to = 0
+            uint16 half = 0
+            unsafe { *((map + i * 4) as uint32) -> to }
+            unsafe { *((out_buf + start + i * 2) as uint16) -> half }
+            patch_u16(to, half)
+        }
+        rv_remap_offsets(map, start, entries, 2)
+        dealloc(map)
+
+        fi = 0
+        while fi < ir_br_fixup_count {
+            uint64 fp = ir_br_fixups + fi * 8
+            uint32 site = 0
+            uint32 raw = 0
+            unsafe { *(fp as uint32) -> site }
+            unsafe { *((fp + 4) as uint32) -> raw }
+            if (raw & 0x40000000) != 0 {
+                uint32 old = 0
+                unsafe { *((out_buf + site) as uint32) -> old }
+                patch_u32(site, rv_b_word(8, RV_ZERO, (old >> 15) & 0x1F, 0, 0x63))
+                patch_u32(site + 4, rv_j_word(0, RV_ZERO, 0x6F))
+                uint32 jal_site = site + 4
+                uint32 target_bb = raw & 0x3FFFFFFF
+                unsafe { *(fp as uint32) = jal_site }
+                unsafe { *((fp + 4) as uint32) = target_bb }
+            }
+            fi = fi + 1
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,7 +1578,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
-    // ir.kr:11487). There is no `subi` in RV32I: SUB_IMM negates and uses
+    // ir.kr:11495). There is no `subi` in RV32I: SUB_IMM negates and uses
     // addi. An immediate outside −2048..2047 (or a SUB_IMM of −2048,
     // whose negation +2048 doesn't fit) is materialized into t5 with
     // rv_li and emitted as the R-type — never truncated. The li masks to
@@ -1614,7 +1711,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // offsets are folded into a prior ADD by the IR lowering, so the
     // address is entirely in src1. Width can arrive in imm OR src2 (struct
     // field loads reuse the src2 slot the same way the x86/arm64 backends
-    // read it — ir_aarch64.kr:1698, ir.kr:12048); the float-backstop block
+    // read it — ir_aarch64.kr:1698, ir.kr:12056); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
     // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
     // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
@@ -2079,7 +2176,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/13319): dest = (memcmp(src1, src2, imm) == 0) ? 1
+    // Semantics (ir.kr:95/13327): dest = (memcmp(src1, src2, imm) == 0) ? 1
     // : 0. src1/src2 = pointers, imm = a COMPILE-TIME byte count (not a
     // vreg — struct_total_size() folded in at the one emit site,
     // ir.kr:2453). Mirrors ir_aarch64.kr:2579-2617: assume-equal result
@@ -2134,7 +2231,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_MEMCPY (72): byte copy loop -----
     // Semantics (ir.kr:79, emit sites e.g. ir.kr:3232): dest = returned dst
     // pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
-    // (not a literal — confirmed against both x86 (ir.kr:12423-12424) and
+    // (not a literal — confirmed against both x86 (ir.kr:12431-12432) and
     // arm64 (ir_aarch64.kr:2215-2224) twins' identical comment/resolution:
     // "len vreg in imm" / "Resolve len from imm (stored as vreg index)").
     // Mirrors ir_aarch64.kr:2216-2252: a0=dst(cur), a1=src(cur), a2=len,
@@ -2195,7 +2292,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // Semantics (ir.kr:83, emit sites e.g. ir.kr:3244): dest = returned dst
     // pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same "len vreg in imm" convention as MEMCPY above —
-    // confirmed against x86 ir.kr:12667-12672 and the arm64 twin's identical
+    // confirmed against x86 ir.kr:12675-12680 and the arm64 twin's identical
     // ir_aarch64.kr:2387-2394 resolution). Mirrors ir_aarch64.kr:2387-2416:
     // a0=dst(cur), a1=val, a2=len, count-tested at the TOP of the loop
     // (CBZ x2,done before the first STRB) so a zero-length call is a
@@ -2247,7 +2344,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_FMT_UINT (74): format uint to buffer -----
     // Semantics (ir.kr:3255-3264, "fmt_uint(buf, val) -> IR_FMT_UINT"):
     // dest = digit count, src1 = output buffer pointer, src2 = value.
-    // Confirmed identical on both existing twins: x86 ir.kr:12503-12581
+    // Confirmed identical on both existing twins: x86 ir.kr:12511-12589
     // ("IR_FMT_UINT: buf in src1, val in src2" ... "rax = digit count
     // (return value)") and arm64 ir_aarch64.kr:2278-2336 ("format uint to
     // buffer" ... "Return digit count (x6)"). Mirrors arm64's two-pass
@@ -2475,7 +2572,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ROR (137): dst = right-rotate(src1, src2) mod imm(=32) -----
     // RV32IM has NO rotate instruction (Zbb's ror/rori is not in the
     // accepted ISA), so synthesize per audit §7. Produced ONLY by the shared
-    // optimizer's ir_opt_recognize_rotate (ir.kr:16792) from the canonical
+    // optimizer's ir_opt_recognize_rotate (ir.kr:16800) from the canonical
     // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom; imm
     // is always 32 today, so no 64-bit case. Contract (ir.kr:159):
     //   dst = ((x >> n) | (x << (W - n))) & ((1<<W)-1),  W = 32.
@@ -2571,7 +2668,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             //
             // The code is NOT in `imm` — `imm` is 231, the exit_group syscall
             // number (ir.kr:2603). The code arrives in a0 via IR_ARG (op 51,
-            // ir_riscv.kr:1822 places arg i at RV_A0 + i), so the magic word
+            // ir_riscv.kr:1919 places arg i at RV_A0 + i), so the magic word
             // must be built at RUNTIME from a0.
             //
             // Only the fail encoding is used: 0x3333 | (0 << 16) exits qemu
@@ -2731,20 +2828,20 @@ fn ir_riscv_gen(uint64 fn_node) {
     // how many call-fixup / line-table entries existed before this
     // function, so the remap touches exactly the offsets recorded here.
     uint64 fn_code_start = out_len
-    uint64 fn_fixup_start = fixup_count
-    uint64 fn_line_start = line_table_count
+    rv_fix_start = fixup_count
+    rv_line_start = line_table_count
     // Watermarks for the three shared address-fixup tables (string / static /
     // fnaddr): rv_compress_function remaps only the sites THIS function adds,
     // so its recorded auipc offsets follow the C-compression compaction.
-    uint64 fn_strfx_start = str_fixup_count
-    uint64 fn_statfx_start = static_fixup_count
-    uint64 fn_fnaddrfx_start = fnaddr_fixup_count
+    rv_strfx_start = str_fixup_count
+    rv_statfx_start = static_fixup_count
+    rv_fnaddrfx_start = fnaddr_fixup_count
     // Watermark for the shared extern-call relocation table: like the call
     // fixups above, the auipc offsets recorded by extern_call_record (op 50's
     // extern branch) must follow the C-compression compaction, or the emitted
     // R_RISCV_CALL_PLT would point 2 bytes past the real auipc when a
     // preceding instruction compressed.
-    uint64 fn_extfx_start = extern_call_count
+    rv_extfx_start = extern_call_count
     // Reset the per-function non-compressible-region list. Ranges recorded
     // during this function's emission are consumed by the compression call
     // (step 8a) and then discarded.
@@ -2856,7 +2953,7 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:1981-1986) — NOT sp-relative.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:2078-2083) — NOT sp-relative.
         // Mirror of codegen_aarch64.kr:7006-7059 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
@@ -2996,13 +3093,14 @@ fn ir_riscv_gen(uint64 fn_node) {
     //     forms and remap every recorded offset (block offsets, branch/
     //     ret/call fixup sites, line table) to the compacted layout.
     //     MUST run before steps 9-10 so displacements are computed once,
-    //     on the final offsets — control flow stays 4-byte, so no
-    //     relaxation iteration exists.
+    //     on the final offsets — control flow stays 4-byte; 8b then makes
+    //     room for the branches that do not reach.
     //     @naked bodies are never compressed: like control-flow opcodes,
     //     they demand precise layout, so the whole body stays as emitted.
     if is_naked == 0 {
-        rv_compress_function(fn_code_start, fn_fixup_start, fn_line_start, fn_strfx_start, fn_statfx_start, fn_fnaddrfx_start, fn_extfx_start)
+        rv_compress_function(fn_code_start)
     }
+    rv_relax_branches(fn_code_start)
 
     // 9. Patch branch fixups. Bit 31 of the recorded target field selects
     //    the patch kind (mirror of arm64's CBNZ bit, ir_aarch64.kr:4232):
@@ -3168,7 +3266,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3131-3136). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3229-3234). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.

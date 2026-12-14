@@ -1,3 +1,17 @@
+"${WINE:-wine}" a.exe                       # REPORT
+${WINE:-wine64} a.exe                       # REPORT
+"${WINE:-$ROOT/tests/helpers/wine/wine}" a.exe
+W=${WINE:-wine}                             # REPORT
+W="${WINE:-/usr/bin/wine64}"                # REPORT
+W=${WINE-wine}                              # REPORT
+: ${W:=wine}                                # REPORT
+: "${W:=wine}"                              # REPORT
+typeset W=wine                              # REPORT
+W+=wine                                     # REPORT
+W=${WINE:-$ROOT/tests/helpers/wine/wine}
+: ${W:=$ROOT/tests/helpers/wine/wine}
+W=${WINE:-a}
+RUNNER=${R:-wine}
 until wine a.exe; do b; done                # REPORT
 if a; then wine b.exe                       # REPORT
 else wine a.exe                             # REPORT
