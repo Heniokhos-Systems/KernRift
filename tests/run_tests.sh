@@ -18031,12 +18031,12 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
 # A script with pipefail must not pipe into `grep -q`: the writer can die of
 # SIGPIPE and the check then fails on a correct output (tests/helpers/
 # pipe_has.sh). helpers/pipefail_grep_q.awk scans every shell script in git and
-# the workflows, and says what it does not see; first a file with the spellings
-# it must report (marked REPORT) and those it must leave alone.
+# the workflows, and says what it does not see; first two files with the
+# spellings it must report (marked REPORT) and those it must leave alone.
 TOTAL=$((TOTAL + 1))
-PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F="$DIR/fixtures/pipefail_grep_q.txt"
-PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "$PGQ_F")
-PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "$PGQ_F") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F=("$DIR/fixtures/pipefail_grep_q.txt" "$DIR/fixtures/pipefail_grep_q_shebang.txt")
+PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "${PGQ_F[@]}")
+PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "${PGQ_F[@]}") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
 PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
 PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk "${PGQ_A[@]}" <<< "$PGQ_LIST" 2>&1)
 if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"

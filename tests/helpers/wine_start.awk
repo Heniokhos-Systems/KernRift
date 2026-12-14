@@ -13,7 +13,7 @@ BEGIN {
     Q = "[\"']"; NAME = "wine(64|32)?(-stable|-staging|-development)?"
     WINE = "^(([^ \t]*/)?" NAME "|\\$\\{?KR_WINE(_REAL)?([:}].*)?)$"
     WORD = "^(if|while|until|then|do|else|elif|!|\\{|run:|[A-Za-z_][A-Za-z0-9_]*\\+?=.*|[0-9&]*[<>].*)$"
-    WRAP = "^(([^ \t]*/)?(timeout|env|nice|setsid|stdbuf|nohup|sudo|xargs|xvfb-run|setpriv|strace|bwrap|catchsegv|flock)|time|exec|command|builtin|coproc)$"
+    WRAP = "^(([^ \t]*/)?(timeout|env|nice|setsid|stdbuf|nohup|sudo|xargs|xvfb-run|setpriv|strace)|time|exec|command|builtin)$"
     ARG = "^(-.*|[0-9.]+[smhd]?|[A-Z]+[0-9]*)$"   # of a wrapper: an option, a duration, a signal
 }
 function unquote(s,   out, w) {   # "$KR_WINE", "wine", '/usr/bin/wine' without their quotes

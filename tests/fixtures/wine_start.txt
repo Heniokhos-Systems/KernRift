@@ -1,3 +1,26 @@
+until wine a.exe; do b; done                # REPORT
+if a; then wine b.exe                       # REPORT
+else wine a.exe                             # REPORT
+elif wine a.exe; then                       # REPORT
+setsid wine a.exe                           # REPORT
+stdbuf -oL wine a.exe                       # REPORT
+nohup wine a.exe                            # REPORT
+sudo wine a.exe                             # REPORT
+a | xargs wine                              # REPORT
+xvfb-run -a wine a.exe                      # REPORT
+setpriv --pdeathsig KILL wine a.exe         # REPORT
+strace -f wine a.exe                        # REPORT
+command wine a.exe                          # REPORT
+builtin exec wine a.exe                     # REPORT
+wine-staging a.exe                          # REPORT
+wine-development a.exe                      # REPORT
+o="b `wine a.exe` c"                        # REPORT
+o="b $(c (d); wine a.exe) e"                # REPORT
+o=it\'s; wine a.exe                         # REPORT
+#py subprocess.call("wine a.exe")           # REPORT
+#py subprocess.getoutput("wine a.exe")      # REPORT
+#py os.popen("wine a.exe")                  # REPORT
+#py Popen("wine a.exe", shell=True)         # REPORT
 wine a.exe                                  # REPORT
     wine a.exe > out 2>&1                   # REPORT
 WINEPREFIX=x wine a.exe                     # REPORT
@@ -30,6 +53,7 @@ exec wine "$@"                              # REPORT
 time nice -n 5 wine a.exe                   # REPORT
 2> /dev/null wine a.exe                     # REPORT
 2>/dev/null wine a.exe                      # REPORT
+\wine a.exe                                 # REPORT
 wine64 a.exe                                # REPORT
 wine64-stable a.exe                         # REPORT
 /usr/bin/wine a.exe                         # REPORT
@@ -80,3 +104,7 @@ echo "(wine; $(a))"
 echo "a; $(b "c; wine d") wine e"
 echo "a; $(b "c" | wine d) e"                # REPORT
 echo "a; `b` wine e"
+echo "$(b (c) d; e) wine f; wine g"
+echo "`b` ; wine g"
+echo \"; b=" wine c; wine d"
+a >& wine
