@@ -20271,6 +20271,19 @@ for AL_V in "a/b|--apk-asset=$AL_DIR/f.bin:a/b" "META-INF/CERT.SF|--apk-v1" "lib
 done
 ap_row apk_duplicate_name_refused "an asset twice, and the names of 4 files krc writes"
 
+# #533: an option krc does not know was taken for the source file, which the next argument replaced: `krc --legcy a.kr`
+# built without --legacy and said nothing. The native krc and one for the other 64-bit host; 32bit_errno.sh has the rest.
+for AL_V in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "unknown_option_refused_$AL_V" "needs python3"
+    elif ! arch_runner $AL_V; then skip_row "unknown_option_refused_$AL_V" "$ARCH_NORUN"
+    else
+        krc_raw --arch=$AL_V --target=linux "$DIR/../src/main.kr" -o "$AL_DIR/krc_$AL_V" > "$AL_DIR/err" 2>&1
+        python3 "$DIR/check_options.py" "$AL_DIR/krc_$AL_V" "$AL_DIR" $ARCH_RUNNER > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "unknown_option_refused_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+done
+
 # A Windows krc gets its arguments in the ANSI code page; what goes into the APK is taken from the UTF-16 command line.
 AL_W=$(wine_path)
 for AL_V in x86_64 x86; do
@@ -20281,6 +20294,13 @@ for AL_V in x86_64 x86; do
         krc_raw --arch=$AL_V --target=windows --emit=pe "$DIR/../src/main.kr" -o "$AL_DIR/krc.exe" > "$AL_DIR/err" 2>&1
         WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "apk_windows_text_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "unknown_option_refused_windows_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "unknown_option_refused_windows_$AL_V" "needs python3"
+    else
+        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/check_options.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "unknown_option_refused_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
 done
 [ -z "$AL_W" ] || [ ! -x "$(dirname "$AL_W")/wineserver" ] || WINEPREFIX="$AL_DIR/pfx" "$(dirname "$AL_W")/wineserver" -k > /dev/null 2>&1

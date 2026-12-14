@@ -129,7 +129,8 @@ as `win-arm64`); `--targets=` is exclusive of `--arch=`, a hosted `--target=`,
 `--emit=` and `-c`, and an unknown, upper-case or empty `--targets=` name is an
 error; `-g` is accepted only where DWARF is emitted (x86_64/arm64 ELF
 executables). A combination that would silently drop a typed flag is refused
-(exit 1) rather than built; LANGUAGE.md §20 has the rules.
+(exit 1) rather than built, and so is a flag `krc` does not know; LANGUAGE.md §20
+has the rules.
 
 Removing or renaming a flag requires a minor-version bump. Changing the
 *default* value of a flag (e.g., `--coalesce` becoming `--no-coalesce`) also requires a

@@ -133,6 +133,8 @@ uefi_emit_last_wins_to
 uefi_win64_call_ptr_placement
 uefi_win64_entry_params
 uefi_win64_not_sysv
+unknown_option_refused_windows_x86
+unknown_option_refused_windows_x86_64
 win_a64_legacy_exec_words
 win_abi_frames_exec_arm64_ir
 win_abi_frames_exec_arm64_legacy

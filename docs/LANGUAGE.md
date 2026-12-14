@@ -3346,6 +3346,11 @@ krc --version                        # print the compiler version
 krc --help                           # usage info (also -h)
 ```
 
+An option `krc` does not know is an error, and nothing is written; so are an empty argument and a second source file.
+An option without `=` in its name here takes no value. A source file whose name starts with `-` is written `./-name.kr`.
+`kr` refuses an unknown option of its own in the same way, but only before the program's name: the rest belongs to the
+program.
+
 For debugging — `-g` DWARF in gdb, the `--debug` trap table, and the
 `--O0` → `--no-coalesce` → `--legacy` miscompile bisection ladder — see
 [docs/DEBUGGING.md](DEBUGGING.md).

@@ -2,6 +2,23 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+**An unknown option is an error (#533).** `krc` took every argument it did not know for the source file, and the next one
+replaced it without a word: `krc --legcy app.kr` built without `--legacy`, and a mistyped `--apk-key` signed with another
+key. It now stops with `unknown option '--legcy'` and exit status 1, and writes nothing.
+- **Behaviour change:** options that take no value are matched whole. `--debug=1`, `--irx`, `-g2` and `--promoted` used to
+  work as `--debug`, `--ir`, `-g` and `--promote`. `--help=anything` still prints the help.
+- **Behaviour change:** a second source file is refused; `krc check bad.kr good.kr` checked only the last one and said OK.
+  So are an empty argument, `-`, `--`, and `-output=x`, which wrote a file named `utput=x`. `-ofile` still works.
+- `--apk-keygen=` and `--apk-key-info=` run after all arguments have been read, and one of them can be given.
+- Write `./-name.kr` for a source file whose name starts with `-`.
+- `kr` refuses an option of its own that it does not know (`--vfoo` printed the version). The program's arguments are not
+  touched.
+- `krc` started through Android's `linker64`, or by Termux, where its own path is the first argument, skips that path.
+
 ## v2.12.1 (2026-12-14)
 
 ### Fixed

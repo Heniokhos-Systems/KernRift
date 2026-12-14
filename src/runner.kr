@@ -805,37 +805,29 @@ fn main() {
     uint64 krbo_path = 0
     unsafe { *(arg1_ptr as uint64) -> krbo_path }
 
-    // Check for --version and --help flags
-    uint64 fc = 0
-    unsafe { *(krbo_path as uint8) -> fc }
-    if fc == 45 {
-        uint64 sc = 0
-        uint64 kp1 = krbo_path + 1
-        unsafe { *(kp1 as uint8) -> sc }
-        if sc == 45 {
-            // Starts with "--"
-            uint64 tc = 0
-            uint64 kp2 = krbo_path + 2
-            unsafe { *(kp2 as uint8) -> tc }
-            if tc == 118 {
-                // --version
-                uint64 wmsg_289 = "kr 2.12.1 (KernRift fat binary runner)\n"
-                write(1, wmsg_289, str_len_r(wmsg_289))
-                exit(0)
-            }
-            if tc == 104 {
-                // --help
-                uint64 wmsg_294 = "kr 2.12.1 (KernRift fat binary runner)\n"
-                write(1, wmsg_294, str_len_r(wmsg_294))
-                uint64 wmsg_295 = "usage: kr <program.krbo> [args...]\n\n"
-                write(1, wmsg_295, str_len_r(wmsg_295))
-                uint64 kr_desc = "Runs .krbo fat binaries (BCJ+LZ-Rift-compressed, 8 platform slices).\n"
+    if str_eq_r(krbo_path, "--version") != 0 {
+        uint64 wmsg_289 = "kr 2.12.1 (KernRift fat binary runner)\n"
+        write(1, wmsg_289, str_len_r(wmsg_289))
+        exit(0)
+    }
+    if str_eq_r(krbo_path, "--help") != 0 {
+        uint64 wmsg_294 = "kr 2.12.1 (KernRift fat binary runner)\n"
+        write(1, wmsg_294, str_len_r(wmsg_294))
+        uint64 wmsg_295 = "usage: kr <program.krbo> [args...]\n\n"
+        write(1, wmsg_295, str_len_r(wmsg_295))
+        uint64 kr_desc = "Runs .krbo fat binaries (BCJ+LZ-Rift-compressed, 8 platform slices).\n"
         write(1, kr_desc, str_len(kr_desc))
-                uint64 wmsg_296 = "Auto-detects host architecture and extracts the matching native binary.\n"
-                write(1, wmsg_296, str_len_r(wmsg_296))
-                exit(0)
-            }
-        }
+        uint64 wmsg_296 = "Auto-detects host architecture and extracts the matching native binary.\n"
+        write(1, wmsg_296, str_len_r(wmsg_296))
+        exit(0)
+    }
+    // Only kr's own argument: what follows belongs to the program. A file whose name starts with `-` is ./-name.
+    if load8(krbo_path) == 45 {
+        uint64 uo = "error: unknown option '"
+        write(2, uo, str_len_r(uo))
+        write(2, krbo_path, str_len_r(krbo_path))
+        write(2, "'\n", 2)
+        exit(1)
     }
 
     uint64 fd = file_open(krbo_path, 0)

@@ -771,6 +771,13 @@ fn apk_say_fingerprint(uint64 fd, uint64 cert, uint64 cert_len) {
     write(fd, hex, 65)
 }
 
+fn apk_one_key_command(uint64 earlier) {
+    if earlier != 0 {
+        apk_say("error: --apk-keygen= and --apk-key-info= work on one key file at a time\n")
+        fatal_exit()
+    }
+}
+
 // --apk-keygen=<file>
 @export
 fn apk_cmd_keygen(uint64 path) {
