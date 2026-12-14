@@ -1,0 +1,6 @@
+#!/bin/bash
+# The wineserver beside the real Wine (see wine in this directory), for a row
+# that waits for it or stops it; nothing when there is none.
+real=${KR_WINE_REAL:-$(command -v wine)}
+server=$(dirname "${real:-.}")/wineserver
+[ ! -x "$server" ] || exec "$server" "$@"

@@ -5,6 +5,7 @@ set -euo pipefail
 # Runs every compiled binary BOTH natively (Linux IA32 emulation) and under qemu-i386.
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 . "$ROOT/tests/helpers/test_tmp.sh"
 . "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
@@ -703,7 +704,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.exe" >/dev/null 2>"$TMP/14.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
         RC14=$?
         set -e
         if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
@@ -851,7 +852,7 @@ EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >/dev/null 2>"$TMP/17.err"; then
     if command -v wine >/dev/null 2>&1; then
         set +e
-        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 wine "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
+        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
         RC17=$?
         set -e
         if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
