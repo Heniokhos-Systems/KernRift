@@ -6265,72 +6265,260 @@ else
 fi
 
 # suite_tmp_headroom_reads_quota: tests/helpers/tmp_headroom.py sees a quota
-# that statvfs (and `df`) cannot, and does not invent an inode limit.
-# One-directional per directory: when its mount has a quota option
-# (usrquota/uquota/quota/grpquota/gquota) in /proc/self/mountinfo, the helper
-# must say source=quota and report bytes between min(statvfs, quota) decoded
-# INDEPENDENTLY here (own struct layout, user and group) just before and just
-# after it ran; without one, source=statvfs and bytes > 0. Checked on the
-# scratch root AND on the first quota-mounted directory of the host (the root
-# under ~/.cache has none, so the quota arithmetic would otherwise go unrun;
-# the PASS text says whether that leg ran). Inodes (#265): a filesystem that
-# reports f_files == 0 (btrfs, tmpfs nr_inodes=0, vfat, CIFS) has no inode
-# limit, and the helper must say inodes=- rather than 0 -- checked with a
-# statvfs that reports zeros, and on a real such mount when the host has one.
+# that statvfs (and `df`) cannot, reads it for the right directory and user,
+# and does not invent an inode limit. Robust against other writers on the
+# same filesystem (#536: the old bracket lo <= helper <= hi failed whenever
+# another process wrote and deleted a file while the helper ran). Legs:
+#  1. replay (exact, deterministic): the helper runs under a wrapper that
+#     records every os.statvfs call (path, result) and every quotactl_fd call
+#     (fstat dev/ino of the fd, type, id, return, errno, raw buffer). The row
+#     requires a non-empty statvfs record whose paths are all DIR, quota calls
+#     on DIR's dev/ino for geteuid()/getegid(), at least one successful
+#     USRQUOTA call on a quota mount -- only where the helper reads quotas at
+#     all (its own gate: Linux on x86_64/aarch64/arm64), else no call and a
+#     quota:not-read-on note -- and bytes=/inodes=/source= exactly equal to
+#     the row's OWN decoding (own struct layout, QIF_BLIMITS/QIF_ILIMITS
+#     honoured) of what the helper read. Run on the scratch root AND on the
+#     first quota-mounted directory of the host.
+#  2. injected (any host): the wrapper answers with made-up statvfs values and
+#     quota buffers (errno via ctypes.set_errno): hard<soft, soft<hard, valid
+#     without BLIMITS, EPERM, all-zero limits, group-only limit, statvfs
+#     smaller than the quota, cur > limit, and a riscv64 machine (os.uname
+#     with only .machine replaced); each must give exactly the expected line.
+#  3. live sanity: independent reads around the helper, up to 20 tries; a try
+#     is quiet when the two reads differ by <= 1 MiB. Judged only with >= 3
+#     quiet tries: PASS if any agrees (within 1 MiB), FAIL only if none does.
+#  Inodes (#265): a filesystem reporting f_files == 0 has no inode limit and
+#  the helper must say inodes=- (a mock, and a real such mount if any).
 TOTAL=$((TOTAL + 1))
-KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" <<'KHQ_PYEOF' 2>&1
-import ctypes, os, struct, subprocess, sys
-root, helper = sys.argv[1], sys.argv[2]
+KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" "$SUITE_TMP" <<'KHQ_PYEOF' 2>&1
+import ctypes, errno, json, os, struct, subprocess, sys, tempfile, time
+root, helper, scratch = sys.argv[1], sys.argv[2], sys.argv[3]
 mounts = []
 for line in open('/proc/self/mountinfo'):
     f = line.split()
     sep = f.index('-')
     mounts.append((f[4].replace('\\040', ' '), f[5] + ',' + (f[sep + 3] if len(f) > sep + 3 else '')))
 QOPT = ('usrquota', 'uquota', 'quota', 'grpquota', 'gquota')
+QIF_BLIMITS, QIF_ILIMITS = 1, 4
+DQ = struct.Struct('=QQQQQQQQI')          # struct if_dqblk, decoded here independently of the helper
 def mount_of(p):
     best, opts = '', ''
     for mp, o in mounts:
         if (p == mp or p.startswith(mp.rstrip('/') + '/')) and len(mp) >= len(best):
             best, opts = mp, o
     return best, any(x in opts.split(',') for x in QOPT)
-libc = ctypes.CDLL(None, use_errno=True)
+def platform_reads_quota(machine):       # tmp_headroom.py's own gate (l.90)
+    return sys.platform == 'linux' and machine in ('x86_64', 'aarch64', 'arm64')
+# The wrapper: runs the helper with os.statvfs and ctypes.CDLL(None) replaced by
+# recorders. Real mode forwards to the kernel and records what the helper asked
+# for and got; inject mode answers with made-up statvfs values and quota buffers.
+WRAP = r'''
+import ctypes, json, os, runpy, sys
+helper, d, rec_path, inj = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+rec = {'statvfs': [], 'quota': []}
+real_statvfs = os.statvfs
+class SV:
+    def __init__(self, v): self.__dict__.update(v)
+def statvfs(p):
+    if 'statvfs' in inj:
+        v = dict(inj['statvfs'])
+    else:
+        s = real_statvfs(p)
+        v = {k: getattr(s, k) for k in ('f_bavail', 'f_frsize', 'f_files', 'f_ffree', 'f_favail', 'f_blocks')}
+    rec['statvfs'].append({'path': p, 'v': v})
+    return SV(v)
+os.statvfs = statvfs
+if 'machine' in inj:
+    u = os.uname()
+    os.uname = lambda: os.uname_result((u.sysname, u.nodename, u.release, u.version, inj['machine']))
+real_cdll = ctypes.CDLL
+class Proxy:
+    def __init__(self, lib): self.lib = lib
+    def syscall(self, nr, fd, cmd, ident, buf):
+        st = os.fstat(fd)
+        qt = cmd.value & 0xff
+        e = {'nr': nr, 'dev': st.st_dev, 'ino': st.st_ino, 'type': qt, 'id': ident.value}
+        resp = inj.get('quota', {}).get(str(qt)) if 'quota' in inj else None
+        if 'quota' in inj:
+            if resp is None or 'errno' in resp:
+                err = resp['errno'] if resp else 3
+                ctypes.set_errno(err)
+                e.update(r=-1, errno=err, buf='')
+                rec['quota'].append(e)
+                return -1
+            raw = struct.pack('=QQQQQQQQI', *resp['buf'])
+            ctypes.memmove(buf, raw, len(raw))
+            ctypes.set_errno(0)
+            e.update(r=0, errno=0, buf=raw.hex())
+            rec['quota'].append(e)
+            return 0
+        r = self.lib.syscall(nr, fd, cmd, ident, buf)
+        err = ctypes.get_errno()
+        e.update(r=r, errno=err, buf=buf.raw[:72].hex())
+        rec['quota'].append(e)
+        return r
+import struct
+def cdll(name, *a, **k):
+    lib = real_cdll(name, *a, **k)
+    return Proxy(lib) if name is None else lib
+ctypes.CDLL = cdll
+sys.argv = [helper, d]
+try:
+    runpy.run_path(helper, run_name='__main__')
+finally:
+    json.dump(rec, open(rec_path, 'w'))
+'''
+def run_wrapped(d, inj):
+    fd, rp = tempfile.mkstemp(prefix="khq_rec.", dir=scratch)
+    os.close(fd)
+    try:
+        p = subprocess.run([sys.executable, '-I', '-c', WRAP, helper, d, rp, json.dumps(inj)], capture_output=True, text=True)
+        out = p.stdout.strip()
+        try:
+            rec = json.load(open(rp))
+        except ValueError:
+            rec = {'statvfs': [], 'quota': []}
+    finally:
+        os.unlink(rp)
+    kv = dict(x.split('=', 1) for x in out.split() if '=' in x)
+    return out, kv, rec, p.stderr.strip()
+def own_rule(rec):
+    # the row's own copy of the rule, applied to what the helper read
+    s = rec['statvfs'][0]['v']
+    by = s['f_bavail'] * s['f_frsize']
+    ino = s['f_favail'] if s['f_files'] else None
+    src = 'statvfs'
+    for q in rec['quota']:
+        if q['r'] != 0:
+            continue
+        bh, bs, cur, ih, isf, curi, _bt, _it, valid = DQ.unpack(bytes.fromhex(q['buf'])[:DQ.size])
+        lims = [x for x in (bh, bs) if x]
+        ilims = [x for x in (ih, isf) if x]
+        b = max(0, min(lims) * 1024 - cur) if (valid & QIF_BLIMITS) and lims else None
+        i = max(0, min(ilims) - curi) if (valid & QIF_ILIMITS) and ilims else None
+        if b is not None:
+            by, src = min(by, b), 'quota'
+        if i is not None:
+            ino, src = (i if ino is None else min(ino, i)), 'quota'
+    return by, ('-' if ino is None else str(ino)), src
+def replay(d):
+    """Leg 1: exact replay of the helper's own inputs, and proof it read the right thing."""
+    mp, has_q = mount_of(d)
+    out, kv, rec, err = run_wrapped(d, {})
+    bad = []
+    if not rec['statvfs']:
+        return ['%s: no statvfs record [%s] %s' % (d, out, err[:200])], out
+    for s in rec['statvfs']:
+        if s['path'] != d:
+            bad.append('%s: statvfs of %r, not of DIR' % (d, s['path']))
+    ds = os.stat(d)
+    if platform_reads_quota(os.uname().machine):
+        for q in rec['quota']:
+            if (q['dev'], q['ino']) != (ds.st_dev, ds.st_ino):
+                bad.append('%s: quota read on dev/ino %s/%s, not DIR\'s %s/%s' % (d, q['dev'], q['ino'], ds.st_dev, ds.st_ino))
+            want = os.geteuid() if q['type'] == 0 else os.getegid() if q['type'] == 1 else None
+            if q['id'] != want:
+                bad.append('%s: quota type %d asked for id %s, want %s' % (d, q['type'], q['id'], want))
+        if has_q and not any(q['type'] == 0 and q['r'] == 0 for q in rec['quota']):
+            bad.append('%s: quota mount but no successful USRQUOTA call' % d)
+    else:
+        if rec['quota']:
+            bad.append('%s: quota read on a platform the helper does not read quotas on' % d)
+        if 'quota:not-read-on-' not in kv.get('note', ''):
+            bad.append('%s: no quota:not-read-on note' % d)
+    by, ino, src = own_rule(rec)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != (str(by), ino, src):
+        bad.append('%s: helper said %s, its own inputs give bytes=%d inodes=%s source=%s' % (d, got, by, ino, src))
+    if has_q and src != 'quota' and any(q['r'] == 0 for q in rec['quota']):
+        pass  # a quota mount whose limits are all zero is legitimately statvfs
+    return bad, out
 def indep(d):
     s = os.statvfs(d)
     v = s.f_bavail * s.f_frsize
+    if not platform_reads_quota(os.uname().machine):
+        return v
+    libc = ctypes.CDLL(None, use_errno=True)
     for t, i in ((0, os.geteuid()), (1, os.getegid())):
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
         b = ctypes.create_string_buffer(80)
         r = libc.syscall(443, fd, ctypes.c_uint((0x800007 << 8) | t), ctypes.c_int(i), b)
         os.close(fd)
         if r == 0:
-            bh, bs, cur = struct.unpack_from('<QQQ', b.raw, 0)
+            bh, bs, cur, _ih, _is, _ci, _bt, _it, valid = DQ.unpack(b.raw[:DQ.size])
             lim = min([x for x in (bh, bs) if x] or [0])
-            if lim:
+            if lim and (valid & QIF_BLIMITS):
                 v = min(v, max(0, lim * 1024 - cur))
     return v
-def helper_kv(args):
-    out = subprocess.run([sys.executable, '-I'] + args, capture_output=True, text=True).stdout.strip()
-    return out, dict(x.split('=', 1) for x in out.split() if '=' in x)
-def leg(d):
-    mp, has_q = mount_of(d)
-    lo = indep(d)
-    out, kv = helper_kv([helper, d])
-    hi = indep(d)
-    by = int(kv.get('bytes', '-1'))
-    if has_q:
-        ok = kv.get('source') == 'quota' and min(lo, hi) <= by <= max(lo, hi)
-    else:
-        ok = kv.get('source') == 'statvfs' and by > 0
-    return ok, '%s (mount %s, quota option %s): [%s] independent %d..%d' % (d, mp, has_q, out, lo, hi)
+def live(d):
+    """Leg 3: sanity against an independent read, judged only with >= 3 quiet tries."""
+    MIB = 1 << 20
+    quiet = agree = 0
+    seen = []
+    for _ in range(20):
+        lo = indep(d)
+        p = subprocess.run([sys.executable, '-I', helper, d], capture_output=True, text=True)
+        hi = indep(d)
+        kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
+        by = int(kv.get('bytes', '-1'))
+        if abs(lo - hi) <= MIB:
+            quiet += 1
+            ok = min(lo, hi) - MIB <= by <= max(lo, hi) + MIB
+            agree += ok
+            seen.append('%d in %d..%d' % (by, lo, hi))
+            if agree and quiet >= 3:
+                break
+        time.sleep(0.1)
+    if quiet < 3:
+        return None, 'live leg not judged on %s (%d quiet tries of 20)' % (d, quiet)
+    if not agree:
+        return False, 'live: no quiet try agrees on %s: %s' % (d, '; '.join(seen[:4]))
+    return True, 'live %s: %d/%d quiet tries agree' % (d, agree, quiet)
+S0 = {'f_bavail': 1000000, 'f_frsize': 4096, 'f_files': 100, 'f_ffree': 60, 'f_favail': 50, 'f_blocks': 2000000}
+def buf(bh=0, bs=0, cur=0, ih=0, isf=0, curi=0, valid=QIF_BLIMITS | QIF_ILIMITS):
+    return {'buf': [bh, bs, cur, ih, isf, curi, 0, 0, valid]}
+ESRCH, EPERM = errno.ESRCH, errno.EPERM
+INJ = [   # name, injection, expected (bytes, inodes, source), note fragment
+    ('hard<soft', {'statvfs': S0, 'quota': {'0': buf(bh=1000, bs=2000, cur=100 * 1024), '1': {'errno': ESRCH}}}, ('921600', '50', 'quota'), 'usr:ok'),
+    ('soft<hard', {'statvfs': S0, 'quota': {'0': buf(bh=3000, bs=2000), '1': {'errno': ESRCH}}}, ('2048000', '50', 'quota'), None),
+    ('valid without BLIMITS', {'statvfs': S0, 'quota': {'0': buf(bh=1000, ih=10, curi=3, valid=QIF_ILIMITS), '1': {'errno': ESRCH}}}, ('4096000000', '7', 'quota'), None),
+    ('errno EPERM', {'statvfs': S0, 'quota': {'0': {'errno': EPERM}, '1': {'errno': ESRCH}}}, ('4096000000', '50', 'statvfs'), 'usr:EPERM,grp:ESRCH'),
+    ('all-zero limits', {'statvfs': S0, 'quota': {'0': buf(), '1': buf()}}, ('4096000000', '50', 'statvfs'), 'usr:nolimits'),
+    ('group-only limit', {'statvfs': S0, 'quota': {'0': {'errno': ESRCH}, '1': buf(bh=500)}}, ('512000', '50', 'quota'), 'grp:ok'),
+    ('statvfs smaller', {'statvfs': dict(S0, f_bavail=10), 'quota': {'0': buf(bh=1000), '1': {'errno': ESRCH}}}, ('40960', '50', 'quota'), None),
+    ('cur > lim', {'statvfs': S0, 'quota': {'0': buf(bh=10, cur=20480), '1': {'errno': ESRCH}}}, ('0', '50', 'quota'), None),
+    ('riscv64', {'statvfs': S0, 'quota': {}, 'machine': 'riscv64'}, ('4096000000', '50', 'statvfs'), 'quota:not-read-on-linux-riscv64'),
+]
 bad, notes = [], []
-ok, m = leg(root); notes.append('root ' + m); ok or bad.append(m)
+def dir_legs(d, tag):
+    b, out = replay(d)
+    bad.extend(b)
+    ok, m = live(d)
+    if ok is False:
+        bad.append(m)
+    notes.append('%s %s (mount %s, quota option %s): replay exact [%s]; %s' % (tag, d, mount_of(d)[0], mount_of(d)[1], out, m))
+dir_legs(root, 'root')
 qdir = next((mp for mp, o in mounts if any(x in o.split(',') for x in QOPT) and os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK)), None)
 if qdir and mount_of(root)[0] != qdir:
-    ok, m = leg(qdir); notes.append('QUOTA LEG RAN on ' + m); ok or bad.append(m)
+    dir_legs(qdir, 'QUOTA LEG RAN on')
 elif qdir:
     notes.append('QUOTA LEG RAN (the root itself is on quota mount %s)' % qdir)
 else:
     notes.append('quota leg not run: no quota-mounted directory on this host')
+ni = 0
+for name, inj, want, frag in INJ:
+    out, kv, rec, err = run_wrapped(root, inj)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != want:
+        bad.append('injected %s: helper said %s, want %s [%s] %s' % (name, got, want, out, err[-200:]))
+    elif frag and frag not in kv.get('note', ''):
+        bad.append('injected %s: note %r lacks %r' % (name, kv.get('note'), frag))
+    elif name == 'riscv64' and rec['quota']:
+        bad.append('injected riscv64: the helper read quotas anyway')
+    else:
+        ni += 1
+notes.append('%d/%d injected quota cases exact' % (ni, len(INJ)))
 mock = ("import os, runpy, sys\n"
         "real = os.statvfs\n"
         "class Z:\n"
@@ -6339,17 +6527,19 @@ mock = ("import os, runpy, sys\n"
         "os.statvfs = lambda p: Z(real(p))\n"
         "sys.argv = ['tmp_headroom.py', sys.argv[1]]\n"
         "runpy.run_path(%r, run_name='__main__')\n" % helper)
-out, kv = helper_kv(['-c', mock, root])
+p = subprocess.run([sys.executable, '-I', '-c', mock, root], capture_output=True, text=True)
+kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
 if kv.get('inodes') != '-':
-    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % out)
+    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % p.stdout.strip())
 else:
     notes.append('f_files=0 mock -> inodes=-')
 zero = next((mp for mp, o in mounts if os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK) and not mount_of(mp)[1]
              and (lambda s: s.f_files == 0 and s.f_blocks > 0)(os.statvfs(mp))), None)
 if zero:
-    out, kv = helper_kv([helper, zero])
+    p = subprocess.run([sys.executable, '-I', helper, zero], capture_output=True, text=True)
+    kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
     if kv.get('inodes') != '-':
-        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, out))
+        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, p.stdout.strip()))
     else:
         notes.append('real f_files=0 mount %s -> inodes=-' % zero)
 print(('BAD ' + ' || '.join(bad)) if bad else ('OK ' + '; '.join(notes)))
