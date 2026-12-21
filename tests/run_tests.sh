@@ -44617,7 +44617,7 @@ for TH_A in x86_64 arm64; do
         if ! th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wu_$TH_A; then th_fail $TH_R "tests/threads/w32_topo_unit.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"
         else
             TH_RC=$(th_exec $TH_A $TH_D/wu_$TH_A 30)
-            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a skipped cache record, a Size-0 stop), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL"
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a cache record stepped over, a Size-0 stop), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL"
             else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/w32_topo_unit.kr)"; fi
         fi
     fi

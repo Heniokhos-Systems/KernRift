@@ -150,3 +150,6 @@ _windows
 _windows_x86_64_wine
 _windows_arm64_overflow_refused
 _wine
+# #439 on Windows: the std/thread.kr helper the P/E-swap mutant row's FAIL
+# line names (threads_w32_pe_swap_mutant_red_*, which runs on Linux)
+_kr_thr_win_map
