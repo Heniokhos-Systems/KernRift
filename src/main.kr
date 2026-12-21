@@ -11472,7 +11472,7 @@ fn main() {
                 write(1, "  --help, -h                show this help\n", 43)
                 exit(0)
             } else if str_eq_full(arg, "--version") != 0 {
-                uint64 msg = "krc 2.12.1 (KernRift self-hosted compiler)\n"
+                uint64 msg = "krc 2.13.0 (KernRift self-hosted compiler)\n"
                 write(1, msg, str_len(msg))
                 exit(0)
             } else if str_eq_full(arg, "--freestanding") != 0 {
