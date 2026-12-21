@@ -1,0 +1,31 @@
+// #440 row exit_group_sites_scan_<arch>_<be> (built with --debug, for --target=linux and --target=android): one
+// program that reaches every process-exit site of the arm64 backends, each construct once (note rev 1c, table
+// in section 5). Not run: the row counts the exit words in the image -- IR 8 (exit, main's end, unsigned / %,
+// signed / %, the array read and write), legacy 24 (exit, main's end, the array read, the array write, + - *,
+// unsigned / %, signed / %, the five further checked + of the two sums below, load8..64, store8..64).
+static u64[4] arr
+static u64[8] cell
+static u64 sink = 0
+
+fn f(u64 a, u64 b, int64 s, int64 t, u64 i, u64 p) {
+    sink = a / b
+    sink = a % b
+    int64 q = s / t
+    int64 r = s % t
+    sink = sink + q + r
+    u64 x = arr[i]
+    arr[i] = x
+    sink = a + b
+    sink = a - b
+    sink = a * b
+    sink = load8(p) + load16(p) + load32(p) + load64(p)
+    store8(p, 1)
+    store16(p, 1)
+    store32(p, 1)
+    store64(p, 1)
+    if sink == 12345 { exit(3) }
+}
+
+fn main() {
+    f(7, 3, 7, 3, 1, cell)
+}

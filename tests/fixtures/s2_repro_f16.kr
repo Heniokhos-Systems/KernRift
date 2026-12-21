@@ -1,0 +1,5 @@
+// S2 sign_flow_obj_reproducer, the f16 leg (#428): an extern returning f16 is not signed -- an f16 is a u64 bit
+// pattern -- so the shift of its result is logical. (main's 1b2312c6 registered f16 extern returns as signed.)
+extern fn ext_h(int64 x) -> f16
+@export
+fn gh(int64 x) -> uint64 { return ext_h(x) >> 4 }

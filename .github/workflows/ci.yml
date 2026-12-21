@@ -303,6 +303,27 @@ jobs:
           file /tmp/windynload-arm.exe | grep -q "PE32+"
           echo "Windows dynamic-load probes: OK"
 
+          # #399 on a routed Windows import: connect on an invalid socket returns -1 as a C int through the IAT;
+          # each image exits 7 only if that result is sign-extended (tests/fixtures/s2_routed_i32.kr), IR and --legacy.
+          for A in x86_64:x64 arm64:arm; do for M in "" --legacy; do
+            ./build/krc2 --arch=${A%%:*} --target=windows --emit=pe $M tests/fixtures/s2_routed_i32.kr -o /tmp/s2routed-${A##*:}${M:+-legacy}.exe
+            file /tmp/s2routed-${A##*:}${M:+-legacy}.exe | grep -q "PE32+"
+          done; done
+          echo "Windows routed narrow-return probes: OK"
+
+          # #423: macOS arm64 (IR) binds externs from libSystem at LOAD time -- puts runs; a name libSystem lacks
+          # builds and dyld refuses to launch it (the macos-26 job runs both).
+          ./build/krc2 --arch=arm64 --target=macos tests/fixtures/macho_ext_good.kr -o /tmp/k423-good-arm
+          ./build/krc2 --arch=arm64 --target=macos tests/fixtures/macho_ext_bad.kr -o /tmp/k423-bad-arm
+          file /tmp/k423-good-arm | grep -q "Mach-O 64-bit arm64"
+          file /tmp/k423-bad-arm | grep -q "Mach-O 64-bit arm64"
+          # #424: --minimal-imports arm64 PE images that call WinSock / BCryptGenRandom (windows-11-arm runs them)
+          for F in ws2 bcrypt; do for M in "" --legacy; do
+            ./build/krc2 --arch=arm64 --target=windows --emit=pe --minimal-imports $M tests/fixtures/mi_$F.kr -o /tmp/mi-$F-arm${M:+-legacy}.exe
+            file /tmp/mi-$F-arm${M:+-legacy}.exe | grep -q "PE32+"
+          done; done
+          echo "#423 macOS / #424 minimal-imports probes: OK"
+
           ./build/krc2 --emit=android /tmp/cross.kr -o /tmp/cross-android-arm
           file /tmp/cross-android-arm | grep -q "ARM aarch64"
           echo "Android ARM64 PIE: OK"
@@ -528,6 +549,16 @@ jobs:
             /tmp/winret-arm.exe
             /tmp/windynload-x64.exe
             /tmp/windynload-arm.exe
+            /tmp/s2routed-x64.exe
+            /tmp/s2routed-x64-legacy.exe
+            /tmp/s2routed-arm.exe
+            /tmp/s2routed-arm-legacy.exe
+            /tmp/k423-good-arm
+            /tmp/k423-bad-arm
+            /tmp/mi-ws2-arm.exe
+            /tmp/mi-ws2-arm-legacy.exe
+            /tmp/mi-bcrypt-arm.exe
+            /tmp/mi-bcrypt-arm-legacy.exe
             /tmp/peu-arm64/
             /tmp/obj-rows/
 
@@ -793,6 +824,22 @@ jobs:
       # and run (x86_64 under Rosetta; natively in cross-platform.yml
       # test-macos-x64). A signal is a FAIL whatever the want; all 83 rows
       # must PASS.
+      - name: macOS arm64 binds externs from libSystem at load time (#423)
+        run: |
+          set -u
+          chmod +x /tmp/bins/k423-good-arm /tmp/bins/k423-bad-arm
+          set +e
+          G=$(/tmp/bins/k423-good-arm 2>&1); GRC=$?
+          B=$(/tmp/bins/k423-bad-arm 2>&1); BRC=$?
+          set -e
+          echo "puts + fflush(NULL): exit $GRC, output '$G'"; echo "unknown name: exit $BRC, output '$B'"
+          FAIL=0
+          if [ "$GRC" = 0 ] && [ "$G" = "hi" ]; then echo "  k423_puts_bound_arm64: PASS"; else echo "FAIL: k423_puts_bound_arm64 (want exit 0 and 'hi')"; FAIL=1; fi
+          if [ "$BRC" != 0 ] && printf '%s' "$B" | grep -q "Symbol not found" && printf '%s' "$B" | grep -q "_nosuchfn_kr423"; then
+            echo "  k423_unknown_name_fails_at_launch_arm64: PASS"
+          else echo "FAIL: k423_unknown_name_fails_at_launch_arm64 (want a dyld launch failure naming _nosuchfn_kr423)"; FAIL=1; fi
+          exit $FAIL
+
       - name: Mach-O object rows (#294 #301 #296 #298 #299 + C struct ABI)
         run: |
           set -u; FAIL=0; D=/tmp/bins/obj-rows; N=0
@@ -1062,6 +1109,18 @@ jobs:
           Write-Host "PASS: Windows x86_64 LoadLibraryA + GetProcAddress"
           exit 0
 
+      - name: Windows x86_64 routed import narrow return is sign-extended (#399, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($v in "", "-legacy") {
+            & "C:\tmp\bins\s2routed-x64$v.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: s2routed-x64$v (connect's -1 is negative)" }
+            else { Write-Host "FAIL: s2routed-x64$v exit $code, want 7 (30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; $bad = 1 }
+          }
+          exit $bad
+
       - name: Fat-binary krc via kr runner (Windows x86_64)
         shell: pwsh
         continue-on-error: true
@@ -1179,6 +1238,30 @@ jobs:
           }
           Write-Host "PASS: Windows ARM64 LoadLibraryA + GetProcAddress"
           exit 0
+
+      - name: Windows ARM64 --minimal-imports images run (#424, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in "mi-ws2-arm", "mi-ws2-arm-legacy", "mi-bcrypt-arm", "mi-bcrypt-arm-legacy") {
+            & "C:\tmp\bins\$f.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: $f (exit 7)" }
+            else { Write-Host ("FAIL: $f exit $code (0x{0:X8}), want 7 (1 = the import call failed; a crash = an unbound slot)" -f $code); $bad = 1 }
+          }
+          exit $bad
+
+      - name: Windows ARM64 routed import narrow return is sign-extended (#399, IR and --legacy)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($v in "", "-legacy") {
+            & "C:\tmp\bins\s2routed-arm$v.exe"
+            $code = $LASTEXITCODE
+            if ($code -eq 7) { Write-Host "PASS: s2routed-arm$v (connect's -1 is negative)" }
+            else { Write-Host "FAIL: s2routed-arm$v exit $code, want 7 (30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; $bad = 1 }
+          }
+          exit $bad
 
       # #143 A18: the arm64 dynamic proof (see "Build pe-unwind arm64 Windows
       # fixtures"). Before anything runs: exactly 22 cases (14 fault, 8 exec)
@@ -1318,6 +1401,61 @@ jobs:
           if ($bad) { Write-Host "pe-unwind arm64: $bad failures"; exit 1 }
           Write-Host 'pe-unwind arm64: all fixtures PASS'
           exit 0
+
+  test-32bit:
+    name: Test 32-bit Backends (ARM32, x86, RISC-V 32, Xtensa)
+    runs-on: ubuntu-latest
+    needs: build-test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Linux x86_64 krc
+        uses: actions/download-artifact@v6
+        with:
+          name: krc-linux-x86_64
+          path: build
+
+      - name: Make krc2 executable
+        run: chmod +x build/krc2
+
+      - name: Install 32-bit emulators and cross-link toolchain
+        timeout-minutes: 15
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends \
+            qemu-user qemu-system-x86 qemu-system-arm qemu-system-misc clang lld binutils python3
+
+      - name: No foreign-arch qemu binfmt handler (#272)
+        run: bash tests/helpers/ci_binfmt_check.sh
+
+      - name: Run all 32-bit suites (make test-32bit)
+        run: make test-32bit
+
+      - name: Verify 3-stage x86 (IA-32) self-compilation fixed point
+        run: |
+          make build/krc.kr
+          ./build/krc2 --arch=x86 build/krc.kr -o /tmp/krc_x86
+          chmod +x /tmp/krc_x86
+          # Use native IA-32 execution if the runner kernel supports it, else qemu-i386
+          RUN_X86=""
+          if ! /tmp/krc_x86 --version >/dev/null 2>&1; then
+            RUN_X86="qemu-i386"
+          fi
+          $RUN_X86 /tmp/krc_x86 --arch=x86 build/krc.kr -o /tmp/krc3_x86
+          chmod +x /tmp/krc3_x86
+          $RUN_X86 /tmp/krc3_x86 --arch=x86 build/krc.kr -o /tmp/krc4_x86
+          sha256sum /tmp/krc_x86 /tmp/krc3_x86 /tmp/krc4_x86
+          cmp -s /tmp/krc_x86 /tmp/krc3_x86
+          cmp -s /tmp/krc3_x86 /tmp/krc4_x86
+          rm -f /tmp/krc_x86 /tmp/krc3_x86 /tmp/krc4_x86
+
+      - name: Verify ARM32 self-host cross-compilation
+        run: |
+          ./build/krc2 --arch=arm32 build/krc.kr -o /tmp/krc_arm32
+          chmod +x /tmp/krc_arm32
+          qemu-arm /tmp/krc_arm32 --version
+          rm -f /tmp/krc_arm32
 
   source-check:
     name: Source integrity

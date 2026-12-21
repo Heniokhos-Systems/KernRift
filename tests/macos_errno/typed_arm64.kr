@@ -1,0 +1,7 @@
+// #164: a trap the programmer types in inline asm stays raw, so it must NOT be followed by
+// the errno fixup the compiler appends to its own traps. Only the bytes are checked
+// (tests/run_tests.sh); never run.
+fn main() {
+    asm { "svc #0x80" }
+    exit(0)
+}

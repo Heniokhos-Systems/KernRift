@@ -1,0 +1,27 @@
+// #164: the --debug traps end the process with status 1. argv[1] names one trap; a trap
+// that does not end it falls through to exit(42). Built with --debug by build.sh.
+//
+// The write() is there for the macOS arm64 trap that loaded its syscall number into x8:
+// Darwin reads x16, so that trap repeated whatever call came last. With a write() just
+// before, x16 is known to be 4 (write) and the trap falls through instead of making a
+// call nobody chose. Run it with stdout on /dev/null.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 sink = 0
+static u64[4] arr
+
+fn trap(uint64 c, uint64 a, uint64 b, int64 s, int64 t, uint64 i) {
+    write(1, "x", 1)
+    if c == 'd' { sink = a / b }
+    if c == 'm' { sink = a % b }
+    if c == 'D' { int64 q = s / t  sink = q }
+    if c == 'M' { int64 r = s % t  sink = r }
+    if c == 'b' { sink = arr[i] }
+}
+
+fn main() {
+    if cli_argc < 2 { exit(2) }
+    uint64 c = load8(load64(cli_argv + 8))
+    trap(c, 7, 0, 7, 0, 9)
+    exit(42)
+}

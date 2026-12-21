@@ -14,7 +14,7 @@
 //   ILT region: ONE contiguous run of qwords, every DLL's thunks back to back,
 //     each DLL's run closed by its own null qword
 //   IAT region: identical shape to the ILT region, patched by the loader
-//   Hint/Name entries: hint(2) + name string + padding, 32 bytes each
+//   Hint/Name entries: hint(2) + name string + padding, PE_HINT_ENTRY (40) bytes each
 //   DLL name strings
 //
 // WHY ONE CONTIGUOUS ILT AND ONE CONTIGUOUS IAT, NOT PER-DLL BLOCKS.
@@ -23,8 +23,8 @@
 // codegen_aarch64.kr). A slot number is therefore a qword index into ONE IAT
 // region, and each IDT entry's FirstThunk points at its DLL's sub-range of it.
 // That is legal PE: the loader walks each FirstThunk until a null qword, and
-// the null qwords between DLLs (slots 23, 46, 48) are exactly those
-// terminators. Interleaving ILT/IAT per DLL would break the flat formula.
+// the null qwords between DLLs (IAT_KERNEL32_TERM, IAT_WS2_32_TERM,
+// IAT_BCRYPT_TERM) are exactly those terminators. Interleaving ILT/IAT per DLL would break the flat formula.
 
 // IAT slot indices (used by codegen to generate indirect calls).
 // --- kernel32.dll: FirstThunk = IAT region + 0 (slot 0) ---
@@ -60,50 +60,66 @@ static uint64 IAT_GetLastError = 22
 // Appended for dynamic Win32 DLL loading (GUI/audio/compute without growing the fixed IAT per DLL).
 static uint64 IAT_LoadLibraryA = 23
 static uint64 IAT_GetProcAddress = 24
-// slot 25: null qword -- kernel32's thunk terminator. Never a call target.
-// --- ws2_32.dll: FirstThunk = IAT region + 208 (slot 26) ---
+// Appended for #439 / FT-K1 (core types, thread-group affinity, the CPU count):
+// std/win32.kr declares them as _kr_w32_<Export>. FT-K1 REUSES
+// GetActiveProcessorCount's slot (ALL_PROCESSOR_GROUPS = 0xFFFF).
+static uint64 IAT_GetCurrentThread = 25
+static uint64 IAT_GetLogicalProcessorInformationEx = 26
+static uint64 IAT_SetThreadGroupAffinity = 27
+static uint64 IAT_GetThreadGroupAffinity = 28
+static uint64 IAT_GetCurrentProcessorNumberEx = 29
+static uint64 IAT_GetActiveProcessorCount = 30
+// slot 31 (IAT_KERNEL32_TERM): null qword -- kernel32's thunk terminator.
+// --- ws2_32.dll: FirstThunk = IAT region + IAT_WS2_32_FIRST * 8 (slot 32) ---
 static uint64 pe_minimal_imports = 0
 static uint64 pe_used_ws2_32     = 0
 static uint64 pe_used_bcrypt     = 0
 
 fn pe_set_minimal_imports(uint64 v) { pe_minimal_imports = v }
+// #424: the flags describe the image being written. emit_pe_headers_x64 / _a64
+// (once per PE image, before its codegen) clear them -- a fat build compiles the
+// win-x64 and win-arm64 slices in one process.
+fn pe_reset_import_use() {
+    pe_used_ws2_32 = 0
+    pe_used_bcrypt = 0
+}
 fn pe_note_iat_slot(uint64 slot) {
-    if slot >= 26 && slot <= 47 { pe_used_ws2_32 = 1 }
-    if slot == 49 { pe_used_bcrypt = 1 }
+    if slot >= IAT_WS2_32_FIRST && slot < IAT_WS2_32_TERM { pe_used_ws2_32 = 1 }
+    if slot >= IAT_BCRYPT_FIRST && slot < IAT_BCRYPT_TERM { pe_used_bcrypt = 1 }
 }
 
-static uint64 IAT_WSAStartup = 26
-static uint64 IAT_WSAGetLastError = 27
-static uint64 IAT_socket = 28
-static uint64 IAT_connect = 29
-static uint64 IAT_send = 30
-static uint64 IAT_recv = 31
-static uint64 IAT_closesocket = 32
-static uint64 IAT_setsockopt = 33
-static uint64 IAT_shutdown = 34
-static uint64 IAT_bind = 35
-static uint64 IAT_listen = 36
-static uint64 IAT_accept = 37
-static uint64 IAT_select = 38
+static uint64 IAT_WSAStartup = 32
+static uint64 IAT_WSAGetLastError = 33
+static uint64 IAT_socket = 34
+static uint64 IAT_connect = 35
+static uint64 IAT_send = 36
+static uint64 IAT_recv = 37
+static uint64 IAT_closesocket = 38
+static uint64 IAT_setsockopt = 39
+static uint64 IAT_shutdown = 40
+static uint64 IAT_bind = 41
+static uint64 IAT_listen = 42
+static uint64 IAT_accept = 43
+static uint64 IAT_select = 44
 // Appended for the Windows loopback tests (a listener learns its port).
-static uint64 IAT_getsockname = 39
+static uint64 IAT_getsockname = 45
 // Reserved now (Stage 2 console/socket multiplex).
-static uint64 IAT_WSAEventSelect = 40
-static uint64 IAT_WSAEnumNetworkEvents = 41
-static uint64 IAT_WSACreateEvent = 42
+static uint64 IAT_WSAEventSelect = 46
+static uint64 IAT_WSAEnumNetworkEvents = 47
+static uint64 IAT_WSACreateEvent = 48
 // Appended for arsh discovery (spec S3/S4): datagrams with an address, and the
 // timed connect (non-blocking mode, then the connect's own result).
-static uint64 IAT_sendto = 43
-static uint64 IAT_recvfrom = 44
-static uint64 IAT_ioctlsocket = 45
-static uint64 IAT_getsockopt = 46
+static uint64 IAT_sendto = 49
+static uint64 IAT_recvfrom = 50
+static uint64 IAT_ioctlsocket = 51
+static uint64 IAT_getsockopt = 52
 // Appended for arsh's per-interface discovery: sys_net_ifaces' Windows arm
 // (WSAIoctl SIO_GET_INTERFACE_LIST, nine arguments).
-static uint64 IAT_WSAIoctl = 47
-// slot 48: null qword -- ws2_32's thunk terminator. Never a call target.
-// --- bcrypt.dll: FirstThunk = IAT region + 392 (slot 49) ---
-static uint64 IAT_BCryptGenRandom = 49
-// slot 50: null qword -- bcrypt's thunk terminator. Never a call target.
+static uint64 IAT_WSAIoctl = 53
+// slot 54 (IAT_WS2_32_TERM): null qword -- ws2_32's thunk terminator.
+// --- bcrypt.dll: FirstThunk = IAT region + IAT_BCRYPT_FIRST * 8 (slot 55) ---
+static uint64 IAT_BCryptGenRandom = 55
+// slot 56 (IAT_BCRYPT_TERM): null qword -- bcrypt's thunk terminator.
 // SLOT NUMBERS ARE INTERNAL TO EACH BINARY: nothing outside the image depends
 // on them, so the table may grow again (an append shifts every later slot).
 // Tests key routed calls on the import NAME read back from the image, never on
@@ -118,14 +134,31 @@ static uint64 IAT_BCryptGenRandom = 49
 // (IAT_SLOT_COUNT, PE_IMPORT_NO_SLOT) is declared inside it.
 // @@pe-known-imports-begin
 // Qwords in the ILT region, and again in the IAT region, nulls included.
-static uint64 IAT_SLOT_COUNT = 51
+static uint64 IAT_SLOT_COUNT = 57
+// Each DLL's run of slots: FIRST .. TERM-1 are named, TERM is its null
+// terminator. The runs tile the table: kernel32 starts at 0, each TERM + 1 is
+// the next DLL's FIRST, and the last TERM is IAT_SLOT_COUNT - 1
+// (pe_idata_layout_ok checks it at every emit). pe_note_iat_slot
+// (--minimal-imports) and emit_pe_idata's thunk offsets use these, never
+// literal slot numbers.
+static uint64 IAT_KERNEL32_FIRST = 0
+static uint64 IAT_KERNEL32_TERM = 31
+static uint64 IAT_WS2_32_FIRST = 32
+static uint64 IAT_WS2_32_TERM = 54
+static uint64 IAT_BCRYPT_FIRST = 55
+static uint64 IAT_BCRYPT_TERM = 56
+// A hint/name entry is 2 (hint) + name + NUL, padded to this size: a name may
+// have at most PE_HINT_ENTRY - 3 = 37 bytes (GetLogicalProcessorInformationEx
+// has 32).
+static uint64 PE_HINT_ENTRY = 40
 
 // Known-import table: IAT slot -> function name (C string), or 0 for one of the
-// three null terminator slots (25, 48, 50) and for anything past the table.
+// three null terminator slots (IAT_*_TERM) and for anything past the table.
 // The ONE place the names live: emit_pe_idata writes the hint/name entries and
 // the ILT/IAT thunks by walking this, so a name and its slot cannot disagree.
-// Every name must fit a 32-byte hint/name slot: 2 (hint) + len + 1 (NUL) <= 32,
-// i.e. len <= 29. The longest is QueryPerformanceFrequency at 25.
+// Every name must fit a PE_HINT_ENTRY-byte hint/name entry (pe_import_name_fits):
+// 2 (hint) + len + 1 (NUL) <= 40, i.e. 1 <= len <= 37. The longest is
+// GetLogicalProcessorInformationEx at 32.
 fn pe_import_name_at_slot(uint64 slot) -> uint64 {
     if slot == 0 { return "ExitProcess" }
     if slot == 1 { return "GetStdHandle" }
@@ -152,29 +185,35 @@ fn pe_import_name_at_slot(uint64 slot) -> uint64 {
     if slot == 22 { return "GetLastError" }
     if slot == 23 { return "LoadLibraryA" }
     if slot == 24 { return "GetProcAddress" }
-    if slot == 26 { return "WSAStartup" }
-    if slot == 27 { return "WSAGetLastError" }
-    if slot == 28 { return "socket" }
-    if slot == 29 { return "connect" }
-    if slot == 30 { return "send" }
-    if slot == 31 { return "recv" }
-    if slot == 32 { return "closesocket" }
-    if slot == 33 { return "setsockopt" }
-    if slot == 34 { return "shutdown" }
-    if slot == 35 { return "bind" }
-    if slot == 36 { return "listen" }
-    if slot == 37 { return "accept" }
-    if slot == 38 { return "select" }
-    if slot == 39 { return "getsockname" }
-    if slot == 40 { return "WSAEventSelect" }
-    if slot == 41 { return "WSAEnumNetworkEvents" }
-    if slot == 42 { return "WSACreateEvent" }
-    if slot == 43 { return "sendto" }
-    if slot == 44 { return "recvfrom" }
-    if slot == 45 { return "ioctlsocket" }
-    if slot == 46 { return "getsockopt" }
-    if slot == 47 { return "WSAIoctl" }
-    if slot == 49 { return "BCryptGenRandom" }
+    if slot == 25 { return "GetCurrentThread" }
+    if slot == 26 { return "GetLogicalProcessorInformationEx" }
+    if slot == 27 { return "SetThreadGroupAffinity" }
+    if slot == 28 { return "GetThreadGroupAffinity" }
+    if slot == 29 { return "GetCurrentProcessorNumberEx" }
+    if slot == 30 { return "GetActiveProcessorCount" }
+    if slot == 32 { return "WSAStartup" }
+    if slot == 33 { return "WSAGetLastError" }
+    if slot == 34 { return "socket" }
+    if slot == 35 { return "connect" }
+    if slot == 36 { return "send" }
+    if slot == 37 { return "recv" }
+    if slot == 38 { return "closesocket" }
+    if slot == 39 { return "setsockopt" }
+    if slot == 40 { return "shutdown" }
+    if slot == 41 { return "bind" }
+    if slot == 42 { return "listen" }
+    if slot == 43 { return "accept" }
+    if slot == 44 { return "select" }
+    if slot == 45 { return "getsockname" }
+    if slot == 46 { return "WSAEventSelect" }
+    if slot == 47 { return "WSAEnumNetworkEvents" }
+    if slot == 48 { return "WSACreateEvent" }
+    if slot == 49 { return "sendto" }
+    if slot == 50 { return "recvfrom" }
+    if slot == 51 { return "ioctlsocket" }
+    if slot == 52 { return "getsockopt" }
+    if slot == 53 { return "WSAIoctl" }
+    if slot == 55 { return "BCryptGenRandom" }
     return 0
 }
 
@@ -247,26 +286,183 @@ fn pe_import_slot_exact(uint64 name_ptr, uint64 name_len) -> uint64 {
     }
     return PE_IMPORT_NO_SLOT
 }
+
+// 1 if the C string `nm` fits a hint/name entry: 1 <= length <= PE_HINT_ENTRY - 3.
+fn pe_import_name_fits(uint64 nm) -> uint64 {
+    uint64 n = 0
+    uint8 c = 1
+    while c != 0 {
+        uint64 pc = nm + n
+        unsafe { *(pc as uint8) -> c }
+        if c != 0 { n = n + 1 }
+        if n > PE_HINT_ENTRY { c = 0 }
+    }
+    if n == 0 { return 0 }
+    if n + 3 > PE_HINT_ENTRY { return 0 }
+    return 1
+}
+
+// The .idata layout rule, over a layout given as PARAMETERS (so a test can feed
+// it broken layouts and emit_pe_idata feeds it the real one): `names` holds
+// `count` slot-name pointers (0 = no name), `first` / `term` hold `ndll` slot
+// numbers. Returns 0 when the layout is sound, else the first broken rule:
+//   1  the runs do not tile the table: the first DLL's FIRST is not 0, a TERM + 1
+//      is not the next FIRST, or the last TERM is not count - 1 (a named slot
+//      between two runs would belong to no thunk run: calls through it jump to 0)
+//   2  a TERM slot has a name
+//   3  the slot before a FIRST has a name (not tested for FIRST 0: slot -1 is
+//      never read)
+//   4  a slot inside a run (FIRST .. TERM-1) has no name
+fn pe_idata_layout_ok(uint64 names, uint64 count, uint64 first, uint64 term, uint64 ndll) -> uint64 {
+    if ndll == 0 { return 1 }
+    if load64(first) != 0 { return 1 }
+    uint64 d = 0
+    while d < ndll {
+        uint64 f = load64(first + d * 8)
+        uint64 t = load64(term + d * 8)
+        if t < f || t >= count { return 1 }
+        if d + 1 < ndll {
+            if t + 1 != load64(first + (d + 1) * 8) { return 1 }
+        } else {
+            if t != count - 1 { return 1 }
+        }
+        if load64(names + t * 8) != 0 { return 2 }
+        if f != 0 {
+            if load64(names + (f - 1) * 8) != 0 { return 3 }
+        }
+        uint64 k = f
+        while k < t {
+            if load64(names + k * 8) == 0 { return 4 }
+            k = k + 1
+        }
+        d = d + 1
+    }
+    return 0
+}
+
+// The real table through the same rule (emit_pe_idata calls this). The arrays
+// hold PE_IDATA_MAX_SLOTS = 73 slots: the most one 4096-byte .idata page fits
+// (80 + 16N + 40(N-3) + 35 <= 4096; see pe_idata_size). A larger table is its own
+// refusal (5), not a tiling error.
+static uint64 PE_IDATA_MAX_SLOTS = 73
+static uint64[73] pe_layout_names
+static uint64[4] pe_layout_first
+static uint64[4] pe_layout_term
+fn pe_idata_layout_real() -> uint64 {
+    if IAT_SLOT_COUNT > PE_IDATA_MAX_SLOTS { return 5 }
+    uint64 i = 0
+    while i < IAT_SLOT_COUNT {
+        store64(pe_layout_names + i * 8, pe_import_name_at_slot(i))
+        i = i + 1
+    }
+    store64(pe_layout_first, IAT_KERNEL32_FIRST)
+    store64(pe_layout_term, IAT_KERNEL32_TERM)
+    store64(pe_layout_first + 8, IAT_WS2_32_FIRST)
+    store64(pe_layout_term + 8, IAT_WS2_32_TERM)
+    store64(pe_layout_first + 16, IAT_BCRYPT_FIRST)
+    store64(pe_layout_term + 16, IAT_BCRYPT_TERM)
+    return pe_idata_layout_ok(pe_layout_names, IAT_SLOT_COUNT, pe_layout_first, pe_layout_term, 3)
+}
 // @@pe-known-imports-end
+
+// Every IAT_<Export> constant must name the slot that holds <Export> (codegen
+// calls the 0..15 runtime helpers, GetLastError, GetCPInfo, ... BY CONSTANT,
+// so a constant that moved without its name would call the wrong import).
+// emit_pe_idata checks it at every emit; returns 0, or the offending constant.
+fn pe_cstr_eq(uint64 a, uint64 b) -> uint64 {
+    if a == 0 || b == 0 { return 0 }
+    uint64 i = 0
+    loop {
+        uint8 x = 0
+        uint8 y = 0
+        uint64 pa = a + i
+        uint64 pb = b + i
+        unsafe { *(pa as uint8) -> x }
+        unsafe { *(pb as uint8) -> y }
+        if x != y { return 0 }
+        if x == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn pe_iat_constants_ok() -> uint64 {
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_ExitProcess), "ExitProcess") == 0 { return "IAT_ExitProcess" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetStdHandle), "GetStdHandle") == 0 { return "IAT_GetStdHandle" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WriteFile), "WriteFile") == 0 { return "IAT_WriteFile" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CreateFileA), "CreateFileA") == 0 { return "IAT_CreateFileA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_ReadFile), "ReadFile") == 0 { return "IAT_ReadFile" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CloseHandle), "CloseHandle") == 0 { return "IAT_CloseHandle" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_VirtualAlloc), "VirtualAlloc") == 0 { return "IAT_VirtualAlloc" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetCommandLineA), "GetCommandLineA") == 0 { return "IAT_GetCommandLineA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetFileSizeEx), "GetFileSizeEx") == 0 { return "IAT_GetFileSizeEx" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CreateProcessA), "CreateProcessA") == 0 { return "IAT_CreateProcessA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WaitForSingleObject), "WaitForSingleObject") == 0 { return "IAT_WaitForSingleObject" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetExitCodeProcess), "GetExitCodeProcess") == 0 { return "IAT_GetExitCodeProcess" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetModuleFileNameA), "GetModuleFileNameA") == 0 { return "IAT_GetModuleFileNameA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_VirtualFree), "VirtualFree") == 0 { return "IAT_VirtualFree" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_QueryPerformanceCounter), "QueryPerformanceCounter") == 0 { return "IAT_QueryPerformanceCounter" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_QueryPerformanceFrequency), "QueryPerformanceFrequency") == 0 { return "IAT_QueryPerformanceFrequency" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetEnvironmentVariableA), "GetEnvironmentVariableA") == 0 { return "IAT_GetEnvironmentVariableA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CreateDirectoryA), "CreateDirectoryA") == 0 { return "IAT_CreateDirectoryA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_MoveFileExA), "MoveFileExA") == 0 { return "IAT_MoveFileExA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_VirtualProtect), "VirtualProtect") == 0 { return "IAT_VirtualProtect" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_Sleep), "Sleep") == 0 { return "IAT_Sleep" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetCPInfo), "GetCPInfo") == 0 { return "IAT_GetCPInfo" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetLastError), "GetLastError") == 0 { return "IAT_GetLastError" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_LoadLibraryA), "LoadLibraryA") == 0 { return "IAT_LoadLibraryA" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetProcAddress), "GetProcAddress") == 0 { return "IAT_GetProcAddress" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetCurrentThread), "GetCurrentThread") == 0 { return "IAT_GetCurrentThread" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetLogicalProcessorInformationEx), "GetLogicalProcessorInformationEx") == 0 { return "IAT_GetLogicalProcessorInformationEx" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_SetThreadGroupAffinity), "SetThreadGroupAffinity") == 0 { return "IAT_SetThreadGroupAffinity" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetThreadGroupAffinity), "GetThreadGroupAffinity") == 0 { return "IAT_GetThreadGroupAffinity" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetCurrentProcessorNumberEx), "GetCurrentProcessorNumberEx") == 0 { return "IAT_GetCurrentProcessorNumberEx" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_GetActiveProcessorCount), "GetActiveProcessorCount") == 0 { return "IAT_GetActiveProcessorCount" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAStartup), "WSAStartup") == 0 { return "IAT_WSAStartup" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAGetLastError), "WSAGetLastError") == 0 { return "IAT_WSAGetLastError" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_socket), "socket") == 0 { return "IAT_socket" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_connect), "connect") == 0 { return "IAT_connect" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_send), "send") == 0 { return "IAT_send" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_recv), "recv") == 0 { return "IAT_recv" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_closesocket), "closesocket") == 0 { return "IAT_closesocket" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_setsockopt), "setsockopt") == 0 { return "IAT_setsockopt" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_shutdown), "shutdown") == 0 { return "IAT_shutdown" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_bind), "bind") == 0 { return "IAT_bind" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_listen), "listen") == 0 { return "IAT_listen" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_accept), "accept") == 0 { return "IAT_accept" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_select), "select") == 0 { return "IAT_select" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_getsockname), "getsockname") == 0 { return "IAT_getsockname" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAEventSelect), "WSAEventSelect") == 0 { return "IAT_WSAEventSelect" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAEnumNetworkEvents), "WSAEnumNetworkEvents") == 0 { return "IAT_WSAEnumNetworkEvents" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSACreateEvent), "WSACreateEvent") == 0 { return "IAT_WSACreateEvent" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_sendto), "sendto") == 0 { return "IAT_sendto" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_recvfrom), "recvfrom") == 0 { return "IAT_recvfrom" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_ioctlsocket), "ioctlsocket") == 0 { return "IAT_ioctlsocket" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_getsockopt), "getsockopt") == 0 { return "IAT_getsockopt" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAIoctl), "WSAIoctl") == 0 { return "IAT_WSAIoctl" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_BCryptGenRandom), "BCryptGenRandom") == 0 { return "IAT_BCryptGenRandom" }
+    return 0
+}
 
 // Compute .idata section size -- a COMPILE-TIME CONSTANT over the FULL table.
 // It is read BEFORE codegen (emit_pe_headers_x64 / _a64) to fill the .idata
 // section header and the Import Directory size, so it cannot depend on which
 // imports a program uses.
 //   IDT: 4 entries x 20 (kernel32, ws2_32, bcrypt, null)        =   80
-//   ILT region: kernel32 23 + null, ws2_32 22 + null,
-//               bcrypt 1 + null = 49 qwords x 8                  =  392
-//   IAT region: identical                                        =  392
-//   Hint/Name table: 46 named functions x 32                     = 1472
+//   ILT region: kernel32 31 + null, ws2_32 22 + null,
+//               bcrypt 1 + null = 57 qwords x 8                  =  456
+//   IAT region: identical                                        =  456
+//   Hint/Name table: 54 named functions x 40 (PE_HINT_ENTRY)     = 2160
 //   DLL names: "kernel32.dll\0" 13 + "ws2_32.dll\0" 11
 //              + "bcrypt.dll\0" 11                               =   35
-//   Total: 80 + 392 + 392 + 1472 + 35 = 2371, padded to 4096
-//   (GetCPInfo, spec C7, was the append that overflowed the old 2048; arsh
-//   Stage 1b + discovery added GetLastError, sendto, recvfrom, ioctlsocket and
-//   getsockopt: 2083 + 5 x 48 = 2323; sys_net_ifaces added WSAIoctl: 2323 +
-//   48 = 2371. 4096 is a multiple of FileAlignment 0x200 and EXACTLY one
-//   0x1000 page, so the one-page invariant below still holds; headroom is
-//   1725 bytes = 35 more single appends at 48 bytes each.)
+//   Total: 80 + 456 + 456 + 2160 + 35 = 3187, padded to 4096
+//   (kr-w32-affinity-imports added six kernel32 imports and widened the
+//   hint/name entry 32 -> 40 bytes for GetLogicalProcessorInformationEx's 32
+//   characters. 4096 is a multiple of FileAlignment 0x200 and EXACTLY one
+//   0x1000 page, so the one-page invariant below still holds; headroom: a
+//   table of N slots needs 80 + 16N + 40(N-3) + 35 <= 4096, so N <= 73 --
+//   16 more single appends. PE_IDATA_MAX_SLOTS (73) is that limit; emit
+//   refuses a larger table by name.)
 //
 // ONE PAGE IS LOAD-BEARING. Every PE ImageSize computation assumes .idata fits
 // in a single 0x1000 page: main.kr's arm64-PE and x86_64-PE finalize arms
@@ -308,7 +504,7 @@ fn pe_emit_thunk_region(uint64 hints_rva) {
         if pe_import_name_at_slot(slot) == 0 {
             emit_u64_le(0)
         } else {
-            emit_u64_le(hints_rva + h * 32)
+            emit_u64_le(hints_rva + h * PE_HINT_ENTRY)
             h = h + 1
         }
         slot = slot + 1
@@ -322,19 +518,36 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     uint64 base = out_len
 
     // Layout offsets within .idata (see pe_idata_size for the arithmetic):
+    // Derived from the table (kr-w32-affinity-imports), never hand-written:
+    uint64 lay = pe_idata_layout_real()
+    if lay == 5 { pe_idata_fail("the import table has more slots than one .idata page holds (PE_IDATA_MAX_SLOTS = 73)") }
+    if lay != 0 { pe_idata_fail("the import table's DLL runs do not tile it (pe_idata_layout_ok)") }
+    uint64 badc = pe_iat_constants_ok()
+    if badc != 0 {
+        write(2, "error: internal: PE .idata: ", 28)
+        write(2, badc, str_len(badc))
+        write(2, " does not name its own slot in pe_import_name_at_slot\n", 54)
+        fatal_exit()
+    }
+    uint64 named = 0
+    uint64 ns = 0
+    while ns < IAT_SLOT_COUNT {
+        if pe_import_name_at_slot(ns) != 0 { named = named + 1 }
+        ns = ns + 1
+    }
     uint64 idt_off = 0
-    uint64 ilt_off = 80                  // idt_off + 4 * 20
-    uint64 iat_off = 488                 // ilt_off + 51 * 8
-    uint64 hints_off = 896               // iat_off + 51 * 8
-    uint64 dllname_off = 2432            // hints_off + 48 * 32
+    uint64 ilt_off = 80                                  // idt_off + 4 * 20
+    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8        // 536
+    uint64 hints_off = iat_off + IAT_SLOT_COUNT * 8      // 992
+    uint64 dllname_off = hints_off + named * PE_HINT_ENTRY   // 3152
     // DLL name strings, back to back from dllname_off:
     uint64 kernel32_name = dllname_off        // "kernel32.dll\0" (13)
     uint64 ws2_32_name = dllname_off + 13     // "ws2_32.dll\0"   (11)
     uint64 bcrypt_name = dllname_off + 24     // "bcrypt.dll\0"   (11)
     // Each DLL's first slot, as a byte offset into the ILT/IAT regions:
-    uint64 kernel32_thunk = 0                 // slot 0
-    uint64 ws2_32_thunk = 208                 // slot 26 * 8
-    uint64 bcrypt_thunk = 392                 // slot 49 * 8
+    uint64 kernel32_thunk = IAT_KERNEL32_FIRST * 8     // 0
+    uint64 ws2_32_thunk = IAT_WS2_32_FIRST * 8         // 256
+    uint64 bcrypt_thunk = IAT_BCRYPT_FIRST * 8         // 440
 
     // IDT entry: kernel32.dll (20 bytes)
     emit_u32_le(idata_rva + ilt_off + kernel32_thunk)  // OriginalFirstThunk
@@ -370,7 +583,7 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     pe_emit_thunk_region(idata_rva + hints_off)     // IAT region (loader patches)
     if out_len - base != hints_off { pe_idata_fail("IAT size drifted from hints_off") }
 
-    // Hint/Name entries, 32 bytes each, in slot order (terminators skipped)
+    // Hint/Name entries, PE_HINT_ENTRY bytes each, in slot order (terminators skipped)
     uint64 slot = 0
     while slot < IAT_SLOT_COUNT {
         uint64 nm = pe_import_name_at_slot(slot)
@@ -378,11 +591,12 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
             // Round-trip: a duplicated name would make the name->slot lookup
             // answer the FIRST copy's slot, so calls would land elsewhere.
             if pe_import_slot(nm, str_len(nm)) != slot { pe_idata_fail("import name is not unique in the known-import table") }
+            if pe_import_name_fits(nm) == 0 { pe_idata_fail("an import name longer than 37 bytes does not fit its 40-byte hint/name entry (PE_HINT_ENTRY)") }
             uint64 entry_start = out_len
             emit_u16_le(0)                  // Hint
             pe_emit_cstr(nm)
-            if out_len - entry_start > 32 { pe_idata_fail("import name overflows its 32-byte hint/name slot") }
-            while out_len - entry_start < 32 { emit_byte(0) }
+            if out_len - entry_start > PE_HINT_ENTRY { pe_idata_fail("import name overflows its hint/name entry") }
+            while out_len - entry_start < PE_HINT_ENTRY { emit_byte(0) }
         }
         slot = slot + 1
     }
@@ -772,6 +986,7 @@ fn patch_uefi_headers(uint64 entry_rva, uint64 payload_size, uint64 data_start) 
 
 @export
 fn emit_pe_headers_x64(uint64 code_size) -> uint64 {
+    pe_reset_import_use()   // #424: this image's slots only
     uint64 text_aligned = (code_size + 0x1FF) & ~0x1FF
     uint64 idata_size = pe_idata_size()
 
@@ -887,6 +1102,7 @@ fn pe_check_header_room(uint64 nsec, uint64 header_size) {
 }
 
 fn emit_pe_headers_a64(uint64 code_size) -> uint64 {
+    pe_reset_import_use()   // #424: this image's slots only
     // Same as x64 but with machine=0xAA64
     uint64 text_aligned = (code_size + 0x1FF) & ~0x1FF
     uint64 idata_size = pe_idata_size()

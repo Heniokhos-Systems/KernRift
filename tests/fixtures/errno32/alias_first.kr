@@ -1,0 +1,9 @@
+// The alias is the second token of the program (#451).
+static Big
+g = 0
+fn main() -> uint32 {
+    g = 0x500000001
+    if (g >> 32) == 5 { return 42 }
+    return 1
+}
+type Big = uint64

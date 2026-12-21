@@ -1,0 +1,6 @@
+// #440 row exit_group_main_return_<arch>_<be>: `return 9` from main (its implicit exit) with another thread blocked
+// -> status 9 at once.
+fn main() -> u64 {
+    spawn_blocker()
+    return 9
+}

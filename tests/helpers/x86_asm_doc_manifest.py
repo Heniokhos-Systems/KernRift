@@ -5,7 +5,7 @@ Every form the x86_64 inline assembler accepts must be in LANGUAGE.md section
 14's x86_64 list (#333). Extracting the keywords of `fn asm_emit_x86` alone
 cannot say which forms exist: some asm_match calls test at a non-zero offset
 (a sub-form of an earlier keyword), the single keyword `mov ` hides several
-forms, and `clflush` has one keyword per register. So this file DECLARES the
+forms, and `clflush [` covers two. So this file DECLARES the
 mapping, keyword (with the offset expression it is matched at) -> the doc
 form(s) it implements, and the check is:
 
@@ -42,12 +42,10 @@ MANIFEST = {
     ('0', 'rdmsr'): ('`rdmsr`',), ('0', 'wrmsr'): ('`wrmsr`',),
     ('0', 'iretq'): ('`iretq`',), ('0', 'sysretq'): ('`sysretq`',), ('0', 'sysret'): ('`sysret`',),
     ('0', 'sfence'): ('`sfence`',), ('0', 'lfence'): ('`lfence`',), ('0', 'mfence'): ('`mfence`',),
-    ('0', 'clflush [rax]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
-    ('0', 'clflush [rcx]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
-    ('0', 'clflush [rdx]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
-    ('0', 'clflush [rbx]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
-    ('0', 'clflush [rsi]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
-    ('0', 'clflush [rdi]'): ('`clflush [rax|rbx|rcx|rdx|rsi|rdi]`',),
+    # one keyword for every base register and displacement (clflush [reg] /
+    # [reg+d]); the bare `clflush` arm only refuses the operands it does not model
+    ('0', 'clflush ['): ('`clflush [<reg>]`', '`clflush [<reg>+d]`'), ('0', 'clflush'): (),
+    ('0', 'wbinvd'): ('`wbinvd`',), ('0', 'invd'): ('`invd`',), ('0', 'ud2'): ('`ud2`',),
     ('0', 'syscall'): ('`syscall`',), ('0', 'pushfq'): ('`pushfq`',), ('0', 'popfq'): ('`popfq`',),
     ('0', 'cld'): ('`cld`',), ('0', 'std'): ('`std`',),
     ('0', 'in al, dx'): ('`in al, dx`',), ('0', 'in ax, dx'): ('`in ax, dx`',), ('0', 'in eax, dx'): ('`in eax, dx`',),

@@ -13,10 +13,20 @@ krc check hello.kr                     # semantic check only
 krc lc hello.kr                        # Living Compiler report
 ```
 
-Embedded & bare metal:
+32-bit, embedded & bare metal:
 
 ```sh
-# 32-bit RISC-V — hosted (Linux ELF32) then freestanding (flat blob, entry at 0)
+# ARM32 (ARMv7-A + VFPv3-D16) — Linux ELF32, Android .so/APK, bare-metal zImage
+krc --arch=arm32 hello.kr -o hello-arm32
+krc --arch=arm32 --emit=so lib.kr -o libmain.so
+krc --arch=arm32 --target=none --emit=image --image-header --load-addr=0x40000000 --stack-top=0x40100000 kernel.kr -o kernel.img
+
+# x86 (IA-32 / i686 + SSE2) — Linux ELF32, Win32 PE32, bare-metal Multiboot1
+krc --arch=x86 hello.kr -o hello-x86
+krc --arch=x86 --emit=pe hello.kr -o hello.exe
+krc --arch=x86 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000 kernel.kr -o kernel.img
+
+# 32-bit RISC-V (RV32IMAFD) — hosted (Linux ELF32) then freestanding (flat blob, entry at 0)
 krc --arch=riscv32 hello.kr -o hello-rv32
 krc --arch=riscv32 --freestanding kernel.kr -o kernel.bin
 
@@ -31,11 +41,13 @@ esptool --port /dev/ttyUSB0 write-flash 0x1000 hello.bin
 krc --emit=lkm driver.kr -o driver.ko
 ```
 
-On riscv32/xtensa the language is a **subset**: no `f32`/`f64`, no `u64`/`i64`
-(the word is 4 bytes — use `u32`), and no structs or `alloc()` when
-freestanding. Freestanding programs have no `exit()`; they use
-`fn main() -> uint32 { return N }` or `loop { }`. Full matrix:
-[README](../README.md#embedded-targets-riscv32--xtensa--esp32).
+All four 32-bit targets have a 4-byte word, full `u64`/`i64` arithmetic via IR
+legalization, hardware `f32`, and stack-allocated structs ≤ 4 KiB under
+`--freestanding`. Hardware `f64` works on `arm32` (VFPv3-D16), `x86` (SSE2),
+and `riscv32` (RV32D); `f64` on `xtensa` and `f16` on all four are refused.
+Freestanding programs have no `exit()`; they use `fn _start() -> u32` /
+`fn main() -> u32 { return N }` or `loop { }`. Full matrix:
+[README](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32).
 
 ## Hello world
 

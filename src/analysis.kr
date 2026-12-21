@@ -2531,9 +2531,11 @@ fn sema_op_excluded(uint64 op) -> uint64 {
 }
 
 // A child participates only if it is an operator node AND was not written in
-// parentheses. data3 == 1 means either the author parenthesised it or the
-// PARSER synthesised the node (compound assignment desugars `x &= a + b` into
-// exactly the shape this warns about) -- both must stay silent.
+// parentheses (data3 == 1, set by the parser's parenthesis branch): `(a | b) & c`
+// is silent because the author made the grouping explicit. Compound
+// assignments are silent for another reason: the node the parser builds for
+// `x &= a + b` carries the compound token (`&=`), which neither precedence
+// table ranks, so sema_pair_diverges bails on it.
 fn sema_child_op(uint64 child) -> uint64 {
     if sema_is_binop_node(child) == 0 { return 0 }
     uint32 d3 = ast_data3(child)
@@ -2543,33 +2545,118 @@ fn sema_child_op(uint64 child) -> uint64 {
     return cop
 }
 
+// The warning names the pair that fired, in textual order, and both
+// groupings, with every operand written a / b / c (the caret already points
+// at the expression):
+//   '*' and '>>' group differently in C: KernRift reads 'a * b >> c' as
+//   'a * (b >> c)', C as '(a * b) >> c' -- add parentheses to say which you mean
+// x_tok / y_tok are the two operator tokens (x first in the text); kr_right is
+// 1 when KernRift reads `a X (b Y c)` (then C reads `(a X b) Y c`), 0 for the
+// reverse. The text is built once per warning, in a buffer that lives as long
+// as the diagnostic table.
+fn cdiv_put(uint64 buf, uint64 pos, uint64 s, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 sp = s + i
+        uint64 dp = buf + pos + i
+        uint8 c = 0
+        unsafe { *(sp as uint8) -> c }
+        unsafe { *(dp as uint8) = c }
+        i = i + 1
+    }
+    return pos + n
+}
+
+fn cdiv_put_str(uint64 buf, uint64 pos, uint64 s) -> uint64 {
+    return cdiv_put(buf, pos, s, str_len(s))
+}
+
+fn cdiv_put_tok(uint64 buf, uint64 pos, uint64 tok) -> uint64 {
+    return cdiv_put(buf, pos, sema_source + sema_tok_text_start(tok), sema_tok_text_len(tok))
+}
+
+// "a X b Y c" with optional parentheses: grp 0 none, 1 `(a X b) Y c`, 2 `a X (b Y c)`.
+fn cdiv_put_expr(uint64 buf, uint64 pos, uint64 x_tok, uint64 y_tok, uint64 grp) -> uint64 {
+    uint64 p = pos
+    if grp == 1 { p = cdiv_put_str(buf, p, "(") }
+    p = cdiv_put_str(buf, p, "a ")
+    p = cdiv_put_tok(buf, p, x_tok)
+    p = cdiv_put_str(buf, p, " ")
+    if grp == 2 { p = cdiv_put_str(buf, p, "(") }
+    p = cdiv_put_str(buf, p, "b")
+    if grp == 1 { p = cdiv_put_str(buf, p, ")") }
+    p = cdiv_put_str(buf, p, " ")
+    p = cdiv_put_tok(buf, p, y_tok)
+    p = cdiv_put_str(buf, p, " c")
+    if grp == 2 { p = cdiv_put_str(buf, p, ")") }
+    return p
+}
+
+fn sema_c_divergence_msg(uint64 x_tok, uint64 y_tok, uint64 kr_right) -> uint64 {
+    // Fixed text, parentheses and the terminator: 133 bytes; each operator
+    // appears 4 times (the pair, and once in each of the 3 expressions).
+    uint64 xl = sema_tok_text_len(x_tok)
+    uint64 yl = sema_tok_text_len(y_tok)
+    uint64 buf = cg_alloc(200 + 4 * (xl + yl))
+    uint64 kr = 1
+    uint64 c = 2
+    if kr_right != 0 { kr = 2  c = 1 }
+    uint64 p = cdiv_put_str(buf, 0, "'")
+    p = cdiv_put_tok(buf, p, x_tok)
+    p = cdiv_put_str(buf, p, "' and '")
+    p = cdiv_put_tok(buf, p, y_tok)
+    p = cdiv_put_str(buf, p, "' group differently in C: KernRift reads '")
+    p = cdiv_put_expr(buf, p, x_tok, y_tok, 0)
+    p = cdiv_put_str(buf, p, "' as '")
+    p = cdiv_put_expr(buf, p, x_tok, y_tok, kr)
+    p = cdiv_put_str(buf, p, "', C as '")
+    p = cdiv_put_expr(buf, p, x_tok, y_tok, c)
+    p = cdiv_put_str(buf, p, "' -- add parentheses to say which you mean")
+    uint64 z = buf + p
+    unsafe { *(z as uint8) = 0 }
+    return buf
+}
+
 // Scans every node rather than walking the tree: a generic walk would have to
 // know which fields are node indices per kind, and getting that wrong on
 // FieldAccess is a compiler segfault (see the paren flag in src/parser.kr).
 // child/data2 ARE node indices on BinOp/Compare, which is all this touches.
+//
+// A node written in parentheses is still checked against its own children
+// (#400): `r + (a | b & c)` groups the inside differently in C, whatever the
+// outer parentheses do. Only a parenthesised CHILD stays out of its parent's
+// pair (sema_child_op).
 fn sema_check_c_divergence(uint64 root) {
-    uint64 msg = "expression groups differently in C: KernRift binds & | ^ tighter than + and << -- add parentheses to say which you mean"
     uint64 n = 1
     while n <= ast_count {
         if sema_is_binop_node(n) != 0 {
-            uint32 own3 = ast_data3(n)
             uint64 op = sema_node_op(n)
-            if sema_op_excluded(op) == 0 && own3 != 1 {
+            if sema_op_excluded(op) == 0 {
                 uint32 optok = ast_data1(n)
                 uint64 woptok = optok
 
+                // right child: `a X (b Y c)` in KernRift, X = this node's operator
                 uint32 rc = ast_data2(n)
                 uint64 wrc = rc
                 uint64 rop = sema_child_op(wrc)
                 if rop != 0 {
-                    if sema_pair_diverges(op, rop) != 0 { diag_emit_str(woptok, 1, msg) }
+                    if sema_pair_diverges(op, rop) != 0 {
+                        uint32 rtok = ast_data1(wrc)
+                        uint64 wrtok = rtok
+                        diag_emit_str(woptok, 1, sema_c_divergence_msg(woptok, wrtok, 1))
+                    }
                 }
 
+                // left child: `(a X b) Y c` in KernRift, Y = this node's operator
                 uint32 lc = ast_child(n)
                 uint64 wlc = lc
                 uint64 lop = sema_child_op(wlc)
                 if lop != 0 {
-                    if sema_pair_diverges(lop, op) != 0 { diag_emit_str(woptok, 1, msg) }
+                    if sema_pair_diverges(lop, op) != 0 {
+                        uint32 ltok = ast_data1(wlc)
+                        uint64 wltok = ltok
+                        diag_emit_str(woptok, 1, sema_c_divergence_msg(wltok, woptok, 0))
+                    }
                 }
             }
         }

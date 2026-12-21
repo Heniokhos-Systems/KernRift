@@ -67,7 +67,7 @@ ApexRift was and why.
 
 **(Historic) arm64 `in`/`out` asm constraints are documented, not
 implemented.** Found porting ApexRift's crash record to native arm64 (not an
-embedded target, but the same IR). `docs/LANGUAGE.md:1573` lists `x0`…`x30` as
+embedded target, but the same IR). `docs/LANGUAGE.md:1696` lists `x0`…`x30` as
 valid ARM64 register names for `in`/`out` clauses, and that section's own
 Limitations list does not exclude them — but `krc2 --arch=arm64` rejects any
 such constraint with `unknown inline-asm constraint register 'x0' (want rax
@@ -77,7 +77,7 @@ feature. The natural escape hatch, `@naked` on a value-returning function, is
 also blocked — the all-paths-return check runs before naked-ness is
 considered, so `@naked fn f() -> uint64 {...}` fails "may not return a value
 on all paths" even when the body is one asm block that sets the return
-register (`docs/CHEATSHEET.md:257` shows only the void form). Net effect: no
+register (`docs/CHEATSHEET.md:269` shows only the void form). Net effect: no
 supported way to read an arm64 system register into a KernRift variable —
 `arch/arm64/a64_sysreg.kr` in ApexRift works around it by storing the
 register to memory from asm and reading it back with `load64`, an unchecked
@@ -302,6 +302,15 @@ problems, both measured against the pinned `krc2`.
 
 ### R7a — the x86 textual assembler knows no cache-maintenance instruction
 
+**DONE (branch x86-cache-mnemonics).** Measured against current main, the premise
+below was already partly stale: `sfence`, `lfence`, `mfence` and `clflush [rax|rcx|rdx|rbx|rsi|rdi]`
+were assembled. Added: `wbinvd` (0F 09), `invd` (0F 08), `ud2` (0F 0B), and a general
+`clflush [reg]` / `clflush [reg+disp]` (0F AE /7; every 64-bit base incl. r8-r15, rsp/r12 SIB,
+rbp/r13 forced disp8, disp8 or disp32 chosen by size). Index/scale, negative
+displacements and 32-bit bases are refused. An `--arch=arm64` build refuses every one with the
+"LOOKS LIKE x86_64 ASSEMBLY" hint. Still open: `clflushopt`, `clwb` (not requested), and R7b.
+The text below is the original report, kept for history.
+
 ```
 $ cat t.kr
 fn p(uint64 a) { asm { "clflush [rax]" } in(a -> rax) }
@@ -343,7 +352,7 @@ nonsense.
 The `in(...)`/`out(...)` constraints do not help: x86 register names are the
 only names accepted on any target (`in(a -> rax)` above compiles clean for
 arm64, and `x0` is rejected for arm64 — the mirror-image complaint already
-recorded in `docs/LANGUAGE.md:1573` vs. what the compiler implements). So there
+recorded in `docs/LANGUAGE.md:1696` vs. what the compiler implements). So there
 is no way to write a raw-hex asm block that refuses to build for the wrong
 architecture.
 

@@ -1,0 +1,10 @@
+// E15: std wrappers over syscall_raw that fail must say so (#451)
+import "../../../std/io.kr"
+import "../../../std/sys.kr"
+fn main() -> uint32 {
+    uint64 a = sys_mkdir("/nonexistent/x/y", 448)
+    uint64 b = sys_socket(99, 1, 0)
+    if is_errno(a) != 1 || get_errno(a) == 0 { return 1 }
+    if is_errno(b) != 1 || get_errno(b) == 0 { return 2 }
+    return 42
+}

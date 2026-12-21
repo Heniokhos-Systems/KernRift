@@ -123,6 +123,7 @@ jobs:
           ./build/krc2 --arch=x86_64 --emit=pe build/krc.kr -o /tmp/test-bins/krc-win-x64.exe
           ./build/krc2 --arch=arm64 --emit=pe build/krc.kr -o /tmp/test-bins/krc-win-arm64.exe
           ./build/krc2 --arch=x86_64 --emit=macho build/krc.kr -o /tmp/test-bins/krc-macos-x64
+          ./build/krc2 --arch=arm64  --emit=macho build/krc.kr -o /tmp/test-bins/krc-macos-arm64
           cp build/krc.kr /tmp/test-bins/krc-source.kr
 
           # Build kr runners for each platform
@@ -168,6 +169,12 @@ jobs:
             ./build/krc2 --arch=x86_64 --target=macos -c $F/abi_$T.kr -o $O/macho/abi_$T-x86_64.o
           done
           cp $F/c_macos.c $F/abi_*.h $F/abi_main_macos.c $O/src/
+
+          # #164: the errno probes, the script that runs them and the stdlib
+          # (the macOS jobs have no checkout)
+          bash tests/macos_errno/build.sh build/krc2 /tmp/test-bins/macos-errno
+          cp tests/macos_errno/run_macos.sh /tmp/test-bins/macos-errno/
+          cp -r std /tmp/test-bins/macos-errno/std
 
           ls -la /tmp/test-bins/
 
@@ -355,6 +362,13 @@ jobs:
             exit 1
           fi
 
+      # #164: failing builtins return -errno, and krc resolves std imports from
+      # Homebrew's prefix and from $HOME. Last, and run even when an earlier
+      # step failed, so one red step never hides the other.
+      - name: "#164: errno convention and krc std imports"
+        if: ${{ !cancelled() }}
+        run: bash bins/macos-errno/run_macos.sh bins x86_64
+
   test-macos-arm:
     name: macOS ARM64
     needs: build
@@ -494,6 +508,13 @@ jobs:
             echo "macOS ARM64 tests failed — download the 'macos-arm64-debug-log' artifact"
             exit 1
           fi
+
+      # #164: failing builtins return -errno, and krc resolves std imports from
+      # Homebrew's prefix and from $HOME. Last, and run even when an earlier
+      # step failed, so one red step never hides the other.
+      - name: "#164: errno convention and krc std imports"
+        if: ${{ !cancelled() }}
+        run: bash bins/macos-errno/run_macos.sh bins arm64
 
   test-windows-x64:
     name: Windows x86_64

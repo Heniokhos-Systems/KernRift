@@ -1,0 +1,61 @@
+// An expression that ends on the next line, or is a name alone, before a declaration with an alias (#451).
+import "../../../std/io.kr"
+type Big = uint64
+type Word = uint32
+struct W { uint32 a }
+type N1 = uint64
+type N2 = uint64
+type N3 = uint64
+
+fn main() -> uint32 {
+    uint64 w = 0x500000001
+    uint32 x = 3
+    uint32[2] a
+    a[1] = 4
+    // `x` ends the first line's expression, so `k` is the name of a W.
+    uint32 v =
+    x  W
+    k
+    v = v + 4
+    k.a = 6
+    print(v) print(k.a)
+    uint32 s =
+    x  Big y = w
+    uint32 t = x +
+    a[1]  Big z = w
+    print(y >> 32) print(z >> 32) print(s) print(t) print_str(" ")
+    // A name alone is a statement, also when an alias or a struct further down is called the same.
+    uint32 u = 8
+    u
+    Big m = w
+    u  Big n = w
+    a[0]
+    Big o = w
+    print(m >> 32) print(n >> 32) print(o >> 32) print(u) print_str(" ")
+    // Types from above: a struct, and an alias of 32 bits.
+    W
+    Big2  Big q = w
+    Word
+    c  Big r = w
+    Big2.a = 2  c = 9
+    print(q >> 32) print(r >> 32) print(Big2.a) print(c)
+    // Variables with the names of aliases from above: as names, then as the end of an expression.
+    W
+    N1
+    x = 5
+    Word
+    N2
+    x = x + 1
+    uint32 N3 = 1
+    print_str(" ") print(x)
+    v = N3
+    Big e = w
+    v = a[N3]
+    Big f = w
+    print(v + x) print(e >> 32) print(f >> 32)
+    println_str("")
+    return 42
+}
+type k = uint64
+type u = uint64
+type Big2 = uint64

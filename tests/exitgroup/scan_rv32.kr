@@ -1,0 +1,7 @@
+// #440 row exit_group_sites_scan_riscv32_ir: riscv32 has no --debug traps, so its process exits are exit() and
+// main's end: exactly 2 exit words.
+static u32 sink = 0
+
+fn main() {
+    if sink == 12345 { exit(3) }
+}

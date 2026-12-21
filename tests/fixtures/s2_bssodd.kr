@@ -1,0 +1,14 @@
+// S2 #401 (obj_zero_statics_in_bss_*, second leg): statics of odd sizes. Each takes an 8-byte-padded slot, so
+// .data holds b and e (0x10 bytes) and the zero section a, c and d (0x18 bytes).
+static uint8[3] a
+static uint64 b = 7
+static uint64 c
+static uint16 d
+static uint64 e = 9
+@export
+fn g() -> uint64 {
+    a[1] = 1
+    c = c + 1
+    d = d + 2
+    return a[1] + b + c + d + e
+}

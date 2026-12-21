@@ -1,0 +1,12 @@
+// S2 sign_flow_obj_reproducer, the IR legs (#399): the same int8 / int16 / int32 extern returns as s2_repro.kr, built
+// with --emit=so, which goes through the IR backends (-c is legacy on x86_64 and arm64). Each result must be
+// sign-extended after the call; with s2_repro_so_main.c, h8 / h16 / h32 (64) are -4.
+extern fn ext_n8(int64 x) -> int8
+extern fn ext_n16(int64 x) -> int16
+extern fn ext_n32(int64 x) -> int32
+@export
+fn h8(int64 x) -> int64 { return ext_n8(x) >> 4 }
+@export
+fn h16(int64 x) -> int64 { return ext_n16(x) >> 4 }
+@export
+fn h32(int64 x) -> int64 { return ext_n32(x) >> 4 }

@@ -1,0 +1,9 @@
+// S2 #401 guard (obj_no_zero_static_byte_identical): no zero static, so every object format is byte-identical
+// to the one the S2 base wrote (sha256 pinned in the row).
+static uint64 ia = 0x0102030405060708
+static uint64 ib = 7
+@export
+fn r_ab() -> uint64 {
+    ia = ia + ib
+    return ia
+}

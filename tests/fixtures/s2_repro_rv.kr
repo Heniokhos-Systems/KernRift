@@ -1,0 +1,9 @@
+// S2 sign_flow_obj_reproducer, the riscv32 IR leg (#399): int8 / int16 extern returns (int32 is the word there).
+// s2_repro_rv_main.c's callees return garbage above the declared width (riscv32's C ABI would sign-extend, so
+// they are written in assembly to make a missing extension visible); r8 / r16 (64) are -4.
+extern fn rext_n8(uint32 x) -> int8
+extern fn rext_n16(uint32 x) -> int16
+@export
+fn r8(uint32 x) -> int32 { return rext_n8(x) >> 4 }
+@export
+fn r16(uint32 x) -> int32 { return rext_n16(x) >> 4 }

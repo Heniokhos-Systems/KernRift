@@ -16,7 +16,7 @@ contributors and the curious; **Project** tracks direction and process.
 
 ## Embedded & bare metal
 
-- [Embedded targets](../README.md#embedded-targets-riscv32--xtensa--esp32) —
+- [32-bit & embedded targets](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32) —
   the riscv32 / xtensa / ESP32 backends: the verified support matrix (no
   floats, no 64-bit integers, no structs when freestanding, and **none of the
   55 `std/` modules**), the freestanding `fn main() -> uint32` programming

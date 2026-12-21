@@ -1,0 +1,64 @@
+// S2 #409 static_neg_zero_keeps_sign: every spelling of a negated float zero in a static initialiser keeps
+// its sign bit (f64 0x8000000000000000, f32 0x80000000); -1.5 and 0.0 are the controls. Each static is stored
+// through a typed pointer into a zeroed word and printed as its bits.
+static f64 f64_a = -0.0
+static f64 f64_b = -0.0e0
+static f64 f64_c = -0.0f
+static f64 f64_d = -0e0
+static f64 f64_e = -0.00
+static f64 f64_m = -1.5
+static f64 f64_z = 0.0
+static f32 f32_a = -0.0
+static f32 f32_b = -0.0e0
+static f32 f32_c = -0.0f
+static f32 f32_d = -0e0
+static f32 f32_e = -0.00
+static f32 f32_m = -1.5
+static f32 f32_z = 0.0
+fn main() {
+    uint64[1] buf
+    uint64 p = buf
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_a }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_b }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_c }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_d }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_e }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_m }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f64) = f64_z }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_a }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_b }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_c }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_d }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_e }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_m }
+    println(load64(p))
+    buf[0] = 0
+    unsafe { *(p as f32) = f32_z }
+    println(load64(p))
+    exit(0)
+}

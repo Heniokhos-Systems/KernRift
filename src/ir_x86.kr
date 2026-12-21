@@ -1,0 +1,1820 @@
+// KernRift self-hosted compiler -- 32-bit x86 (IA-32 / i686 + SSE2) IR backend
+//
+// Reads the shared IR (ir.kr) and emits little-endian IA-32 machine code for
+// target_arch == 5 (--arch=x86 / i386 / i686).
+//
+// Calling convention: System V i386 cdecl (all args on stack [esp + i*4],
+// callee reads [ebp + 8 + i*4], return in eax).
+// Allocatable callee-saved GPRs (IR_NUM_REGS = 3):
+//   colour 0 -> ebx (3), colour 1 -> esi (6), colour 2 -> edi (7)
+// Caller-saved scratch GPRs: eax (0), ecx (1), edx (2).
+// Linux i386 syscalls: int 0x80 (nr in eax, args in ebx,ecx,edx,esi,edi,ebp).
+
+static uint64 X86_EAX = 0
+static uint64 X86_ECX = 1
+static uint64 X86_EDX = 2
+static uint64 X86_EBX = 3
+static uint64 X86_ESP = 4
+static uint64 X86_EBP = 5
+static uint64 X86_ESI = 6
+static uint64 X86_EDI = 7
+
+static uint64 X86_OUT_ARGS_SIZE = 128 // 32 outgoing stack arg slots (4B each)
+static uint64 X86_SCRATCH_SIZE  = 32
+static uint64 ir_x86_array_base_neg = 0   // negative disp from ebp for stack arrays
+static uint64 ir_x86_scratch_neg    = 0   // negative disp from ebp for scratchpad
+static uint64 X86_LINUX_EXIT_GROUP  = 252
+
+fn x86_err(uint64 msg) {
+    write(2, msg, str_len(msg))
+    fatal_exit()
+}
+
+fn x86_32_nyi_op(uint64 op) {
+    write(2, "error: x86: unimplemented IR opcode ", 36)
+    uint8[32] nb
+    uint64 nl = fmt_uint(nb, op)
+    write(2, nb, nl)
+    write(2, "\n", 1)
+    fatal_exit()
+}
+
+fn x86_reg_for_color(uint64 color) -> uint64 {
+    if color == 0 { return X86_EBX }
+    if color == 1 { return X86_ESI }
+    return X86_EDI
+}
+
+fn ir_regalloc_init_x86() {
+    IR_NUM_REGS = 3
+    ir_phys_regs_ensure()
+    unsafe { *((ir_phys_regs + 0) as uint64) = X86_EBX }
+    unsafe { *((ir_phys_regs + 8) as uint64) = X86_ESI }
+    unsafe { *((ir_phys_regs + 16) as uint64) = X86_EDI }
+}
+
+fn x86_32_reg_try(uint64 name_tok) -> uint64 {
+    if tok_matches(name_tok, "eax", 3) != 0 { return 0 }
+    if tok_matches(name_tok, "ecx", 3) != 0 { return 1 }
+    if tok_matches(name_tok, "edx", 3) != 0 { return 2 }
+    if tok_matches(name_tok, "ebx", 3) != 0 { return 3 }
+    if tok_matches(name_tok, "esp", 3) != 0 { return 4 }
+    if tok_matches(name_tok, "ebp", 3) != 0 { return 5 }
+    if tok_matches(name_tok, "esi", 3) != 0 { return 6 }
+    if tok_matches(name_tok, "edi", 3) != 0 { return 7 }
+    return 0xFFFF
+}
+
+// ---------------------------------------------------------------------------
+// Base IA-32 instruction encoders
+// ---------------------------------------------------------------------------
+
+fn x86_mov_rr(uint64 dst, uint64 src) {
+    if dst == src { return }
+    emit_byte(0x89)
+    emit_byte(0xC0 | ((src & 7) << 3) | (dst & 7))
+}
+
+fn x86_mov_ri(uint64 dst, uint64 imm) {
+    emit_byte(0xB8 | (dst & 7))
+    emit_u32_le(imm & 0xFFFFFFFF)
+}
+
+fn x86_emit_modrm_base0(uint64 reg, uint64 base) {
+    uint64 b = base & 7
+    uint64 r = (reg & 7) << 3
+    if b == 4 {
+        emit_byte(0x04 | r)
+        emit_byte(0x24)
+    } else if b == 5 {
+        emit_byte(0x45 | r)
+        emit_byte(0)
+    } else {
+        emit_byte(r | b)
+    }
+}
+
+fn x86_ldr_ebp(uint64 dst, uint64 disp) {
+    emit_byte(0x8B)
+    emit_byte(0x85 | ((dst & 7) << 3))
+    emit_u32_le(disp & 0xFFFFFFFF)
+}
+
+fn x86_str_ebp(uint64 src, uint64 disp) {
+    emit_byte(0x89)
+    emit_byte(0x85 | ((src & 7) << 3))
+    emit_u32_le(disp & 0xFFFFFFFF)
+}
+
+fn x86_lea_ebp(uint64 dst, uint64 disp) {
+    emit_byte(0x8D)
+    emit_byte(0x85 | ((dst & 7) << 3))
+    emit_u32_le(disp & 0xFFFFFFFF)
+}
+
+// movd between a general register and xmm: op 0x6E = to xmm, 0x7E = from it
+fn x86_xmm_gpr(uint64 op, uint64 xmm, uint64 gpr) {
+    emit_byte(0x66); emit_byte(0x0F); emit_byte(op)
+    emit_byte(0xC0 | (xmm << 3) | gpr)
+}
+
+fn x86_ldr_esp(uint64 dst, uint64 disp) {
+    emit_byte(0x8B)
+    emit_byte(0x84 | ((dst & 7) << 3))
+    emit_byte(0x24)
+    emit_u32_le(disp & 0xFFFFFFFF)
+}
+
+fn x86_str_esp(uint64 src, uint64 disp) {
+    emit_byte(0x89)
+    emit_byte(0x84 | ((src & 7) << 3))
+    emit_byte(0x24)
+    emit_u32_le(disp & 0xFFFFFFFF)
+}
+
+fn x86_spill_disp(uint64 vreg) -> uint64 {
+    // [ebp - (16 + (vreg - 1) * 4)]
+    return (0 - (16 + (vreg - 1) * 4)) & 0xFFFFFFFF
+}
+
+fn x86_resolve_src(uint64 vreg, uint64 scratch) -> uint64 {
+    uint64 r = ir_get_phys_reg(vreg)
+    if r != 0xFFFFFFFF { return r }
+    x86_ldr_ebp(scratch, x86_spill_disp(vreg))
+    return scratch
+}
+
+fn x86_store_spill(uint64 reg, uint64 vreg) {
+    x86_str_ebp(reg, x86_spill_disp(vreg))
+}
+
+fn x86_emit_addr_fixup(uint64 rd, uint64 table_sel, uint64 payload) {
+    uint64 site = 0
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 {
+        // Position-independent (ET_REL -c / --emit=image / ET_DYN .so / .apk):
+        //   call +0            (E8 00 00 00 00) -> pushes call_end = site - 3
+        //   pop rd             (58 | rd)
+        //   add rd, disp32     (81 (C0|rd) disp32) where disp32 = target - (site - 3)
+        emit_byte(0xE8); emit_u32_le(0)
+        emit_byte(0x58 | (rd & 7))
+        emit_byte(0x81); emit_byte(0xC0 | (rd & 7))
+        site = out_len
+        emit_u32_le(0)
+    } else {
+        // Fixed-base ELF32: mov rd, imm32 (imm32 site is out_len)
+        emit_byte(0xB8 | (rd & 7))
+        site = out_len
+        emit_u32_le(0)
+    }
+    if table_sel == 0 {
+        str_fixups_ensure()
+        uint64 ep = str_fixups + str_fixup_count * 8
+        uint32 s32 = site; uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        str_fixup_count = str_fixup_count + 1
+    } else if table_sel == 1 {
+        static_fixups_ensure()
+        uint64 ep = static_fixups + static_fixup_count * 8
+        uint32 s32 = site; uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        static_fixup_count = static_fixup_count + 1
+    } else {
+        fnaddr_fixups_ensure()
+        uint64 ep = fnaddr_fixup_table + fnaddr_fixup_count * 8
+        uint32 s32 = site; uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        fnaddr_fixup_count = fnaddr_fixup_count + 1
+    }
+}
+
+fn ir_x86_32_syscall_nr(uint64 abstract_nr) -> uint64 {
+    if abstract_nr == 231 { return X86_LINUX_EXIT_GROUP } // exit_group (252)
+    if abstract_nr == 60  { return 1 }                    // exit
+    if abstract_nr == 0   { return 3 }                    // read
+    if abstract_nr == 1   { return 4 }                    // write
+    if abstract_nr == 2   { return 5 }                    // open
+    if abstract_nr == 3   { return 6 }                    // close
+    if abstract_nr == 8   { return 19 }                   // lseek
+    if abstract_nr == 9   { return 192 }                  // mmap2
+    if abstract_nr == 11  { return 91 }                   // munmap
+    if abstract_nr == 59  { return 11 }                   // execve
+    if abstract_nr == 228 { return 265 }                  // clock_gettime
+    if abstract_nr == 15  { return 15 }                   // chmod
+    if abstract_nr == 257 { return 295 }                  // openat
+    return abstract_nr
+}
+
+fn x86_32_asm_match(uint64 p, uint64 end, uint64 lit, uint64 lit_len) -> uint64 {
+    // Trim leading/trailing ASCII whitespace inside the quoted asm string
+    while p < end {
+        uint8 c = 0
+        unsafe { *((cg_source + p) as uint8) -> c }
+        if c == 32 || c == 9 { p = p + 1 } else { break }
+    }
+    while end > p {
+        uint8 c = 0
+        unsafe { *((cg_source + end - 1) as uint8) -> c }
+        if c == 32 || c == 9 { end = end - 1 } else { break }
+    }
+    if (end - p) != lit_len { return 0 }
+    uint64 i = 0
+    while i < lit_len {
+        uint8 a = 0; uint8 b = 0
+        unsafe { *((cg_source + p + i) as uint8) -> a }
+        unsafe { *((lit + i) as uint8) -> b }
+        if a != b { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn asm_emit_x86_32(uint64 str_tok) {
+    uint64 ts = tok_text_start(str_tok)
+    uint64 tl = tok_text_len(str_tok)
+    if tl < 2 { return }
+    uint64 p = ts + 1
+    uint64 end = ts + tl - 1
+    // Bare-metal IA-32 mnemonics (port I/O, flags, halt, barriers, system)
+    if x86_32_asm_match(p, end, "out dx, al", 10) != 0 { emit_byte(0xEE); return }
+    if x86_32_asm_match(p, end, "out dx, ax", 10) != 0 { emit_byte(0x66); emit_byte(0xEF); return }
+    if x86_32_asm_match(p, end, "out dx, eax", 11) != 0 { emit_byte(0xEF); return }
+    if x86_32_asm_match(p, end, "in al, dx", 9) != 0 { emit_byte(0xEC); return }
+    if x86_32_asm_match(p, end, "in ax, dx", 9) != 0 { emit_byte(0x66); emit_byte(0xED); return }
+    if x86_32_asm_match(p, end, "in eax, dx", 10) != 0 { emit_byte(0xED); return }
+    if x86_32_asm_match(p, end, "cli", 3) != 0 { emit_byte(0xFA); return }
+    if x86_32_asm_match(p, end, "sti", 3) != 0 { emit_byte(0xFB); return }
+    if x86_32_asm_match(p, end, "hlt", 3) != 0 { emit_byte(0xF4); return }
+    if x86_32_asm_match(p, end, "nop", 3) != 0 { emit_byte(0x90); return }
+    if x86_32_asm_match(p, end, "pause", 5) != 0 { emit_byte(0xF3); emit_byte(0x90); return }
+    if x86_32_asm_match(p, end, "cld", 3) != 0 { emit_byte(0xFC); return }
+    if x86_32_asm_match(p, end, "std", 3) != 0 { emit_byte(0xFD); return }
+    if x86_32_asm_match(p, end, "ret", 3) != 0 { emit_byte(0xC3); return }
+    if x86_32_asm_match(p, end, "iretd", 5) != 0 { emit_byte(0xCF); return }
+    if x86_32_asm_match(p, end, "cpuid", 5) != 0 { emit_byte(0x0F); emit_byte(0xA2); return }
+    if x86_32_asm_match(p, end, "rdtsc", 5) != 0 { emit_byte(0x0F); emit_byte(0x31); return }
+    if x86_32_asm_match(p, end, "wbinvd", 6) != 0 { emit_byte(0x0F); emit_byte(0x09); return }
+    if x86_32_asm_match(p, end, "mfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0); return }
+    if x86_32_asm_match(p, end, "lfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xE8); return }
+    if x86_32_asm_match(p, end, "sfence", 6) != 0 { emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF8); return }
+    if x86_32_asm_match(p, end, "ud2", 3) != 0 { emit_byte(0x0F); emit_byte(0x0B); return }
+    // Hex byte passthrough ("0x90 0xF4 ...")
+    uint64 emitted = 0
+    while p < end {
+        uint8 ch = 0
+        unsafe { *((cg_source + p) as uint8) -> ch }
+        if ch == 32 || ch == 9 { p = p + 1; continue }
+        if p + 2 <= end && ch == 48 {
+            uint8 ch1 = 0
+            unsafe { *((cg_source + p + 1) as uint8) -> ch1 }
+            if ch1 == 120 || ch1 == 88 {
+                p = p + 2
+                uint64 val = 0
+                while p < end {
+                    uint8 d = 0
+                    unsafe { *((cg_source + p) as uint8) -> d }
+                    if d >= 48 && d <= 57 { val = (val << 4) | (d - 48); p = p + 1 }
+                    else if d >= 97 && d <= 102 { val = (val << 4) | (d - 87); p = p + 1 }
+                    else if d >= 65 && d <= 70 { val = (val << 4) | (d - 55); p = p + 1 }
+                    else { break }
+                }
+                emit_byte(val & 0xFF)
+                emitted = emitted + 1
+                continue
+            }
+        }
+        p = p + 1
+    }
+    if emitted == 0 && end > (ts + 1) {
+        x86_err("error: x86: unsupported inline asm mnemonic (use a supported IA-32 mnemonic or 0xNN hex bytes)\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-instruction IA-32 emitter
+// ---------------------------------------------------------------------------
+
+fn ir_emit_x86_32_insn(uint64 ii) {
+    uint64 op = ir_insn_opcode(ii)
+    if op == 0 { return }
+    uint64 dest_v = ir_insn_dest(ii)
+    uint64 s1_v = ir_insn_src1(ii)
+    uint64 s2_v = ir_insn_src2(ii)
+    uint64 imm = ir_insn_imm(ii)
+
+    uint64 ir_src_tok = ir_insn_src_tok_at(ii)
+    if ir_src_tok != 0 { line_table_record(ir_src_tok) }
+
+    uint64 dst_r = 0xFFFFFFFF
+    if op != 31 && op != 94 { dst_r = ir_get_phys_reg(dest_v) }
+
+    // ----- IR_CONST (1) -----
+    if op == 1 {
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        x86_mov_ri(d, imm & 0xFFFFFFFF)
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- ALU reg-reg: ADD(2) SUB(3) AND(7) OR(8) XOR(9) -----
+    if op == 2 || op == 3 || op == 7 || op == 8 || op == 9 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        x86_mov_rr(X86_EAX, a_reg)
+        uint64 opc = 0x01 // add
+        if op == 3 { opc = 0x29 } // sub
+        if op == 7 { opc = 0x21 } // and
+        if op == 8 { opc = 0x09 } // or
+        if op == 9 { opc = 0x31 } // xor
+        emit_byte(opc)
+        emit_byte(0xC0 | ((b_reg & 7) << 3) | X86_EAX)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- Shifts reg-reg: SHL(10) SHR(11) SAR(134) ROR(137) -----
+    if op == 10 || op == 11 || op == 134 || op == 137 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        x86_mov_rr(X86_EAX, a_reg)
+        x86_mov_rr(X86_ECX, b_reg)
+        uint64 ext = 4 // shl
+        if op == 11  { ext = 5 } // shr
+        if op == 134 { ext = 7 } // sar
+        if op == 137 { ext = 1 } // ror
+        emit_byte(0xD3)
+        emit_byte(0xC0 | (ext << 3) | X86_EAX)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- MUL(4) UDIV(5) UMOD(6) SDIV(132) SMOD(133) -----
+    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 || op == 149 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        x86_mov_rr(X86_EAX, a_reg)
+        if op == 4 {
+            // imul eax, b_reg
+            emit_byte(0x0F); emit_byte(0xAF)
+            emit_byte(0xC0 | (X86_EAX << 3) | (b_reg & 7))
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        if op == 149 {
+            // mul b_reg -> edx:eax (unsigned 32x32 high 32 bits in edx)
+            emit_byte(0xF7); emit_byte(0xE0 | (b_reg & 7))
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EDX) }
+            else { x86_store_spill(X86_EDX, dest_v) }
+            return
+        }
+        x86_mov_rr(X86_ECX, b_reg)
+        if op == 5 || op == 6 {
+            emit_byte(0x31); emit_byte(0xD2) // xor edx, edx
+            emit_byte(0xF7); emit_byte(0xF1) // div ecx
+        } else {
+            emit_byte(0x99)                  // cdq
+            emit_byte(0xF7); emit_byte(0xF9) // idiv ecx
+        }
+        uint64 res = X86_EAX
+        if op == 6 || op == 133 { res = X86_EDX }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, res) }
+        else { x86_store_spill(res, dest_v) }
+        return
+    }
+
+    // ----- Immediate ALU: ADD_IMM(135) SUB_IMM(136) AND_IMM(140) OR_IMM(141) XOR_IMM(142) -----
+    if op == 135 || op == 136 || op == 140 || op == 141 || op == 142 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        x86_mov_rr(X86_EAX, a_reg)
+        uint64 ext = 0 // add
+        if op == 136 { ext = 5 } // sub
+        if op == 140 { ext = 4 } // and
+        if op == 141 { ext = 1 } // or
+        if op == 142 { ext = 6 } // xor
+        emit_byte(0x81)
+        emit_byte(0xC0 | (ext << 3) | X86_EAX)
+        emit_u32_le(imm & 0xFFFFFFFF)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- Immediate shifts: SHL_IMM(143) SHR_IMM(144) SAR_IMM(145) -----
+    if op == 143 || op == 144 || op == 145 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        x86_mov_rr(X86_EAX, a_reg)
+        uint64 ext = 4
+        if op == 144 { ext = 5 }
+        if op == 145 { ext = 7 }
+        emit_byte(0xC1)
+        emit_byte(0xC0 | (ext << 3) | X86_EAX)
+        emit_byte(imm & 31)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- Unary NEG(12) NOT(13) -----
+    if op == 12 || op == 13 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        x86_mov_rr(X86_EAX, a_reg)
+        emit_byte(0xF7)
+        if op == 12 { emit_byte(0xD8) } // neg eax
+        else { emit_byte(0xD0) }        // not eax
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- Comparisons: 14..19 (EQ,NE,ULT,ULE,UGT,UGE), 120..123 (SLT,SLE,SGT,SGE) -----
+    uint64 is_cmp = 0
+    if op >= 14 && op <= 19 { is_cmp = 1 }
+    if op >= 120 && op <= 123 { is_cmp = 1 }
+    if is_cmp != 0 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        emit_byte(0x39)
+        emit_byte(0xC0 | ((b_reg & 7) << 3) | (a_reg & 7)) // cmp a_reg, b_reg
+        uint64 cc = 0x94 // sete
+        if op == 15  { cc = 0x95 } // setne
+        if op == 16  { cc = 0x92 } // setb
+        if op == 17  { cc = 0x96 } // setbe
+        if op == 18  { cc = 0x97 } // seta
+        if op == 19  { cc = 0x93 } // setae
+        if op == 120 { cc = 0x9C } // setl
+        if op == 121 { cc = 0x9E } // setle
+        if op == 122 { cc = 0x9F } // setg
+        if op == 123 { cc = 0x9D } // setge
+        emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0) // setcc al
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- SSE2 f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7)) // movd xmm0, a_reg
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC8 | (b_reg & 7)) // movd xmm1, b_reg
+        emit_byte(0xF3); emit_byte(0x0F)
+        if op == 20 { emit_byte(0x58) } // addss
+        if op == 21 { emit_byte(0x5C) } // subss
+        if op == 22 { emit_byte(0x59) } // mulss
+        if op == 23 { emit_byte(0x5E) } // divss
+        emit_byte(0xC1)                 // xmm0, xmm1
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0) // movd eax, xmm0
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- SSE2 f32 comparisons (IEEE-754 NaN-exact): EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_reg = x86_resolve_src(s2_v, X86_ECX)
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7))
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC8 | (b_reg & 7))
+        if op == 25 || op == 100 {
+            // Swap: ucomiss xmm1, xmm0 -> seta (b > a => a < b) / setae (b >= a => a <= b) are FALSE on NaN
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)
+            uint64 cc = 0x97
+            if op == 100 { cc = 0x93 }
+            emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0)
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
+        } else if op == 101 || op == 102 {
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1) // ucomiss xmm0, xmm1
+            uint64 cc = 0x97
+            if op == 102 { cc = 0x93 }
+            emit_byte(0x0F); emit_byte(cc); emit_byte(0xC0)
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
+        } else if op == 24 {
+            // EQ: ZF==1 && PF==0 (FALSE on NaN)
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
+            emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0) // sete al
+            emit_byte(0x0F); emit_byte(0x9B); emit_byte(0xC2) // setnp dl
+            emit_byte(0x20); emit_byte(0xD0)                  // and al, dl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        } else {
+            // NE (99): ZF==0 || PF==1 (TRUE on NaN)
+            emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
+            emit_byte(0x0F); emit_byte(0x95); emit_byte(0xC0) // setne al
+            emit_byte(0x0F); emit_byte(0x9A); emit_byte(0xC2) // setp dl
+            emit_byte(0x08); emit_byte(0xD0)                  // or al, dl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- SSE2 f32 conversions & sqrt -----
+    if op == 103 || op == 104 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, a_reg) }
+        else { x86_store_spill(a_reg, dest_v) }
+        return
+    }
+    if op == 26 || op == 107 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xC0 | (a_reg & 7)) // cvtsi2ss xmm0, a_reg
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)               // movd eax, xmm0
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- SSE2 hardware f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: xmm<imm> = (src1=lo32, src2=hi32)
+        uint64 lo_r = x86_resolve_src(s1_v, X86_EAX)
+        uint64 hi_r = x86_resolve_src(s2_v, X86_ECX)
+        uint64 xd = imm & 1
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (xd << 3) | (lo_r & 7)) // movd xmm_d, lo_r
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xD0 | (hi_r & 7))             // movd xmm2, hi_r
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x62); emit_byte(0xC2 | (xd << 3))              // punpckldq xmm_d, xmm2
+        return
+    }
+    if op == 151 {
+        // IR_F64_UNPACK_LO: dest = lo32(xmm<imm>)
+        uint64 xs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0 | (xs << 3) | (d & 7))    // movd d, xmm_s
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 152 {
+        // IR_F64_UNPACK_HI: dest = hi32(xmm<imm>)
+        uint64 xs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x70); emit_byte(0xD0 | xs); emit_byte(0x01)    // pshufd xmm2, xmm_s, 1
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xD0 | (d & 7))                // movd d, xmm2
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: SSE2 f64 op on xmm0/xmm1 -> xmm0
+        if imm == 20 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x58); emit_byte(0xC1); return } // addsd xmm0, xmm1
+        if imm == 21 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5C); emit_byte(0xC1); return } // subsd xmm0, xmm1
+        if imm == 22 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x59); emit_byte(0xC1); return } // mulsd xmm0, xmm1
+        if imm == 23 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5E); emit_byte(0xC1); return } // divsd xmm0, xmm1
+        if imm == 97 { emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x51); emit_byte(0xC0); return } // sqrtsd xmm0, xmm0
+        if imm == 26 {
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xC0 | (a_reg & 7))        // cvtsi2sd xmm0, a_reg
+            return
+        }
+        if imm == 260 {
+            // Exact branchless u32 -> f64: ((u32 >> 16) * 65536.0) + (u32 & 0xFFFF)
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_ECX, a_reg)
+            x86_mov_rr(X86_EAX, X86_ECX)
+            emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)                                         // shr eax, 16
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xC0)                      // cvtsi2sd xmm0, eax
+            emit_byte(0x31); emit_byte(0xC0)                                                        // xor eax, eax
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xD0)                      // movd xmm2, eax (lo=0)
+            x86_mov_ri(X86_EDX, 0x40F00000)                                                         // hi(65536.0)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xDA)                      // movd xmm3, edx
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x62); emit_byte(0xD3)                      // punpckldq xmm2, xmm3
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x59); emit_byte(0xC2)                      // mulsd xmm0, xmm2
+            x86_mov_rr(X86_EAX, X86_ECX)
+            emit_byte(0x25); emit_u32_le(0xFFFF)                                                    // and eax, 0xFFFF
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2A); emit_byte(0xD0)                      // cvtsi2sd xmm2, eax
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x58); emit_byte(0xC2)                      // addsd xmm0, xmm2
+            return
+        }
+        if imm == 103 {
+            uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7))        // movd xmm0, a_reg
+            emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)                      // cvtss2sd xmm0, xmm0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP: f64 cmp / f64->s32 / f64->f32 -> GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        if imm == 27 {
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x2C); emit_byte(0xC0 | ((d & 7) << 3))     // cvttsd2si d, xmm0
+        } else if imm == 104 {
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)                      // cvtsd2ss xmm0, xmm0
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0 | (d & 7))            // movd d, xmm0
+        } else if imm == 24 {
+            // == (ordered: ZF=1 && PF=0)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0)                                       // sete al
+            emit_byte(0x0F); emit_byte(0x9B); emit_byte(0xC1)                                       // setnp cl
+            emit_byte(0x20); emit_byte(0xC8)                                                        // and al, cl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))                      // movzx d, al
+        } else if imm == 99 {
+            // != (unordered-true: ZF=0 || PF=1)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x95); emit_byte(0xC0)                                       // setne al
+            emit_byte(0x0F); emit_byte(0x9A); emit_byte(0xC1)                                       // setp cl
+            emit_byte(0x08); emit_byte(0xC8)                                                        // or al, cl
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))                      // movzx d, al
+        } else if imm == 25 {
+            // < : ucomisd xmm1, xmm0; seta al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)                      // ucomisd xmm1, xmm0
+            emit_byte(0x0F); emit_byte(0x97); emit_byte(0xC0)                                       // seta al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else if imm == 100 {
+            // <= : ucomisd xmm1, xmm0; setae al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC8)                      // ucomisd xmm1, xmm0
+            emit_byte(0x0F); emit_byte(0x93); emit_byte(0xC0)                                       // setae al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else if imm == 101 {
+            // > : ucomisd xmm0, xmm1; seta al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x97); emit_byte(0xC0)                                       // seta al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        } else {
+            // >= : ucomisd xmm0, xmm1; setae al (false on NaN)
+            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)                      // ucomisd xmm0, xmm1
+            emit_byte(0x0F); emit_byte(0x93); emit_byte(0xC0)                                       // setae al
+            emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0 | ((d & 7) << 3))
+        }
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_SET_EXEC (115): chmod(path, 0755) via Linux i386 SYS_chmod (15) -----
+    if op == 115 {
+        if target_os == 2 { return }
+        uint64 path_r = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x53)                     // push ebx
+        x86_mov_rr(X86_EBX, path_r)
+        x86_mov_ri(X86_ECX, 493)            // 0755
+        x86_mov_ri(X86_EAX, 15)             // SYS_chmod
+        emit_byte(0xCD); emit_byte(0x80)    // int 0x80
+        emit_byte(0x5B)                     // pop ebx
+        return
+    }
+
+    // ----- IR_MODULE_PATH (146): Win32 GetModuleFileNameA(NULL, buf, size) -----
+    if op == 146 {
+        if target_os == 2 {
+            uint64 mp_buf_r = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_ECX, mp_buf_r)
+            uint64 mp_sz_r = x86_resolve_src(s2_v, X86_EDX)
+            emit_byte(0x50 | (mp_sz_r & 7))   // push size
+            emit_byte(0x51)                   // push buf (ecx)
+            emit_byte(0x6A); emit_byte(0)     // push NULL
+            x86_win_iat_call(11)              // GetModuleFileNameA -> eax = len
+        } else {
+            x86_mov_ri(X86_EAX, 0)
+        }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 27 || op == 108 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7)) // movd xmm0, a_reg
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x2C); emit_byte(0xC0)               // cvttss2si eax, xmm0
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 118 {
+        uint64 a_reg = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0 | (a_reg & 7))
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x51); emit_byte(0xC0)               // sqrtss xmm0, xmm0
+        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_LOAD(30) & IR_VLOAD(95) -----
+    if op == 30 || op == 95 {
+        uint64 width = imm
+        if op == 30 && width == 0 && s2_v != 0 { width = s2_v }
+        if width == 8 { x86_err("error: x86: 64-bit load not supported\n") }
+        uint64 addr_reg = x86_resolve_src(s1_v, X86_ECX)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        if width == 1 {
+            emit_byte(0x0F); emit_byte(0xB6); x86_emit_modrm_base0(d, addr_reg) // movzx d, byte [addr]
+        } else if width == 2 {
+            emit_byte(0x0F); emit_byte(0xB7); x86_emit_modrm_base0(d, addr_reg) // movzx d, word [addr]
+        } else if width == (1 | IR_LOAD_SX) {
+            emit_byte(0x0F); emit_byte(0xBE); x86_emit_modrm_base0(d, addr_reg) // movsx d, byte [addr]
+        } else if width == (2 | IR_LOAD_SX) {
+            emit_byte(0x0F); emit_byte(0xBF); x86_emit_modrm_base0(d, addr_reg) // movsx d, word [addr]
+        } else {
+            emit_byte(0x8B); x86_emit_modrm_base0(d, addr_reg)                  // mov d, dword [addr]
+        }
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_STORE(31) & IR_VSTORE(94) -----
+    if op == 31 || op == 94 {
+        uint64 width = dest_v
+        if width == 8 { x86_err("error: x86: 64-bit store not supported\n") }
+        uint64 addr_reg = x86_resolve_src(s1_v, X86_ECX)
+        uint64 val_reg = x86_resolve_src(s2_v, X86_EAX)
+        if width == 1 {
+            // Ensure byte-addressable reg (eax/ecx/edx/ebx): move to eax
+            x86_mov_rr(X86_EAX, val_reg)
+            emit_byte(0x88); x86_emit_modrm_base0(X86_EAX, addr_reg)
+        } else if width == 2 {
+            emit_byte(0x66); emit_byte(0x89); x86_emit_modrm_base0(val_reg, addr_reg)
+        } else {
+            emit_byte(0x89); x86_emit_modrm_base0(val_reg, addr_reg)
+        }
+        return
+    }
+
+    // ----- IR_STACK_ADDR (32) -----
+    if op == 32 {
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        x86_lea_ebp(d, (ir_x86_array_base_neg + imm) & 0xFFFFFFFF)
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_COPY (61) -----
+    if op == 61 {
+        if s1_v != 0 {
+            uint64 src_reg = x86_resolve_src(s1_v, X86_EAX)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, src_reg) }
+            else { x86_store_spill(src_reg, dest_v) }
+        } else if imm >= 100 {
+            uint64 phys_src = imm - 100
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, phys_src) }
+            else { x86_store_spill(phys_src, dest_v) }
+        } else {
+            // cdecl incoming param imm: [ebp + 8 + imm * 4]
+            uint64 d = dst_r
+            if d == 0xFFFFFFFF { d = X86_EAX }
+            x86_ldr_ebp(d, 8 + imm * 4)
+            if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        }
+        return
+    }
+
+    // ----- IR_RET (42) / IR_RET_VOID (43) -----
+    if op == 42 || op == 43 {
+        if op == 42 {
+            uint64 ret_r = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_EAX, ret_r)
+        } else {
+            x86_mov_ri(X86_EAX, 0)
+        }
+        emit_byte(0xE9)
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        emit_u32_le(0)
+        return
+    }
+
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (eax, edx[, ecx]) -----
+    if op == 82 || op == 83 {
+        uint64 r1 = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0x50 + r1) // push v1
+        uint64 r2 = x86_resolve_src(s2_v, X86_EAX)
+        emit_byte(0x50 + r2) // push v2
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r3 = x86_resolve_src(imm, X86_EAX)
+            x86_mov_rr(X86_ECX, r3)
+        }
+        emit_byte(0x5A) // pop edx (= v2)
+        emit_byte(0x58) // pop eax (= v1)
+        emit_byte(0xE9)
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        emit_u32_le(0)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in edx/ecx -----
+    if op == 80 || op == 81 {
+        uint64 src_r = X86_EDX
+        if op == 81 { src_r = X86_ECX }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, src_r) }
+        else if dest_v != 0 { x86_store_spill(src_r, dest_v) }
+        return
+    }
+
+    // ----- IR_ARG (51): store outgoing cdecl/syscall arg at [esp + imm*4] -----
+    if op == 51 {
+        if imm >= 100 {
+            uint64 phys_target = imm - 100
+            uint64 src_reg = x86_resolve_src(s1_v, phys_target)
+            x86_mov_rr(phys_target, src_reg)
+        } else {
+            if imm >= 32 { x86_err("error: x86: too many call args (>32)\n") }
+            uint64 src_reg = x86_resolve_src(s1_v, X86_EAX)
+            x86_str_esp(src_reg, imm * 4)
+        }
+        return
+    }
+
+    // ----- IR_CALL (50) -----
+    if op == 50 {
+        emit_byte(0xE8)
+        uint64 call_patch = out_len
+        uint64 ext_idx = extern_fn_lookup(imm)
+        if ext_idx != 0xFFFFFFFF && cg_emit_mode == 3 {
+            emit_u32_le(0xFFFFFFFC) // R_386_PC32 addend = -4
+            extern_call_record(call_patch, ext_idx)
+        } else {
+            emit_u32_le(0)
+            fixup_table_ensure()
+            uint64 fe = fixup_table + fixup_count * 8
+            uint32 fo = call_patch; uint32 ct = imm
+            unsafe { *(fe as uint32) = fo }
+            unsafe { *((fe + 4) as uint32) = ct }
+            fixup_count = fixup_count + 1
+        }
+        ir_overflow_arg_count = 0
+        if fn_ret_struct_lookup(imm) != 0xFFFFFFFF {
+            emit_byte(0x83); emit_byte(0xEC); emit_byte(0x04) // sub esp, 4 (i386 SysV callee ret 4)
+        }
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_CALL_IND (87) -----
+    if op == 87 {
+        uint64 ptr_r = x86_resolve_src(s1_v, X86_EAX)
+        emit_byte(0xFF); emit_byte(0xD0 | (ptr_r & 7)) // call ptr_r
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- STR_CONST(79) / STATIC_ADDR(84) / FN_ADDR(86) -----
+    if op == 79 || op == 84 || op == 86 {
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        uint64 sel = 0
+        if op == 84 { sel = 1 }
+        if op == 86 { sel = 2 }
+        x86_emit_addr_fixup(d, sel, imm)
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- STATIC_LOAD(77) / STATIC_STORE(78) -----
+    if op == 77 {
+        x86_emit_addr_fixup(X86_ECX, 1, imm)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x8B); x86_emit_modrm_base0(d, X86_ECX)
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 78 {
+        uint64 val_r = x86_resolve_src(s1_v, X86_EAX)
+        x86_emit_addr_fixup(X86_ECX, 1, imm)
+        emit_byte(0x89); x86_emit_modrm_base0(val_r, X86_ECX)
+        return
+    }
+
+    // ----- IR_STRLEN (73) -----
+    if op == 73 {
+        uint64 s_r = x86_resolve_src(s1_v, X86_EAX)
+        x86_mov_rr(X86_ECX, s_r)
+        x86_mov_rr(X86_EDX, s_r)
+        uint64 lp = out_len
+        emit_byte(0x80); emit_byte(0x39); emit_byte(0) // cmp byte [ecx], 0
+        emit_byte(0x74); uint64 jz_off = out_len; emit_byte(0)
+        emit_byte(0x41) // inc ecx
+        emit_byte(0xEB); emit_byte((lp - (out_len + 1)) & 0xFF)
+        patch_u8(jz_off, (out_len - (jz_off + 1)) & 0xFF)
+        emit_byte(0x29); emit_byte(0xD1) // sub ecx, edx
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_ECX) }
+        else { x86_store_spill(X86_ECX, dest_v) }
+        return
+    }
+
+    // ----- IR_STR_EQ (75) -----
+    if op == 75 {
+        uint64 a_r = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_r = x86_resolve_src(s2_v, X86_ECX)
+        emit_byte(0x56); emit_byte(0x57) // push esi; push edi
+        emit_byte(0x50 + a_r); emit_byte(0x50 + b_r) // push a_r; push b_r
+        emit_byte(0x5F); emit_byte(0x5E) // pop edi (= b_r); pop esi (= a_r)
+        uint64 lp = out_len
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x0F) // movzx ecx, byte [edi]
+        emit_byte(0x39); emit_byte(0xC8)                  // cmp eax, ecx
+        emit_byte(0x75); uint64 jne_off = out_len; emit_byte(0)
+        emit_byte(0x85); emit_byte(0xC0)                  // test eax, eax
+        emit_byte(0x74); uint64 je_off = out_len; emit_byte(0)
+        emit_byte(0x46); emit_byte(0x47)                  // inc esi; inc edi
+        emit_byte(0xEB); emit_byte((lp - (out_len + 1)) & 0xFF)
+        patch_u8(jne_off, (out_len - (jne_off + 1)) & 0xFF)
+        x86_mov_ri(X86_EAX, 0)
+        emit_byte(0xEB); uint64 jd_off = out_len; emit_byte(0)
+        patch_u8(je_off, (out_len - (je_off + 1)) & 0xFF)
+        x86_mov_ri(X86_EAX, 1)
+        patch_u8(jd_off, (out_len - (jd_off + 1)) & 0xFF)
+        emit_byte(0x5F); emit_byte(0x5E) // pop edi; pop esi
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMCMP (88) -----
+    if op == 88 {
+        uint64 a_r = x86_resolve_src(s1_v, X86_EAX)
+        uint64 b_r = x86_resolve_src(s2_v, X86_ECX)
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 lr = x86_resolve_src(imm, X86_EDX)
+            x86_mov_rr(X86_EDX, lr)
+        } else {
+            x86_mov_ri(X86_EDX, 0)
+        }
+        emit_byte(0x56); emit_byte(0x57) // push esi; push edi
+        emit_byte(0x50 + a_r); emit_byte(0x50 + b_r) // push a_r; push b_r
+        emit_byte(0x5F); emit_byte(0x5E) // pop edi (= b_r); pop esi (= a_r)
+        uint64 lp = out_len
+        emit_byte(0x85); emit_byte(0xD2) // test edx, edx
+        emit_byte(0x74); uint64 jeq_off = out_len; emit_byte(0)
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x0F) // movzx ecx, byte [edi]
+        emit_byte(0x29); emit_byte(0xC8)                  // sub eax, ecx
+        emit_byte(0x75); uint64 jne_off = out_len; emit_byte(0)
+        emit_byte(0x46); emit_byte(0x47); emit_byte(0x4A) // inc esi; inc edi; dec edx
+        emit_byte(0xEB); emit_byte((lp - (out_len + 1)) & 0xFF)
+        patch_u8(jeq_off, (out_len - (jeq_off + 1)) & 0xFF)
+        x86_mov_ri(X86_EAX, 0)
+        patch_u8(jne_off, (out_len - (jne_off + 1)) & 0xFF)
+        emit_byte(0x5F); emit_byte(0x5E) // pop edi; pop esi
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMCPY (72) -----
+    if op == 72 {
+        uint64 d_r = x86_resolve_src(s1_v, X86_EAX)
+        uint64 s_r = x86_resolve_src(s2_v, X86_ECX)
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 lr = x86_resolve_src(imm, X86_EDX)
+            x86_mov_rr(X86_EDX, lr)
+        } else {
+            x86_mov_ri(X86_EDX, 0)
+        }
+        emit_byte(0x56); emit_byte(0x57) // push esi; push edi
+        emit_byte(0x50 + d_r); emit_byte(0x50 + s_r) // push d_r; push s_r
+        emit_byte(0x5E); emit_byte(0x5F) // pop esi (= s_r); pop edi (= d_r)
+        x86_mov_rr(X86_ECX, X86_EDX)
+        x86_mov_rr(X86_EAX, X86_EDI)     // return orig dst
+        emit_byte(0xF3); emit_byte(0xA4) // rep movsb
+        emit_byte(0x5F); emit_byte(0x5E) // pop edi; pop esi
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else if dest_v != 0 { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMSET (76) -----
+    if op == 76 {
+        uint64 d_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 v_r = x86_resolve_src(s2_v, X86_EAX)
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 lr = x86_resolve_src(imm, X86_EDX)
+            x86_mov_rr(X86_EDX, lr)
+        } else {
+            x86_mov_ri(X86_EDX, 0)
+        }
+        emit_byte(0x57)                  // push edi
+        emit_byte(0x50 + d_r); emit_byte(0x50 + v_r) // push d_r; push v_r
+        emit_byte(0x58); emit_byte(0x5F) // pop eax (= v_r); pop edi (= d_r)
+        x86_mov_rr(X86_ECX, X86_EDX)
+        x86_mov_rr(X86_EDX, X86_EDI)     // save orig dst
+        emit_byte(0xF3); emit_byte(0xAA) // rep stosb
+        emit_byte(0x5F)                  // pop edi
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EDX) }
+        else if dest_v != 0 { x86_store_spill(X86_EDX, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_UINT (74) -----
+    if op == 74 {
+        uint64 buf_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 val_r = x86_resolve_src(s2_v, X86_EAX)
+        emit_byte(0x53); emit_byte(0x56); emit_byte(0x57) // push ebx; push esi; push edi
+        emit_byte(0x50 + buf_r); emit_byte(0x50 + val_r) // push buf_r; push val_r
+        emit_byte(0x58); emit_byte(0x5F) // pop eax (= val_r); pop edi (= buf_r)
+        x86_lea_ebp(X86_ESI, ir_x86_scratch_neg) // esi = scratch
+        x86_mov_ri(X86_ECX, 0)           // ecx = count
+        x86_mov_ri(X86_EBX, 10)          // ebx = 10
+        uint64 lp = out_len
+        emit_byte(0x31); emit_byte(0xD2) // xor edx, edx
+        emit_byte(0xF7); emit_byte(0xF3) // div ebx -> eax=q, edx=rem
+        emit_byte(0x83); emit_byte(0xC2); emit_byte(48) // add edx, '0'
+        emit_byte(0x88); emit_byte(0x14); emit_byte(0x0E) // mov [esi+ecx], dl
+        emit_byte(0x41)                  // inc ecx
+        emit_byte(0x85); emit_byte(0xC0) // test eax, eax
+        emit_byte(0x75); emit_byte((lp - (out_len + 1)) & 0xFF)
+        x86_mov_rr(X86_EAX, X86_ECX)     // save len in eax
+        uint64 cp = out_len
+        emit_byte(0x85); emit_byte(0xC9) // test ecx, ecx
+        emit_byte(0x74); uint64 jz_off = out_len; emit_byte(0)
+        emit_byte(0x49)                  // dec ecx
+        emit_byte(0x8A); emit_byte(0x14); emit_byte(0x0E) // mov dl, [esi+ecx]
+        emit_byte(0x88); emit_byte(0x17) // mov [edi], dl
+        emit_byte(0x47)                  // inc edi
+        emit_byte(0xEB); emit_byte((cp - (out_len + 1)) & 0xFF)
+        patch_u8(jz_off, (out_len - (jz_off + 1)) & 0xFF)
+        emit_byte(0x5F); emit_byte(0x5E); emit_byte(0x5B) // pop edi; pop esi; pop ebx
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_BOOL (124) -----
+    if op == 124 {
+        uint64 buf_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 val_r = x86_resolve_src(s2_v, X86_EAX)
+        emit_byte(0x50 + buf_r); emit_byte(0x50 + val_r)
+        emit_byte(0x58); emit_byte(0x59) // pop eax (= val); pop ecx (= buf)
+        emit_byte(0x85); emit_byte(0xC0) // test eax, eax
+        emit_byte(0x74); uint64 jf_off = out_len; emit_byte(0)
+        // "true" = 0x65757274
+        emit_byte(0xC7); emit_byte(0x01); emit_u32_le(0x65757274) // mov dword [ecx], "true"
+        x86_mov_ri(X86_EAX, 4)
+        emit_byte(0xEB); uint64 jd_off = out_len; emit_byte(0)
+        patch_u8(jf_off, (out_len - (jf_off + 1)) & 0xFF)
+        // "false" = "fals" (0x736C6166) + 'e' (0x65)
+        emit_byte(0xC7); emit_byte(0x01); emit_u32_le(0x736C6166)
+        emit_byte(0xC6); emit_byte(0x41); emit_byte(4); emit_byte(0x65) // mov byte [ecx+4], 'e'
+        x86_mov_ri(X86_EAX, 5)
+        patch_u8(jd_off, (out_len - (jd_off + 1)) & 0xFF)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_ALLOC (70): Linux i386 SYS_mmap2 (192) / Win32 VirtualAlloc -----
+    if op == 70 {
+        if freestanding != 0 { x86_32_nyi_op(op); return }
+        if s1_v != 0 {
+            uint64 sr = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_EAX, sr)
+        } else {
+            x86_mov_ri(X86_EAX, imm)
+        }
+        if target_os == 2 {
+            // Win32 stdcall: VirtualAlloc(NULL, size + 8, MEM_COMMIT|MEM_RESERVE (0x3000), PAGE_READWRITE (4))
+            emit_byte(0x50)                  // push eax (save size)
+            emit_byte(0x83); emit_byte(0xC0); emit_byte(8) // eax = size + 8
+            emit_byte(0x6A); emit_byte(4)                  // push PAGE_READWRITE
+            emit_byte(0x68); emit_u32_le(0x3000)           // push MEM_COMMIT|MEM_RESERVE
+            emit_byte(0x50)                                // push size + 8
+            emit_byte(0x6A); emit_byte(0)                  // push NULL
+            x86_win_iat_call(3)                            // VirtualAlloc
+            emit_byte(0x59)                                // pop ecx (orig size)
+            emit_byte(0x85); emit_byte(0xC0)               // test eax, eax
+            emit_byte(0x74); uint64 jz_w = out_len; emit_byte(0)
+            emit_byte(0x89); emit_byte(0x08)               // mov [eax], ecx
+            emit_byte(0x83); emit_byte(0xC0); emit_byte(8) // add eax, 8
+            patch_u8(jz_w, (out_len - (jz_w + 1)) & 0xFF)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        emit_byte(0x53); emit_byte(0x56); emit_byte(0x57); emit_byte(0x55) // push ebx,esi,edi,ebp
+        emit_byte(0x50)                  // push eax (save size)
+        x86_mov_rr(X86_ECX, X86_EAX)
+        emit_byte(0x83); emit_byte(0xC1); emit_byte(8) // ecx = size + 8
+        x86_mov_ri(X86_EBX, 0)           // addr = NULL
+        x86_mov_ri(X86_EDX, 3)           // PROT_READ|PROT_WRITE
+        x86_mov_ri(X86_ESI, 0x22)        // MAP_PRIVATE|MAP_ANONYMOUS
+        x86_mov_ri(X86_EDI, 0xFFFFFFFF)  // fd = -1
+        x86_mov_ri(X86_EBP, 0)           // pgoff = 0
+        x86_mov_ri(X86_EAX, 192)         // SYS_mmap2
+        emit_byte(0xCD); emit_byte(0x80) // int 0x80
+        emit_byte(0x59)                  // pop ecx (orig size)
+        emit_byte(0x5D); emit_byte(0x5F); emit_byte(0x5E); emit_byte(0x5B) // pop ebp,edi,esi,ebx
+        emit_byte(0x3D); emit_u32_le(0xFFFFF001) // cmp eax, -4095
+        emit_byte(0x73); uint64 jae_off = out_len; emit_byte(0)
+        emit_byte(0x89); emit_byte(0x08) // mov [eax], ecx
+        emit_byte(0x83); emit_byte(0xC0); emit_byte(8) // add eax, 8
+        emit_byte(0xEB); uint64 jmp_off = out_len; emit_byte(0)
+        patch_u8(jae_off, (out_len - (jae_off + 1)) & 0xFF)
+        x86_mov_ri(X86_EAX, 0)
+        patch_u8(jmp_off, (out_len - (jmp_off + 1)) & 0xFF)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_DEALLOC (71): Linux i386 SYS_munmap (91) / Win32 VirtualFree -----
+    if op == 71 {
+        if freestanding != 0 { x86_32_nyi_op(op); return }
+        uint64 p_r = x86_resolve_src(s1_v, X86_EAX)
+        x86_mov_rr(X86_EAX, p_r)
+        emit_byte(0x85); emit_byte(0xC0) // test eax, eax
+        emit_byte(0x74); uint64 jz_off = out_len; emit_byte(0)
+        if target_os == 2 {
+            // Win32 stdcall: VirtualFree(ptr - 8, 0, MEM_RELEASE (0x8000))
+            emit_byte(0x83); emit_byte(0xE8); emit_byte(8) // sub eax, 8
+            emit_byte(0x68); emit_u32_le(0x8000)           // push MEM_RELEASE
+            emit_byte(0x6A); emit_byte(0)                  // push 0
+            emit_byte(0x50)                                // push ptr - 8
+            x86_win_iat_call(4)                            // VirtualFree
+            patch_u8(jz_off, (out_len - (jz_off + 1)) & 0xFF)
+            return
+        }
+        emit_byte(0x53)                  // push ebx
+        x86_mov_rr(X86_EBX, X86_EAX)
+        emit_byte(0x83); emit_byte(0xEB); emit_byte(8) // sub ebx, 8
+        emit_byte(0x8B); emit_byte(0x0B)               // mov ecx, [ebx]
+        emit_byte(0x83); emit_byte(0xC1); emit_byte(8) // add ecx, 8
+        x86_mov_ri(X86_EAX, 91)          // SYS_munmap
+        emit_byte(0xCD); emit_byte(0x80)
+        emit_byte(0x5B)                  // pop ebx
+        patch_u8(jz_off, (out_len - (jz_off + 1)) & 0xFF)
+        return
+    }
+
+    // ----- Hardware x86 lock atomics -----
+    if op == 90 {
+        uint64 p_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 v_r = x86_resolve_src(s2_v, X86_EAX)
+        x86_mov_rr(X86_EAX, v_r)
+        emit_byte(0x87); x86_emit_modrm_base0(X86_EAX, p_r) // xchg [p_r], eax
+        return
+    }
+    if op == 91 {
+        uint64 p_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = X86_EAX }
+        emit_byte(0x8B); x86_emit_modrm_base0(d, p_r)
+        emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0) // mfence
+        if dst_r == 0xFFFFFFFF { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 92 || op == 109 {
+        uint64 p_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 v_r = x86_resolve_src(s2_v, X86_EAX)
+        x86_mov_rr(X86_EAX, v_r)
+        if op == 109 { emit_byte(0xF7); emit_byte(0xD8) } // neg eax
+        emit_byte(0xF0); emit_byte(0x0F); emit_byte(0xC1); x86_emit_modrm_base0(X86_EAX, p_r) // lock xadd [p_r], eax
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 93 {
+        uint64 p_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 e_r = x86_resolve_src(s2_v, X86_EAX)
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 dr = x86_resolve_src(imm, X86_EDX)
+            x86_mov_rr(X86_EDX, dr)
+        } else {
+            x86_mov_ri(X86_EDX, 0)
+        }
+        x86_mov_rr(X86_EAX, e_r)
+        emit_byte(0xF0); emit_byte(0x0F); emit_byte(0xB1); x86_emit_modrm_base0(X86_EDX, p_r) // lock cmpxchg [p_r], edx
+        emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0) // sete al
+        emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0) // movzx eax, al
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+    if op == 110 || op == 111 || op == 112 {
+        uint64 p_r = x86_resolve_src(s1_v, X86_ECX)
+        uint64 v_r = x86_resolve_src(s2_v, X86_EDX)
+        emit_byte(0x53) // push ebx
+        emit_byte(0x50 + p_r); emit_byte(0x50 + v_r) // push p_r; push v_r
+        emit_byte(0x5B); emit_byte(0x59) // pop ebx (= v_r); pop ecx (= p_r)
+        emit_byte(0x8B); x86_emit_modrm_base0(X86_EAX, X86_ECX) // eax = old
+        uint64 lp = out_len
+        x86_mov_rr(X86_EDX, X86_EAX)
+        uint64 aop = 0x21 // and
+        if op == 111 { aop = 0x09 } // or
+        if op == 112 { aop = 0x31 } // xor
+        emit_byte(aop); emit_byte(0xC0 | (X86_EBX << 3) | X86_EDX)
+        emit_byte(0xF0); emit_byte(0x0F); emit_byte(0xB1); x86_emit_modrm_base0(X86_EDX, X86_ECX)
+        emit_byte(0x75); emit_byte((lp - (out_len + 1)) & 0xFF)
+        emit_byte(0x5B) // pop ebx
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_TIME_NS (119): SYS_clock_gettime (265) -----
+    // ----- IR_TIME_NS (119): full 64-bit ns (lo -> dest, hi -> edx) -----
+    if op == 119 {
+        if freestanding != 0 { x86_32_nyi_op(op); return }
+        if target_os == 2 {
+            // Win32: GetTickCount() -> ms; unsigned mul by 1,000,000 -> edx:eax (64-bit ns)
+            x86_win_iat_call(9) // GetTickCount
+            x86_mov_ri(X86_ECX, 1000000)
+            emit_byte(0xF7); emit_byte(0xE1) // mul ecx -> edx:eax
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        emit_byte(0x53) // push ebx
+        x86_mov_ri(X86_EBX, 1) // CLOCK_MONOTONIC
+        x86_lea_ebp(X86_ECX, ir_x86_scratch_neg)
+        x86_mov_ri(X86_EAX, 265)
+        emit_byte(0xCD); emit_byte(0x80)
+        emit_byte(0x5B) // pop ebx
+        x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg)              // tv_sec
+        x86_mov_ri(X86_ECX, 1000000000)
+        emit_byte(0xF7); emit_byte(0xE1)                      // mul ecx -> edx:eax
+        x86_ldr_ebp(X86_ECX, (ir_x86_scratch_neg + 4) & 0xFFFFFFFF) // tv_nsec
+        emit_byte(0x01); emit_byte(0xC8)                      // add eax, ecx
+        emit_byte(0x83); emit_byte(0xD2); emit_byte(0x00)     // adc edx, 0
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    // ----- IR_ASM_BLOCK (96) -----
+    if op == 96 {
+        uint64 asm_node = s1_v
+        uint32 single_tok = ast_data1(asm_node)
+        if single_tok != 0 { asm_emit_x86_32(single_tok) }
+        uint32 cs = ast_child(asm_node)
+        uint64 wcs = cs
+        while wcs != 0 {
+            uint32 stk = ast_data1(wcs)
+            asm_emit_x86_32(stk)
+            wcs = ast_next(wcs)
+        }
+        return
+    }
+
+    // ----- IR_SYSCALL (52) & IR_SYSCALL_RAW (85): Linux i386 int 0x80 / Win32 IAT -----
+    if op == 52 || op == 85 {
+        if freestanding != 0 { x86_32_nyi_op(op); return }
+        if target_os == 2 && op == 52 {
+            if imm == 60 || imm == 231 {
+                // exit(code): arg0 at [esp+0]
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x50)
+                x86_win_iat_call(0) // ExitProcess
+                return
+            }
+            if imm == 1 {
+                // write(fd, buf, len): [esp+0]=fd, [esp+4]=buf, [esp+8]=len
+                // If fd == 1 -> GetStdHandle(-11); fd == 2 -> GetStdHandle(-12); else fd is a Win32 HANDLE.
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x83); emit_byte(0xF8); emit_byte(1) // cmp eax, 1
+                emit_byte(0x74); uint64 je_out = out_len; emit_byte(0)
+                emit_byte(0x83); emit_byte(0xF8); emit_byte(2) // cmp eax, 2
+                emit_byte(0x74); uint64 je_err = out_len; emit_byte(0)
+                emit_byte(0xEB); uint64 jd_h = out_len; emit_byte(0) // raw handle in eax
+                patch_u8(je_out, (out_len - (je_out + 1)) & 0xFF)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF5) // STD_OUTPUT_HANDLE (-11)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
+                emit_byte(0xEB); uint64 jd_h2 = out_len; emit_byte(0)
+                patch_u8(je_err, (out_len - (je_err + 1)) & 0xFF)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF4) // STD_ERROR_HANDLE (-12)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
+                patch_u8(jd_h, (out_len - (jd_h + 1)) & 0xFF)
+                patch_u8(jd_h2, (out_len - (jd_h2 + 1)) & 0xFF)
+                x86_ldr_esp(X86_ECX, 4)         // buf
+                x86_ldr_esp(X86_EDX, 8)         // len
+                emit_byte(0x6A); emit_byte(0)   // lpOverlapped = 0
+                emit_byte(0x50)                 // save handle temporarily
+                x86_lea_ebp(X86_EAX, ir_x86_scratch_neg)
+                emit_byte(0x87); emit_byte(0x04); emit_byte(0x24) // xchg [esp], eax -> [esp]=&written, eax=handle
+                emit_byte(0x52)                 // push len
+                emit_byte(0x51)                 // push buf
+                emit_byte(0x50)                 // push handle
+                x86_win_iat_call(2)             // WriteFile
+                x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg) // return bytes written
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 0 {
+                // read(fd, buf, len): [esp+0]=fd, [esp+4]=buf, [esp+8]=len
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x85); emit_byte(0xC0) // test eax, eax (fd == 0?)
+                emit_byte(0x75); uint64 jne_raw = out_len; emit_byte(0)
+                x86_mov_ri(X86_EAX, 0xFFFFFFF6) // STD_INPUT_HANDLE (-10)
+                emit_byte(0x50)
+                x86_win_iat_call(1)             // GetStdHandle
+                patch_u8(jne_raw, (out_len - (jne_raw + 1)) & 0xFF)
+                x86_ldr_esp(X86_ECX, 4)         // buf
+                x86_ldr_esp(X86_EDX, 8)         // len
+                emit_byte(0x6A); emit_byte(0)   // lpOverlapped = 0
+                emit_byte(0x50)                 // save handle
+                x86_lea_ebp(X86_EAX, ir_x86_scratch_neg)
+                emit_byte(0x87); emit_byte(0x04); emit_byte(0x24) // [esp]=&nread, eax=handle
+                emit_byte(0x52)                 // push len
+                emit_byte(0x51)                 // push buf
+                emit_byte(0x50)                 // push handle
+                x86_win_iat_call(6)             // ReadFile
+                x86_ldr_ebp(X86_EAX, ir_x86_scratch_neg)
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 2 {
+                // open(path, flags, mode): [esp+0]=path, [esp+4]=flags
+                // CreateFileA(path, access, FILE_SHARE_READ|WRITE (3), NULL, disp, 0x80, NULL)
+                x86_ldr_esp(X86_ECX, 0)         // path
+                x86_ldr_esp(X86_EAX, 4)         // flags
+                emit_byte(0x85); emit_byte(0xC0) // test eax, eax
+                emit_byte(0x75); uint64 jne_wr = out_len; emit_byte(0)
+                x86_mov_ri(X86_EAX, 0x80000000) // GENERIC_READ
+                x86_mov_ri(X86_EDX, 3)          // OPEN_EXISTING
+                emit_byte(0xEB); uint64 j_cf = out_len; emit_byte(0)
+                patch_u8(jne_wr, (out_len - (jne_wr + 1)) & 0xFF)
+                x86_mov_ri(X86_EAX, 0x40000000) // GENERIC_WRITE
+                x86_mov_ri(X86_EDX, 2)          // CREATE_ALWAYS
+                patch_u8(j_cf, (out_len - (j_cf + 1)) & 0xFF)
+                emit_byte(0x6A); emit_byte(0)   // hTemplateFile = NULL
+                emit_byte(0x68); emit_u32_le(0x80) // FILE_ATTRIBUTE_NORMAL
+                emit_byte(0x52)                 // dwCreationDisposition
+                emit_byte(0x6A); emit_byte(0)   // lpSecurityAttributes = NULL
+                emit_byte(0x6A); emit_byte(3)   // dwShareMode = FILE_SHARE_READ|WRITE
+                emit_byte(0x50)                 // dwDesiredAccess
+                emit_byte(0x51)                 // lpFileName
+                x86_win_iat_call(5)             // CreateFileA -> eax = HANDLE
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 3 {
+                // close(fd): CloseHandle([esp+0])
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x50)
+                x86_win_iat_call(8)             // CloseHandle
+                x86_mov_ri(X86_EAX, 0)
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            if imm == 8 {
+                // lseek / file_size(fd): GetFileSize([esp+0], NULL)
+                x86_ldr_esp(X86_EAX, 0)
+                emit_byte(0x6A); emit_byte(0)   // lpFileSizeHigh = NULL
+                emit_byte(0x50)                 // hFile
+                x86_win_iat_call(7)             // GetFileSize
+                if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+                else { x86_store_spill(X86_EAX, dest_v) }
+                return
+            }
+            x86_mov_ri(X86_EAX, 0)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        if op == 52 {
+            x86_mov_ri(X86_EAX, ir_x86_32_syscall_nr(imm))
+        } else {
+            uint64 nr_r = x86_resolve_src(s1_v, X86_EAX)
+            x86_mov_rr(X86_EAX, nr_r)
+        }
+        if op == 85 {
+            // As below, but ebx, esi, edi and ebp wait in xmm4..xmm7, which the
+            // kernel preserves and nothing else here uses, and not on the
+            // stack: the child of a clone returns here with another esp and
+            // popped whatever lies above it.
+            x86_xmm_gpr(0x6E, 4, X86_EBX)
+            x86_xmm_gpr(0x6E, 5, X86_ESI)
+            x86_xmm_gpr(0x6E, 6, X86_EDI)
+            x86_xmm_gpr(0x6E, 7, X86_EBP)
+            x86_ldr_esp(X86_EBX, 0)
+            x86_ldr_esp(X86_ECX, 4)
+            x86_ldr_esp(X86_EDX, 8)
+            x86_ldr_esp(X86_ESI, 12)
+            x86_ldr_esp(X86_EDI, 16)
+            x86_ldr_esp(X86_EBP, 20)
+            emit_byte(0xCD); emit_byte(0x80) // int 0x80
+            x86_xmm_gpr(0x7E, 4, X86_EBX)
+            x86_xmm_gpr(0x7E, 5, X86_ESI)
+            x86_xmm_gpr(0x7E, 6, X86_EDI)
+            x86_xmm_gpr(0x7E, 7, X86_EBP)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
+        }
+        // Save ebx, esi, edi, ebp; load 6 args from original [esp + 0..20] (now [esp + 16..36])
+        emit_byte(0x53); emit_byte(0x56); emit_byte(0x57); emit_byte(0x55)
+        x86_ldr_esp(X86_EBX, 16)
+        x86_ldr_esp(X86_ECX, 20)
+        x86_ldr_esp(X86_EDX, 24)
+        x86_ldr_esp(X86_ESI, 28)
+        x86_ldr_esp(X86_EDI, 32)
+        x86_ldr_esp(X86_EBP, 36)
+        emit_byte(0xCD); emit_byte(0x80) // int 0x80
+        emit_byte(0x5D); emit_byte(0x5F); emit_byte(0x5E); emit_byte(0x5B)
+        if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+        else { x86_store_spill(X86_EAX, dest_v) }
+        return
+    }
+
+    x86_32_nyi_op(op)
+}
+
+// ---------------------------------------------------------------------------
+// Function-level IA-32 emitter
+// ---------------------------------------------------------------------------
+
+fn ir_x86_gen(uint64 fn_node) {
+    uint32 ann_flags = ast_data4(fn_node)
+    uint64 is_naked = ann_flags & 2
+
+    ir_lower_function(fn_node)
+    if ir_opt_level > 0 { ir_optimize() }
+    ir_compute_liveness()
+
+    uint64 saved_num_regs = IR_NUM_REGS
+    IR_NUM_REGS = 3
+    ir_regalloc_init_x86()
+    ir_graph_color()
+
+    ir_spill_count = 0
+    if ir_vreg_next > 1 { ir_spill_count = ir_vreg_next - 1 }
+    ir_snapshot_debug_vars()
+
+    uint64 spill_size = ir_spill_count * 4
+    // Frame below ebp:
+    //   [ebp-4..-12]    saved ebx, esi, edi (12 bytes)
+    //   [ebp-16..-12-spill_size]  spill slots
+    //   [array_base..]  stack arrays (ir_stack_array_bytes)
+    //   [scratch..]     32 bytes
+    //   [esp..+64)      outgoing args
+    uint64 array_top_off = 12 + spill_size + ir_stack_array_bytes
+    ir_x86_array_base_neg = (0 - array_top_off) & 0xFFFFFFFF
+    uint64 scratch_top_off = array_top_off + X86_SCRATCH_SIZE
+    ir_x86_scratch_neg = (0 - scratch_top_off) & 0xFFFFFFFF
+    uint64 total_frame = scratch_top_off + X86_OUT_ARGS_SIZE
+    if (total_frame & 15) != 0 { total_frame = total_frame + 16 - (total_frame & 15) }
+    if is_naked != 0 { total_frame = 0 }
+    ir_frame_size = total_frame
+
+    // Prologue
+    if is_naked == 0 {
+        emit_byte(0x55)                  // push ebp
+        emit_byte(0x89); emit_byte(0xE5) // mov ebp, esp
+        emit_byte(0x81); emit_byte(0xEC); emit_u32_le(total_frame) // sub esp, total_frame
+        x86_str_ebp(X86_EBX, (0 - 4) & 0xFFFFFFFF)
+        x86_str_ebp(X86_ESI, (0 - 8) & 0xFFFFFFFF)
+        x86_str_ebp(X86_EDI, (0 - 12) & 0xFFFFFFFF)
+
+        // Hosted main() entry trampoline: at _start, [ebp+4]=argc, [ebp+8]=&argv[0]
+        // (because push ebp shifted sp by 4 from kernel's [esp]=argc, [esp+4]=&argv[0]!)
+        uint32 fn_name_tok_tr = ast_data1(fn_node)
+        uint64 wnt_tr = fn_name_tok_tr
+        if tok_matches(wnt_tr, "main", 4) != 0 && freestanding == 0 {
+            uint64 argc_off = static_lookup_by_name("cli_argc", 8)
+            uint64 argv_off = static_lookup_by_name("cli_argv", 8)
+            if target_os == 2 {
+                // Win32: parse GetCommandLineA() into a 4-byte-stride argv[] array
+                if argc_off != 0xFFFFFFFF || argv_off != 0xFFFFFFFF {
+                    x86_win_iat_call(10)                       // GetCommandLineA -> eax
+                    x86_mov_rr(X86_ESI, X86_EAX)               // esi = cmdline
+                    emit_byte(0x6A); emit_byte(4)              // PAGE_READWRITE
+                    emit_byte(0x68); emit_u32_le(0x3000)       // MEM_COMMIT|MEM_RESERVE
+                    emit_byte(0x68); emit_u32_le(65536)        // 4KB argv ptrs + 60KB arg strings
+                    emit_byte(0x6A); emit_byte(0)              // NULL
+                    x86_win_iat_call(3)                        // VirtualAlloc -> eax = buf
+                    x86_mov_rr(X86_EBX, X86_EAX)               // ebx = argv_buf
+                    x86_mov_rr(X86_EDI, X86_EAX)
+                    emit_byte(0x81); emit_byte(0xC7); emit_u32_le(4096) // edi = buf + 4096
+                    x86_mov_ri(X86_EDX, 0)                     // edx = argc = 0
+                    // skip_ws:
+                    uint64 l_skip = out_len
+                    emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+                    emit_byte(0x84); emit_byte(0xC0)           // test al, al
+                    emit_byte(0x74); uint64 j_done = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x20)           // cmp al, ' '
+                    emit_byte(0x74); uint64 j_ws1 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x09)           // cmp al, '\t'
+                    emit_byte(0x75); uint64 j_arg = out_len; emit_byte(0)
+                    patch_u8(j_ws1, (out_len - (j_ws1 + 1)) & 0xFF)
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_skip - (out_len + 1)) & 0xFF)
+                    // start_arg:
+                    patch_u8(j_arg, (out_len - (j_arg + 1)) & 0xFF)
+                    // mov [ebx + edx*4], edi (89 3C 93)
+                    emit_byte(0x89); emit_byte(0x3C); emit_byte(0x93)
+                    emit_byte(0x42)                            // inc edx
+                    x86_mov_ri(X86_ECX, 0)                     // ecx = in_quote = 0
+                    // copy_ch:
+                    uint64 l_copy = out_len
+                    emit_byte(0x0F); emit_byte(0xB6); emit_byte(0x06) // movzx eax, byte [esi]
+                    emit_byte(0x84); emit_byte(0xC0)           // test al, al
+                    emit_byte(0x74); uint64 j_endarg1 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x22)           // cmp al, '"'
+                    emit_byte(0x75); uint64 j_notq = out_len; emit_byte(0)
+                    emit_byte(0x83); emit_byte(0xF1); emit_byte(0x01) // xor ecx, 1
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_copy - (out_len + 1)) & 0xFF)
+                    patch_u8(j_notq, (out_len - (j_notq + 1)) & 0xFF)
+                    emit_byte(0x85); emit_byte(0xC9)           // test ecx, ecx
+                    emit_byte(0x75); uint64 j_store = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x20)           // cmp al, ' '
+                    emit_byte(0x74); uint64 j_endarg2 = out_len; emit_byte(0)
+                    emit_byte(0x3C); emit_byte(0x09)           // cmp al, '\t'
+                    emit_byte(0x74); uint64 j_endarg3 = out_len; emit_byte(0)
+                    patch_u8(j_store, (out_len - (j_store + 1)) & 0xFF)
+                    emit_byte(0x88); emit_byte(0x07)           // mov [edi], al
+                    emit_byte(0x47)                            // inc edi
+                    emit_byte(0x46)                            // inc esi
+                    emit_byte(0xEB); emit_byte((l_copy - (out_len + 1)) & 0xFF)
+                    // end_arg:
+                    uint64 l_endarg = out_len
+                    patch_u8(j_endarg1, (l_endarg - (j_endarg1 + 1)) & 0xFF)
+                    patch_u8(j_endarg2, (l_endarg - (j_endarg2 + 1)) & 0xFF)
+                    patch_u8(j_endarg3, (l_endarg - (j_endarg3 + 1)) & 0xFF)
+                    emit_byte(0xC6); emit_byte(0x07); emit_byte(0x00) // mov byte [edi], 0
+                    emit_byte(0x47)                            // inc edi
+                    emit_byte(0xEB); emit_byte((l_skip - (out_len + 1)) & 0xFF)
+                    // done:
+                    patch_u8(j_done, (out_len - (j_done + 1)) & 0xFF)
+                    if argc_off != 0xFFFFFFFF {
+                        x86_emit_addr_fixup(X86_ECX, 1, argc_off)
+                        emit_byte(0x89); emit_byte(0x11)       // mov [ecx], edx
+                    }
+                    if argv_off != 0xFFFFFFFF {
+                        x86_emit_addr_fixup(X86_ECX, 1, argv_off)
+                        emit_byte(0x89); emit_byte(0x19)       // mov [ecx], ebx
+                    }
+                }
+            } else {
+                if argc_off != 0xFFFFFFFF {
+                    x86_ldr_ebp(X86_EAX, 4)
+                    x86_emit_addr_fixup(X86_ECX, 1, argc_off)
+                    emit_byte(0x89); emit_byte(0x01) // mov [ecx], eax
+                }
+                if argv_off != 0xFFFFFFFF {
+                    x86_lea_ebp(X86_EAX, 8)
+                    x86_emit_addr_fixup(X86_ECX, 1, argv_off)
+                    emit_byte(0x89); emit_byte(0x01)
+                }
+                uint64 envp_off = static_lookup_by_name("cli_envp", 8)
+                if envp_off != 0xFFFFFFFF {
+                    x86_ldr_ebp(X86_EAX, 4)          // argc
+                    emit_byte(0x40)                  // inc eax (argc + 1)
+                    emit_byte(0xC1); emit_byte(0xE0); emit_byte(2) // shl eax, 2
+                    x86_lea_ebp(X86_EDX, 8)          // &argv[0]
+                    emit_byte(0x01); emit_byte(0xD0) // add eax, edx
+                    x86_emit_addr_fixup(X86_ECX, 1, envp_off)
+                    emit_byte(0x89); emit_byte(0x01)
+                }
+            }
+        }
+    }
+
+    // Allocate/reset per-function fixup buffers
+    uint64 bo_need = ir_bb_count
+    if bo_need < 4096 { bo_need = 4096 }
+    if bo_need > ir_block_offsets_cap {
+        if ir_block_offsets != 0 { dealloc(ir_block_offsets) }
+        ir_block_offsets = cg_alloc(bo_need * 8)
+        ir_block_offsets_cap = bo_need
+    }
+    uint64 br_need = ir_bb_count * 4
+    if br_need < 2048 { br_need = 2048 }
+    if br_need > ir_br_fixups_cap {
+        if ir_br_fixups != 0 { dealloc(ir_br_fixups) }
+        ir_br_fixups = cg_alloc(br_need * 8)
+        ir_br_fixups_cap = br_need
+    }
+    uint64 ret_need = ir_bb_count
+    if ret_need < 1024 { ret_need = 1024 }
+    if ret_need > ir_ret_fixups_cap {
+        if ir_ret_fixups != 0 { dealloc(ir_ret_fixups) }
+        ir_ret_fixups = cg_alloc(ret_need * 4)
+        ir_ret_fixups_cap = ret_need
+    }
+    ir_br_fixup_count = 0
+    ir_ret_fixup_count = 0
+
+    // Emit basic blocks
+    uint64 bi = 0
+    while bi < ir_bb_count {
+        unsafe { *((ir_block_offsets + bi * 8) as uint64) = out_len }
+        uint64 ii = ir_bb_first_insn(bi)
+        while ii != 0xFFFFFFFF {
+            uint64 iop = ir_insn_opcode(ii)
+            if iop != 40 && iop != 41 { ir_emit_x86_32_insn(ii) }
+            ii = ir_insn_next(ii)
+        }
+        uint64 last = ir_bb_last_insn(bi)
+        if last != 0xFFFFFFFF {
+            uint64 last_op = ir_insn_opcode(last)
+            if last_op == 40 {
+                uint64 target = ir_insn_imm(last)
+                if target != bi + 1 {
+                    emit_byte(0xE9)
+                    uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                    uint32 po = out_len; uint32 tb = target
+                    unsafe { *(fp as uint32) = po }
+                    unsafe { *((fp + 4) as uint32) = tb }
+                    ir_br_fixup_count = ir_br_fixup_count + 1
+                    emit_u32_le(0)
+                }
+            }
+            if last_op == 41 {
+                uint64 cond_v = ir_insn_src1(last)
+                uint64 cond_r = x86_resolve_src(cond_v, X86_EAX)
+                uint64 target_true = ir_insn_imm(last)
+                emit_byte(0x85); emit_byte(0xC0 | ((cond_r & 7) << 3) | (cond_r & 7)) // test r, r
+                emit_byte(0x0F); emit_byte(0x85) // jne rel32
+                uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                uint32 po = out_len; uint32 tb = target_true
+                unsafe { *(fp as uint32) = po }
+                unsafe { *((fp + 4) as uint32) = tb }
+                ir_br_fixup_count = ir_br_fixup_count + 1
+                emit_u32_le(0)
+                uint64 target_false = ir_bb_succ0(bi)
+                if target_false != 0xFFFFFFFF && target_false != bi + 1 {
+                    emit_byte(0xE9)
+                    uint64 fp2 = ir_br_fixups + ir_br_fixup_count * 8
+                    uint32 po2 = out_len; uint32 tb2 = target_false
+                    unsafe { *(fp2 as uint32) = po2 }
+                    unsafe { *((fp2 + 4) as uint32) = tb2 }
+                    ir_br_fixup_count = ir_br_fixup_count + 1
+                    emit_u32_le(0)
+                }
+            }
+        }
+        bi = bi + 1
+    }
+
+    // Patch branch fixups (rel32 from patch_off + 4)
+    uint64 fi = 0
+    while fi < ir_br_fixup_count {
+        uint64 fp = ir_br_fixups + fi * 8
+        uint32 po = 0; uint32 tb = 0
+        unsafe { *(fp as uint32) -> po }
+        unsafe { *((fp + 4) as uint32) -> tb }
+        uint64 target_off = 0
+        unsafe { *((ir_block_offsets + tb * 8) as uint64) -> target_off }
+        patch_u32(po, (target_off - (po + 4)) & 0xFFFFFFFF)
+        fi = fi + 1
+    }
+
+    // Patch return fixups -> epilogue
+    uint64 epilogue_off = out_len
+    uint64 ri = 0
+    while ri < ir_ret_fixup_count {
+        uint32 rpo = 0
+        unsafe { *((ir_ret_fixups + ri * 4) as uint32) -> rpo }
+        patch_u32(rpo, (epilogue_off - (rpo + 4)) & 0xFFFFFFFF)
+        ri = ri + 1
+    }
+
+    // Epilogue (hosted main() auto-exits via SYS_exit_group / Win32 ExitProcess)
+    uint32 fn_name_tok_ep = ast_data1(fn_node)
+    uint64 wnt_ep = fn_name_tok_ep
+    if tok_matches(wnt_ep, "main", 4) != 0 && freestanding == 0 && is_naked == 0 && cg_emit_mode != 12 && cg_emit_mode != 13 {
+        if target_os == 2 {
+            emit_byte(0x50)      // push eax (exit code)
+            x86_win_iat_call(0)  // ExitProcess
+        } else {
+            x86_mov_rr(X86_EBX, X86_EAX)
+            x86_mov_ri(X86_EAX, X86_LINUX_EXIT_GROUP)
+            emit_byte(0xCD); emit_byte(0x80)
+        }
+    }
+    if is_naked == 0 {
+        x86_ldr_ebp(X86_EDI, (0 - 12) & 0xFFFFFFFF)
+        x86_ldr_ebp(X86_ESI, (0 - 8) & 0xFFFFFFFF)
+        x86_ldr_ebp(X86_EBX, (0 - 4) & 0xFFFFFFFF)
+        emit_byte(0x89); emit_byte(0xEC) // mov esp, ebp
+        emit_byte(0x5D)                  // pop ebp
+        if ir_cur_fn_sret_pop4 != 0 {
+            emit_byte(0xC2); emit_byte(0x04); emit_byte(0x00) // ret 4 (i386 SysV sret)
+        } else {
+            emit_byte(0xC3)                                   // ret
+        }
+    }
+
+    IR_NUM_REGS = saved_num_regs
+}
+
+// ---------------------------------------------------------------------------
+// Module-level fixup resolvers
+// ---------------------------------------------------------------------------
+
+fn resolve_fixups_x86() {
+    uint64 i = 0
+    while i < fixup_count {
+        uint64 ep = fixup_table + i * 8
+        uint32 po = 0; uint32 ct = 0
+        unsafe { *(ep as uint32) -> po }
+        unsafe { *((ep + 4) as uint32) -> ct }
+        uint64 target = fn_lookup(ct)
+        if target == 0xFFFFFFFF { x86_err("error: x86: undefined function call\n") }
+        patch_u32(po, (target - (po + 4)) & 0xFFFFFFFF)
+        i = i + 1
+    }
+}
+
+fn x86_va_base() -> uint64 {
+    if target_os == 2 { return 0x00400E00 } // PE32: ImageBase 0x400000 + RVA 0x1000 - FileOff 0x200
+    return X86_LOAD_BASE
+}
+
+fn resolve_string_fixups_x86(uint64 str_start) {
+    uint64 pic = 0
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
+    uint64 i = 0
+    while i < str_fixup_count {
+        uint64 ep = str_fixups + i * 8
+        uint32 site = 0; uint32 soff = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> soff }
+        if pic != 0 {
+            patch_u32(site, ((str_start + soff) - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (vbase + str_start + soff) & 0xFFFFFFFF)
+        }
+        i = i + 1
+    }
+}
+
+fn resolve_static_fixups_x86(uint64 data_start) {
+    uint64 pic = 0
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
+    uint64 i = 0
+    while i < static_fixup_count {
+        uint64 ep = static_fixups + i * 8
+        uint32 site = 0; uint32 doff = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> doff }
+        if pic != 0 {
+            patch_u32(site, ((data_start + doff) - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (vbase + data_start + doff) & 0xFFFFFFFF)
+        }
+        i = i + 1
+    }
+}
+
+fn resolve_fnaddr_fixups_x86() {
+    uint64 pic = 0
+    if cg_emit_mode == 3 || cg_emit_mode == 8 || cg_emit_mode == 12 || cg_emit_mode == 13 { pic = 1 }
+    uint64 vbase = x86_va_base()
+    uint64 i = 0
+    while i < fnaddr_fixup_count {
+        uint64 ep = fnaddr_fixup_table + i * 8
+        uint32 site = 0; uint32 str_tok = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> str_tok }
+        uint64 ts = tok_text_start(str_tok) + 1
+        uint64 tl = tok_text_len(str_tok) - 2
+        uint64 target = 0xFFFFFFFF
+        uint64 fi = 0
+        while fi < fn_count {
+            uint64 fe2 = fn_table + fi * 8
+            uint32 fn_tok32 = 0
+            unsafe { *(fe2 as uint32) -> fn_tok32 }
+            uint64 fn_tok = fn_tok32
+            if tok_text_len(fn_tok) == tl {
+                uint64 fs = tok_text_start(fn_tok)
+                uint64 k = 0
+                uint64 eq = 1
+                while k < tl {
+                    uint8 a = 0; uint8 b = 0
+                    unsafe { *((cg_source + ts + k) as uint8) -> a }
+                    unsafe { *((cg_source + fs + k) as uint8) -> b }
+                    if a != b { eq = 0; break }
+                    k = k + 1
+                }
+                if eq != 0 {
+                    uint32 foff32 = 0
+                    unsafe { *((fe2 + 4) as uint32) -> foff32 }
+                    target = foff32
+                    break
+                }
+            }
+            fi = fi + 1
+        }
+        if target == 0xFFFFFFFF { x86_err("error: x86: fn_addr target not found\n") }
+        if pic != 0 {
+            patch_u32(site, (target - (site - 3)) & 0xFFFFFFFF)
+        } else {
+            patch_u32(site, (vbase + target) & 0xFFFFFFFF)
+        }
+        i = i + 1
+    }
+}

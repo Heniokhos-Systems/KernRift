@@ -11,6 +11,7 @@ examples/codegen_struct_var_collision.kr fat
 examples/count_chars.kr fat
 examples/echo.kr fat
 examples/esp32/hello.kr fat
+examples/esp32/fpu_mandelbrot.kr fat
 examples/esp32/minimal.kr fat
 examples/esp32/twai_loopback.kr fat
 examples/extern_libc.kr skip obj-extern

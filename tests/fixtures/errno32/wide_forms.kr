@@ -1,0 +1,106 @@
+// E18: other ways to write a negative number next to a 64-bit value (#461, #480). Prints the id of
+// every check that fails.
+import "../../../std/io.kr"
+const uint32 C2 = 2
+const uint8 B2 = 2
+static uint32 S2 = 2
+static uint64 bad = 0
+enum Er { NOENT = 2, BADF = 9 }
+fn ck(uint64 id, uint64 ok) { if ok == 0 { print_str("FAIL ")  println(id)  bad = bad + 1 } }
+fn op() -> uint64 { return file_open("/nonexistent/x", 0) }
+fn hi(uint64 v) -> uint64 { uint64 h = v >> 32  return h }
+fn minus(uint32 a, uint32 b) -> uint64 { return a - b }
+fn neg32(uint32 a) -> uint64 { return -a }
+fn not32(uint32 a) -> uint64 { return ~a }
+fn from0(uint32 a) -> uint64 { return 0 - a }
+fn thru(uint32 a) -> uint64 { return a }
+fn is_neg(uint64 v) -> uint32 { uint32 k = 0  if (v >> 32) == 0xFFFFFFFF { k = 1 }  return k }
+fn only32(uint32 a) -> uint32 { uint32 k = is_neg(0 - a)  return k }    // no 64-bit value of its own
+fn narrow(uint64 a) -> uint32 { return ~a }
+fn paren(uint64 c) {
+    uint64 r = op()
+    ck(1, r == (0 - 2))
+    ck(2, (0 - 2) == r)
+    ck(3, r == (-2))
+    uint64 v = (0 - 2)
+    ck(4, v == r)
+    v = 5
+    v = ((0 - 2))
+    ck(5, v == r)
+    uint64 t = c == 1 ? (0 - 2) : 5
+    ck(6, t == r)
+    ck(7, r == (c == 1 ? (0 - 2) : 5))
+    uint64 m = match c { 1 => (0 - 2)  _ => 5 }
+    ck(8, m == r)
+}
+fn named(uint32 e, uint8 b, int32 i) {
+    uint64 r = op()
+    ck(9, r == 0 - C2)
+    ck(10, r == 0 - S2)
+    ck(11, r == 0 - e)
+    ck(12, r == 0 - b)
+    ck(13, r == 0 - B2)
+    ck(14, r == 0 - i)
+    ck(15, r == 0 - Er.NOENT)
+    ck(16, r == -C2)
+    ck(17, r == -e)
+    ck(18, r == -i)
+    ck(19, r == (0 - e))
+    uint64 v = 0 - e
+    ck(20, v == r)
+    ck(21, r == 1 - 3)
+    ck(22, hi(20 - e) == 0)
+}
+fn chains(uint32 e) {
+    uint64 r = op()
+    ck(23, r == 0 - 1 - 1)
+    ck(24, r == 0 - 4 + 2)
+    ck(25, r == 0 - 1 * 2)
+    ck(26, r == 2 * (0 - 1))
+    ck(27, r == ~1)
+    ck(28, r == ~(e - 1))
+    ck(29, r == (~0 ^ 1))
+    ck(30, r == (-4 | 2))
+    ck(31, hi(0 - e + 5) == 0)
+    ck(51, r == (-2 & -1))
+    ck(32, hi(-(-e)) == 0)
+    ck(33, hi(~0 & 0xFFFFFFFF) == 0)
+    uint64 a = 0x1234567800000FFF
+    ck(34, a & ~0xFFF == 0x1234567800000000)
+    ck(35, (a & ~e) == 0x1234567800000FFD)
+}
+fn inlined(uint32 three, uint32 five) {
+    ck(36, hi(minus(3, 5)) == hi(minus(three, five)))
+    ck(37, hi(minus(3, five)) == hi(minus(three, 5)))
+    ck(38, neg32(5) == neg32(five))
+    ck(39, not32(5) == not32(five))
+    ck(40, from0(5) == from0(five))
+    ck(41, hi(thru(0 - five)) == 0)
+    ck(42, hi(thru(~5)) == 0)
+    ck(43, hi(thru(0 - 5)) == 0)
+    ck(44, hi(narrow(1)) == 0)
+    ck(45, 0 - thru(2) == op())
+    ck(52, only32(five) == 1)
+}
+fn kept32(uint32 e) {
+    uint32 x = 0 - e
+    uint64 w = x
+    ck(46, w == 0xFFFFFFFE)
+    ck(47, x == 0 - e)
+    ck(48, x == ~1)
+    x = ~e
+    w = x
+    ck(49, w == 0xFFFFFFFD)
+    ck(50, -e == x + 1)
+}
+fn main() -> uint32 {
+    uint64 one = 1
+    if bad == 7 { one = 2 }
+    paren(one)
+    named(S2, 2, 2)
+    chains(S2)
+    inlined(S2 + 1, S2 + 3)
+    kept32(S2)
+    if bad != 0 { return 1 }
+    return 42
+}

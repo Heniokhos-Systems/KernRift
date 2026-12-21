@@ -1,0 +1,7 @@
+// E4, E6: file_size beyond 2 GiB. PATH and WANT are filled in by the suite.
+fn main() -> uint32 {
+    uint64 fd = file_open("PATH", 0)
+    if fd > 0xFFFF { return 2 }
+    if file_size(fd) != WANT { return 3 }
+    return 42
+}

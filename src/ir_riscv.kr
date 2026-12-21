@@ -142,28 +142,22 @@ fn rv_nyi_op(uint64 op) {
 }
 
 fn rv_float_trap() {
-    rv_err("error: float not supported on riscv32 (no hardware FPU)\n")
+    rv_err("error: f64/f16 not supported on riscv32; use f32 (RV32F)\n")
 }
 
-// Float IR opcodes (see ir.kr's opcode list). Includes the int<->float
-// conversions (IR_ITOF/IR_FTOI and 32-bit variants) — they produce or
-// consume float bit patterns, which RV32IMC has no hardware for.
+// Float IR opcodes that remain unsupported on RV32F (f64/f16 only).
 fn rv_op_is_float(uint64 op) -> uint64 {
-    if op >= 20 && op <= 27 { return 1 }    // FADD..FCMP_LT, ITOF, FTOI
-    if op >= 97 && op <= 108 { return 1 }   // FSQRT..FTOI32 (FFMA, FCMPs, cvts)
-    if op == 118 { return 1 }               // FSQRT32
+    if op == 97 || op == 98 { return 1 }    // FSQRT(f64), FFMA(f64)
+    if op == 105 || op == 106 { return 1 }  // F32TOF16, F16TOF32
     if op == 125 { return 1 }               // FMT_F64
     return 0
 }
 
-// fkind 1 = f64, 2 = f32 (see ir.kr FKIND_*). fkind 3 (bool) and 4 (char)
-// are integer classes — must NOT trap, so this is deliberately not a
-// blanket fkind != 0 test.
+// fkind 1 = f64 (trapped), fkind 2 = f32 (RV32F hardware supported).
 fn rv_vreg_is_float(uint64 vreg) -> uint64 {
     if vreg == 0 { return 0 }
     uint64 fk = ir_vreg_fkind_get(vreg)
     if fk == 1 { return 1 }
-    if fk == 2 { return 1 }
     return 0
 }
 
@@ -181,7 +175,7 @@ fn rv_vreg_is_float(uint64 vreg) -> uint64 {
 static uint64 RV_OVERFLOW_RESERVE = 64
 
 // Fixed scratchpad slice in every non-@naked frame, mirroring arm64's
-// 32-byte scratchpad (ir_a64_scratch_off, ir_aarch64.kr:18/3900). Ops that
+// 32-byte scratchpad (ir_a64_scratch_off, ir_aarch64.kr:18/3910). Ops that
 // need a small hand-addressed byte buffer (e.g. FMT_UINT's reversed-digit
 // staging area — a 32-bit uint is at most 10 decimal digits) use this
 // instead of stealing a stack-array slot. 32 bytes comfortably covers 10
@@ -201,23 +195,61 @@ static uint64 ir_rv_scratch_off = 0
 // across an IR op.
 // ---------------------------------------------------------------------------
 
+// vreg -> slot for a function whose spills do not fit one slot per vreg
+// (rv_number_spills, #477); 0 for every other function.
+static uint64 rv_spill_map = 0
+static uint64 rv_spill_map_buf = 0
+static uint64 RV_LAST_PLAIN_VREG = 496     // its slot is at sp + 2044
+
 fn rv_spill_offset(uint64 vreg) -> uint64 {
     // One slot per vreg (vregs are 1-based). The old vreg-IR_NUM_REGS-1
     // mapping assumed a vreg numbered <= IR_NUM_REGS could never spill --
     // true only under an ascending-index colouring walk, which is not what
     // the colourer does any more. Otherwise the subtraction UNDERFLOWS.
     uint64 slot = vreg - 1
+    if rv_spill_map != 0 {
+        uint32 dense = 0
+        unsafe { *((rv_spill_map + vreg * 4) as uint32) -> dense }
+        slot = dense
+    }
     uint64 off = RV_OVERFLOW_RESERVE + slot * 4
     // lw/sw offsets are imm12: -2048..2047. The overall frame is no longer
     // capped (Task 6 lifted that via t5-assisted SP arithmetic for large
     // frames), but spill slots are deliberately NOT — lw/sw have no
-    // big-offset form here, so a function with enough spills to push this
-    // slot past imm12 (~495+ spilled vregs) loud-fails by design rather
-    // than silently truncating/miscompiling the offset.
+    // big-offset form here, so a function that really spills more than 496
+    // vregs loud-fails by design rather than silently truncating/
+    // miscompiling the offset.
     if off > 2047 {
         rv_err("error: riscv32: spill offset exceeds imm12 range\n")
     }
     return off
+}
+
+// Number the spill slots of the function just coloured; returns how many it
+// needs. One slot per vreg, unless a vreg past the reach of lw/sw is spilled:
+// such a function was refused, however few vregs it spilled, because a long
+// function has high vreg numbers. It gets one slot per SPILLED vreg. Every
+// other function keeps its frame, so its output does not move.
+fn rv_number_spills() -> uint64 {
+    rv_spill_map = 0
+    if ir_vreg_next <= 1 { return 0 }
+    uint64 v = RV_LAST_PLAIN_VREG + 1
+    while v < ir_vreg_next && ir_get_phys_reg(v) != 0xFFFFFFFF { v = v + 1 }
+    if v >= ir_vreg_next { return ir_vreg_next - 1 }
+    // ir_graph_color refuses more than 65536 vregs.
+    if rv_spill_map_buf == 0 { rv_spill_map_buf = cg_alloc(65536 * 4) }
+    rv_spill_map = rv_spill_map_buf
+    uint64 n = 0
+    v = 1
+    while v < ir_vreg_next {
+        if ir_get_phys_reg(v) == 0xFFFFFFFF {
+            uint32 slot = n
+            unsafe { *((rv_spill_map + v * 4) as uint32) = slot }
+            n = n + 1
+        }
+        v = v + 1
+    }
+    return n
 }
 
 fn rv_store_spill(uint64 reg, uint64 vreg) {
@@ -393,9 +425,9 @@ fn rv_sp_add(uint64 n) {
 // range-check, exactly like rv_check_j21 below. Returns the checked,
 // fully-encoded instruction word — the fixup patcher hands it straight to
 // patch_u32 (same check-then-encode shape as arm64's a64_check_b19).
-// Overflow is a HARD ERROR for milestone 1 (small functions): the
-// invert-condition + jal trampoline is a documented future enhancement —
-// never silently truncate a displacement.
+// Overflow is a HARD ERROR, never a truncated displacement: the branches inside
+// one lowering are short, and rv_relax_branches has already turned a branch
+// between blocks that is too far into an inverted one over a jal.
 fn rv_b_checked(uint64 disp, uint64 rs2, uint64 rs1, uint64 f3, uint64 op) -> uint64 {
     uint64 biased = disp + 0x1000
     if biased >= 0x2000 {
@@ -621,19 +653,20 @@ fn rv_in_noc(uint64 off) -> uint64 {
 
 // Translate one pre-compression code offset (which MUST be a 4-byte
 // instruction boundary inside [start, old_end]) to its post-compression
-// offset via the map built by rv_compress_function. A miss here means a
+// offset via the map built by rv_compress_function (unit 4: one entry per
+// instruction word) or rv_relax_branches (unit 2). A miss here means a
 // recorded offset the relayout didn't cover — hard error, never a silent
 // wrong branch.
-fn rv_c_remap(uint64 map, uint64 start, uint64 nwords, uint64 old) -> uint64 {
+fn rv_c_remap(uint64 map, uint64 start, uint64 entries, uint64 unit, uint64 old) -> uint64 {
     if old < start {
         rv_err("error: riscv32: compression remap below function start\n")
     }
     uint64 delta = old - start
-    if (delta & 3) != 0 {
+    if (delta & (unit - 1)) != 0 {
         rv_err("error: riscv32: compression remap on unaligned offset\n")
     }
-    uint64 idx = delta / 4
-    if idx > nwords {
+    uint64 idx = delta / unit
+    if idx > entries {
         rv_err("error: riscv32: compression remap beyond function end\n")
     }
     uint64 mp = map + idx * 4
@@ -646,14 +679,12 @@ fn rv_c_remap(uint64 map, uint64 start, uint64 nwords, uint64 old) -> uint64 {
 // emitted (step 8) and BEFORE branch/ret fixup patching (steps 9-10), so
 // every displacement is computed exactly once, on the final layout.
 //   start      = out_len at function entry (== fn_register offset)
-//   fix_start  = fixup_count at function entry (call sites this fn added)
-//   line_start = line_table_count at function entry (-g line records)
 // Compaction is in place: the write cursor never passes the read cursor
 // (2-or-4 bytes written per 4 read). out_buf is not resized (the stream
 // only shrinks). With the C extension, 32-bit instructions may land on
 // 2-byte boundaries (IALIGN=16) — legal on any RVC hart, and patch_u32/
 // patch_u16 are byte-wise so unaligned patch sites are safe host-side.
-fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint64 strfx_start, uint64 statfx_start, uint64 fnaddrfx_start, uint64 extfx_start) {
+fn rv_compress_function(uint64 start) {
     if out_len <= start { return }
     uint64 nwords = (out_len - start) / 4
     // map[i] = new ABSOLUTE offset of the instruction that was at
@@ -690,10 +721,22 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     uint32 eo = wr_off
     unsafe { *(mpe as uint32) = eo }
     out_len = wr_off
+    rv_remap_offsets(map, start, nwords, 4)
+    dealloc(map)
+}
 
-    // --- Remap EVERY structure that recorded a code offset during this
-    // --- function. (Function START offsets need no remap: fn_register
-    // --- ran before emission and compression never moves `start`.)
+// How many entries the shared tables had when the current function began.
+static uint64 rv_fix_start = 0       // call sites
+static uint64 rv_line_start = 0      // -g line records
+static uint64 rv_strfx_start = 0
+static uint64 rv_statfx_start = 0
+static uint64 rv_fnaddrfx_start = 0
+static uint64 rv_extfx_start = 0
+
+// Remap EVERY structure that recorded a code offset during this function.
+// (Function START offsets need no remap: fn_register ran before emission and
+// `start` never moves.)
+fn rv_remap_offsets(uint64 map, uint64 start, uint64 entries, uint64 unit) {
 
     // 1. Block offsets (u64 entries) — branch fixup targets resolve
     //    through these in step 9.
@@ -702,7 +745,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint64 bop = ir_block_offsets + bi * 8
         uint64 bo = 0
         unsafe { *(bop as uint64) -> bo }
-        uint64 nb = rv_c_remap(map, start, nwords, bo)
+        uint64 nb = rv_c_remap(map, start, entries, unit, bo)
         unsafe { *(bop as uint64) = nb }
         bi = bi + 1
     }
@@ -713,7 +756,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint32 po = 0
         unsafe { *(fp as uint32) -> po }
         uint64 wpo = po
-        uint32 np = rv_c_remap(map, start, nwords, wpo)
+        uint32 np = rv_c_remap(map, start, entries, unit, wpo)
         unsafe { *(fp as uint32) = np }
         fi = fi + 1
     }
@@ -725,7 +768,7 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
         uint32 rpo = 0
         unsafe { *(rfp as uint32) -> rpo }
         uint64 wrp = rpo
-        uint32 nr = rv_c_remap(map, start, nwords, wrp)
+        uint32 nr = rv_c_remap(map, start, entries, unit, wrp)
         unsafe { *(rfp as uint32) = nr }
         ri = ri + 1
     }
@@ -733,13 +776,13 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //    fixup_table (auipc offsets; resolve_fixups_riscv patches the
     //    auipc at site and the jalr at site+4 — both stay 4-byte and
     //    adjacent because 0x17/0x67 are never compressed).
-    uint64 ci = fix_start
+    uint64 ci = rv_fix_start
     while ci < fixup_count {
         uint64 fentry = fixup_table + ci * 8
         uint32 co = 0
         unsafe { *(fentry as uint32) -> co }
         uint64 wco = co
-        uint32 nc = rv_c_remap(map, start, nwords, wco)
+        uint32 nc = rv_c_remap(map, start, entries, unit, wco)
         unsafe { *(fentry as uint32) = nc }
         ci = ci + 1
     }
@@ -750,13 +793,13 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //      — remap only the u32 code_off through the compaction map, exactly
     //      like the internal call fixups above (the auipc/jalr stay 4-byte and
     //      adjacent, 0x17/0x67 never compress).
-    uint64 xci = extfx_start
+    uint64 xci = rv_extfx_start
     while xci < extern_call_count {
         uint64 xentry = extern_call_sites + xci * 16
         uint32 xco = 0
         unsafe { *(xentry as uint32) -> xco }
         uint64 wxco = xco
-        uint32 nxc = rv_c_remap(map, start, nwords, wxco)
+        uint32 nxc = rv_c_remap(map, start, entries, unit, wxco)
         unsafe { *(xentry as uint32) = nxc }
         xci = xci + 1
     }
@@ -764,52 +807,138 @@ fn rv_compress_function(uint64 start, uint64 fix_start, uint64 line_start, uint6
     //     SHARED str_fixups table (auipc offsets of pcrel pairs recorded by
     //     IR_STR_CONST). Same {u32 patch_off; u32 payload} shape as the call
     //     table above — remap the u32 patch site through the compaction map.
-    uint64 sfi = strfx_start
+    uint64 sfi = rv_strfx_start
     while sfi < str_fixup_count {
         uint64 sfe = str_fixups + sfi * 8
         uint32 sfo = 0
         unsafe { *(sfe as uint32) -> sfo }
         uint64 wsfo = sfo
-        uint32 nsf = rv_c_remap(map, start, nwords, wsfo)
+        uint32 nsf = rv_c_remap(map, start, entries, unit, wsfo)
         unsafe { *(sfe as uint32) = nsf }
         sfi = sfi + 1
     }
     // 4c. Static-data address fixup sites (IR_STATIC_ADDR/LOAD/STORE).
-    uint64 dfi = statfx_start
+    uint64 dfi = rv_statfx_start
     while dfi < static_fixup_count {
         uint64 dfe = static_fixups + dfi * 8
         uint32 dfo = 0
         unsafe { *(dfe as uint32) -> dfo }
         uint64 wdfo = dfo
-        uint32 ndf = rv_c_remap(map, start, nwords, wdfo)
+        uint32 ndf = rv_c_remap(map, start, entries, unit, wdfo)
         unsafe { *(dfe as uint32) = ndf }
         dfi = dfi + 1
     }
     // 4d. Function-address fixup sites (IR_FN_ADDR).
-    uint64 afi = fnaddrfx_start
+    uint64 afi = rv_fnaddrfx_start
     while afi < fnaddr_fixup_count {
         uint64 afe = fnaddr_fixup_table + afi * 8
         uint32 afo = 0
         unsafe { *(afe as uint32) -> afo }
         uint64 wafo = afo
-        uint32 naf = rv_c_remap(map, start, nwords, wafo)
+        uint32 naf = rv_c_remap(map, start, entries, unit, wafo)
         unsafe { *(afe as uint32) = naf }
         afi = afi + 1
     }
     // 5. DWARF line-table entries recorded during this function's body
     //    (-g only; the count doesn't move when debug_info_mode == 0).
     //    The fn-entry record predates line_start and sits at `start`.
-    uint64 li = line_start
+    uint64 li = rv_line_start
     while li < line_table_count {
         uint64 entry = line_table + li * 16
         uint32 lo = 0
         unsafe { *(entry as uint32) -> lo }
         uint64 wlo = lo
-        uint32 nl = rv_c_remap(map, start, nwords, wlo)
+        uint32 nl = rv_c_remap(map, start, entries, unit, wlo)
         unsafe { *(entry as uint32) = nl }
         li = li + 1
     }
-    dealloc(map)
+}
+
+// A conditional branch reaches 4 KiB, which a function with a few prints of
+// 64-bit values is longer than. One that is too far becomes
+//     beq cond, x0, +8 ; jal x0, target
+// The inserted jal moves what follows, so look again until nothing changes.
+// Runs after rv_compress_function, on final instruction sizes: the code of a
+// function whose branches all reach stays as it is.
+fn rv_relax_branches(uint64 start) {
+    while 1 == 1 {
+        uint64 far = 0
+        uint64 fi = 0
+        while fi < ir_br_fixup_count {
+            uint64 fp = ir_br_fixups + fi * 8
+            uint32 site = 0
+            uint32 raw = 0
+            unsafe { *(fp as uint32) -> site }
+            unsafe { *((fp + 4) as uint32) -> raw }
+            if (raw & 0x80000000) != 0 {
+                uint64 target = 0
+                unsafe { *((ir_block_offsets + (raw & 0x3FFFFFFF) * 8) as uint64) -> target }
+                if target - site + 0x1000 >= 0x2000 {
+                    uint32 marked = raw | 0x40000000
+                    unsafe { *((fp + 4) as uint32) = marked }
+                    far = far + 1
+                }
+            }
+            fi = fi + 1
+        }
+        if far == 0 { return }
+
+        // map[i] = the new offset of start + i*2. The fixups are in code order.
+        uint64 entries = (out_len - start) / 2
+        uint64 map = cg_alloc((entries + 1) * 4)
+        uint64 added = 0
+        fi = 0
+        uint64 i = 0
+        while i <= entries {
+            uint64 off = start + i * 2
+            while fi < ir_br_fixup_count {
+                uint64 fp = ir_br_fixups + fi * 8
+                uint32 site = 0
+                uint32 raw = 0
+                unsafe { *(fp as uint32) -> site }
+                unsafe { *((fp + 4) as uint32) -> raw }
+                if site + 4 > off { break }          // the branch itself is moved whole
+                if (raw & 0x40000000) != 0 { added = added + 4 }
+                fi = fi + 1
+            }
+            uint32 no = off + added
+            unsafe { *((map + i * 4) as uint32) = no }
+            i = i + 1
+        }
+        i = 0
+        while i < far { emit_u32_le(0); i = i + 1 }
+        i = entries
+        while i > 0 {
+            i = i - 1
+            uint32 to = 0
+            uint16 half = 0
+            unsafe { *((map + i * 4) as uint32) -> to }
+            unsafe { *((out_buf + start + i * 2) as uint16) -> half }
+            patch_u16(to, half)
+        }
+        rv_remap_offsets(map, start, entries, 2)
+        dealloc(map)
+
+        fi = 0
+        while fi < ir_br_fixup_count {
+            uint64 fp = ir_br_fixups + fi * 8
+            uint32 site = 0
+            uint32 raw = 0
+            unsafe { *(fp as uint32) -> site }
+            unsafe { *((fp + 4) as uint32) -> raw }
+            if (raw & 0x40000000) != 0 {
+                uint32 old = 0
+                unsafe { *((out_buf + site) as uint32) -> old }
+                patch_u32(site, rv_b_word(8, RV_ZERO, (old >> 15) & 0x1F, 0, 0x63))
+                patch_u32(site + 4, rv_j_word(0, RV_ZERO, 0x6F))
+                uint32 jal_site = site + 4
+                uint32 target_bb = raw & 0x3FFFFFFF
+                unsafe { *(fp as uint32) = jal_site }
+                unsafe { *((fp + 4) as uint32) = target_bb }
+            }
+            fi = fi + 1
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -862,7 +991,7 @@ fn rv_emit_pcrel_pair(uint64 rd, uint64 table_sel, uint64 payload) {
 // ---------------------------------------------------------------------------
 // Inline assembly (IR_ASM_BLOCK, op 96)
 //
-// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:13939). Like it,
+// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:14291). Like it,
 // this is NOT a general assembler — it is a raw-hex-word passthrough plus a
 // small fixed intrinsic/CSR table. Accepted forms:
 //   1. "0xXXXXXXXX"       -> one 32-bit word, emitted verbatim (escape hatch).
@@ -1002,7 +1131,7 @@ fn asm_emit_rv(uint64 str_tok) {
     slen = asm_cur_sl                        // trailing blanks trimmed once
 
     // ----- Raw hex word: "0xXXXXXXXX" -> one 32-bit word (LE). Primary
-    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:13948). -----
+    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:14300). -----
     uint64 fc = 0
     unsafe { *(sptr as uint8) -> fc }
     if fc == 48 && slen >= 4 {
@@ -1084,7 +1213,7 @@ fn asm_emit_rv(uint64 str_tok) {
 // same open(2)->openat(56) note applies (arg shift handled at the call site).
 fn ir_rv32_syscall_nr(uint64 abstract_nr) -> uint64 {
     // RV32/RV64 Linux share the asm-generic table (identical to arm64 Linux).
-    if abstract_nr == 231 { return 93 }    // exit_group -> exit
+    if abstract_nr == 231 { return RV_LINUX_EXIT_GROUP }    // exit_group (94), the whole process (#440)
     if abstract_nr == 1 { return 64 }      // write
     if abstract_nr == 0 { return 63 }      // read
     if abstract_nr == 2 { return 56 }      // open -> openat
@@ -1133,15 +1262,6 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // builtin, came from) — also not a vreg (a low count could alias a
     // real vreg id), so skip its s1 probe too.
     if rv_op_is_float(op) != 0 { rv_float_trap() }
-    if op != 31 && op != 94 {
-        if rv_vreg_is_float(dest_v) != 0 { rv_float_trap() }
-    }
-    if op != 50 {
-        if rv_vreg_is_float(s1_v) != 0 { rv_float_trap() }
-    }
-    if op != 30 {
-        if rv_vreg_is_float(s2_v) != 0 { rv_float_trap() }
-    }
 
     // T1.2-review Minor (carried to this task): dest_v is a width field
     // (1/2/4/8), NOT a vreg, for IR_STORE (31) and IR_VSTORE (94) — do not
@@ -1216,12 +1336,13 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // RV32M div/rem-by-zero do NOT trap: divu/div by 0 return all-ones
     // (0xFFFFFFFF), remu/rem by 0 return the dividend unchanged. No
     // --debug guard is emitted here (parity deferral, out of scope).
-    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 {
+    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 || op == 149 {
         uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
         uint64 b_reg = rv_resolve_src(s2_v, RV_T6)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = RV_T5 }
         uint64 f3 = 0                              // mul
+        if op == 149 { f3 = 3 }                    // mulhu (unsigned high 32)
         if op == 5 { f3 = 5 }                      // divu (unsigned)
         if op == 6 { f3 = 7 }                      // remu (unsigned)
         if op == 132 { f3 = 4 }                    // div (signed)
@@ -1231,10 +1352,233 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- RV32D hardware f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: f<imm> = (src1=lo32, src2=hi32) via 8-byte stack scratch
+        uint64 lo_r = rv_resolve_src(s1_v, RV_T5)
+        uint64 hi_r = rv_resolve_src(s2_v, RV_T6)
+        uint64 fd = imm & 1
+        rv_i(0xFF8, RV_SP, 0, RV_SP, 0x13)          // addi sp, sp, -8
+        rv_s(0, lo_r, RV_SP, 2, 0x23)               // sw lo, 0(sp)
+        rv_s(4, hi_r, RV_SP, 2, 0x23)               // sw hi, 4(sp)
+        rv_i(0, RV_SP, 3, fd, 0x07)                 // fld f<fd>, 0(sp)
+        rv_i(8, RV_SP, 0, RV_SP, 0x13)              // addi sp, sp, 8
+        return
+    }
+    if op == 151 || op == 152 {
+        // IR_F64_UNPACK_LO (151) / HI (152): dest = lo32/hi32(f<imm>)
+        uint64 fs = imm & 1
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        uint64 off = 0
+        if op == 152 { off = 4 }
+        rv_i(0xFF8, RV_SP, 0, RV_SP, 0x13)          // addi sp, sp, -8
+        rv_s(0, fs, RV_SP, 3, 0x27)                 // fsd f<fs>, 0(sp)
+        rv_i(off, RV_SP, 2, d, 0x03)                // lw d, off(sp)
+        rv_i(8, RV_SP, 0, RV_SP, 0x13)              // addi sp, sp, 8
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: RV32D op on f0/f1 -> f0
+        if imm == 20 { rv_r(0x01, 1, 0, 7, 0, 0x53); return } // fadd.d f0, f0, f1
+        if imm == 21 { rv_r(0x05, 1, 0, 7, 0, 0x53); return } // fsub.d f0, f0, f1
+        if imm == 22 { rv_r(0x09, 1, 0, 7, 0, 0x53); return } // fmul.d f0, f0, f1
+        if imm == 23 { rv_r(0x0D, 1, 0, 7, 0, 0x53); return } // fdiv.d f0, f0, f1
+        if imm == 97 { rv_r(0x2D, 0, 0, 7, 0, 0x53); return } // fsqrt.d f0, f0
+        if imm == 26 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x69, 0, a_reg, 0, 0, 0x53)                  // fcvt.d.w f0, a_reg
+            return
+        }
+        if imm == 260 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x69, 1, a_reg, 0, 0, 0x53)                  // fcvt.d.wu f0, a_reg
+            return
+        }
+        if imm == 103 {
+            uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+            rv_r(0x78, 0, a_reg, 0, 0, 0x53)                  // fmv.w.x f0, a_reg
+            rv_r(0x21, 0, 0, 0, 0, 0x53)                      // fcvt.d.s f0, f0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP: RV32D cmp / f64->s32 / f64->f32 -> GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        if imm == 27 {
+            rv_r(0x61, 0, 0, 1, d, 0x53)                      // fcvt.w.d d, f0 (RTZ)
+        } else if imm == 104 {
+            rv_r(0x20, 1, 0, 7, 0, 0x53)                      // fcvt.s.d f0, f0
+            rv_r(0x70, 0, 0, 0, d, 0x53)                      // fmv.x.w d, f0
+        } else if imm == 24 {
+            rv_r(0x51, 1, 0, 2, d, 0x53)                      // feq.d d, f0, f1
+        } else if imm == 99 {
+            rv_r(0x51, 1, 0, 2, d, 0x53)                      // feq.d d, f0, f1
+            rv_i(1, d, 4, d, 0x13)                            // xori d, d, 1
+        } else if imm == 25 {
+            rv_r(0x51, 1, 0, 1, d, 0x53)                      // flt.d d, f0, f1
+        } else if imm == 100 {
+            rv_r(0x51, 1, 0, 0, d, 0x53)                      // fle.d d, f0, f1
+        } else if imm == 101 {
+            rv_r(0x51, 0, 1, 1, d, 0x53)                      // flt.d d, f1, f0
+        } else {
+            rv_r(0x51, 0, 1, 0, d, 0x53)                      // fle.d d, f1, f0
+        }
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F hardware f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 b_reg = rv_resolve_src(s2_v, RV_T6)
+        if a_reg != RV_T5 { rv_mv(RV_T5, a_reg) }
+        if b_reg != RV_T6 { rv_mv(RV_T6, b_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xF00F80D3) // fmv.w.x ft1, t6
+        if op == 20 { emit_u32_le(0x00107053) } // fadd.s ft0, ft0, ft1
+        if op == 21 { emit_u32_le(0x08107053) } // fsub.s ft0, ft0, ft1
+        if op == 22 { emit_u32_le(0x10107053) } // fmul.s ft0, ft0, ft1
+        if op == 23 { emit_u32_le(0x18107053) } // fdiv.s ft0, ft0, ft1
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F hardware f32 comparisons: EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 b_reg = rv_resolve_src(s2_v, RV_T6)
+        if a_reg != RV_T5 { rv_mv(RV_T5, a_reg) }
+        if b_reg != RV_T6 { rv_mv(RV_T6, b_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xF00F80D3) // fmv.w.x ft1, t6
+        if op == 24  { emit_u32_le(0xA0102F53) } // feq.s t5, ft0, ft1
+        if op == 25  { emit_u32_le(0xA0101F53) } // flt.s t5, ft0, ft1
+        if op == 100 { emit_u32_le(0xA0100F53) } // fle.s t5, ft0, ft1
+        if op == 101 { emit_u32_le(0xA0009F53) } // flt.s t5, ft1, ft0 (a > b)
+        if op == 102 { emit_u32_le(0xA0008F53) } // fle.s t5, ft1, ft0 (a >= b)
+        if op == 99  {
+            emit_u32_le(0xA0102F53)              // feq.s t5, ft0, ft1
+            rv_i(1, RV_T5, 4, RV_T5, 0x13)       // xori t5, t5, 1
+        }
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
+    // ----- RV32F conversions & sqrt: ITOF(26/107), FTOI(27/108), FSQRT32(118) -----
+    if op == 26 || op == 107 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xD00F7053) // fcvt.s.w ft0, t5
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 27 || op == 108 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0xC0001F53) // fcvt.w.s t5, ft0, rtz
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 118 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if s_reg != RV_T5 { rv_mv(RV_T5, s_reg) }
+        emit_u32_le(0xF00F0053) // fmv.w.x ft0, t5
+        emit_u32_le(0x58007053) // fsqrt.s ft0, ft0
+        emit_u32_le(0xE0000F53) // fmv.x.w t5, ft0
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 103 || op == 104 {
+        uint64 s_reg = rv_resolve_src(s1_v, RV_T5)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, s_reg) }
+        else { rv_store_spill(s_reg, dest_v) }
+        return
+    }
+
+    // ----- RV32A hardware atomics (90..93, 109..112) -----
+    if op == 90 {
+        // atomic_store(ptr, val): amoswap.w.aqrl zero, t6, (t5)
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 v_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        if v_reg != RV_T6 { rv_mv(RV_T6, v_reg) }
+        emit_u32_le(0x0FFF202F) // amoswap.w.aqrl zero, t6, (t5)
+        return
+    }
+    if op == 91 {
+        // atomic_load(ptr): fence rw, rw; lw d, 0(p_reg); fence rw, rw
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        emit_u32_le(0x0330000F) // fence rw, rw
+        rv_i(0, p_reg, 2, d, 0x03) // lw d, 0(p_reg)
+        emit_u32_le(0x0330000F) // fence rw, rw
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        // atomic_add/sub/and/or/xor(ptr, val) -> returns old value
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 v_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        if v_reg != RV_T6 { rv_mv(RV_T6, v_reg) }
+        if op == 109 { rv_r(0x20, RV_T6, 0, 0, RV_T6, 0x33) } // sub t6, zero, t6 (neg)
+        if op == 92 || op == 109 { emit_u32_le(0x07FF2F2F) }  // amoadd.w.aqrl t5, t6, (t5)
+        if op == 110 { emit_u32_le(0x67FF2F2F) }              // amoand.w.aqrl t5, t6, (t5)
+        if op == 111 { emit_u32_le(0x47FF2F2F) }              // amoor.w.aqrl  t5, t6, (t5)
+        if op == 112 { emit_u32_le(0x27FF2F2F) }              // amoxor.w.aqrl t5, t6, (t5)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+    if op == 93 {
+        // atomic_cas(ptr, expected, desired) -> 1 if swapped else 0
+        // Uses lr.w.aqrl / sc.w.aqrl loop with t5=ptr, t6=cur/status, a0=exp, a1=des (saved on stack? No: a0/a1 are caller-saved!)
+        uint64 p_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 e_reg = rv_resolve_src(s2_v, RV_T6)
+        if p_reg != RV_T5 { rv_mv(RV_T5, p_reg) }
+        rv_mv(10, e_reg) // a0 = expected
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 d_reg = rv_resolve_src(imm, RV_T6)
+            rv_mv(11, d_reg) // a1 = desired
+        } else {
+            rv_mv(11, 0)
+        }
+        // Loop (fixed 5 instructions = 20 bytes):
+        //   0: lr.w.aqrl t6, (t5)        (0x160F2FAF)
+        //   4: bne t6, a0, +16 (-> fail) (branch to +16 from here = offset 20)
+        //   8: sc.w.aqrl t6, a1, (t5)    (0x1EBF2FAF)
+        //  12: bne t6, zero, -12 (-> 0)
+        //  16: addi t5, zero, 1; jal zero, +8 (-> done)
+        //  24: addi t5, zero, 0
+        emit_u32_le(0x160F2FAF)        // lr.w.aqrl t6, (t5)  (rd=t6=31)
+        emit_u32_le(0x00AF9A63)        // bne t6, a0, +20 (rs1=31, rs2=10, imm=20 -> fail @ +24)
+        emit_u32_le(0x1EBF2FAF)        // sc.w.aqrl t6, a1, (t5)
+        emit_u32_le(0xFE0F9AE3)        // bne t6, zero, -12 (rs1=31, rs2=0, imm=-12 -> retry @ 0)
+        rv_i(1, 0, 6, RV_T5, 0x13)     // ori t5, zero, 1 (4B, non-compressible!)
+        emit_u32_le(0x0080006F)        // jal zero, +8 (skip fail -> done @ +28)
+        rv_i(0, 0, 6, RV_T5, 0x13)     // ori t5, zero, 0 (4B, non-compressible!)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, RV_T5) }
+        else { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
-    // ir.kr:9942). There is no `subi` in RV32I: SUB_IMM negates and uses
+    // ir.kr:11495). There is no `subi` in RV32I: SUB_IMM negates and uses
     // addi. An immediate outside −2048..2047 (or a SUB_IMM of −2048,
     // whose negation +2048 doesn't fit) is materialized into t5 with
     // rv_li and emitted as the R-type — never truncated. The li masks to
@@ -1314,7 +1658,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     //   GE (19/123):    slt[u] d,a,b ; xori d,d,1   (= !(a<b))
     // Signedness picks the funct3: slt (f3=2) for IR_SCMP_*, sltu (f3=3)
     // for IR_CMP_LT..GE. Equality has no signed variant anywhere in the
-    // IR — ir.kr:2204 emits IR_CMP_EQ/NE for == and != regardless of
+    // IR — ir.kr:2509 emits IR_CMP_EQ/NE for == and != regardless of
     // use_signed — so 14/15 serve both families.
     // Using d itself as the sub scratch (EQ/NE) and as the slt dest before
     // the xori is safe even when d aliases a_reg/b_reg (spilled dest → d =
@@ -1367,12 +1711,12 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // offsets are folded into a prior ADD by the IR lowering, so the
     // address is entirely in src1. Width can arrive in imm OR src2 (struct
     // field loads reuse the src2 slot the same way the x86/arm64 backends
-    // read it — ir_aarch64.kr:1698, ir.kr:10503); the float-backstop block
+    // read it — ir_aarch64.kr:1698, ir.kr:12056); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
-    // reason. IR has no signed-load marking anywhere in ir.kr — x86 uses
-    // movzx and arm64 uses ldrb/ldrh (never a sign-extending load) for
-    // every narrow load in the tree, so lbu/lhu/lw (zero-extending) cover
-    // every width; there is no lb/lh case to reach.
+    // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
+    // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
+    // takes lb/lh; a 4-byte load is the word (lw) either way, so it is
+    // never marked here.
     if op == 30 {
         uint64 width = imm
         if width == 0 && s2_v != 0 { width = s2_v }
@@ -1385,13 +1729,15 @@ fn ir_emit_riscv_insn(uint64 ii) {
         uint64 f3 = 2                              // lw (width 4, default)
         if width == 1 { f3 = 4 }                   // lbu
         if width == 2 { f3 = 5 }                   // lhu
+        if width == (1 | IR_LOAD_SX) { f3 = 0 }    // lb (#399 IR_LOAD_SX)
+        if width == (2 | IR_LOAD_SX) { f3 = 1 }    // lh
         rv_i(0, addr_reg, f3, d, 0x03)              // l{bu,hu,w} d, 0(addr_reg)
         if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
         return
     }
 
     // ----- IR_STORE (31): *(src1) = src2, width in dest_v -----
-    // Mirror of ir_aarch64.kr:1724. dest_v here is a WIDTH (1/2/4/8), not a
+    // Mirror of ir_aarch64.kr:1727. dest_v here is a WIDTH (1/2/4/8), not a
     // vreg — dst_r above was deliberately left at the sentinel for this op
     // (see the narrowed dst_r assignment / T1.2-review Minor) and MUST NOT
     // be used below. Offset is always 0, address entirely in src1 (same as
@@ -1457,7 +1803,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_COPY (61): dst = src1, or param/phys-reg init -----
-    // Mirror of ir_aarch64.kr:1838. src1 != 0: plain mv. src1 == 0 selects
+    // Mirror of ir_aarch64.kr:1847. src1 != 0: plain mv. src1 == 0 selects
     // on imm: < 8 = incoming param in a0..a7 (RV32 psABI, x10+i, same
     // slot discipline as AAPCS64's x0-x7); >= 100 = ASM-block output read
     // from physical register imm-100; 8..99 = overflow param loaded from
@@ -1519,10 +1865,40 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (a0, a1[, a2]) -----
+    if op == 82 || op == 83 {
+        // Stage s1->t5 and s2->t6 before touching a0/a1/a2 so no aliasing can clobber inputs.
+        uint64 r0_src = rv_resolve_src(s1_v, RV_T5)
+        if r0_src != RV_T5 { rv_mv(RV_T5, r0_src) }
+        uint64 r1_src = rv_resolve_src(s2_v, RV_T6)
+        if r1_src != RV_T6 { rv_mv(RV_T6, r1_src) }
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r2_src = rv_resolve_src(imm, 12)
+            if r2_src != 12 { rv_mv(12, r2_src) }
+        }
+        rv_mv(RV_A0, RV_T5)
+        rv_mv(11, RV_T6)
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        rv_j(0, RV_ZERO, 0x6F)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in a1/a2 -----
+    if op == 80 || op == 81 {
+        uint64 src_r = 11
+        if op == 81 { src_r = 12 }
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, src_r) }
+        else if dest_v != 0 { rv_store_spill(src_r, dest_v) }
+        return
+    }
+
     // ----- IR_RET_VOID (43): a0 = 0, branch to epilogue -----
     if op == 43 {
         // Default a0 to 0 so void main() exits with status 0 once the
-        // auto-exit lands (mirrors ir_aarch64.kr:1946's x0 = 0).
+        // auto-exit lands (mirrors ir_aarch64.kr:1955's x0 = 0).
         rv_li(RV_A0, 0)
         uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
         uint32 rpo = out_len
@@ -1533,8 +1909,8 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_ARG (51): move value to argument register a0-a7 -----
-    // Mirror of ir_aarch64.kr:1955. imm is the 0-based arg index
-    // (ir.kr:3804 is the site): < 8 = register arg in a0-a7 (RV32 psABI,
+    // Mirror of ir_aarch64.kr:1964. imm is the 0-based arg index
+    // (ir.kr:4310 is the site): < 8 = register arg in a0-a7 (RV32 psABI,
     // x10+i — same slot discipline as AAPCS64's x0-x7); >= 100 = direct
     // physical register target (ASM I/O constraints); 8..99 = overflow
     // arg (the 9th+), stored to the pre-reserved bottom-of-frame slots.
@@ -1566,8 +1942,8 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_CALL (50): auipc+jalr pair with callee fixup -----
-    // Mirror of ir_aarch64.kr:2015 (BL #0 + fixup). src1 is the ARG COUNT
-    // (ir.kr:3808), NOT a vreg — never resolve it. imm is the callee's
+    // Mirror of ir_aarch64.kr:2024 (BL #0 + fixup). src1 is the ARG COUNT
+    // (ir.kr:4314), NOT a vreg — never resolve it. imm is the callee's
     // name token. The pair
     //     auipc ra, 0        (placeholder, patched to %hi)
     //     jalr  ra, 0(ra)    (placeholder, patched to %lo)
@@ -1582,7 +1958,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
         // emitting a relocatable object, record a linker relocation instead
         // of an internal fixup. R_RISCV_CALL_PLT at the auipc (call_patch)
         // covers both the auipc and the jalr. Mirror of
-        // codegen_aarch64.kr:5617-5623. Use cg_emit_mode (the readable global,
+        // codegen_aarch64.kr:5630-5641. Use cg_emit_mode (the readable global,
         // codegen.kr:117, set by set_emit_mode), NOT the compile()-local
         // emit_mode which is not in scope here; cg_emit_mode == 3 is --emit=obj.
         // This returns BEFORE the internal fixup_table append, so extern calls
@@ -1592,6 +1968,14 @@ fn ir_emit_riscv_insn(uint64 ii) {
         uint64 ext_idx_rv = extern_fn_lookup(imm)
         if ext_idx_rv != 0xFFFFFFFF && cg_emit_mode == 3 {
             extern_call_record(call_patch, ext_idx_rv)
+            // #399: an int8/int16 return, sign-extended in a0 (slli/srai);
+            // int32 is the word here.
+            uint64 rv_xsx = extern_ret_sx_size(imm)
+            if rv_xsx == 1 || rv_xsx == 2 {
+                uint64 rv_xsh = 32 - rv_xsx * 8
+                rv_i(rv_xsh, RV_A0, 1, RV_A0, 0x13)            // slli a0, a0, sh
+                rv_i(0x400 | rv_xsh, RV_A0, 5, RV_A0, 0x13)    // srai a0, a0, sh
+            }
             if dst_r != 0xFFFFFFFF {
                 if dst_r != RV_A0 { rv_mv(dst_r, RV_A0) }
             } else {
@@ -1620,7 +2004,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_CALL_IND (87): indirect call through function pointer -----
-    // Mirror of ir_aarch64.kr:2551 (blr): fn-pointer vreg in src1, result
+    // Mirror of ir_aarch64.kr:2561 (blr): fn-pointer vreg in src1, result
     // in a0. jalr ra, 0(ptr) — reads ptr before writing ra, so ptr may
     // even be ra-adjacent scratch. imm==1 flags an f64 return
     // (call_ptr_f64); floats are rejected on riscv32 by sema and the
@@ -1699,8 +2083,8 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_STRLEN (73): byte scan loop -----
-    // Semantics (ir.kr:80/2928): dest = length, src1 = NUL-terminated string
-    // pointer. Mirrors ir_aarch64.kr:2244-2266: a0 = cur ptr, a1 = start ptr
+    // Semantics (ir.kr:80/3247): dest = length, src1 = NUL-terminated string
+    // pointer. Mirrors ir_aarch64.kr:2254-2276: a0 = cur ptr, a1 = start ptr
     // (both from src1), loop scans a0 forward until a NUL byte, then
     // dest = a0 - a1. a0-a2 are free scratch (never colour-mapped, audit
     // §4). Branch targets are resolved by emit-placeholder-then-patch_u32
@@ -1736,8 +2120,8 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_STR_EQ (75): byte-by-byte string compare, no flags -----
-    // Semantics (ir.kr:82/2946): dest = 1 if equal else 0, src1/src2 =
-    // pointers. Mirrors ir_aarch64.kr:2328-2374 but riscv has no condition
+    // Semantics (ir.kr:82/3265): dest = 1 if equal else 0, src1/src2 =
+    // pointers. Mirrors ir_aarch64.kr:2338-2384 but riscv has no condition
     // flags, so the CMP+B.NE pair becomes a direct `bne`. Loop body:
     // lbu both bytes, bne -> NE (mismatch), beqz -> EQ (both hit NUL
     // together = equal), else advance both pointers and loop. a0-a3 free
@@ -1792,10 +2176,10 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/11749): dest = (memcmp(src1, src2, imm) == 0) ? 1
+    // Semantics (ir.kr:95/13327): dest = (memcmp(src1, src2, imm) == 0) ? 1
     // : 0. src1/src2 = pointers, imm = a COMPILE-TIME byte count (not a
     // vreg — struct_total_size() folded in at the one emit site,
-    // ir.kr:2148). Mirrors ir_aarch64.kr:2569-2607: assume-equal result
+    // ir.kr:2453). Mirrors ir_aarch64.kr:2579-2617: assume-equal result
     // pre-set, loop counts down a byte counter, any mismatch jumps to a
     // tail that clears the result; loop-exhaustion (len==0) falls straight
     // through to DONE, leaving the assumed-equal result untouched. No
@@ -1845,12 +2229,12 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCPY (72): byte copy loop -----
-    // Semantics (ir.kr:79, emit sites e.g. ir.kr:2913): dest = returned dst
+    // Semantics (ir.kr:79, emit sites e.g. ir.kr:3232): dest = returned dst
     // pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
-    // (not a literal — confirmed against both x86 (ir.kr:10854-10855) and
-    // arm64 (ir_aarch64.kr:2205-2214) twins' identical comment/resolution:
+    // (not a literal — confirmed against both x86 (ir.kr:12431-12432) and
+    // arm64 (ir_aarch64.kr:2215-2224) twins' identical comment/resolution:
     // "len vreg in imm" / "Resolve len from imm (stored as vreg index)").
-    // Mirrors ir_aarch64.kr:2206-2242: a0=dst(cur), a1=src(cur), a2=len,
+    // Mirrors ir_aarch64.kr:2216-2252: a0=dst(cur), a1=src(cur), a2=len,
     // count-tested at the TOP of the loop (arm64's CBZ x2,done before the
     // first LDRB) so a zero-length call falls straight through without
     // underflowing the decrement — same shape MEMCMP already uses on this
@@ -1905,11 +2289,11 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMSET (76): byte fill loop -----
-    // Semantics (ir.kr:83, emit sites e.g. ir.kr:2925): dest = returned dst
+    // Semantics (ir.kr:83, emit sites e.g. ir.kr:3244): dest = returned dst
     // pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same "len vreg in imm" convention as MEMCPY above —
-    // confirmed against x86 ir.kr:11098-11103 and the arm64 twin's identical
-    // ir_aarch64.kr:2377-2384 resolution). Mirrors ir_aarch64.kr:2377-2406:
+    // confirmed against x86 ir.kr:12675-12680 and the arm64 twin's identical
+    // ir_aarch64.kr:2387-2394 resolution). Mirrors ir_aarch64.kr:2387-2416:
     // a0=dst(cur), a1=val, a2=len, count-tested at the TOP of the loop
     // (CBZ x2,done before the first STRB) so a zero-length call is a
     // no-op. a3 saves the original dst for the return value. a0-a3 are
@@ -1958,11 +2342,11 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_FMT_UINT (74): format uint to buffer -----
-    // Semantics (ir.kr:2936-2945, "fmt_uint(buf, val) -> IR_FMT_UINT"):
+    // Semantics (ir.kr:3255-3264, "fmt_uint(buf, val) -> IR_FMT_UINT"):
     // dest = digit count, src1 = output buffer pointer, src2 = value.
-    // Confirmed identical on both existing twins: x86 ir.kr:10934-11012
+    // Confirmed identical on both existing twins: x86 ir.kr:12511-12589
     // ("IR_FMT_UINT: buf in src1, val in src2" ... "rax = digit count
-    // (return value)") and arm64 ir_aarch64.kr:2268-2326 ("format uint to
+    // (return value)") and arm64 ir_aarch64.kr:2278-2336 ("format uint to
     // buffer" ... "Return digit count (x6)"). Mirrors arm64's two-pass
     // shape: digit-extraction loop divides by 10, writing ASCII digits
     // LEAST-significant-first into the frame scratchpad (RV32M has native
@@ -2035,7 +2419,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_STACK_ADDR (32): dst = address of a compile-time local array -----
     // imm = byte offset within this function's stack-array region (rel_off,
-    // assigned by ir.kr:4520). The region sits directly above the overflow
+    // assigned by ir.kr:5096). The region sits directly above the overflow
     // reserve and the spill slots, below the scratchpad — exactly matching
     // the frame layout computed in ir_riscv_gen:
     //     base_off = RV_OVERFLOW_RESERVE + ir_spill_count*4 + imm
@@ -2055,7 +2439,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_ALLOC (70): dynamic / >4 KiB local allocation -----
-    // ir.kr:4526 routes arrays larger than the 4096-byte stack threshold
+    // ir.kr:5102 routes arrays larger than the 4096-byte stack threshold
     // here. On a hosted target this lowers to an mmap/VirtualAlloc syscall;
     // in a freestanding rv32 image there is no OS to service it, so it is
     // inherently unsupportable. Fail loud rather than silently miscompile —
@@ -2134,11 +2518,11 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // Not in the Task 4 brief's verbatim transcription (which covers only
     // IR_ALLOC), but required for the brief's own heap.kr smoke test:
     // dealloc(ptr) lowers unconditionally to IR_DEALLOC regardless of
-    // target arch (ir.kr:2329-2341, no arch gate), and riscv had zero
+    // target arch (ir.kr:2648-2660, no arch gate), and riscv had zero
     // handling for op 71 before this — it fell through to the generic
     // rv_nyi_op catch-all at the bottom of this dispatch, so `dealloc()`
     // could never compile on riscv at all. Mirrors arm64's Linux path
-    // (ir_aarch64.kr:2175-2200) with no OS branch: riscv hosted targets are
+    // (ir_aarch64.kr:2185-2210) with no OS branch: riscv hosted targets are
     // Linux-only ELF (Tasks 1-3), there is no Windows/macOS riscv backend.
     // Gated on `freestanding` exactly like op 70 above — a freestanding
     // rv32 image has no OS to service munmap either.
@@ -2168,11 +2552,11 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_FN_ADDR (86): dst = address of a named function -----
     // imm = the STRING-LITERAL TOKEN of the quoted function name (e.g. the
-    // `"inc"` in `fn_addr("inc")` — ir.kr:3371-3395). This is NOT an
+    // `"inc"` in `fn_addr("inc")` — ir.kr:3694-3718). This is NOT an
     // interned name id and NOT the callee-name token IR_CALL's fixups use,
     // so it can't be resolved via fn_lookup(); resolve_fnaddr_fixups_riscv()
     // below strips the quotes and byte-scans fn_table, exactly like
-    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7652-7753). Lower to the
+    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774). Lower to the
     // same pcrel auipc+addi pair as STR_CONST/STATIC_ADDR (table_sel=2 =
     // fnaddr_fixup_table) — full auipc+addi, NOT arm64's ADR+NOP shortcut:
     // riscv has no single-instruction ±1 MiB pcrel-address op, and jal is a
@@ -2188,7 +2572,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ROR (137): dst = right-rotate(src1, src2) mod imm(=32) -----
     // RV32IM has NO rotate instruction (Zbb's ror/rori is not in the
     // accepted ISA), so synthesize per audit §7. Produced ONLY by the shared
-    // optimizer's ir_opt_recognize_rotate (ir.kr:15214) from the canonical
+    // optimizer's ir_opt_recognize_rotate (ir.kr:16800) from the canonical
     // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom; imm
     // is always 32 today, so no 64-bit case. Contract (ir.kr:159):
     //   dst = ((x >> n) | (x << (W - n))) & ((1<<W)-1),  W = 32.
@@ -2233,7 +2617,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_ASM_BLOCK (96): inline asm passthrough -----
-    // Mirror of ir_aarch64.kr:2765-2783: walk the AsmBlock node's string
+    // Mirror of ir_aarch64.kr:2775-2793: walk the AsmBlock node's string
     // children (data1 = single-line form; child list = multi-line form) and
     // hand each to asm_emit_rv. I/O constraints are NOT handled here — they
     // were already lowered to IR_ARG(imm=regcode+100) before this block and
@@ -2283,8 +2667,8 @@ fn ir_emit_riscv_insn(uint64 ii) {
             // silently mis-lowered as an exit.
             //
             // The code is NOT in `imm` — `imm` is 231, the exit_group syscall
-            // number (ir.kr:2284). The code arrives in a0 via IR_ARG (op 51,
-            // ir_riscv.kr:1543 places arg i at RV_A0 + i), so the magic word
+            // number (ir.kr:2603). The code arrives in a0 via IR_ARG (op 51,
+            // ir_riscv.kr:1919 places arg i at RV_A0 + i), so the magic word
             // must be built at RUNTIME from a0.
             //
             // Only the fail encoding is used: 0x3333 | (0 << 16) exits qemu
@@ -2310,7 +2694,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             // sub-project ledger, NOT closed by this comment.
             //
             // No spill store for dst_r == 0xFFFFFFFF: op 52 carries a dest
-            // vreg and hosted callers read it (ir.kr:2284), but this path
+            // vreg and hosted callers read it (ir.kr:2603), but this path
             // never returns, so the value is unreachable. A reader will
             // otherwise expect the op-94/95 spill idiom.
             emit_u32_le(0x01051293)    // slli t0, a0, 16
@@ -2332,12 +2716,33 @@ fn ir_emit_riscv_insn(uint64 ii) {
             return
         }
         // Args already placed in a0-a5 by IR_ARG. open(2) -> openat(56)
-        // needs the AT_FDCWD arg shift (mirror ir_aarch64.kr:2073-2078).
+        // needs the AT_FDCWD arg shift (mirror ir_aarch64.kr:2083-2088).
         if imm == 2 {
             rv_mv(13, 12)                  // a3 = mode (was a2)
             rv_mv(12, 11)                  // a2 = flags (was a1)
             rv_mv(11, 10)                  // a1 = path (was a0)
             rv_li(10, 0xFFFFFF9C)          // a0 = AT_FDCWD (-100)
+        }
+        if imm == 8 {
+            // riscv32 Linux has no 32-bit lseek: translate lseek(fd, off, whence)
+            // to SYS__llseek(62)(fd, off_hi, off_lo, &res64, whence) and return low 32 bits.
+            rv_mv(14, 12)                  // a4 = whence
+            rv_mv(12, 11)                  // a2 = off_lo
+            rv_i(0x41F, 12, 5, 11, 0x13)   // srai a1, a2, 31 (sign-extend off_hi)
+            rv_i(0xFF0, 2, 0, 2, 0x13)     // addi sp, sp, -16
+            rv_mv(13, 2)                   // a3 = &res64
+            rv_li(17, 62)                  // a7 = SYS__llseek (62)
+            rv_ecall("file_size")
+            uint64 ls_g = out_len
+            rv_i(0x41F, 10, 5, 11, 0x13)   // srai a1, a0, 31: -1 on -errno, 0 on success
+            rv_b(12, RV_ZERO, RV_A0, 1, 0x63) // bne a0, x0, +12 (keep -errno)
+            rv_i(0, 2, 2, 10, 0x03)        // lw a0, 0(sp)
+            rv_i(4, 2, 2, 11, 0x03)        // lw a1, 4(sp)
+            rv_mark_noc(ls_g, out_len)
+            rv_i(16, 2, 0, 2, 0x13)        // addi sp, sp, 16
+            if dst_r != 0xFFFFFFFF && dst_r != RV_A0 { rv_mv(dst_r, RV_A0) }
+            if dst_r == 0xFFFFFFFF { rv_store_spill(RV_A0, dest_v) }
+            return
         }
         uint64 real_nr = ir_rv32_syscall_nr(imm)
         rv_li(17, real_nr)                 // a7 = syscall number
@@ -2365,6 +2770,43 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_TIME_NS (119): clock_gettime64(CLOCK_MONOTONIC=1, &ts64) -----
+    // Linux riscv32 uses 64-bit time_t syscall SYS_clock_gettime64 = 403.
+    // struct __kernel_timespec { int64 tv_sec (@0); int64 tv_nsec (@8); } (16 bytes)
+    // ----- IR_TIME_NS (119): clock_gettime64(CLOCK_MONOTONIC, &ts) -> full 64-bit ns (lo -> dest, hi -> a1) -----
+    if op == 119 {
+        if freestanding != 0 {
+            rv_nyi_op(op)
+            return
+        }
+        rv_i(1, RV_ZERO, 0, 10, 0x13)      // a0 = CLOCK_MONOTONIC (1)
+        rv_li(RV_T5, ir_rv_scratch_off)
+        rv_r(0, RV_T5, RV_SP, 0, 11, 0x33) // a1 = sp + ir_rv_scratch_off
+        rv_li(17, 403)                     // a7 = SYS_clock_gettime64
+        rv_ecall("time_ns")
+        rv_i(0, 11, 2, 10, 0x03)           // lw a0, 0(a1) (tv_sec low 32)
+        rv_i(8, 11, 2, RV_T6, 0x03)        // lw t6, 8(a1) (tv_nsec low 32)
+        rv_li(RV_T5, 1000000000)
+        rv_r(1, RV_T5, 10, 3, 11, 0x33)    // mulhu a1, a0, t5 (hi32)
+        rv_r(1, RV_T5, 10, 0, 10, 0x33)    // mul   a0, a0, t5 (lo32)
+        rv_r(0, RV_T6, 10, 0, 10, 0x33)    // add   a0, a0, t6 (lo32 += tv_nsec)
+        rv_r(0, RV_T6, 10, 3, RV_T5, 0x33) // sltu  t5, a0, t6 (carry)
+        rv_r(0, RV_T5, 11, 0, 11, 0x33)    // add   a1, a1, t5 (hi32 += carry)
+        if dst_r != 0xFFFFFFFF { rv_mv(dst_r, 10) }
+        else { rv_store_spill(10, dest_v) }
+        return
+    }
+
+    // ----- IR_NOT (13): xori rd, rs1, -1 -----
+    if op == 13 {
+        uint64 a_reg = rv_resolve_src(s1_v, RV_T5)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = RV_T5 }
+        rv_i(0xFFF, a_reg, 4, d, 0x13)
+        if dst_r == 0xFFFFFFFF { rv_store_spill(RV_T5, dest_v) }
+        return
+    }
+
     // Everything else lands in Stage 2+ (mul/div, syscalls, ...).
     rv_nyi_op(op)
 }
@@ -2373,7 +2815,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 // Function-level emitter
 // ---------------------------------------------------------------------------
 
-// Mirrors ir_emit_arm64_function(uint64 fn_node) (ir_aarch64.kr:3691), so
+// Mirrors ir_emit_arm64_function(uint64 fn_node) (ir_aarch64.kr:3701), so
 // the arch==2 branch in main.kr's codegen dispatch loop can call this the
 // same way arch==1 calls ir_emit_arm64_function.
 fn ir_riscv_gen(uint64 fn_node) {
@@ -2386,20 +2828,20 @@ fn ir_riscv_gen(uint64 fn_node) {
     // how many call-fixup / line-table entries existed before this
     // function, so the remap touches exactly the offsets recorded here.
     uint64 fn_code_start = out_len
-    uint64 fn_fixup_start = fixup_count
-    uint64 fn_line_start = line_table_count
+    rv_fix_start = fixup_count
+    rv_line_start = line_table_count
     // Watermarks for the three shared address-fixup tables (string / static /
     // fnaddr): rv_compress_function remaps only the sites THIS function adds,
     // so its recorded auipc offsets follow the C-compression compaction.
-    uint64 fn_strfx_start = str_fixup_count
-    uint64 fn_statfx_start = static_fixup_count
-    uint64 fn_fnaddrfx_start = fnaddr_fixup_count
+    rv_strfx_start = str_fixup_count
+    rv_statfx_start = static_fixup_count
+    rv_fnaddrfx_start = fnaddr_fixup_count
     // Watermark for the shared extern-call relocation table: like the call
     // fixups above, the auipc offsets recorded by extern_call_record (op 50's
     // extern branch) must follow the C-compression compaction, or the emitted
     // R_RISCV_CALL_PLT would point 2 bytes past the real auipc when a
     // preceding instruction compressed.
-    uint64 fn_extfx_start = extern_call_count
+    rv_extfx_start = extern_call_count
     // Reset the per-function non-compressible-region list. Ranges recorded
     // during this function's emission are consumed by the compression call
     // (step 8a) and then discarded.
@@ -2427,17 +2869,14 @@ fn ir_riscv_gen(uint64 fn_node) {
     ir_graph_color()
 
     // 4. Compute spill count
-    ir_spill_count = 0
-    if ir_vreg_next > 1 {
-        ir_spill_count = ir_vreg_next - 1
-    }
+    ir_spill_count = rv_number_spills()
 
     // 4a. Snapshot the function's var map for DWARF (if -g)
     ir_snapshot_debug_vars()
 
     // 5. Compute frame size — 4-byte slots (RV32), 16-byte aligned SP
     //    (RISC-V psABI). Layout from SP upward (mirror of arm64's
-    //    ir_aarch64.kr:3858-3867 with 4-byte slots):
+    //    ir_aarch64.kr:3868-3877 with 4-byte slots):
     //      [SP + 0 .. RV_OVERFLOW_RESERVE) — outgoing calls' args 9+
     //      [spill slots ...]               — spilled vregs (4 bytes each)
     //      [stack arrays ...]              — compile-time-sized local arrays
@@ -2514,8 +2953,8 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:1694-1699) — NOT sp-relative.
-        // Mirror of codegen_aarch64.kr:6987-7040 (Linux branch), 4-byte words.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:2078-2083) — NOT sp-relative.
+        // Mirror of codegen_aarch64.kr:7006-7059 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
         if tok_matches(wnt_tr, "main", 4) != 0 && freestanding == 0 {
@@ -2615,7 +3054,7 @@ fn ir_riscv_gen(uint64 fn_node) {
                 // IR_BR_COND: cond boolean vreg in src1, TRUE-target block
                 // id in imm, FALSE target = this block's succ0 (fall-through
                 // elided when == bi+1). Exact mirror of arm64's CBNZ scheme
-                // (ir_aarch64.kr:4129-4206): branch-if-true via
+                // (ir_aarch64.kr:4139-4216): branch-if-true via
                 // `bne cond, x0, true_target`, then an unconditional
                 // `jal x0, false_target` only when the false edge doesn't
                 // fall through. Fixup kind is encoded in bit 31 of the
@@ -2654,16 +3093,17 @@ fn ir_riscv_gen(uint64 fn_node) {
     //     forms and remap every recorded offset (block offsets, branch/
     //     ret/call fixup sites, line table) to the compacted layout.
     //     MUST run before steps 9-10 so displacements are computed once,
-    //     on the final offsets — control flow stays 4-byte, so no
-    //     relaxation iteration exists.
+    //     on the final offsets — control flow stays 4-byte; 8b then makes
+    //     room for the branches that do not reach.
     //     @naked bodies are never compressed: like control-flow opcodes,
     //     they demand precise layout, so the whole body stays as emitted.
     if is_naked == 0 {
-        rv_compress_function(fn_code_start, fn_fixup_start, fn_line_start, fn_strfx_start, fn_statfx_start, fn_fnaddrfx_start, fn_extfx_start)
+        rv_compress_function(fn_code_start)
     }
+    rv_relax_branches(fn_code_start)
 
     // 9. Patch branch fixups. Bit 31 of the recorded target field selects
-    //    the patch kind (mirror of arm64's CBNZ bit, ir_aarch64.kr:4222):
+    //    the patch kind (mirror of arm64's CBNZ bit, ir_aarch64.kr:4232):
     //    1 = conditional `bne rs1, x0, disp` (B-type, ±4 KiB via
     //    rv_b_checked — rs1 recovered from the placeholder's bits [19:15]),
     //    0 = unconditional `jal x0, disp` (J-type, ±1 MiB via rv_check_j21).
@@ -2713,12 +3153,12 @@ fn ir_riscv_gen(uint64 fn_node) {
 
     // 11. Epilogue. Auto-exit for hosted main(): a0 already holds the
     //     return value (IR_RET / IR_RET_VOID set it before jumping here).
-    //     exit(93) so main does not `ret` into an undefined ra. Mirrors
-    //     codegen_aarch64.kr:7418-7424. Freestanding keeps the bare ret.
+    //     exit_group(94) so main does not `ret` into an undefined ra. Mirrors
+    //     codegen_aarch64.kr:7437-7443. Freestanding keeps the bare ret.
     uint32 fn_name_tok_rv = ast_data1(fn_node)
     uint64 wnt_rv_ep = fn_name_tok_rv
     if tok_matches(wnt_rv_ep, "main", 4) != 0 && freestanding == 0 && is_naked == 0 {
-        rv_li(17, 93)                 // a7 = 93 (asm-generic exit)
+        rv_li(17, RV_LINUX_EXIT_GROUP)   // a7 = 94 (asm-generic exit_group, #440)
         rv_ecall("main() epilogue auto-exit")
     }
     if is_naked == 0 {
@@ -2770,7 +3210,7 @@ fn ir_riscv_gen(uint64 fn_node) {
 // |disp| > 2 GiB - 2 KiB, is unreachable).
 //
 // Both words are fully re-encoded (not read-modify-OR) — the arm64
-// resolver does the same for its BL (codegen_aarch64.kr:7584).
+// resolver does the same for its BL (codegen_aarch64.kr:7603).
 fn resolve_fixups_riscv() {
     uint64 i = 0
     while i < fixup_count {
@@ -2794,7 +3234,7 @@ fn resolve_fixups_riscv() {
             patch_u32(wpo + 4, (lo << 20) | ((RV_RA & 0x1F) << 15) | ((RV_RA & 0x1F) << 7) | 0x67)
         } else {
             // Undefined function — mirror resolve_fixups_a64
-            // (codegen_aarch64.kr:7580): without this the placeholder
+            // (codegen_aarch64.kr:7599): without this the placeholder
             // pair would jump to its own auipc at runtime.
             diag_loc_head(wtt, 0)
             write(2, "undefined function '", 20)
@@ -2826,7 +3266,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:2789-2794). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3229-3234). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.
@@ -2922,13 +3362,13 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 //
 // Unlike the call resolver, the payload is NOT the callee's name token —
 // fn_addr("name") records the STRING-LITERAL token of the quoted name
-// (ir.kr:3371-3395), so fn_lookup(token) is NOT usable here: fn_table is
+// (ir.kr:3694-3718), so fn_lookup(token) is NOT usable here: fn_table is
 // keyed by the identifier token from each `fn name(...)` declaration, and
 // fn_lookup compares token IDENTITY against that table, not raw source
 // bytes against an arbitrary string-literal payload. Strip the quotes and
 // byte-compare against fn_table instead — ported from
-// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7652-7753), identical to
-// the x86 resolver (codegen.kr:16965-17029).
+// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774), identical to
+// the x86 resolver (codegen.kr:17321-17385).
 fn resolve_fnaddr_fixups_riscv() {
     uint64 i = 0
     while i < fnaddr_fixup_count {
@@ -2940,7 +3380,7 @@ fn resolve_fnaddr_fixups_riscv() {
         unsafe { *(fe4 as uint32) -> str_tok }
 
         // str_tok's text includes the surrounding quotes; strip them to
-        // get the bare function name (mirrors codegen_aarch64.kr:7666-7667).
+        // get the bare function name (mirrors codegen_aarch64.kr:7687-7688).
         uint64 wst = str_tok
         uint64 sstart = tok_text_start(wst)
         uint64 slen = tok_text_len(wst)
@@ -2994,7 +3434,7 @@ fn resolve_fnaddr_fixups_riscv() {
             patch_u32(wpo + 4, (lo << 20) | (rd << 15) | (rd << 7) | 0x13)
         } else {
             // Undefined function — mirror the x86/arm64 fn_addr resolvers
-            // (codegen.kr:17024-17025, codegen_aarch64.kr:7748-7749): without
+            // (codegen.kr:17380-17381, codegen_aarch64.kr:7769-7770): without
             // this the placeholder pair would silently resolve to disp=0
             // (pointing at its own auipc) instead of failing to compile.
             write(2, "error: fn_addr: undefined function '", 36)
@@ -3030,3 +3470,7 @@ fn rv_hexerr(uint64 sptr, uint64 slen) {
     diag_span_of(asm_cur_tok)
     fatal_exit()
 }
+
+// The process exit on Linux riscv32: exit_group (94), which ends every thread (#440); 93 (`exit`) ends only the
+// calling thread. exit() and main()'s epilogue use it; syscall_raw never maps its number.
+const u64 RV_LINUX_EXIT_GROUP = 94

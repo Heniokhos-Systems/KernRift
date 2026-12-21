@@ -1,0 +1,35 @@
+#!/bin/bash
+# Wine for the tests. Every script that runs a Windows program goes through
+# this one: Wine with a display opens windows on the desktop of whoever runs
+# the suite, and looks for a GPU, which must never be touched by a test.
+#
+#   KR_WINE_REAL=<path>   the Wine to run (default: `wine` from PATH)
+#
+# No X11 and no Wayland display (the runtime directory is where Wayland's
+# default socket would still be found; unset, libwayland complains), and a /dev
+# made by bwrap that has no GPU (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*). The rest is the caller's
+# own system: its files, its network, and one wineserver for all programs of a
+# prefix. Where bwrap does not work (a container, say), Wine runs as it is if
+# the machine has none of them, and otherwise not at all (status 126).
+#
+# Killing this process, which becomes bwrap, kills the program. bwrap's own
+# --die-with-parent is not enough: the AppArmor profile that Ubuntu gives bwrap
+# changes when bwrap starts a program, and the kernel then drops the request. So
+# setpriv repeats it on the inside. Programs that the Windows program started
+# itself are not killed, and without util-linux's setpriv the program is not.
+. "$(dirname "$(realpath -- "$0")")/real.sh"
+unset DISPLAY WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR=/nonexistent
+tie=(setpriv --pdeathsig KILL)
+"${tie[@]}" true > /dev/null 2>&1 || tie=()
+box=(bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent)
+no_gpu=(bash -c 'for d in /dev/dri /dev/kfd /dev/dxg /dev/nvidia*; do [ ! -e "$d" ] || exit 1; done')
+# With a GPU here, bwrap gets more tries: it also fails when another program unmounts something while it goes through
+# the mounts.
+for try in 1 2 3 4 5; do
+    if why=$("${box[@]}" "${tie[@]}" "${no_gpu[@]}" 2>&1 < /dev/null); then exec "${box[@]}" "${tie[@]}" "$real" "$@"; fi
+    if "${no_gpu[@]}"; then exec "$real" "$@"; fi
+    sleep "0.$try"
+done
+echo "tests/helpers/wine/wine: not started: bwrap does not work here, and without it Wine could use the GPU (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*): $why" >&2
+exit 126

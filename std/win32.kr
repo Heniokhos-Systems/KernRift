@@ -72,6 +72,20 @@ extern fn _kr_w32_GetLastError() -> u64
 extern fn _kr_w32_GetEnvironmentVariableA(u64 name, u64 out, u64 cap) -> u64
 extern fn _kr_w32_CreateDirectoryA(u64 path, u64 sa) -> u64
 extern fn _kr_w32_MoveFileExA(u64 from, u64 to, u64 flags) -> u64
+// #439 / FT-K1 (kr-w32-affinity-imports): core types, thread-group affinity, the
+// CPU count. Return rules, per function:
+//   GetCurrentThread -> a HANDLE: the pseudo-handle -2, all 64 bits -- NOT masked.
+//   GetLogicalProcessorInformationEx, SetThreadGroupAffinity,
+//   GetThreadGroupAffinity -> a BOOL: mask `& 0xFFFFFFFF` before testing it.
+//   GetCurrentProcessorNumberEx -> void: its result is the PROCESSOR_NUMBER it
+//   writes (+0 Group u16, +2 Number u8).
+//   GetActiveProcessorCount -> a DWORD: mask `& 0xFFFFFFFF`.
+extern fn _kr_w32_GetCurrentThread() -> u64
+extern fn _kr_w32_GetLogicalProcessorInformationEx(u64 relationship, u64 buf, u64 lenptr) -> u64
+extern fn _kr_w32_SetThreadGroupAffinity(u64 thread, u64 ga, u64 prev) -> u64
+extern fn _kr_w32_GetThreadGroupAffinity(u64 thread, u64 ga) -> u64
+extern fn _kr_w32_GetCurrentProcessorNumberEx(u64 pn) -> u64
+extern fn _kr_w32_GetActiveProcessorCount(u64 group) -> u64
 
 // --- lifecycle -----------------------------------------------------------------
 
