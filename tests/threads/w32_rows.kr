@@ -1,0 +1,169 @@
+// FT-L1 #439 step 7 Windows rows (x86_64, under Wine on Linux; natively on the
+// laptop through tests/windows/native_exec.sh). argv[1]:
+//   query   threads_hybrid_query_windows_wine: prints
+//           `hybrid=<0|1> perf=<n> eff=<n> agree=<k>/<cpus>`. The oracle pins the
+//           caller to each CPU in turn (thr_set_affinity, dense numbering) and
+//           reads CPUID there: with the hybrid flag (leaf 7 EDX bit 15) the CPU's
+//           leaf-0x1A type, else UNIFORM; agree counts the CPUs whose
+//           EfficiencyClass type equals it. Exit 0 iff agree = cpus, on a
+//           hybrid machine perf + eff = cpus, and thr_cpu_count() = cpus (else
+//           4). (G-WIN on the laptop additionally requires hybrid=1 with
+//           nonzero perf and eff -- the native judge.)
+//   pin     threads_affinity_pin_each_cpu_windows_wine: every CPU in turn:
+//           thr_set_affinity(0, {i}) = 0, thr_current_cpu() reaches i (bounded),
+//           thr_get_affinity(0) = exactly {i}; a two-group or empty mask is
+//           THR_EINVAL; a handle is THR_EINVAL; the original mask restored. 42.
+//   spawnon threads_spawn_on_windows_wine: no thread provider until FT-L2, so
+//           thr_spawn_on returns 0 and the function never runs. 42.
+//   fail    threads_topo_fail_fallback_windows_wine: _kr_thr_test_sysfs_root
+//           set before any query, so the topology call counts as failed: the
+//           no-provider answers, consistent with thr_cpu_count() = 1 (counts of
+//           ALL / UNKNOWN 1, the other kinds 0, CPU 0 UNKNOWN, hybrid 0, the
+//           core mask {0}, set/get affinity THR_ENOSYS with the buffer
+//           untouched, current CPU all ones, nothing mapped). 42.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+static u64[16] m
+static u64[16] orig
+static u64[16] got
+static u64[8] ran
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn same(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 16 {
+        if load64(a + i * 8) != load64(b + i * 8) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn reach(u64 c) -> u64 {
+    u64 k = 0
+    while k < 100000 {
+        if thr_current_cpu() == c { return 1 }
+        k = k + 1
+    }
+    return 0
+}
+
+fn oracle() -> u64 {
+    if _kr_thr_cpuid(0, 0, 0) < 0x1A { return THR_CORE_UNIFORM }
+    if ((_kr_thr_cpuid(7, 0, 3) >> 15) & 1) == 0 { return THR_CORE_UNIFORM }
+    return _kr_thr_cpuid_core_type(_kr_thr_cpuid(0x1A, 0, 0))
+}
+
+fn query() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(10) }
+    if thr_get_affinity(0, orig, 128) != 0 { exit(11) }
+    u64 agree = 0
+    u64 i = 0
+    while i < n {
+        one(i)
+        if thr_set_affinity(0, m, 128) == 0 && reach(i) != 0 {
+            if oracle() == thr_core_type(i) { agree = agree + 1 }
+        }
+        i = i + 1
+    }
+    thr_set_affinity(0, orig, 128)
+    u64 h = thr_hybrid()
+    u64 p = thr_core_count(THR_CORE_PERF)
+    u64 e = thr_core_count(THR_CORE_EFF)
+    print_str("hybrid=")
+    print(h)
+    print_str(" perf=")
+    print(p)
+    print_str(" eff=")
+    print(e)
+    print_str(" agree=")
+    print(agree)
+    print_str("/")
+    print(n)
+    println_str("")
+    if agree != n { exit(1) }
+    if h != 0 && p + e != n { exit(2) }
+    if thr_cpu_count() != n { exit(4) }
+    exit(0)
+}
+
+fn pin() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(20) }
+    if thr_get_affinity(0, orig, 128) != 0 { exit(21) }
+    u64 i = 0
+    while i < n {
+        one(i)
+        if thr_set_affinity(0, m, 128) != 0 { exit(22) }
+        if reach(i) == 0 { exit(23) }
+        if thr_get_affinity(0, got, 128) != 0 { exit(24) }
+        if same(got, m) == 0 { exit(25) }
+        i = i + 1
+    }
+    memset(m, 0, 128)
+    if thr_set_affinity(0, m, 128) != THR_EINVAL { exit(26) }
+    one(0)
+    if thr_set_affinity(0x1000, m, 128) != THR_EINVAL { exit(27) }
+    // a CPU of another group (multi-group machines only): THR_EINVAL
+    u64 j = 1
+    while j < n {
+        if (load64(_kr_thr_topo_vals + j * 8) & 0xFFFF) != (load64(_kr_thr_topo_vals) & 0xFFFF) {
+            store64(m + (j / 64) * 8, load64(m + (j / 64) * 8) | (1 << (j % 64)))
+            if thr_set_affinity(0, m, 128) != THR_EINVAL { exit(28) }
+            j = n
+        }
+        j = j + 1
+    }
+    if thr_set_affinity(0, orig, 128) != 0 { exit(29) }
+    if thr_get_affinity(0, got, 128) != 0 || same(got, orig) == 0 { exit(30) }
+    exit(42)
+}
+
+fn never(u64 x) -> u64 {
+    store64(ran, 1)
+    return 0
+}
+
+fn spawnon() {
+    one(0)
+    if thr_spawn_on(fn_addr("never"), 0, 0, 0, m, 128) != 0 { exit(40) }
+    if load64(ran) != 0 { exit(41) }
+    exit(42)
+}
+
+fn fail() {
+    _kr_thr_test_sysfs_root = 1
+    if thr_cpu_count() != 1 { exit(50) }
+    if thr_core_count(THR_CORE_ALL) != 1 { exit(51) }
+    if thr_core_count(THR_CORE_UNKNOWN) != 1 { exit(52) }
+    if thr_core_count(THR_CORE_PERF) != 0 || thr_core_count(THR_CORE_EFF) != 0 { exit(53) }
+    if thr_core_count(THR_CORE_UNIFORM) != 0 { exit(54) }
+    if thr_core_type(0) != THR_CORE_UNKNOWN { exit(55) }
+    if thr_hybrid() != 0 { exit(56) }
+    memset(got, 0xAB, 128)
+    if thr_core_mask(THR_CORE_ALL, got, 128) != 1 || load64(got) != 1 || load64(got + 8) != 0 { exit(57) }
+    one(0)
+    if thr_set_affinity(0, m, 128) != THR_ENOSYS { exit(58) }
+    memset(got, 0xAB, 128)
+    if thr_get_affinity(0, got, 128) != THR_ENOSYS { exit(59) }
+    if load64(got) != 0xABABABABABABABAB { exit(60) }
+    if thr_current_cpu() != 0xFFFFFFFFFFFFFFFF { exit(61) }
+    if _kr_thr_win_ncpu(_kr_thr_topo_online) != 0 { exit(62) }
+    exit(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { exit(2) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 113 { query() }
+    if c == 112 { pin() }
+    if c == 115 { spawnon() }
+    if c == 102 { fail() }
+    exit(3)
+}

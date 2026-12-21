@@ -1,0 +1,16 @@
+// FT-L1 #439 step 7 row threads_w32_import_no_clash: std/thread.kr imports
+// std/win32_threads.kr. A program that also imports std/win32.kr itself (which
+// imports win32_threads.kr too: one copy, imports are deduplicated by path)
+// and defines a `_kr_w32_` name of its own still builds, for Linux and for
+// Windows; on Linux it exits 42.
+import "../../std/win32.kr"
+import "../../std/thread.kr"
+
+fn _kr_w32_mine() -> u64 { return 40 }
+
+fn main() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(1) }
+    if thr_cpu_count() != n { exit(2) }
+    exit(_kr_w32_mine() + 2)
+}

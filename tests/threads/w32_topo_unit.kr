@@ -1,0 +1,111 @@
+// FT-L1 #439 step 7 row threads_w32_topo_helpers_unit_<arch> (a Linux row, so
+// no "win_" / "_win" in its name: not part of the Windows corpus): the pure
+// helpers of the Windows arms, run on Linux: the record walk and dense numbering
+// (_kr_thr_win_map, the (group, bit) word of each CPU, the CPU count from the
+// online set), the EfficiencyClass classification, mask <-> GROUP_AFFINITY
+// (_kr_thr_win_to_group / _from_group), PROCESSOR_NUMBER -> CPU and the
+// GetLastError map. The fixture: core A (class 1, group 0, bits 0-1), core B
+// (class 0, group 0, bits 2-3), a cache record (Relationship 2, skipped), core C
+// (class 0, group 1, bit 5) -> CPUs 0-4, PERF 0-1, EFF 2-4; then a record with
+// Size 0 (the walk stops there).
+// Exit 42 = pass; other values name the failing check.
+import "../../std/thread.kr"
+
+static u8[512] buf
+static u64[1024] loc
+static u64[16] on
+static u64[1024] vals
+static u8[1024] typ
+static u64[16] m
+static u64[2] ga
+
+fn die(u64 code) {
+    // exit_group itself (#440); no thread is alive here, kept for uniformity
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0) }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
+
+// a RelationProcessorCore record with one GROUP_AFFINITY at off; returns its size
+fn core(u64 off, u64 cls, u64 group, u64 mask) -> u64 {
+    store32(buf + off, 0)
+    store32(buf + off + 4, 48)
+    store8(buf + off + 9, cls)
+    store16(buf + off + 30, 1)
+    store64(buf + off + 32, mask)
+    store16(buf + off + 40, group)
+    return 48
+}
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn main() {
+    memset(buf, 0, 512)
+    u64 o = 0
+    o = o + core(o, 1, 0, 0x3)
+    o = o + core(o, 0, 0, 0xC)
+    store32(buf + o, 2)                 // a cache record: skipped
+    store32(buf + o + 4, 24)
+    o = o + 24
+    o = o + core(o, 0, 1, 0x20)
+    u64 n = _kr_thr_win_map(buf, o, loc, on, vals)
+    eq(n, 5, 10)
+    eq(load64(on), 0x1F, 11)
+    eq(load64(loc + 3 * 8), 0x30000, 12)        // group 0, bit 3
+    eq(load64(loc + 4 * 8), 0x50001, 13)        // group 1, bit 5
+    eq(_kr_thr_win_loc(0x1234, 0x3F), 0x3F1234, 14)
+    eq(_kr_thr_win_ncpu(on), 5, 15)
+    eq(load64(vals), 1, 16)
+    eq(load64(vals + 4 * 8), 0, 17)
+    // a Size-0 record after them: the walk stops, same 5 CPUs
+    store32(buf + o, 0)
+    store32(buf + o + 4, 0)
+    eq(_kr_thr_win_map(buf, o + 48, loc, on, vals), 5, 18)
+    memset(m, 0, 128)
+    store64(m + 15 * 8, 0x8000000000000000)    // CPU 1023 alone
+    eq(_kr_thr_win_ncpu(m), 1, 19)
+    memset(typ, 0, 1024)
+    _kr_thr_classify_levels(typ, on, vals)
+    eq(load8(typ), THR_CORE_PERF, 20)
+    eq(load8(typ + 1), THR_CORE_PERF, 21)
+    eq(load8(typ + 2), THR_CORE_EFF, 22)
+    eq(load8(typ + 4), THR_CORE_EFF, 23)
+    // mask -> group affinity
+    one(2)
+    store64(m, load64(m) | 1)
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), 0, 30)
+    eq(load64(ga), 0x5, 31)
+    eq(load64(ga + 8), 0, 32)
+    one(4)
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), 0, 33)
+    eq(load64(ga), 0x20, 34)
+    eq(load64(ga + 8), 1, 35)
+    store64(m, 0x11)                    // CPUs 0 and 4: two groups
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), THR_EINVAL, 36)
+    one(5)                              // beyond the mapped CPUs
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), THR_EINVAL, 37)
+    // group affinity -> mask
+    store64(ga, 0xFFFFFFFFFFFFFFFF)
+    store64(ga + 8, 0)
+    memset(m, 0xAB, 128)
+    _kr_thr_win_from_group(ga, n, loc, m, 128)
+    eq(load64(m), 0xF, 40)
+    eq(load64(m + 8), 0, 41)
+    store64(ga + 8, 1)
+    _kr_thr_win_from_group(ga, n, loc, m, 8)
+    eq(load64(m), 0x10, 42)
+    // processor number -> CPU
+    eq(_kr_thr_win_cpu_of(1, 5, n, loc), 4, 50)
+    eq(_kr_thr_win_cpu_of(0, 2, n, loc), 2, 51)
+    eq(_kr_thr_win_cpu_of(1, 0, n, loc), 0xFFFFFFFFFFFFFFFF, 52)
+    // GetLastError -> THR_E*
+    eq(_kr_thr_win_errno(87), THR_EINVAL, 60)
+    eq(_kr_thr_win_errno(5), THR_EPERM, 61)
+    eq(_kr_thr_win_errno(50), THR_ENOSYS, 62)
+    eq(_kr_thr_win_errno(6), THR_EINVAL, 63)
+    die(42)
+}

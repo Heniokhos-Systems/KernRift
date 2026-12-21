@@ -44604,6 +44604,93 @@ done
 if [ -z "$TH_BAD" ]; then th_pass $TH_R "a program using the whole #439 API builds (rc 0, no error): fat KRBOFAT with all 8 slices, Mach-O 64 x86_64/arm64, PE x64/ARM64"
 else th_fail $TH_R "$TH_BAD"; fi
 
+# ---- #439 step 7: Windows. The pure helpers of the Windows arms run on Linux
+# (tests/threads/w32_topo_unit.kr), with a P/E-swap mutant that must make the
+# unit fail; the arms themselves run as Windows x86_64 programs
+# (tests/threads/w32_rows.kr) under Wine here -- a uniform machine -- and
+# natively on the hybrid laptop (G-WIN: the query line must show hybrid=1,
+# nonzero perf and eff, agree=<cpus>/<cpus>).
+for TH_A in x86_64 arm64; do
+    TH_R=threads_w32_topo_helpers_unit_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wu_$TH_A; then th_fail $TH_R "tests/threads/w32_topo_unit.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"
+        else
+            TH_RC=$(th_exec $TH_A $TH_D/wu_$TH_A 30)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a skipped cache record, a Size-0 stop), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL"
+            else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/w32_topo_unit.kr)"; fi
+        fi
+    fi
+    # P/E swap: the record walk stores 255 - EfficiencyClass -> the unit's
+    # first class check (16) fails
+    TH_R=threads_w32_pe_swap_mutant_red_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant pe std/thread.kr '                        store64(vals + n * 8, cls)\n' '                        store64(vals + n * 8, 255 - cls)\n'; then th_fail $TH_R "the EfficiencyClass store in _kr_thr_win_map was not found exactly once -- the mutant never ran"
+        elif th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wpe_$TH_A $TH_D/m_pe; then
+            TH_RC=$(th_exec $TH_A $TH_D/wpe_$TH_A 30)
+            if [ "$TH_RC" = 16 ]; then th_pass $TH_R "with P and E swapped the unit fails its first class check (exit 16)"
+            else th_fail $TH_R "the P/E-swap mutant exited $TH_RC, want 16 -- the unit does not tell the classes apart"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+done
+# win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must
+# stay declarations only (the compiler keeps every static of an imported file
+# in every image, and a function body would be compiled for every slice).
+TH_R=threads_w32_imports_statics_free; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+grep -qx 'import "win32_threads.kr"' "$DIR/../std/thread.kr" || TH_BAD="$TH_BAD std/thread.kr does not import win32_threads.kr;"
+grep -qx 'import "win32.kr"' "$DIR/../std/thread.kr" && TH_BAD="$TH_BAD std/thread.kr imports win32.kr (its Winsock statics would be in every image);"
+grep -qx 'import "win32_threads.kr"' "$DIR/../std/win32.kr" || TH_BAD="$TH_BAD std/win32.kr does not import win32_threads.kr;"
+TH_N=$(grep -cvE '^[[:space:]]*(//.*)?$|^extern fn _kr_w32_[A-Za-z0-9]+\(.*\) -> u64$' "$DIR/../std/win32_threads.kr")
+[ "$TH_N" = 0 ] || TH_BAD="$TH_BAD std/win32_threads.kr has $TH_N lines that are neither a comment nor an extern fn _kr_w32_ declaration;"
+for TH_F in GetLastError GetCurrentThread GetLogicalProcessorInformationEx SetThreadGroupAffinity GetThreadGroupAffinity GetCurrentProcessorNumberEx GetActiveProcessorCount; do
+    [ "$(cat "$DIR"/../std/*.kr | grep -c "^extern fn _kr_w32_$TH_F(")" = 1 ] || TH_BAD="$TH_BAD _kr_w32_$TH_F is not declared exactly once in std/;"
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "std/thread.kr imports std/win32_threads.kr (declarations only, each of its 7 externs declared once in std/), not std/win32.kr; win32.kr imports it"
+else th_fail $TH_R "$TH_BAD"; fi
+# A program importing std/win32.kr AND std/thread.kr, defining a _kr_w32_ name
+# of its own: builds for Linux (runs: 42) and for Windows x86_64 / ARM64. One
+# that redefines a name std declares gets the located redefinition error.
+TH_R=threads_w32_import_no_clash; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+if th_build x86_64 "$DIR/threads/w32_noclash.kr" $TH_D/nc; then
+    if or_runner x86_64 "$TH_R"; then TH_RC=$(th_exec x86_64 $TH_D/nc 30); [ "$TH_RC" = 42 ] || TH_BAD="$TH_BAD Linux run exited $TH_RC, want 42;"
+    else TH_BAD="$TH_BAD no x86_64 runner;"; fi
+else TH_BAD="$TH_BAD Linux build: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-120);"; fi
+for TH_A in x86_64 arm64; do
+    rm -f $TH_D/nc.exe
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_A --target=windows --emit=pe "$DIR/threads/w32_noclash.kr" -o $TH_D/nc.exe 2>&1)
+    if [ ! -s $TH_D/nc.exe ] || printf '%s\n' "$TH_E" | grep -qi error; then TH_BAD="$TH_BAD Windows $TH_A build: $(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-120);"; fi
+done
+printf 'import "%s/../std/thread.kr"\nfn _kr_w32_GetLastError() -> u64 { return 0 }\nfn main() { exit(thr_cpu_count() * 0) }\n' "$DIR" > $TH_D/nc_re.kr
+TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=linux $TH_D/nc_re.kr -o $TH_D/nc_re 2>&1)
+printf '%s\n' "$TH_E" | grep -q 'nc_re.kr:2:[0-9]*: error: redefinition of function' || TH_BAD="$TH_BAD redefining _kr_w32_GetLastError: no located redefinition error ($(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-100));"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "win32.kr + thread.kr + a _kr_w32_ name of the program's own: Linux runs (42), PE x64/ARM64 build; redefining a declared one is the located redefinition error"
+else th_fail $TH_R "$TH_BAD"; fi
+if [ -z "$T10_WINE" ]; then
+    for TH_R in threads_hybrid_query_windows_wine threads_affinity_pin_each_cpu_windows_wine threads_spawn_on_windows_wine threads_topo_fail_fallback_windows_wine; do
+        TOTAL=$((TOTAL + 1)); wine_na "$TH_R"
+    done
+else
+    TH_WOK=0
+    $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/threads/w32_rows.kr" -o "$T10_D/thw.exe" > "$T10_D/thw.log" 2>&1 && TH_WOK=1
+    for TH_V in "query|threads_hybrid_query_windows_wine|0" "pin|threads_affinity_pin_each_cpu_windows_wine|42" "spawnon|threads_spawn_on_windows_wine|42" "fail|threads_topo_fail_fallback_windows_wine|42"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_R=${TH_X%%|*}; TH_W=${TH_X#*|}
+        TOTAL=$((TOTAL + 1))
+        if [ $TH_WOK = 0 ]; then t10_bad "$TH_R" "build: $(grep -m1 error "$T10_D/thw.log" | cut -c1-120)"; continue; fi
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" thw.exe $TH_M; T10_RC=$?
+        TH_GOT=$(tr -d '\r' < "$T10_D/win.out")
+        TH_OK=0
+        if [ "$T10_RC" = "$TH_W" ]; then
+            if [ $TH_M = query ]; then
+                printf '%s\n' "$TH_GOT" | grep -qE '^hybrid=[01] perf=[0-9]+ eff=[0-9]+ agree=([0-9]+)/\1$' && TH_OK=1
+            else TH_OK=1; fi
+        fi
+        if [ $TH_OK = 1 ]; then t10_ok "$TH_R" "rc=$T10_RC${TH_GOT:+, $TH_GOT}$(t10_note)"
+        else t10_bad "$TH_R" "rc=$T10_RC want $TH_W, got '$(printf '%s' "$TH_GOT" | head -c 80)'; wine output tail: $(t10_errtail)"; fi
+    done
+    rm -f "$T10_D/thw.exe"
+fi
+
 rm -rf $TH_D
 
 # --- #440: exit() ends the process (exit_group) ----------------------------
