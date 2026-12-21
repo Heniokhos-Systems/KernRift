@@ -12,6 +12,7 @@ WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_I386="$(qemu_bin i386 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
 . "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 

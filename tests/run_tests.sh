@@ -6112,14 +6112,23 @@ for f in files:
     for n, l in enumerate(lines, 1):
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
-for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
-          'tests/helpers/cap_headroom.sh'):
+# The standalone scripts and the TMPDIR export each must carry: the 8
+# `make test-32bit` scripts make their scratch dir TMP under the root and
+# export it (#534), the others export the root itself.
+STANDALONE = [(f, 'export TMPDIR="$KRT_R"') for f in (
+    'tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
+    'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+    'tests/helpers/cap_headroom.sh')] + [(f, 'export TMPDIR="$TMP"') for f in (
+    'tests/arm32/run_arm32_tests.sh', 'tests/x86/run_x86_tests.sh',
+    'tests/riscv32/run_rv32f_structs_tests.sh', 'tests/32bit_stress_and_negative.sh',
+    'tests/32bit_differential_parity.sh', 'tests/32bit_licm.sh', 'tests/32bit_errno.sh',
+    'tests/32bit_inline.sh')]
+for f, want in STANDALONE:
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
-    if 'export TMPDIR="$KRT_R"' not in t:
-        bad.append('%s: does not export TMPDIR="$KRT_R" (its plain mktemp would land outside the root)' % f)
+    if not re.search(r'(?m)^' + re.escape(want) + r'\s*(#.*)?$', t):
+        bad.append('%s: does not export TMPDIR (%s; its plain mktemp would land outside the root)' % (f, want))
 for k, u in enumerate(used):
     if not u:
         bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
@@ -6131,7 +6140,7 @@ if len(bad) > 12:
 STR_PYEOF
 )
 if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" | grep -q '^BAD'; then
-    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh)"
+    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh and exports TMPDIR, the 8 32-bit scripts included)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
 fi

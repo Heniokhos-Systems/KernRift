@@ -12,6 +12,7 @@ KRC="$(realpath "$KRC")"
 FX="$ROOT/tests/fixtures/errno32"
 WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_errno.XXXXXX")"
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0

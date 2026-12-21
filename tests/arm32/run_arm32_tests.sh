@@ -11,6 +11,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_ARM="$(qemu_bin arm)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_arm32_test.XXXXXX")"
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
 . "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 
