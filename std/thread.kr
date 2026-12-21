@@ -77,9 +77,12 @@
 //         leg runs every query in 4 KiB; measured 2.3 / 2.6 KB x86_64 / arm64).
 //   Windows (3, 4) and macOS (5, 6) have no provider yet: thr_spawn returns 0,
 //   thr_join returns 0, thr_park and thr_wake return at once, thr_self is one
-//   static TCB, thr_cpu_count is 1, and the pool runs every job inline. A fat
-//   build of a program that imports this file compiles for every slice.
-//   #439 there (the _kr_thr_np_* helpers): every CPU UNKNOWN, thr_core_count
+//   static TCB, thr_cpu_count is 1 (Windows: the CPUs its topology call maps,
+//   see the table below -- although only one thread runs until FT-L2), and the
+//   pool runs every job inline. A fat build of a program that imports this file
+//   compiles for every slice.
+//   #439 on macOS (the _kr_thr_np_* helpers; Windows has its own arms, see
+//   the table below): every CPU UNKNOWN, thr_core_count
 //   of UNKNOWN / THR_CORE_ALL = thr_cpu_count() and 0 for the other kinds,
 //   thr_hybrid 0, thr_set/get_affinity THR_ENOSYS, thr_current_cpu all ones,
 //   thr_spawn_on 0.
@@ -154,7 +157,9 @@
 //   _kr_thr_test_sysfs_root is TEST-ONLY (0, the default, is off): the address of
 //   a NUL-terminated directory read instead of /sys for every core-type read, the
 //   online set included (devices/system/cpu/online; unreadable = no CPUs); in that
-//   mode CPUID is never consulted.
+//   mode CPUID is never consulted. On Windows, which has no sysfs, a nonzero
+//   value set before the first core-type, affinity or CPU-count query makes the
+//   topology call count as failed (the no-provider path of the table below).
 //   _kr_tp_test_pickup_gate is TEST-ONLY (0, the default, is off): when it
 //   holds the address of a word, each worker waits, before every load of its
 //   state word, until that word is nonzero and then 50 ms more.
@@ -187,9 +192,21 @@
 //   --target=none    one CPU (0): UNIFORM, or the CPUID type when x86 has the
 //                    hybrid flag; affinity {0} only (else THR_EINVAL);
 //                    current CPU 0; spawn_on {0} = a fiber, else 0
-//   Windows, macOS   no provider: UNKNOWN, counts of UNKNOWN / ALL =
+//   Windows          GetLogicalProcessorInformationEx EfficiencyClass types,
+//                    dense CPU numbers in record order (the records are read
+//                    with the two-call pattern into an allocation freed at
+//                    once, whatever its size; CPUs past 1024 are not mapped);
+//                    thr_cpu_count() = the mapped CPUs =
+//                    thr_core_count(THR_CORE_ALL), although only one thread
+//                    runs until FT-L2; the CALLER's group affinity (h = 0; a
+//                    handle is THR_EINVAL until FT-L2; a mask over two groups
+//                    is THR_EINVAL); current CPU from
+//                    GetCurrentProcessorNumberEx; spawn_on 0 (no provider yet).
+//                    If the topology call fails (or maps no CPU): the macOS
+//                    row, with thr_cpu_count() = 1
+//   macOS            no provider: UNKNOWN, counts of UNKNOWN / ALL =
 //                    thr_cpu_count(), affinity THR_ENOSYS, current CPU all
-//                    ones, spawn_on 0 (Windows: until its imports land)
+//                    ones, spawn_on 0
 //
 // BARE METAL: thr_bare_config records the region for the SMP providers. Every
 // smp_mode other than 0 is unavailable in this build: it records
@@ -199,6 +216,7 @@
 import "ctx.kr"
 import "fiber.kr"
 import "relax.kr"
+import "win32_threads.kr"
 
 static u64 tp_n = 0
 static u64 TP_MAX = 32
@@ -718,6 +736,7 @@ fn thr_self() -> u64 {
 
 fn thr_cpu_count() -> u64 {
     if _kr_thr_provider_l() != 0 { return _kr_thr_cpu_count_l() }
+    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_ncpu(_kr_thr_topo_online) } }
     return 1
 }
 
@@ -911,6 +930,7 @@ fn _kr_thr_cpuid(u64 leaf, u64 sub, u64 reg) -> u64 {
     if get_arch_id() == 1 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
     if get_arch_id() == 8 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
     if get_arch_id() == 9 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
+    if get_arch_id() == 3 { asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d) }
     if reg == 0 { return a }
     if reg == 1 { return b }
     if reg == 2 { return c }
@@ -1030,7 +1050,8 @@ fn _kr_thr_topo_x86() {
 }
 
 // ---- arm64 (#439 step 2): cpu_capacity, then MIDR ----
-static u64[1024] _kr_thr_topo_vals       // per-CPU values for the run-once init only
+static u64[1024] _kr_thr_topo_vals       // per-CPU values for the run-once init only; on
+                                         // Windows, afterwards, each CPU's (group, bit)
 
 fn _kr_thr_parse_dec(u64 p) -> u64 {
     u64 v = 0
@@ -1141,6 +1162,11 @@ fn _kr_thr_topo_init() {
     if atomic_cas(st, 0, 1) != 0 {
         memset(_kr_thr_topo_type, 0, 1024)
         _kr_thr_topo_flag = 0
+        if get_target_os() == 2 {
+            _kr_thr_topo_win()
+            atomic_store(st, 2)
+            return
+        }
         _kr_thr_topo_online_fill()
         if get_arch_id() == 1 { _kr_thr_topo_x86() }
         if get_arch_id() == 8 { _kr_thr_topo_x86() }
@@ -1153,7 +1179,7 @@ fn _kr_thr_topo_init() {
 }
 
 fn thr_core_type(u64 cpu) -> u64 {
-    if _kr_thr_provider_l() == 0 { return _kr_thr_small_type(cpu) }
+    if _kr_thr_topo_tables() == 0 { return _kr_thr_small_type(cpu) }
     _kr_thr_topo_init()
     if cpu >= 1024 { return THR_CORE_UNKNOWN }
     if _kr_thr_bit(_kr_thr_topo_online, cpu) == 0 { return THR_CORE_UNKNOWN }
@@ -1168,7 +1194,7 @@ fn _kr_thr_kind_ok(u64 kind) -> u64 {
 
 fn thr_core_count(u64 kind) -> u64 {
     if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_count(kind) }
-    if _kr_thr_provider_l() == 0 { return _kr_thr_np_count(kind) }
+    if _kr_thr_topo_tables() == 0 { return _kr_thr_np_count(kind) }
     _kr_thr_topo_init()
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     u64 n = 0
@@ -1184,7 +1210,7 @@ fn thr_core_count(u64 kind) -> u64 {
 
 fn thr_hybrid() -> u64 {
     if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_hybrid() }
-    if _kr_thr_provider_l() == 0 { return _kr_thr_np_hybrid() }
+    if _kr_thr_topo_tables() == 0 { return _kr_thr_np_hybrid() }
     _kr_thr_topo_init()
     if _kr_thr_topo_flag != 0 { return 1 }
     if thr_core_count(THR_CORE_PERF) != 0 && thr_core_count(THR_CORE_EFF) != 0 { return 1 }
@@ -1196,7 +1222,7 @@ fn thr_core_mask(u64 kind, u64 mask, u64 mask_bytes) -> u64 {
     if mask_bytes == 0 || (mask_bytes % 8) != 0 { return n }
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     memset(mask, 0, mask_bytes)
-    if _kr_thr_provider_l() == 0 {
+    if _kr_thr_topo_tables() == 0 {
         // B0 / no provider: CPUs 0 .. thr_cpu_count()-1, typed by thr_core_type
         u64 j = 0
         while j < thr_cpu_count() && j < mask_bytes * 8 {
@@ -1267,6 +1293,7 @@ fn _kr_thr_aff_tid(u64 h) -> u64 {
 // or a reused tid could pin another thread) to mask. 0, or THR_E* (Linux errno).
 fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
     if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_set_affinity(mask, mask_bytes) }
+    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_set_affinity(h, mask, mask_bytes) } }
     if _kr_thr_provider_l() == 0 { return _kr_thr_np_set_affinity(h, mask, mask_bytes) }
     if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return THR_EINVAL }
     u64 t = _kr_thr_aff_tid(h)
@@ -1279,6 +1306,7 @@ fn thr_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
 // Thread h's affinity into mask (8..128 bytes, a multiple of 8); the bytes past
 // what the kernel filled are zeroed. 0, or THR_E*.
 fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
+    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_get_affinity(h, mask, mask_bytes) } }
     if _kr_thr_provider_l() == 0 && _kr_thr_provider_b0() == 0 { return _kr_thr_np_get_affinity(h, mask, mask_bytes) }
     if mask_bytes < 8 || mask_bytes > 128 || (mask_bytes % 8) != 0 { return THR_EINVAL }
     if _kr_thr_provider_b0() != 0 {
@@ -1298,6 +1326,7 @@ fn thr_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
 fn thr_current_cpu() -> u64 {
     if _kr_thr_provider_l() != 0 { return _kr_thr_getcpu() }
     if _kr_thr_provider_b0() != 0 { return 0 }
+    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_current_cpu() } }
     return _kr_thr_np_current_cpu()
 }
 
@@ -1402,8 +1431,8 @@ fn _kr_thr_small_type(u64 cpu) -> u64 {
     return _kr_thr_np_core_type(cpu)
 }
 
-// The no-provider behaviour (Windows until its imports land, macOS until
-// FT-L3). Plain functions, so a Linux program can run them (the unit row).
+// The no-provider behaviour (macOS until FT-L3; Windows when its topology call
+// failed). Plain functions, so a Linux program can run them (the unit row).
 fn _kr_thr_np_core_type(u64 cpu) -> u64 { return THR_CORE_UNKNOWN }
 
 fn _kr_thr_np_count(u64 kind) -> u64 {
@@ -1421,6 +1450,256 @@ fn _kr_thr_np_current_cpu() -> u64 { return 0xFFFFFFFFFFFFFFFF }
 
 fn _kr_thr_np_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 bytes) -> u64 {
     return 0
+}
+
+// ------------------------------------------------ Windows (#439 step 7)
+// Core types from GetLogicalProcessorInformationEx(RelationProcessorCore):
+// EfficiencyClass per core, classified by _kr_thr_classify_levels. CPU numbers
+// are DENSE, in record order: each record's group masks, bits low to high, give
+// CPU 0, 1, 2, ... (partial and unequal groups included); the same map turns a
+// mask into one GROUP_AFFINITY (a mask spanning two groups is THR_EINVAL: a
+// Windows thread belongs to one group) and a PROCESSOR_NUMBER back into a CPU.
+// Only the calling thread (h = 0) has a handle until FT-L2's provider; thr_spawn_on
+// returns 0 there.
+//
+// NO STATIC OF ITS OWN: the compiler keeps every static of an imported file in
+// every image, so a Windows-only static would cost each Linux, Android, macOS
+// and --target=none image its bytes. The map lives in the shared tables: CPU i's
+// (group, bit) in _kr_thr_topo_vals[i] (bits 0-15 the group, 16-23 the bit;
+// Linux uses that table during its init only), the mapped CPUs are the online
+// set (dense, so their count is its population), and the classification's
+// scratch values sit behind the records in their allocation.
+
+// The location word of a dense CPU (pure): group | bit << 16.
+fn _kr_thr_win_loc(u64 g, u64 b) -> u64 { return (g & 0xFFFF) | ((b & 0xFF) << 16) }
+
+// The mapped CPU count: the population of the online set (pure; dense numbering).
+fn _kr_thr_win_ncpu(u64 online) -> u64 {
+    u64 n = 0
+    u64 i = 0
+    while i < 1024 {
+        if ((load64(online + (i / 64) * 8) >> (i % 64)) & 1) != 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// 1 once the topology call has mapped at least one CPU. Called only inside the
+// `get_target_os() == 2` arms (Windows), like every Windows helper with
+// a side effect, so no other slice keeps any of it. 0 when
+// GetLogicalProcessorInformationEx failed: every query then takes the
+// no-provider path (the _kr_thr_np_* helpers), which agrees with
+// thr_cpu_count() = 1.
+fn _kr_thr_win_ok() -> u64 {
+    _kr_thr_topo_init()
+    if _kr_thr_win_ncpu(_kr_thr_topo_online) != 0 { return 1 }
+    return 0
+}
+
+// Linux and Windows (when its topology call worked) fill the topology tables;
+// B0 and no provider do not.
+fn _kr_thr_topo_tables() -> u64 {
+    if _kr_thr_provider_l() != 0 { return 1 }
+    if get_target_os() == 2 { return _kr_thr_win_ok() }
+    return 0
+}
+
+// GetLastError -> THR_E* (pure): 87 ERROR_INVALID_PARAMETER -> EINVAL, 5
+// ERROR_ACCESS_DENIED -> EPERM, 50 ERROR_NOT_SUPPORTED -> ENOSYS, else EINVAL.
+fn _kr_thr_win_errno(u64 e) -> u64 {
+    if e == 5 { return THR_EPERM }
+    if e == 50 { return THR_ENOSYS }
+    return THR_EINVAL
+}
+
+// Walk len bytes of SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records (pure):
+// +0 Relationship u32 (0 = RelationProcessorCore), +4 Size u32, +9
+// EfficiencyClass u8, +30 GroupCount u16, +32 GROUP_AFFINITY[GroupCount] (16
+// bytes: +0 Mask u64, +8 Group u16). Each set bit becomes the next dense CPU:
+// loc (its _kr_thr_win_loc word), online and vals (its EfficiencyClass) filled.
+// A record whose Size is < 8 or runs past len stops the walk; at most 1024
+// CPUs. Returns the CPU count.
+fn _kr_thr_win_map(u64 buf, u64 len, u64 loc, u64 online, u64 vals) -> u64 {
+    memset(online, 0, 128)
+    u64 n = 0
+    u64 off = 0
+    while off + 8 <= len {
+        u64 rel = load32(buf + off)
+        u64 sz = load32(buf + off + 4)
+        if sz < 8 || off + sz > len { return n }
+        if rel == 0 && sz >= 32 {
+            u64 cls = load8(buf + off + 9)
+            u64 gc = load16(buf + off + 30)
+            u64 g = 0
+            while g < gc && 32 + g * 16 + 16 <= sz {
+                u64 ga = buf + off + 32 + g * 16
+                u64 m = load64(ga)
+                u64 gn = load16(ga + 8)
+                u64 b = 0
+                while b < 64 {
+                    if ((m >> b) & 1) != 0 && n < 1024 {
+                        store64(loc + n * 8, _kr_thr_win_loc(gn, b))
+                        store64(vals + n * 8, cls)
+                        store64(online + (n / 64) * 8, load64(online + (n / 64) * 8) | (1 << (n % 64)))
+                        n = n + 1
+                    }
+                    b = b + 1
+                }
+                g = g + 1
+            }
+        }
+        off = off + sz
+    }
+    return n
+}
+
+// A dense mask -> one GROUP_AFFINITY at ga (+0 Mask, +8 Group, the rest 0)
+// (pure). 0, or THR_EINVAL: a CPU beyond the n mapped, or two groups.
+fn _kr_thr_win_to_group(u64 mask, u64 bytes, u64 n, u64 loc, u64 ga) -> u64 {
+    memset(ga, 0, 16)
+    u64 g = 0xFFFFFFFF
+    u64 m = 0
+    u64 i = 0
+    while i < bytes * 8 {
+        if ((load64(mask + (i / 64) * 8) >> (i % 64)) & 1) != 0 {
+            if i >= n { return THR_EINVAL }
+            u64 w = load64(loc + i * 8)
+            u64 gi = w & 0xFFFF
+            if g == 0xFFFFFFFF { g = gi }
+            else if gi != g { return THR_EINVAL }
+            m = m | (1 << ((w >> 16) & 0xFF))
+        }
+        i = i + 1
+    }
+    if g == 0xFFFFFFFF { return THR_EINVAL }
+    store64(ga, m)
+    store64(ga + 8, g)
+    return 0
+}
+
+// A GROUP_AFFINITY -> the dense mask (pure): bytes zeroed, then every mapped
+// CPU of that group whose bit is set (CPUs beyond the buffer dropped).
+fn _kr_thr_win_from_group(u64 ga, u64 n, u64 loc, u64 mask, u64 bytes) {
+    memset(mask, 0, bytes)
+    u64 m = load64(ga)
+    u64 g = load16(ga + 8)
+    u64 i = 0
+    while i < n && i < bytes * 8 {
+        u64 w = load64(loc + i * 8)
+        if (w & 0xFFFF) == g && ((m >> ((w >> 16) & 0xFF)) & 1) != 0 {
+            store64(mask + (i / 64) * 8, load64(mask + (i / 64) * 8) | (1 << (i % 64)))
+        }
+        i = i + 1
+    }
+}
+
+// (group, number) -> the dense CPU, or all ones (pure).
+fn _kr_thr_win_cpu_of(u64 g, u64 b, u64 n, u64 loc) -> u64 {
+    u64 w = _kr_thr_win_loc(g, b)
+    u64 i = 0
+    while i < n {
+        if load64(loc + i * 8) == w { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFFFFFFFFFF
+}
+
+// GetLastError, called only in the `get_target_os() == 2` arms (so no other slice
+// references the import).
+fn _kr_thr_win_lasterr() -> u64 {
+    if get_target_os() == 2 { return _kr_w32_GetLastError() & 0xFFFFFFFF }
+    return 0
+}
+
+// GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len) -> the BOOL,
+// masked; 0 on a non-Windows slice.
+fn _kr_thr_win_glpi(u64 buf, u64 len) -> u64 {
+    if get_target_os() == 2 { return _kr_w32_GetLogicalProcessorInformationEx(0, buf, len) & 0xFFFFFFFF }
+    return 0
+}
+
+// alloc / dealloc in a `get_target_os() == 2` arm only (--target=none refuses both).
+fn _kr_thr_win_alloc(u64 n) -> u64 {
+    if get_target_os() == 2 { return alloc(n) }
+    return 0
+}
+
+fn _kr_thr_win_free(u64 p) {
+    if p == 0 { return }
+    if get_target_os() == 2 { dealloc(p) }
+}
+
+// The two-call pattern: length 0 -> FALSE, ERROR_INSUFFICIENT_BUFFER (122) and
+// the size the records need; allocate that (rounded up to 8) plus 8 KiB for the
+// classification's 1024 values, call again (again if the records grew in
+// between: up to 4 sizes), map, classify, free. Any other outcome is a failure:
+// the online set stays empty (see _kr_thr_win_ok). A nonzero
+// _kr_thr_test_sysfs_root (TEST-ONLY) makes it a failure without the call.
+fn _kr_thr_topo_win() {
+    memset(_kr_thr_topo_online, 0, 128)
+    if _kr_thr_test_sysfs_root != 0 { return }
+    u64[1] len
+    store64(len, 0)
+    u64 buf = 0
+    u64 cap = 0
+    u64 got = 0
+    u64 tries = 0
+    while tries < 4 {
+        if _kr_thr_win_glpi(buf, len) != 0 {
+            got = 1
+            break
+        }
+        u64 need = load64(len) & 0xFFFFFFFF
+        if _kr_thr_win_lasterr() != 122 || need == 0 { break }
+        _kr_thr_win_free(buf)
+        cap = (need + 7) / 8 * 8
+        buf = _kr_thr_win_alloc(cap + 8192)
+        if buf == 0 { return }
+        store64(len, need)
+        tries = tries + 1
+    }
+    if got != 0 && buf != 0 {
+        u64 l = load64(len) & 0xFFFFFFFF
+        if l > cap { l = cap }
+        if _kr_thr_win_map(buf, l, _kr_thr_topo_vals, _kr_thr_topo_online, buf + cap) != 0 {
+            _kr_thr_classify_levels(_kr_thr_topo_type, _kr_thr_topo_online, buf + cap)
+        }
+    }
+    _kr_thr_win_free(buf)
+}
+
+fn _kr_thr_win_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
+    if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return THR_EINVAL }
+    if h != 0 { return THR_EINVAL }          // no thread provider yet (FT-L2)
+    _kr_thr_topo_init()
+    u64[2] ga
+    u64 r = _kr_thr_win_to_group(mask, mask_bytes, _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals, ga)
+    if r != 0 { return r }
+    u64 ok = 0
+    if get_target_os() == 2 { ok = _kr_w32_SetThreadGroupAffinity(_kr_w32_GetCurrentThread(), ga, 0) & 0xFFFFFFFF }
+    if ok != 0 { return 0 }
+    return _kr_thr_win_errno(_kr_thr_win_lasterr())
+}
+
+fn _kr_thr_win_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
+    if mask_bytes < 8 || mask_bytes > 128 || (mask_bytes % 8) != 0 { return THR_EINVAL }
+    if h != 0 { return THR_EINVAL }
+    _kr_thr_topo_init()
+    u64[2] ga
+    memset(ga, 0, 16)
+    u64 ok = 0
+    if get_target_os() == 2 { ok = _kr_w32_GetThreadGroupAffinity(_kr_w32_GetCurrentThread(), ga) & 0xFFFFFFFF }
+    if ok == 0 { return _kr_thr_win_errno(_kr_thr_win_lasterr()) }
+    _kr_thr_win_from_group(ga, _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals, mask, mask_bytes)
+    return 0
+}
+
+fn _kr_thr_win_current_cpu() -> u64 {
+    _kr_thr_topo_init()
+    u64[1] pn                                // PROCESSOR_NUMBER: +0 Group u16, +2 Number u8
+    store64(pn, 0)
+    if get_target_os() == 2 { _kr_w32_GetCurrentProcessorNumberEx(pn) }
+    return _kr_thr_win_cpu_of(load16(pn), load8(pn + 2), _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals)
 }
 
 // -------------------------------------------------------------- the pool
