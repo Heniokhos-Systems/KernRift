@@ -1,8 +1,8 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **61 modules, 920 functions**. This
+The standard library lives in `std/*.kr` — **62 modules, 937 functions**. This
 document covers the **19 general-purpose modules** in the index below (315 of
-those functions). The other **42 modules (605 functions) are not documented
+those functions). The other **43 modules (622 functions) are not documented
 here** — read their source directly. They fall into six groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
@@ -14,34 +14,36 @@ here** — read their source directly. They fall into six groups:
   `gpu_mes_queue`, `gpu_navi32`, `gpu_pm4`, `gpu_portable`, `gpu_queue`,
   `gpu_rlc_load` (13 modules, 108 functions);
 - the portable system layer — `sys` (sockets, readiness wait, entropy,
-  stdio, exit, time; a Unix and a Windows backend), `args` (`sys_argc`/`sys_arg`)
-  and `win32` (the `_kr_w32_`-prefixed Win32 imports, the Winsock lifecycle,
+  stdio, exit, time; a Unix and a Windows backend), `args` (`sys_argc`/`sys_arg`),
+  `win32` (the `_kr_w32_`-prefixed Win32 imports, the Winsock lifecycle,
   the WSAGetLastError → errno map and the Win64 `fd_set`/`timeval` builders)
-  (3 modules, 54 functions);
+  and `win32_threads` (the kernel32 imports `thread` calls, declarations only,
+  so importing them adds no static to an image; `win32` imports it)
+  (4 modules, 54 functions);
 - `android` (19 functions): NativeActivity, ANativeWindow, AInputQueue, EGL / GLESv3
   and AAudio bindings for programs built with `--emit=apk`;
 - the threads library, freestanding (in progress) — `relax` (`spin_relax`),
   `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`), `fiber` (cooperative
   fibers), `thread` (`thr_*` threads and bare-metal fibers, the pool, core
   types, affinity, `thr_spawn_on`) and `sync` (spin, mutex, condvar, semaphore,
-  barrier, once); the API is in each file's header (5 modules, 139 functions);
+  barrier, once); the API is in each file's header (5 modules, 156 functions);
 - `apexrift` (18 functions).
 
-**Three of those modules define no functions at all** — `gmc_constants`,
+**Four of those modules define no functions at all** — `gmc_constants`,
 `gpu_navi32` and `pci` are register and constant tables that other modules
-import, so a function count of zero is the honest number for them and not a
-sign the count is broken.
+import, and `win32_threads` holds only `extern fn` declarations, so a function
+count of zero is the honest number for them and not a sign the count is broken.
 
 **Which modules compile for which architecture.** "Compiles", not "works": no function is run by this check
 (on 32-bit targets `sys`, for one, returns `-ENOSYS` for most of its calls).
 
 | Architecture | Modules that compile | x86_64-only | Do not compile |
 |---|---|---|---|
-| `x86_64` | 61 of 61 | 0 | — |
-| `arm64` | 48 of 61 | 13 | — |
-| `arm32` | 44 of 61 | 13 | `font`, `gc_init`, `heap_bump`, `widget` |
-| `x86` | 45 of 61 | 13 | `font`, `heap_bump`, `widget` |
-| `riscv32` | 39 of 61 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `heap_bump`, `relax`, `sync`, `thread`, `widget` |
+| `x86_64` | 62 of 62 | 0 | — |
+| `arm64` | 49 of 62 | 13 | — |
+| `arm32` | 45 of 62 | 13 | `font`, `gc_init`, `heap_bump`, `widget` |
+| `x86` | 46 of 62 | 13 | `font`, `heap_bump`, `widget` |
+| `riscv32` | 40 of 62 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `heap_bump`, `relax`, `sync`, `thread`, `widget` |
 
 x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
 

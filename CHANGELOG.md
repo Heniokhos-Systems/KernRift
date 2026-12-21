@@ -22,7 +22,7 @@ the CLONE_CHILD_CLEARTID tid word with a shared futex wait, so a stack is reused
 thread has left it; identity through `gs` on x86_64 and `tpidr_el0` on arm64, with a gettid slot
 table when foreign TLS owns it); on `--target=none` cooperative fibers on the boot CPU
 (`thr_bare_config`; every SMP mode records reason 8 until the SMP providers land). Windows and macOS
-get the single-threaded fallback until their providers. MLRift's `thread_pool_*` API with its
+get the single-threaded fallback until their providers (Windows answers the #439 queries, below). MLRift's `thread_pool_*` API with its
 statics: `wid >= tp_n` runs inline, `thread_pool_init(0)` is valid, and `thread_pool_shutdown` waits
 for submitted jobs, then joins every worker before freeing anything (MLRift #343). A failed slot-array allocation leaves `tp_n = 0` (jobs run inline); a freed provider stack has its guard page made writable again first, so a user `@builtin_override` allocator may reuse it (if that fails, the stack is leaked rather than returned). Locks in caller
 memory: ticket spin, 3-state futex mutex, sequence condvar, semaphore, sense-reversing barrier,
@@ -41,8 +41,27 @@ mask before its user function runs (the caller may reuse its buffer at once) and
 for `thr_affinity_status(h)` (pending until the thread starts; read it before `thr_join`). Errors are
 Linux errno numbers, exactly `THR_EINVAL`, `THR_EPERM` and `THR_ENOSYS`. On `--target=none` (B0) there
 is one CPU, 0: affinity {0} only, `thr_spawn_on` {0} is a fiber; none of it needs more than ~2.6 KB
-of fiber stack. Windows and macOS report UNKNOWN / `THR_ENOSYS` until their providers (Windows: after
-the import branch lands). IR only, x86_64 and arm64.
+of fiber stack. macOS reports UNKNOWN / `THR_ENOSYS` until its provider. IR only, x86_64 and arm64.
+
+**`std/thread.kr` on Windows: core types and the caller's affinity (#439).** The core types come
+from `GetLogicalProcessorInformationEx` (each core's EfficiencyClass: one value UNIFORM, the lowest
+EFF, the rest PERF), read with the two-call pattern into an allocation that is freed at once (no size
+limit; CPUs past 1024 are not mapped). CPU numbers are dense, in record order, over every processor
+group. `thr_set_affinity(0, ...)` / `thr_get_affinity(0, ...)` move the calling thread through its
+group affinity (a mask over two groups, or any handle until the Windows thread provider, is
+`THR_EINVAL`; `GetLastError` 87/5/50 map to `THR_EINVAL`/`THR_EPERM`/`THR_ENOSYS`), `thr_current_cpu`
+uses `GetCurrentProcessorNumberEx`, `thr_core_type_here` reads CPUID on x86_64, and `thr_cpu_count()`
+is the mapped count (= `thr_core_count(THR_CORE_ALL)`) although only one thread runs until the
+provider; `thr_spawn_on` returns 0. If the topology call fails, every answer is the no-provider one
+(`thr_cpu_count()` 1). Measured natively on a Core Ultra 9 275HX (one processor group): 24 CPUs, 8
+PERF + 16 EFF, each agreeing with CPUID on that CPU (24/24), `thr_hybrid` 1; under Wine on a uniform
+machine every CPU is UNIFORM. The Windows code has no static of its own and `std/thread.kr` imports
+the new declarations-only `std/win32_threads.kr` instead of `std/win32.kr` (whose Winsock statics
+the compiler would keep in every image), so a Linux, Android, macOS or `--target=none` image of a
+threads program carries no Windows data; it gains 31 bytes of code, the jump each Windows arm
+leaves behind when the compiler drops it (0 to 96 bytes of file in the measured images).
+`std/win32.kr` imports
+`std/win32_threads.kr`, so its names are declared there as before. IR only, x86_64 and arm64.
 
 **`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
 leaf module, so every module of the threads library shares one body.
