@@ -1,0 +1,142 @@
+W=${1:-wine}                                # REPORT
+W="${A:-${B:-wine}}"                        # REPORT
+: ${RUNNER:=wine}
+"${WINE:-wine}" a.exe                       # REPORT
+${WINE:-wine64} a.exe                       # REPORT
+"${WINE:-$ROOT/tests/helpers/wine/wine}" a.exe
+W=${WINE:-wine}                             # REPORT
+W="${WINE:-/usr/bin/wine64}"                # REPORT
+W=${WINE-wine}                              # REPORT
+: ${W:=wine}                                # REPORT
+: "${W:=wine}"                              # REPORT
+typeset W=wine                              # REPORT
+W+=wine                                     # REPORT
+W=${WINE:-$ROOT/tests/helpers/wine/wine}
+: ${W:=$ROOT/tests/helpers/wine/wine}
+W=${WINE:-a}
+RUNNER=${R:-wine}
+until wine a.exe; do b; done                # REPORT
+if a; then wine b.exe                       # REPORT
+else wine a.exe                             # REPORT
+elif wine a.exe; then                       # REPORT
+setsid wine a.exe                           # REPORT
+stdbuf -oL wine a.exe                       # REPORT
+nohup wine a.exe                            # REPORT
+sudo wine a.exe                             # REPORT
+a | xargs wine                              # REPORT
+xvfb-run -a wine a.exe                      # REPORT
+setpriv --pdeathsig KILL wine a.exe         # REPORT
+strace -f wine a.exe                        # REPORT
+command wine a.exe                          # REPORT
+builtin exec wine a.exe                     # REPORT
+wine-staging a.exe                          # REPORT
+wine-development a.exe                      # REPORT
+o="b `wine a.exe` c"                        # REPORT
+o="b $(c (d); wine a.exe) e"                # REPORT
+o=it\'s; wine a.exe                         # REPORT
+#py subprocess.call("wine a.exe")           # REPORT
+#py subprocess.getoutput("wine a.exe")      # REPORT
+#py os.popen("wine a.exe")                  # REPORT
+#py Popen("wine a.exe", shell=True)         # REPORT
+wine a.exe                                  # REPORT
+    wine a.exe > out 2>&1                   # REPORT
+WINEPREFIX=x wine a.exe                     # REPORT
+WINEPREFIX="$D/pfx" WINEDEBUG=-all wine a.exe       # REPORT
+WINEPREFIX="$(mktemp -d)" wine a.exe        # REPORT
+WINEPREFIX="$(mktemp -d)/pfx" wine a.exe    # REPORT
+if wine a.exe; then b; fi                   # REPORT
+if ! wine a.exe; then b; fi                 # REPORT
+while wine a.exe; do b; done                # REPORT
+for f in *.exe; do wine "$f"; done          # REPORT
+o=$(wine a.exe)                             # REPORT
+o="$(wine a.exe 2> /dev/null)"              # REPORT
+o=`wine a.exe`                              # REPORT
+(cd d && wine a.exe)                        # REPORT
+(wine a.exe)                                # REPORT
+{ wine a.exe; }                             # REPORT
+a && wine a.exe                             # REPORT
+a || wine a.exe                             # REPORT
+a; wine a.exe                               # REPORT
+echo in | wine a.exe                        # REPORT
+a & wine a.exe                              # REPORT
+case $x in a) wine a.exe ;; esac            # REPORT
+timeout 30 wine a.exe                       # REPORT
+timeout 30s wine a.exe                      # REPORT
+timeout -k 5 30s wine a.exe                 # REPORT
+timeout -s KILL 30 wine a.exe               # REPORT
+env -i wine a.exe                           # REPORT
+env -u DISPLAY WINEDEBUG=-all wine a.exe    # REPORT
+exec wine "$@"                              # REPORT
+time nice -n 5 wine a.exe                   # REPORT
+2> /dev/null wine a.exe                     # REPORT
+2>/dev/null wine a.exe                      # REPORT
+\wine a.exe                                 # REPORT
+wine64 a.exe                                # REPORT
+wine64-stable a.exe                         # REPORT
+/usr/bin/wine a.exe                         # REPORT
+"$D/bin/wine64" a.exe                       # REPORT
+"wine" a.exe                                # REPORT
+"$KR_WINE" a.exe                            # REPORT
+timeout 30 "$KR_WINE" a.exe                 # REPORT
+${KR_WINE:-wine} a.exe                      # REPORT
+"${KR_WINE:-wine}" a.exe                    # REPORT
+$KR_WINE_REAL a.exe                         # REPORT
+W=$(command -v wine)                        # REPORT
+W=`which wine`                              # REPORT
+run: wine a.exe                             # REPORT
+- run: wine a.exe                           # REPORT
+	@wine a.exe                                # REPORT
+#py subprocess.run(["wine", "a.exe"])       # REPORT
+#py subprocess.run(['timeout', '30', 'wine', exe])  # REPORT
+#py subprocess.Popen(["/usr/bin/wine64", exe])      # REPORT
+#py cmd = ["wine"] + args                   # REPORT
+#py os.system("wine a.exe")                 # REPORT
+#py subprocess.run("wine a.exe", shell=True)        # REPORT
+#py os.execvp("wine", argv)                 # REPORT
+#py w = shutil.which("wine")                # REPORT
+W=/usr/bin/wine; $W a.exe                   # REPORT
+W="/usr/bin/wine64"                         # REPORT
+export W=wine                               # REPORT
+a && W=wine                                 # REPORT
+for w in wine wine64; do $w a.exe; done     # REPORT
+for w in "$a" /opt/wine/bin/wine; do b; done        # REPORT
+function run { wine a.exe; }                # REPORT
+function run() { wine a.exe; }              # REPORT
+run() { wine a.exe; }                       # REPORT
+coproc wine a.exe                           # REPORT
+coproc W { wine a.exe; }                    # REPORT
+# wine a.exe
+echo "wine a.exe"
+echo 'a; wine a.exe'
+echo wine a.exe
+echo "no wine"; a
+[ -z "$KR_WINE" ] && a
+[ "$RUNNER" = wine ] && a
+RUNNER=wine
+T10_RUNNER=wine a
+for w in a b; do wine_na; done
+W=$D/wine/a
+function wine_na { a; }
+export KR_WINE="$x"
+if command -v wine > /dev/null 2>&1; then a; fi
+command -v wine > /dev/null || exit 2
+WINE="$ROOT/tests/helpers/wine/wine"
+"$ROOT/tests/helpers/wine/wine" a.exe
+timeout 30 "$(wine_path)" a.exe
+WINEPREFIX=x timeout 30 "$T10_WINE" a.exe
+wine_na a
+wineserver_x -k
+apt-get install -y wine bwrap
+wine a.exe   # WINE-START-OK
+#py # subprocess.run(["wine"])
+#py if rule in ('native', 'wine'): pass
+#py print("wine a.exe")
+#py parser.add_argument("--runner", choices=["a"], help="wine or native")
+echo "(wine; $(a))"
+echo "a; $(b "c; wine d") wine e"
+echo "a; $(b "c" | wine d) e"                # REPORT
+echo "a; `b` wine e"
+echo "$(b (c) d; e) wine f; wine g"
+echo "`b` ; wine g"
+echo \"; b=" wine c; wine d"
+a >& wine

@@ -4,7 +4,7 @@ This document defines what "ABI compatibility" means in KernRift, which
 versions are compatible with which, and what we promise not to break
 between releases.
 
-The current release is **v2.11.0**. KernRift is pre-1.0. The policy below
+The current release is **v2.13.0**. KernRift is pre-1.0. The policy below
 describes what we do today; it will tighten at 1.0.
 
 ## Scope of the ABI
@@ -98,7 +98,7 @@ Currently frozen: all helpers documented in `docs/ERROR_HANDLING.md`
 | `--target=<name>`        | Stable — selects the OS and, absent `--emit=`, its container (ELF, Mach-O, PE, Android PIE; with `--freestanding`, macOS/Windows keep the ELF carrier) |
 | `--legacy`               | Stable during the IR migration; may become a no-op later. |
 | `--coalesce` / `--no-coalesce` | Stable surface — the heuristic may change. |
-| `--O0` / `--O1`          | Stable surface — the underlying optimizations may change. |
+| `--O0`                   | Stable surface — the underlying optimizations may change. |
 | `--check=<list>`         | Experimental — not yet present; reserved. |
 
 `--target=` takes a **name**, not an LLVM-style triple. The accepted values
@@ -129,10 +129,11 @@ as `win-arm64`); `--targets=` is exclusive of `--arch=`, a hosted `--target=`,
 `--emit=` and `-c`, and an unknown, upper-case or empty `--targets=` name is an
 error; `-g` is accepted only where DWARF is emitted (x86_64/arm64 ELF
 executables). A combination that would silently drop a typed flag is refused
-(exit 1) rather than built; LANGUAGE.md §20 has the rules.
+(exit 1) rather than built, and so is a flag `krc` does not know; LANGUAGE.md §20
+has the rules.
 
 Removing or renaming a flag requires a minor-version bump. Changing the
-*default* value of a flag (e.g., `--O1` becoming `--O2`) also requires a
+*default* value of a flag (e.g., `--coalesce` becoming `--no-coalesce`) also requires a
 minor-version bump.
 
 ## Versioning scheme

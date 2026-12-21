@@ -1,0 +1,98 @@
+// 64-bit shifts and divisions inside and around loops (#490)
+fn pre(uint64 out, uint64 len) -> uint64 {      // split in the preheader of the inner loop
+    uint64 o = 0  uint64 t = 0  uint64 done = 0
+    while done < 2 {
+        t = t + (len >> 8)
+        o = o + 1
+        uint64 j = 0
+        while j < 2 { t = t + (out + o)  j = j + 1 }
+        done = done + 1
+    }
+    return t
+}
+fn body(uint64 a, uint64 n) -> uint64 {         // value made after a split, used in a later block of the body
+    uint64 t = 0  uint64 i = 0
+    while i < n {
+        uint64 u = (a >> 4) + i
+        uint64 w = u + 5
+        if i != 1 { t = t + (w * 3) }
+        i = i + 1
+    }
+    return t
+}
+fn bodyd(uint64 a, uint64 n) -> uint64 {        // same with a division
+    uint64 t = 0  uint64 i = 0
+    while i < n {
+        uint64 w = (a / (i + 1)) + i
+        if i != 1 { t = t + (w * 3) }
+        i = i + 1
+    }
+    return t
+}
+fn head(uint64 a, uint64 n) -> uint64 {         // split in the header
+    uint64 t = 0  uint64 i = 0
+    while (a >> i) > n { t = t + (a ^ i)  i = i + 1 }
+    return t * 16 + i
+}
+fn headv(uint64 a, uint64 n) -> uint64 {        // a header value made after the split, used in the body
+    uint64 t = 0  uint64 i = 0
+    while (i << 1) < n && (i + a) < 100 { if i != 2 { t = t + ((i + a) * 3) }  i = i + 1 }
+    return t
+}
+fn nest(uint64 a, uint64 n) -> uint64 {         // three levels, a split at each
+    uint64 t = 0  uint64 i = 0
+    while i < n {
+        uint64 p = (a >> i) + 1
+        uint64 j = 0
+        while j < n {
+            uint64 q = (p << j) + i
+            uint64 k = 0
+            while k < 2 { if k != 1 { t = t + (p * q) }  k = k + 1 }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return t
+}
+fn brk(uint64 a, uint64 n) -> uint64 {          // break and continue out of split blocks
+    uint64 t = 0  uint64 i = 0
+    while i < 50 {
+        i = i + 1
+        uint64 u = (a >> i) + i
+        if u == n { continue }
+        if (u % 7) == 6 { t = t + (u * 3)  continue }
+        uint64 j = 0
+        while j < 9 { j = j + 1  uint64 v = (u >> j) + j  if v < 4 { t = t + (v + u)  break }  t = t + (v ^ u) }
+        if (u >> 2) == 0 { break }
+        t = t + (u + 1)
+    }
+    return t * 64 + i
+}
+fn after(uint64 a, uint64 n) -> uint64 {        // a split after the loop must not be taken for a part of it
+    uint64 t = 0  uint64 i = 0
+    while i < n { if i != 1 { t = t + (a + i) }  i = i + 1 }
+    uint64 u = (t >> 1) + a
+    uint64 w = u * 3
+    if a != 0 { w = w + (u + 7) }
+    return w
+}
+fn tiny(uint64 a, uint64 n) -> uint64 { uint64 r = a >> n  return r + 1 }
+fn small(uint32 a, uint32 n) -> uint32 {        // no 64-bit value: not legalised, right after one that split its first block
+    uint32 t = 0  uint32 i = 0
+    while i < n { uint32 w = a + i  if i != 1 { t = t + (w ^ n) }  i = i + 1 }
+    return t
+}
+fn show(uint64 v) { println(v & 0xFFFFFFFF)  println((v >> 32) & 0xFFFFFFFF) }
+fn main() {
+    show(pre(100, 0x300))
+    show(body(0x123456789A, 4))
+    show(bodyd(0x123456789A, 4))
+    show(head(0xFF00, 3))
+    show(headv(5, 12))
+    show(nest(0x1234, 3))
+    show(brk(0xABCDEF0123, 9))
+    show(after(0x100000001, 4))
+    show(tiny(0x500000000, 1))
+    println(small(5, 6))
+    exit(0)
+}

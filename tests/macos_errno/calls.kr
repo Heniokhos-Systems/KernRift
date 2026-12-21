@@ -1,0 +1,63 @@
+// #164: what a FAILING builtin syscall returns. argv[1] is a letter naming one call;
+// the exit status says which errno convention its result follows:
+//   42  -errno, the contract on every Unix target (or, for `l`, alloc returned 0)
+//   10  +errno, what macOS returned before the fix
+//   11  neither
+// `c` (set_executable) and `t` (time_ns) are calls that succeed and exit 42.
+// run_macos.sh runs it on real macOS; the same program exits 42 on Linux. Built by
+// build.sh with the IR and the --legacy backend.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 exec_errno = 0
+
+fn verdict(uint64 r, uint64 e) -> uint64 {
+    if r == 0 - e { return 42 }
+    if r == e { return 10 }
+    return 11
+}
+
+fn main() {
+    if cli_argc < 2 { exit(2) }
+    uint64 c = load8(load64(cli_argv + 8))
+    uint64 missing = "/nonexistent/164"
+    uint64 buf = alloc(64)
+    // 2 = ENOENT, 9 = EBADF: the same numbers on Linux and Darwin.
+    if c == 'o' { exit(verdict(file_open(missing, 0), 2)) }
+    if c == 'r' { exit(verdict(file_read(9999, buf, 1), 9)) }
+    if c == 'w' { exit(verdict(write(9999, buf, 1), 9)) }
+    if c == 'W' { exit(verdict(file_write(9999, buf, 1), 9)) }
+    if c == 's' { exit(verdict(file_size(9999), 9)) }
+    if c == 'R' {
+        // close(9999) by number: the number is never remapped, the result is -errno.
+        uint64 a = get_arch_id()
+        uint64 nr = 57                          // arm64 Linux
+        if a == 1 { nr = 3 }                    // x86_64 Linux
+        if a == 5 { nr = 0x2000006 }            // x86_64 macOS
+        if a == 6 { nr = 6 }                    // arm64 macOS
+        exit(verdict(syscall_raw(nr, 9999, 0, 0, 0, 0, 0), 9))
+    }
+    if c == 'l' {
+        if alloc(0x4000000000000000) == 0 { exit(42) }
+        exit(11)
+    }
+    if c == 'x' { exec_process(missing)  exit(verdict(exec_errno, 2)) }
+    if c == 'X' {
+        uint64 av = alloc(16)
+        store64(av, missing)
+        store64(av + 8, 0)
+        exec_process_argv(missing, av)
+        exit(verdict(exec_errno, 2))
+    }
+    if c == 'c' {
+        // chmod +x of argv[2]; the caller looks at the file. The result is not specified.
+        set_executable(load64(cli_argv + 16))
+        exit(42)
+    }
+    if c == 't' {
+        // A call that succeeds: the fixup must leave it alone.
+        uint64 t0 = time_ns()
+        if t0 != 0 && time_ns() >= t0 { exit(42) }
+        exit(11)
+    }
+    exit(3)
+}

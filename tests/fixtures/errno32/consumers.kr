@@ -1,0 +1,49 @@
+// E3: every way a 64-bit consumer can take a failed result (#451)
+import "../../../std/io.kr"
+struct S { uint64 a; uint32 b; }
+static uint64 g = 0
+const uint64 E2 = 0xFFFFFFFFFFFFFFFE
+fn id(uint64 x) -> uint64 { return x }
+fn last(uint32 q, uint64 x, uint32 w, uint64 y) -> uint64 { return x + y + q + w }
+fn op() -> uint64 { return file_open("/nonexistent/x", 0) }
+fn main() -> uint32 {
+    S s
+    s.a = file_open("/nonexistent/x", 0)
+    if s.a != E2 { return 1 }
+    g = file_open("/nonexistent/x", 0)
+    if g != E2 { return 2 }
+    if id(file_open("/nonexistent/x", 0)) != E2 { return 3 }
+    uint64 p = file_open("/nonexistent/x", 0)
+    uint64 q = file_close(77)
+    if p != E2 { return 4 }
+    if q != 0xFFFFFFFFFFFFFFF7 { return 5 }
+    uint64[2] arr
+    arr[1] = file_open("/nonexistent/x", 0)
+    if load64(arr + 8) != E2 { return 6 }
+    store64(arr, file_open("/nonexistent/x", 0))
+    if load64(arr) != E2 { return 7 }
+    if last(1, file_open("/nonexistent/x", 0), 2, file_close(77)) != 0xFFFFFFFFFFFFFFF8 { return 8 }
+    uint64 r = 5
+    r = file_open("/nonexistent/x", 0)
+    if r != E2 { return 9 }
+    if signed_lt(file_open("/nonexistent/x", 0), 0) != 1 { return 10 }
+    if (file_open("/nonexistent/x", 0) >> 32) != 0xFFFFFFFF { return 11 }
+    if op() != E2 { return 12 }
+    if file_open("/nonexistent/x", 0) + 2 != 0 { return 13 }
+    uint64 i = 0
+    while i < 3 {
+        r = file_close(77)
+        if is_errno(r) == 0 { return 14 }
+        i = i + 1
+    }
+    i = 0
+    while file_close(77) > 0xFFFFFFFF { i = i + 1  if i == 3 { break } }
+    if i != 3 { return 15 }
+    uint64 hit = 0
+    match file_open("/nonexistent/x", 0) { 0xFFFFFFFE => { hit = 1 }  0xFFFFFFFFFFFFFFFE => { hit = 2 }  _ => { hit = 3 } }
+    if hit != 2 { return 16 }
+    if file_open("/nonexistent/x", 0) < 0xFFFFFFFF { return 17 }
+    int64 n = file_open("/nonexistent/x", 0)
+    if n >= 0 || n < 0 - 100 { return 18 }
+    return 42
+}

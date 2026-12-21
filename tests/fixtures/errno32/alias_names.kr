@@ -1,0 +1,55 @@
+// Which word is the type and which the name, when the line breaks between them (#451).
+import "../../../std/io.kr"
+type Big = uint64
+struct Sz { Big w }
+struct S { uint32 a }
+// TYPE NAME pairs, whatever the lines: fields `Sz` and `Big` here.
+struct F { uint32
+    Sz
+    Big
+    d }
+struct G { uint32 a; Big
+    Big, Sz Sz
+    Big c }
+static uint32 u = 0
+// A constant and parameters with an alias that is declared below.
+const p
+    C = 0x600000001
+@export fn late(p
+    t, p
+    v) -> uint32 { return (t >> 32) * 10 + (v >> 32) }
+
+fn main() -> uint32 {
+    uint64 w = 0x600000001
+    F f  f.Sz = 3  f.d = w
+    G g  g.Big = w  g.c = w  g.a = 7
+    print(f.Sz) print(f.d >> 32) print(g.a) print(g.Big >> 32) print(g.c >> 32) print_str(" ")
+    // The name on the next line, followed by more on that line. `p` is an alias declared below.
+    S
+    p  p.a = 1
+    print(p.a)
+    uint32
+    q  Big y = w
+    uint32[2]
+    r  Big z = w
+    print(y >> 32) print(z >> 32)
+    // `S` is the name of a variable, so `Big` is a type.
+    uint32
+    S
+    Big v = w
+    print(v >> 32)
+    // `T` ends an expression; that it is a struct as well does not matter.
+    uint32 T = 4
+    u = T
+    Big
+    x = w
+    print(x >> 32) print(u)
+    // A variable as a statement is not a type.
+    u
+    Big k = w
+    print(k >> 32) print_str(" ") print(late(w, 0x200000001)) print(C >> 32)
+    println_str("")
+    return 42
+}
+type p = uint64
+struct T { uint32 a }

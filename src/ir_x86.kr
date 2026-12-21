@@ -112,6 +112,12 @@ fn x86_lea_ebp(uint64 dst, uint64 disp) {
     emit_u32_le(disp & 0xFFFFFFFF)
 }
 
+// movd between a general register and xmm: op 0x6E = to xmm, 0x7E = from it
+fn x86_xmm_gpr(uint64 op, uint64 xmm, uint64 gpr) {
+    emit_byte(0x66); emit_byte(0x0F); emit_byte(op)
+    emit_byte(0xC0 | (xmm << 3) | gpr)
+}
+
 fn x86_ldr_esp(uint64 dst, uint64 disp) {
     emit_byte(0x8B)
     emit_byte(0x84 | ((dst & 7) << 3))
@@ -1380,6 +1386,30 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         } else {
             uint64 nr_r = x86_resolve_src(s1_v, X86_EAX)
             x86_mov_rr(X86_EAX, nr_r)
+        }
+        if op == 85 {
+            // As below, but ebx, esi, edi and ebp wait in xmm4..xmm7, which the
+            // kernel preserves and nothing else here uses, and not on the
+            // stack: the child of a clone returns here with another esp and
+            // popped whatever lies above it.
+            x86_xmm_gpr(0x6E, 4, X86_EBX)
+            x86_xmm_gpr(0x6E, 5, X86_ESI)
+            x86_xmm_gpr(0x6E, 6, X86_EDI)
+            x86_xmm_gpr(0x6E, 7, X86_EBP)
+            x86_ldr_esp(X86_EBX, 0)
+            x86_ldr_esp(X86_ECX, 4)
+            x86_ldr_esp(X86_EDX, 8)
+            x86_ldr_esp(X86_ESI, 12)
+            x86_ldr_esp(X86_EDI, 16)
+            x86_ldr_esp(X86_EBP, 20)
+            emit_byte(0xCD); emit_byte(0x80) // int 0x80
+            x86_xmm_gpr(0x7E, 4, X86_EBX)
+            x86_xmm_gpr(0x7E, 5, X86_ESI)
+            x86_xmm_gpr(0x7E, 6, X86_EDI)
+            x86_xmm_gpr(0x7E, 7, X86_EBP)
+            if dst_r != 0xFFFFFFFF { x86_mov_rr(dst_r, X86_EAX) }
+            else { x86_store_spill(X86_EAX, dest_v) }
+            return
         }
         // Save ebx, esi, edi, ebp; load 6 args from original [esp + 0..20] (now [esp + 16..36])
         emit_byte(0x53); emit_byte(0x56); emit_byte(0x57); emit_byte(0x55)

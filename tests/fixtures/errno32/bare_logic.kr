@@ -1,0 +1,14 @@
+// E20b: && and || with a 64-bit right operand, without an operating system (#479). DONE as in bare.kr.
+static uint32 s = 0
+fn f(uint64 x) -> uint64 { uint64 k = x  s = s + 1  return k }
+fn done(uint32 code) { DONE }
+fn main() {
+    uint64 x = f(0x100000000)
+    uint32 c = s
+    uint32 m = 1
+    if c == 1 && x { m = 0 }
+    uint32 n = 2
+    if c == 0 || x { n = 0 }
+    done(42 + m + n)
+    loop { }
+}

@@ -1,0 +1,23 @@
+// E14: negative literals through inlined functions (#461). Prints which of eight results have a high half: 4 and 16.
+fn e32() -> uint32 { return 0 - 2 }
+fn e32u() -> uint32 { return -2 }
+fn e64() -> uint64 { return 0 - 2 }
+fn pass32(uint32 x) -> uint64 { return x }
+fn pass64(uint64 x) -> uint64 { return x }
+fn o32(uint32 x) -> uint64 { uint64 k = x; return k }
+fn hi(uint64 v) -> uint32 { uint32 h = v >> 32; if h == 0 { return 0 } return 1 }
+fn main() -> uint32 {
+    uint64 a = e32()
+    uint64 b = e32u()
+    uint64 c = e64()
+    uint64 d = pass32(0 - 2)
+    uint64 e = pass64(0 - 2)
+    uint64 f = o32(0 - 2)
+    uint32 u = 0 - 2
+    uint64 g = u
+    uint32 w = 5
+    w = -2
+    uint64 h = w
+    println(hi(a) + hi(b) * 2 + hi(c) * 4 + hi(d) * 8 + hi(e) * 16 + hi(f) * 32 + hi(g) * 64 + hi(h) * 128)
+    return 0
+}

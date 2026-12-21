@@ -1,0 +1,122 @@
+a | grep -q x
+set -euo pipefail
+a | grep -q x               # REPORT
+a |grep -E -qi x            # REPORT
+a | grep --quiet x          # REPORT
+a 2>&1 | fgrep x -q         # REPORT
+a |
+    grep -q x               # REPORT
+a | # why
+
+    # more
+    grep -q x               # REPORT
+a \
+    | grep -q x             # REPORT
+a | \
+    grep -q x               # REPORT
+a | LC_ALL=C grep -q x      # REPORT
+a | command grep -q x       # REPORT
+a |& grep -q x              # REPORT
+a | { grep -q x; }          # REPORT
+a | (grep -q x)             # REPORT
+a | grep -e "x y" -q        # REPORT
+a | grep 'it''s' -q         # REPORT
+a "$b" | grep -q "^$b;"     # REPORT
+b=$(a | grep -q x && echo y)        # REPORT
+b="$(a | grep -q x && echo y)"      # REPORT
+if ! a | grep -q x; then b; fi      # REPORT
+a || b | grep -q x                  # REPORT
+a | \grep -q x              # REPORT
+a | /usr/bin/grep -q x      # REPORT
+a | if grep -q x; then b; fi        # REPORT
+a | while ! grep -q x; do b; done   # REPORT
+a | ! grep -q x             # REPORT
+a | time grep -q x          # REPORT
+a | timeout 5 grep -q x     # REPORT
+a | timeout -s KILL 5s env -i grep -q x     # REPORT
+a 2>&1 & b | grep -q x      # REPORT
+a | until grep -q x; do b; done             # REPORT
+a | builtin command grep -q x               # REPORT
+a | exec grep -q x                          # REPORT
+a | nice -n 5 grep -q x                     # REPORT
+a | stdbuf -oL grep -q x                    # REPORT
+a | grep x 2>&1 -q                          # REPORT
+a | nohup grep -q x                         # REPORT
+a | setsid grep -q x                        # REPORT
+a | grep --silent x                         # REPORT
+c="a `b | grep -q x` d"                     # REPORT
+c="a $(b (c) | grep -q x) d"                # REPORT
+case $x in a|b) c | grep -q x ;; esac       # REPORT
+case $x in
+    a|b) c | grep -q x ;;   # REPORT
+    a|grep -q) c
+        d | grep -q x ;;    # REPORT
+    (a|grep -q) c ;;
+esac
+b=$(
+    a | grep -q x)          # REPORT
+# a | grep -q x
+a || grep -q x f
+a || b || grep -q x f
+a && grep -q x f | b
+a | grep x
+a | grep x # not -q
+a | grep x; grep -q y f
+a | grep x | b -q
+a | pipe_has x
+a | grep x & grep -q y f
+a |& b & grep -q y f
+a &> f & grep -q y f
+a | b 2>&1 | c "$(d (e) f) | grep -q x"
+a | c "`d` | grep -q x"
+a | grep x 2>&1 -- "-q"
+case $x in a|grep -q) b ;; c|grep -q) d ;; esac
+case $(a b) in a|grep -q) b ;; esac
+case "$x y" in
+    a) b ;; c|grep -q) d ;;
+esac
+a | egrepq -q
+a | grep -- '-q'
+echo 'a | grep -q x'
+echo "a | grep -q x"
+echo "a \" | grep -q x"
+echo \" | grep x
+grep -q x f
+grep -q 'a|b' f
+set +o pipefail
+a | grep -q x
+echo set -o pipefail
+a | grep -q x
+(echo set -o pipefail)
+a | grep -q x
+b=$(set -o pipefail; a | grep -q x)     # REPORT
+set +o pipefail
+if a; then set -o pipefail; fi
+a | grep -q x               # REPORT
+set +o pipefail
+if set -o pipefail; then b; fi
+a | grep -q x                               # REPORT
+set +o pipefail
+for x in y; do set -o pipefail; done
+a | grep -q x                               # REPORT
+set +o pipefail
+if a; then b; else set -o pipefail; fi
+a | grep -q x                               # REPORT
+set +o pipefail
+! set -o pipefail
+a | grep -q x                               # REPORT
+set +o pipefail
+true; set -euo pipefail
+a | grep -q x               # REPORT
+set +euo pipefail
+a | grep -q x
+[ a = b ] && set -o pipefail
+a | grep -q x               # REPORT
+shopt -uo pipefail
+a | grep -q x
+shopt -so pipefail
+a | grep -q x               # REPORT
+      - name: a workflow
+        run: |
+          a | grep -q x
+          set -euo pipefail; a | grep -q x      # REPORT

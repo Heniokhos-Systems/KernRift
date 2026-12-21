@@ -481,7 +481,7 @@ fn pe_finalize_x86(uint64 entry_off, uint64 text_start, uint64 text_size) {
     patch_u32(192, idata_rva)        // DataDir[1] Import RVA
     patch_u32(196, idata_vsize)      // DataDir[1] Import Size
     patch_u32(280, iat_rva)          // DataDir[12] IAT RVA
-    patch_u32(284, 44)               // DataDir[12] IAT Size (11 * 4)
+    patch_u32(284, dll_rva - iat_rva) // DataDir[12] IAT Size: every slot plus the null thunk
 
     patch_u32(320, text_vsize)       // .text VirtualSize
     patch_u32(328, text_raw)         // .text SizeOfRawData

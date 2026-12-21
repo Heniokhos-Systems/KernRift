@@ -1,0 +1,4 @@
+#!/bin/bash -eo pipefail
+a | grep -q x               # REPORT
+set +o pipefail
+a | grep -q x

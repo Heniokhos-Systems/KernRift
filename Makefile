@@ -171,8 +171,10 @@ pe-gate: build/krc2 build/kr-bin
 apk-gate: build/krc2
 	@bash tests/test_so_apk.sh ./build/krc2
 
-# Run all 5 dedicated 32-bit architecture suites (arm32, x86, riscv32, xtensa,
-# negative/stress, and x86_64-oracle differential + bidirectional C ABI parity).
+# Run the 8 dedicated 32-bit suites: arm32, x86, riscv32, negative/stress,
+# x86_64-oracle differential + bidirectional C ABI parity, loop-invariant code
+# motion (32bit_licm.sh, #490), failed syscalls and negative numbers
+# (32bit_errno.sh, #451, #461) and inlined against real calls (32bit_inline.sh).
 test-32bit: build/krc2
 	@echo "=== Running 32-bit test suites ==="
 	@bash tests/arm32/run_arm32_tests.sh ./build/krc2
@@ -180,6 +182,9 @@ test-32bit: build/krc2
 	@bash tests/riscv32/run_rv32f_structs_tests.sh ./build/krc2
 	@bash tests/32bit_stress_and_negative.sh ./build/krc2
 	@bash tests/32bit_differential_parity.sh ./build/krc2
+	@bash tests/32bit_licm.sh ./build/krc2
+	@bash tests/32bit_errno.sh ./build/krc2
+	@bash tests/32bit_inline.sh ./build/krc2
 	@echo "=== All 32-bit test suites passed ==="
 
 # Merge and release gate: the suite with REQUIRE_FULL_RUN=1, so a row that

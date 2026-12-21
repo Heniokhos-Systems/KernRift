@@ -6,10 +6,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/tests/helpers/test_tmp.sh"
+. "$ROOT/tests/helpers/pipe_has.sh"
 . "$ROOT/tests/helpers/qemu_bin.sh"
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_ARM="$(qemu_bin arm)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_arm32_test.XXXXXX")"
+. "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0
@@ -29,11 +31,11 @@ run_qemu_test() {
         fail "$name (compile failed: $(cat "$TMP/$name.err"))"
         return
     fi
-    if ! readelf -h "$bin" | grep -q "Class:.*ELF32"; then
+    if ! readelf -h "$bin" | pipe_has "Class:.*ELF32"; then
         fail "$name (not ELF32)"
         return
     fi
-    if ! readelf -h "$bin" | grep -q "Machine:.*ARM"; then
+    if ! readelf -h "$bin" | pipe_has "Machine:.*ARM"; then
         fail "$name (not EM_ARM)"
         return
     fi
@@ -235,16 +237,16 @@ fn kr_ext_len(u32 s) -> u32 {
 EOF
 if "$KRC" --arch=arm32 --emit=so "$TMP/05_so.kr" -o "$TMP/libkr32.so" >/dev/null 2>"$TMP/05_so.err"; then
     SO_OK=1
-    readelf -h "$TMP/libkr32.so" | grep -q "Class:.*ELF32" || SO_OK=0
-    readelf -h "$TMP/libkr32.so" | grep -q "Type:.*DYN" || SO_OK=0
-    readelf -h "$TMP/libkr32.so" | grep -q "Machine:.*ARM" || SO_OK=0
-    readelf -l "$TMP/libkr32.so" | grep -q "GNU_STACK.*RW" || SO_OK=0
-    readelf -d "$TMP/libkr32.so" | grep -q "SYMENT.*16" || SO_OK=0
-    readelf -d "$TMP/libkr32.so" | grep -q "RELENT.*8" || SO_OK=0
-    readelf -d "$TMP/libkr32.so" | grep -q "BIND_NOW" || SO_OK=0
-    readelf --dyn-syms "$TMP/libkr32.so" | grep -q "kr_add" || SO_OK=0
-    readelf --dyn-syms "$TMP/libkr32.so" | grep -q "kr_ext_len" || SO_OK=0
-    readelf -r --use-dynamic "$TMP/libkr32.so" | grep -q "R_ARM_GLOB_DAT.*strlen" || SO_OK=0
+    readelf -h "$TMP/libkr32.so" | pipe_has "Class:.*ELF32" || SO_OK=0
+    readelf -h "$TMP/libkr32.so" | pipe_has "Type:.*DYN" || SO_OK=0
+    readelf -h "$TMP/libkr32.so" | pipe_has "Machine:.*ARM" || SO_OK=0
+    readelf -l "$TMP/libkr32.so" | pipe_has "GNU_STACK.*RW" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | pipe_has "SYMENT.*16" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | pipe_has "RELENT.*8" || SO_OK=0
+    readelf -d "$TMP/libkr32.so" | pipe_has "BIND_NOW" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkr32.so" | pipe_has "kr_add" || SO_OK=0
+    readelf --dyn-syms "$TMP/libkr32.so" | pipe_has "kr_ext_len" || SO_OK=0
+    readelf -r --use-dynamic "$TMP/libkr32.so" | pipe_has "R_ARM_GLOB_DAT.*strlen" || SO_OK=0
     if [ "$SO_OK" -eq 1 ]; then
         ok "05_elf32_so (ET_DYN, EM_ARM, R_ARM_GLOB_DAT, .dynsym, BIND_NOW)"
     else
@@ -263,18 +265,16 @@ fn ANativeActivity_onCreate(u32 activity, u32 saved, u32 saved_size) {
     __android_log_write(4, "KernRift32", "armeabi-v7a NativeActivity")
 }
 EOF
-if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-name="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
+if "$KRC" --arch=arm32 --emit=apk --apk-pkg=org.heniokhos.kr32test --apk-label="KR32" "$TMP/06_apk.kr" -o "$TMP/kr32.apk" >/dev/null 2>"$TMP/06_apk.err"; then
     APK_OK=1
-    unzip -l "$TMP/kr32.apk" | grep -q "lib/armeabi-v7a/libmain.so" || APK_OK=0
+    unzip -l "$TMP/kr32.apk" | pipe_has "lib/armeabi-v7a/libmain.so" || APK_OK=0
     unzip -p "$TMP/kr32.apk" "lib/armeabi-v7a/libmain.so" > "$TMP/extracted_libmain.so"
-    readelf -h "$TMP/extracted_libmain.so" | grep -q "Machine:.*ARM" || APK_OK=0
-    readelf -d "$TMP/extracted_libmain.so" | grep -q "liblog.so" || APK_OK=0
-    readelf -W --dyn-syms "$TMP/extracted_libmain.so" | grep -q "ANativeActivity_onCreate" || APK_OK=0
-    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
-        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr32.apk" >/dev/null 2>&1 || APK_OK=0
-    fi
+    readelf -h "$TMP/extracted_libmain.so" | pipe_has "Machine:.*ARM" || APK_OK=0
+    readelf -d "$TMP/extracted_libmain.so" | pipe_has "liblog.so" || APK_OK=0
+    readelf -W --dyn-syms "$TMP/extracted_libmain.so" | pipe_has "ANativeActivity_onCreate" || APK_OK=0
+    kr_apk_verify "$TMP/kr32.apk" || APK_OK=0
     if [ "$APK_OK" -eq 1 ]; then
-        ok "06_armeabi_v7a_apk (lib/armeabi-v7a/libmain.so, liblog.so, v2 signed)"
+        ok "06_armeabi_v7a_apk (lib/armeabi-v7a/libmain.so, liblog.so, $APK_SIG)"
     else
         fail "06_armeabi_v7a_apk (verification failed)"
     fi
@@ -423,9 +423,9 @@ EOF
 if "$KRC" --arch=arm32 -c "$TMP/10_lib.kr" -o "$TMP/10_lib.o" >/dev/null 2>"$TMP/10.err" && \
    "$KRC" --arch=arm32 -c "$TMP/10_main.kr" -o "$TMP/10_main.o" >/dev/null 2>>"$TMP/10.err"; then
     OBJ_OK=1
-    readelf -h "$TMP/10_main.o" | grep -q "Type:.*REL" || OBJ_OK=0
-    readelf -h "$TMP/10_main.o" | grep -q "Machine:.*ARM" || OBJ_OK=0
-    readelf -r "$TMP/10_main.o" | grep -q "R_ARM_CALL.*ext_calc" || OBJ_OK=0
+    readelf -h "$TMP/10_main.o" | pipe_has "Type:.*REL" || OBJ_OK=0
+    readelf -h "$TMP/10_main.o" | pipe_has "Machine:.*ARM" || OBJ_OK=0
+    readelf -r "$TMP/10_main.o" | pipe_has "R_ARM_CALL.*ext_calc" || OBJ_OK=0
     if [ "$OBJ_OK" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
         ld.lld -e main "$TMP/10_main.o" "$TMP/10_lib.o" -o "$TMP/10_linked" 2>>"$TMP/10.err" || OBJ_OK=0
         if [ "$OBJ_OK" -eq 1 ]; then
@@ -446,16 +446,14 @@ else
 fi
 
 # 11. Tri-ABI universal fat APK (arm64-v8a + armeabi-v7a + x86_64, v2 signed)
-if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-name="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
+if "$KRC" --emit=apk --apk-fat-arm32 --apk-pkg=org.heniokhos.kr32fat --apk-label="KR TriABI" "$TMP/06_apk.kr" -o "$TMP/kr_tri.apk" >/dev/null 2>"$TMP/11.err"; then
     TRI_OK=1
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/arm64-v8a/libmain.so" || TRI_OK=0
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/armeabi-v7a/libmain.so" || TRI_OK=0
-    unzip -l "$TMP/kr_tri.apk" | grep -q "lib/x86_64/libmain.so" || TRI_OK=0
-    if [ -x /home/pantelis/android-sdk/build-tools/34.0.0/apksigner ]; then
-        /home/pantelis/android-sdk/build-tools/34.0.0/apksigner verify "$TMP/kr_tri.apk" >/dev/null 2>&1 || TRI_OK=0
-    fi
+    unzip -l "$TMP/kr_tri.apk" | pipe_has "lib/arm64-v8a/libmain.so" || TRI_OK=0
+    unzip -l "$TMP/kr_tri.apk" | pipe_has "lib/armeabi-v7a/libmain.so" || TRI_OK=0
+    unzip -l "$TMP/kr_tri.apk" | pipe_has "lib/x86_64/libmain.so" || TRI_OK=0
+    kr_apk_verify "$TMP/kr_tri.apk" || TRI_OK=0
     if [ "$TRI_OK" -eq 1 ]; then
-        ok "11_tri_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64, v2 signed)"
+        ok "11_tri_abi_fat_apk (arm64-v8a + armeabi-v7a + x86_64, $APK_SIG)"
     else
         fail "11_tri_abi_fat_apk (verification failed)"
     fi
@@ -618,7 +616,7 @@ if "$KRC" --arch=arm32 --target=none --emit=image --load-addr=0x8000 "$TMP/14_ba
         set +e
         OUT14="$(timeout 3 qemu-system-arm -M virt -cpu cortex-a15 -kernel "$TMP/14_zimage.img" -nographic -serial stdio -monitor none -no-reboot </dev/null 2>/dev/null)"
         set -e
-        if printf '%s' "$OUT14" | grep -q "ARM32-BM:1000000016:F64:1414213562"; then
+        if printf '%s' "$OUT14" | pipe_has "ARM32-BM:1000000016:F64:1414213562"; then
             ok "14_baremetal_zimage (PIC flat image + zImage header + VFPv3-D16 f64 live boot on qemu-system-arm -M virt)"
         else
             fail "14_baremetal_zimage (qemu-system-arm serial='$OUT14')"

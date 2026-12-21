@@ -11,8 +11,12 @@ a64_win_exec_words
 a64_win_frame_scan
 a64_win_legacy_fold_scan
 a64_win_shape_codes
+apk_backup_windows_            # the same, apk_backup_windows_$AL_V
+apk_windows_text_              # the prefix of apk_windows_text_$AL_V, whose rows are in the corpus
+unknown_option_refused_windows_  # the same, unknown_option_refused_windows_$AL_V
 c7_leaf_harness
 c7_wine_child
+check_windows                  # tests/apk/check_windows.py
 win_builtin_set_check
 win_frame_classes
 win_frame_classes_check
@@ -40,6 +44,7 @@ decl_is_routed_win_import
 ir_a64_win_op_sp_neutral
 ir_x86_win_op_sp_neutral
 is_routed_win_import
+routed_win_import_by_name
 win_syscall_raw_refused
 
 # fixture, oracle and temporary file names
@@ -80,6 +85,8 @@ windows
 windowsBANANA
 wine
 winedbg
+wine_helper_check
+wine_start
 wineserver
 
 # SKIP-only labels: printed only when a Linux tool is missing; when they run, these rows report under other names (cpw_* rows, uefi_win64_call_ptr_placement)

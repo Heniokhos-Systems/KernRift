@@ -1,0 +1,33 @@
+// E26b: print and println of 64-bit values without an operating system: `write`
+// and `alloc` are the program's own, with the uint64 parameters the reference gives them.
+static uint8[256] got
+static uint64 at_ = 0
+static uint8[4096] heap
+fn done(uint32 code) { DONE }
+@builtin_override
+fn write(uint64 fd, uint64 buf, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n { got[at_] = load8(buf + i)  at_ = at_ + 1  i = i + 1 }
+    return n
+}
+@builtin_override
+fn alloc(uint64 n) -> uint64 { if n > 4096 { return 0 }  return heap }
+fn v(uint64 hi, uint64 lo) -> uint64 { uint64 x = hi << 32  at_ = at_ + 0  return x | lo }
+fn main() {
+    uint64 u = v(5, 1)
+    int64 s = 0 - v(0, 5)
+    println(u)
+    println(s)
+    print(v(0xFFFFFFFF, 0xFFFFFFFF), s, v(0, 7))
+    print(f" {u} {s}")
+    uint8[24] b
+    uint64 n = fmt_uint(b, v(1, 0))
+    uint64 want = "21474836481\n-5\n18446744073709551615 -5 7 21474836481 -5"
+    uint32 code = 42
+    if at_ != str_len(want) { code = 1 }
+    uint64 i = 0
+    while i < str_len(want) { uint8 c = load8(want + i)  if got[i] != c { code = 2 }  i = i + 1 }
+    if n != 10 || b[0] != 52 || b[9] != 54 { code = 3 }
+    done(code)
+    loop { }
+}

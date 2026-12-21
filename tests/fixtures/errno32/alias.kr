@@ -1,0 +1,48 @@
+// On a 32-bit target an alias of a 64-bit type is 64 bits wide, and one of f32 or f64 a float (#451).
+import "../../../std/io.kr"
+type Big = uint64
+type Big2 = Big
+type Late2 = Late
+type Off = int64
+type Word = uint32
+struct S { Big a  uint32 b  Big2 c }
+static Big g = 0
+static Late2 g2 = 0
+static Big[4] ga
+type Real = f64
+type Half = f32
+struct F { Real x  Half y  Real z }
+static Real gr
+static Real[3] gar
+
+fn one(uint64 k) -> uint64 { uint64 i = 0  while i < k { i = i + 1 }  return i }
+fn p(uint64 v) { print(v >> 32) print_str(":") print(v & 0xFFFFFFFF) print_str(" ") }
+@export fn param(Late2 a, uint32 b, Late c) -> Late { return a + b + c }
+@export fn result(uint64 a) -> Big2 { return a }
+@export fn word(uint64 a) -> Word { return a }
+@export fn off(uint32 e) -> Off { return 0 - e }
+
+fn main() -> uint32 {
+    uint64 x = one(1) * 0x500000007
+    g = x  g2 = x
+    p(g) p(g2)
+    Big2 l = x
+    S s  s.a = x  s.b = 9  s.c = x + 1
+    p(l) p(s.a) p(s.b) p(s.c)
+    p(param(x, 1, x)) p(result(x)) p(word(x))
+    ga[1] = x
+    p(ga[0]) p(ga[1]) p(ga[2])
+    l = 0
+    uint64 ptr = g_addr()
+    unsafe { *(ptr as Big) -> l }
+    p(l)
+    Off o = off(one(3))
+    print(o < 0) print_str(" ") print(sizeof(Big) + sizeof(Late2))
+    F f  f.x = 2.1  f.y = 1.5f  f.z = 3.3
+    gr = 2.1  gar[1] = 4.7
+    print_str(" ") print(gr == 2.1) print(gar[1] == 4.7) print(f.x == 2.1) print(f.y == 1.5f) print(f.z == 3.3)
+    println_str("")
+    return 42
+}
+@export fn g_addr() -> uint64 { return ga + 8 }
+type Late = uint64

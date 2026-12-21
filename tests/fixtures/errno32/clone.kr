@@ -1,0 +1,32 @@
+// E24: a thread started with clone through syscall_raw returns from it on its own stack, whose top is
+// the end of the mapping (less GAP: a call on x86 writes its arguments at [esp]): the registers must
+// come back without a read above it (#463). NR_* and GAP are filled in by the suite.
+// The exit code is 42, or 1 when the thread did not run, 2 when it had wrong values, 3 when the
+// parent lost its own.
+static uint32[1] seen
+@export fn work(uint32 a, uint32 b, uint32 c, uint32 d) {
+    uint32 sum = a
+    uint32 i = 0
+    while i < 10 { sum = sum * 3 + b * c - d  i = i + 1 }
+    seen[0] = sum
+    syscall_raw(NR_EXIT, 0, 0, 0, 0, 0, 0)
+}
+@export fn start(uint32 a, uint32 b, uint32 c, uint32 d, uint32 top) -> uint32 {
+    // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM
+    uint32 r = syscall_raw(NR_CLONE, 0x50f00, top, 0, 0, 0, 0)
+    if r == 0 { work(a, b, c, d) }
+    if a != 11 || b != 22 || c != 33 || d != 44 { return 0 }
+    return r
+}
+fn main() -> uint32 {
+    uint32 stk = syscall_raw(NR_MMAP, 0, 65536, 3, 0x22, 0 - 1, 0)
+    if start(11, 22, 33, 44, stk + 65536 - GAP) == 0 { return 3 }
+    uint64 n = 0
+    while seen[0] == 0 && n < 300000000 { n = n + 1 }
+    if seen[0] == 0 { return 1 }
+    uint32 sum = 11
+    uint32 i = 0
+    while i < 10 { sum = sum * 3 + 682  i = i + 1 }
+    if seen[0] != sum { return 2 }
+    return 42
+}

@@ -6,12 +6,12 @@
 # Touches:
 #   packaging/aur/PKGBUILD        pkgver + per-arch sha256sums arrays
 #   packaging/aur/.SRCINFO        regenerated from the PKGBUILD
-#   packaging/homebrew/kernrift.rb  version + the eight binary sha256s + the test
+#   packaging/homebrew/kernrift.rb  version + the eight binary sha256s + kr.sh's + the test
 #   bucket/kernrift.json          version + both Windows zip urls and hashes
 #
 # Binary hashes come from the release's own SHA256SUMS asset, so they are the
 # hashes of the artifacts users actually download -- not of a local rebuild that
-# merely ought to match. std/*.kr hashes are computed from the working tree,
+# merely ought to match. std/*.kr and packaging/kr.sh hashes are computed from the working tree,
 # which is what raw.githubusercontent serves for the same tag.
 #
 # The release must already be published; SHA256SUMS is produced by release.yml.
@@ -23,9 +23,9 @@ cd "$ROOT"
 
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
-    VERSION=$(grep -oE 'krc [0-9]+\.[0-9]+\.[0-9]+ \(KernRift' src/main.kr | head -1 | awk '{print $2}')
+    VERSION=$(grep -oE 'krc [0-9]+\.[0-9]+\.[0-9]+ \(KernRift' src/main.kr | awk 'NR == 1 {print $2}')
 fi
-if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "FAIL: could not determine a version (got '$VERSION'); pass one explicitly" >&2
     exit 1
 fi
@@ -34,10 +34,16 @@ echo "=== updating packaging manifests to v$VERSION ==="
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# SUMS_FILE=<path>: use that SHA256SUMS instead of downloading the release's (the suite's offline row,
+# packaging_manifests_install_wrapper; release.yml never sets it).
+if [ -n "${SUMS_FILE:-}" ]; then
+    cp "$SUMS_FILE" "$TMP/SHA256SUMS"
+else
 curl --fail --location --silent --show-error \
      --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
      -o "$TMP/SHA256SUMS" \
      "https://github.com/$REPO/releases/download/v$VERSION/SHA256SUMS"
+fi
 
 # A 404 page saved as SHA256SUMS would sail through the rewrite and poison every
 # manifest with garbage hashes, so require the entries we depend on.
@@ -84,8 +90,13 @@ std = sorted(f[:-3] for f in os.listdir('std') if f.endswith('.kr'))
 assert len(std) >= 30, f'only {len(std)} std modules found -- refusing to write a short manifest'
 s = re.sub(r'^_std=\(.*?\)$', '_std=(' + ' '.join(std) + ')', s, count=1, flags=re.M)
 
+# Every POSIX channel installs the `make install` layout: `kr` is packaging/kr.sh (the wrapper that runs
+# kr-bin and handles the Termux exec fallback), `kr-bin` is the runner. kr.sh comes from the tag like std/,
+# so it is hashed from this tree. (Scoop / winget install kr.exe, the PE runner: the wrapper is a POSIX
+# script and does not apply on Windows.)
+krsh_hash = sha_local('packaging/kr.sh')
 def sums_block(arch_krc, arch_kr):
-    rows = [(sums[arch_krc], 'krc'), (sums[arch_kr], 'kr')]
+    rows = [(sums[arch_krc], 'krc'), (sums[arch_kr], 'kr-bin'), (krsh_hash, 'kr.sh')]
     for m in std:
         rows.append((sha_local(f'std/{m}.kr'), m))
     rows.append((sums['LICENSE'], 'LICENSE'))
@@ -96,7 +107,8 @@ def sums_block(arch_krc, arch_kr):
 # short and the two arrays different lengths -- makepkg rejects that outright,
 # which is the good failure, but the manifest would still be wrong.
 def src_block(krc_asset, kr_asset):
-    rows = [f'    "krc::${{_base}}/{krc_asset}"', f'    "kr::${{_base}}/{kr_asset}"']
+    rows = [f'    "krc::${{_base}}/{krc_asset}"', f'    "kr-bin::${{_base}}/{kr_asset}"',
+            '    "kr.sh::${_raw}/packaging/kr.sh"']
     for m in std:
         rows.append(f'    "{m}.kr::${{_raw}}/std/{m}.kr"')
     rows.append('    "LICENSE::${_raw}/LICENSE"')
@@ -159,6 +171,10 @@ pat = re.compile(
     r'(?P<gap>\s*\n\s*)(?P<ind>)sha256 "[0-9a-f]{64}"')
 s, n = pat.subn(fix_pair, s)
 assert n == 8, f'expected 8 homebrew url/sha256 pairs, rewrote {n}'
+# the kr_sh resource (packaging/kr.sh from the tag): its hash is the tree's
+s, n = re.subn(r'(url "#\{RAW\}/packaging/kr\.sh"\s*\n\s*)sha256 "[0-9a-f]{64}"',
+               lambda m_: m_.group(1) + f'sha256 "{krsh_hash}"', s)
+assert n == 1, f'expected 1 homebrew kr_sh resource, rewrote {n}'
 open(p, 'w').write(s); changed.append(p)
 
 # --- Scoop bucket -------------------------------------------------------
@@ -190,6 +206,7 @@ bash -c '
     printf "\turl = %s\n" "$url"
     for a in "${arch[@]}"; do printf "\tarch = %s\n" "$a"; done
     for l in "${license[@]}"; do printf "\tlicense = %s\n" "$l"; done
+    for d in "${depends[@]}"; do printf "\tdepends = %s\n" "$d"; done
     for pr in "${provides[@]}"; do printf "\tprovides = %s\n" "$pr"; done
     for o in "${options[@]}"; do printf "\toptions = %s\n" "$o"; done
     for x in "${source_x86_64[@]}"; do printf "\tsource_x86_64 = %s\n" "$x"; done

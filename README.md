@@ -45,7 +45,7 @@ wins.
 
 | Target | Status | What was actually run |
 |---|---|---|
-| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5159-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
+| Linux x86_64 | 🔵 CI-verified | Self-compiles to a bootstrap fixed point; the full **5233-test** suite runs, and every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). This is the primary development target. |
 | Linux ARM64 | 🔵 CI-verified | Self-compiles to a fixed point; suite runs on a native ARM64 runner. |
 | Windows x86_64 | 🔵 CI-verified + hardware | Self-compile chain on a `windows-latest` runner every push. Also verified 2026-08-14 on a physical **Intel Core Ultra 9 275HX / Windows 11 Pro** laptop: the compiler rebuilt its own source twice on the machine and stages 1-3 are byte-identical (`sha256 5b21ae16…`), with the laptop-built compiler then compiling and running a program correctly. |
 | Windows ARM64 | 🔵 CI-verified | Self-compile chain through a fixed point on a `windows-11-arm` runner. |
@@ -73,12 +73,12 @@ QEMU.
 
 | Target | Status | Detail |
 |---|---|---|
-| ARM32 (`--arch=arm32`) | 🟢 Real hardware + CI (self-hosting) | ARMv7-A A32 EABI5 + VFPv3-D16 (`f32` and hardware `f64`) + `ldrex`/`strex` atomics + `u64`/`i64` legalization (`umull`) + AAPCS32 C struct-by-value ABI. Emits Linux ELF32 executables, headerless bare-metal flat binaries (`--target=none --emit=image`, PIC, optional ARM Linux zImage `--image-header` + VFPv3-enabling `--stack-top=` boot stub), `Elf32` `.o` (`R_ARM_CALL`), `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), and zero-Java `armeabi-v7a` APKs (standalone or via `--apk-fat-arm32` / `--apk-fat-all`). Verified **15/15** under `qemu-arm` + `qemu-system-arm -M virt` (bare-metal zImage boot with VFPv3 `f64` over PL011) + `ld.lld` + `apksigner`, bidirectional `clang`+`ld.lld` AAPCS32 C ABI, CI `test-32bit` (`make test-32bit` + cross-compiled `krc_arm32 --version`), AND live on physical **Raspberry Pi** and **Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16 / SDK 36)**: 3-stage bit-exact `-O1` self-compilation fixed point (`krc_arm32 == krc3 == krc4`, `3.10 s` on Pi / `3.65 s` on Watch 7), Android 16 Bionic 32-bit `dlopen()` of `--emit=so`, and a zero-Java `armeabi-v7a` `ANativeActivity` APK rendering `480×480` RGBA frames in 3 ms/frame. `f16` refused. |
+| ARM32 (`--arch=arm32`) | 🟢 Real hardware + CI (self-hosting) | ARMv7-A A32 EABI5 + VFPv3-D16 (`f32` and hardware `f64`) + `ldrex`/`strex` atomics + `u64`/`i64` legalization (`umull`) + AAPCS32 C struct-by-value ABI. Emits Linux ELF32 executables, headerless bare-metal flat binaries (`--target=none --emit=image`, PIC, optional ARM Linux zImage `--image-header` + VFPv3-enabling `--stack-top=` boot stub), `Elf32` `.o` (`R_ARM_CALL`), `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), and zero-Java `armeabi-v7a` APKs (standalone or via `--apk-fat-arm32` / `--apk-fat-all`). Verified **15/15** under `qemu-arm` + `qemu-system-arm -M virt` (bare-metal zImage boot with VFPv3 `f64` over PL011) + `ld.lld` + `apksigner`, bidirectional `clang`+`ld.lld` AAPCS32 C ABI, CI `test-32bit` (`make test-32bit` + cross-compiled `krc_arm32 --version`), AND live on physical **Raspberry Pi** and **Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16 / SDK 36)**: 3-stage bit-exact self-compilation fixed point (`krc_arm32 == krc3 == krc4`, `3.10 s` on Pi / `3.65 s` on Watch 7), Android 16 Bionic 32-bit `dlopen()` of `--emit=so`, and a zero-Java `armeabi-v7a` `ANativeActivity` APK rendering `480×480` RGBA frames in 3 ms/frame. `f16` refused. |
 | x86 (`--arch=x86`) | 🟢 Native Linux + Wine + CI (self-hosting) | IA-32 / i686 + SSE2 (`f32` and hardware `f64`) + hardware `lock` atomics + `u64`/`i64` legalization (`mul`) + Linux i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Emits Linux ELF32 executables, headerless bare-metal flat binaries (`--target=none --emit=image`, PIC, optional 32-bit Multiboot1 + SSE2-enabling `--stack-top=` boot stub), `Elf32` `.o` (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`), zero-Java Android `lib/x86/libmain.so` APKs (`--apk-fat-all`), and Win32 `PE32` (`0x010B`, 12-import `KERNEL32.DLL` IAT: `VirtualAlloc`, `CreateFileA`, `ReadFile`, `WriteFile`, `GetFileSize`, `CloseHandle`, `GetTickCount`, `GetCommandLineA`, `GetModuleFileNameA`, `ExitProcess`). Verified **18/18** natively on Linux 7.0 (`CONFIG_IA32_EMULATION=y`) + `qemu-i386` + `qemu-system-i386 -kernel` (bare-metal Multiboot1 boot with SSE2 `f64` over COM1) + `ld.lld -m elf_i386` + live native `dlopen()` + live Win32 PE32 execution under Wine + bidirectional `clang`+`ld.lld` i386 SysV C ABI, plus **3-stage bit-exact self-compilation fixed points on both Linux IA-32** (`1.96 s`, enforced in CI `test-32bit`) **and Win32 PE32 under Wine** (`krc_win32.exe == krc3 == krc4`, `6.36 MiB`, `6.07 s`). Android `x86` APK is verified with `readelf` + `apksigner` (**no physical x86 Android device**); `f16` refused. |
 | ESP32 (`--target=esp32`) | 🟢 Real hardware | `examples/esp32/hello.kr` boots from flash on an ESP32-D0WD-V3 and prints over UART0. Hardware LX6 FPU `f32` (with IEEE-754 `±0.0f` guards), hardware `S32C1I` dual-core SMP atomics (200k concurrent Core 0 + Core 1 `atomic_add` + 100k CAS spinlock verified with zero lost updates), `u64`/`i64` legalization (`muluh`, `fib64(50)` verified live), and freestanding stack-allocated `struct`s verified live on a physical `ESP32-D0WD-V3 (rev v3.1)` over UART0. |
 | Xtensa LX6 | 🟢 Real hardware | The backend behind the ESP32 row. Freestanding blobs flashed to real boards have carried downstream projects — including **CarRift**, an ESP32 CAN interface whose KernRift firmware drives a real TI VP230 transceiver, putting actual CANH/CANL on the wire at 500 kbit/s and round-tripping frames, verified 9 resets out of 9 on an ESP32-D0WD-V3. (Bench-validated at the target vehicle's bit rate; it has not yet been attached to a live vehicle bus.) Hosted ELF emission and `-c` relocatables are refused (`not yet implemented`), and neither is on the path to an MCU: you flash a blob, you do not link objects against an OS that isn't there. `f16`/`f64` refused. |
-| riscv32 (RV32IMAFD) | 🟡 QEMU + `clang` C ABI + CI | Hosted Linux ELF32, `--freestanding` flat blobs, and `Elf32` `.o` relocatables. Supports RV32M/A/F/D (hardware `f32` + hardware `f64` + `amoswap`/`amoadd`/`lr.w`/`sc.w` atomics), `u64`/`i64` legalization (`mulhu`), `SYS_clock_gettime64` `time_ns()`, and full ILP32 C struct-by-value ABI (**#307 closed**, verified bidirectionally against `clang` + `ld.lld` under `qemu-riscv32`). Differential-tested 68/68 across `-O1`/`-O0`/`--no-coalesce` against the `x86_64` oracle plus 8/8 in `run_rv32f_structs_tests.sh` (`make test-32bit`, CI `test-32bit`). Verified under `qemu-riscv32` only (**no physical RV32 hardware**); `--emit=so` and `f16` refused. |
-| **The standard library on 32-bit targets** | 🟡 Partial (freestanding / 64-bit host split) | `u64`/`i64` legalization lifted the blanket 64-bit integer refusal, so freestanding hardware modules such as `std/uart_pl011.kr` now compile on `riscv32` and `xtensa`. Most of the 56 `std/` modules still target 64-bit OS syscalls, so hosted 32-bit programs primarily use builtins and fixed-size types. |
+| riscv32 (RV32IMAFD) | 🟡 QEMU + `clang` C ABI + CI | Hosted Linux ELF32, `--freestanding` flat blobs, and `Elf32` `.o` relocatables. Supports RV32M/A/F/D (hardware `f32` + hardware `f64` + `amoswap`/`amoadd`/`lr.w`/`sc.w` atomics), `u64`/`i64` legalization (`mulhu`), `SYS_clock_gettime64` `time_ns()`, and full ILP32 C struct-by-value ABI (**#307 closed**, verified bidirectionally against `clang` + `ld.lld` under `qemu-riscv32`). Differential-tested 68/68 across the default, `--O0` and `--no-coalesce` against the `x86_64` oracle plus 8/8 in `run_rv32f_structs_tests.sh` (`make test-32bit`, CI `test-32bit`). Verified under `qemu-riscv32` only (**no physical RV32 hardware**); `--emit=so` and `f16` refused. |
+| **The standard library on 32-bit targets** | 🟡 Partial | Of the 56 `std/` modules, 40 compile for `arm32`, 41 for `x86` and 40 for `riscv32` ([table](#standard-library)). That is a compile check: on 32-bit targets `std/sys.kr`, for one, returns `-ENOSYS` for most of its calls. `xtensa` is not measured (it has no `-c` objects); `std/uart_pl011.kr` compiles there. |
 
 So the general-purpose, library-backed, CI-gated coverage of this compiler is
 **x86_64 and ARM64**. The 32-bit backends cover **ARM32** (self-hosting on
@@ -125,7 +125,13 @@ v2.10.0 also fixed a long list of silent miscompiles, the worst of which made `b
 - **Multi-return** — `return (a, b)` and `(u64 x, u64 y) = call()` for 2-tuple destructuring.
 - **Inline asm I/O** — `asm { "rdtsc" } out(rax -> lo, rdx -> hi)` with in/out/clobbers clauses.
 - **Fat binaries** — default output is a `.krbo` with 8 platform slices (BCJ+LZ-Rift compressed). The `kr` runner extracts and executes the right slice at startup.
-- **Zero dependencies at runtime** — static executables, no libc, no dynamic linker.
+- **Zero dependencies at runtime** — static executables, no libc, no dynamic linker on Linux and bare metal; a
+  64-bit Windows executable imports kernel32, ws2_32 and bcrypt (with `--minimal-imports`, only those it calls) and
+  a Win32 (`--arch=x86`) one only kernel32, bound by the system loader.
+  A `.so`, an APK and a macOS executable that calls an `extern fn` are bound by the platform's own dynamic linker.
+- **Windows imports** — on x86_64 and arm64, a call to a known kernel32 / ws2_32 / bcrypt function is bound by the Windows loader
+  through the import table (no linker); `LoadLibraryA` / `GetProcAddress` load any other DLL at run time;
+  `--minimal-imports` lists only the DLLs an image calls.
 - **Kernel-first primitives** — `device` blocks for typed MMIO, `load/store/vload/vstore` builtins for clean pointer access, inline assembly with a large instruction table, signed comparisons, bitfield ops, atomic operations, `--freestanding` mode.
 - **Clean pointer syntax** — `store32(addr, val)` and `load64(addr)` instead of the verbose `unsafe { *(addr as uint32) = val }` form.
 - **Slice parameters** — `fn foo([u8] data)` with `data.len` for buffer-processing functions. It is sugar for a `(ptr, len)` pair, so the **caller passes two arguments**: `foo(buf, 4)`.
@@ -175,6 +181,7 @@ krc --emit=lkm driver.kr -o driver.ko
 krc --arch=x86_64 --target=linux --emit=so lib.kr -o libfoo.so
 krc --emit=apk --apk-fat --apk-pkg=org.example.app --apk-label="MyApp" \
     --apk-media-service --apk-asset=data.bin:assets/data.bin app.kr -o MyApp.apk
+# The first APK makes your signing key, ~/.config/kernrift/apk-signing.key. Back it up: without it you cannot update your apps.
 
 # macOS Apple Silicon (self-signed LC_CODE_SIGNATURE + DYLD_CHAINED_FIXUPS)
 krc --arch=arm64 --target=macos app.kr -o app_macos_arm64
@@ -189,15 +196,15 @@ krc check module.kr
 krc lc program.kr
 ```
 
-### Self-compilation (about 500 000 tokens, 320 000 AST nodes, 4.4 MiB of source)
+### Self-compilation (about 510 000 tokens, 330 000 AST nodes, 4.5 MiB of source)
 
-The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5159 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.11.0 either.
+The compiler emits binaries for all 8 targets. CI verifies the **bootstrap fixed point (krc3 == krc4) and the full suite natively on Linux x86_64 and Linux ARM64** (**5233 tests**; on this tree every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160)). Windows and macOS are exercised on real `windows-latest`, `windows-11-arm`, `macos-26` and `macos-26-intel` runners. The **Android** jobs are the weak link: they run PIE ELFs under the **glibc** loader on Linux, never bionic and never a device. See the per-target table for what each one actually ran. The sizes below are measured from this commit and pinned by a test row (rounded so ordinary commits do not move them); the timings are host-dependent, from an AMD Ryzen 9 7900X, and not pinned — see [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for the gcc / rustc comparisons — note that file is a **v2.8.33 run from 2026-07-28** and has not been re-run for v2.12.0 either.
 
 | Target | Legacy codegen | IR codegen (default) | IR vs legacy |
 |--------|---------------:|---------------------:|-------------:|
-| linux   x86_64 ELF    |  ~453 ms / 2.9 MiB | ~654 ms / 1.8 MiB | **−36 %** size |
-| linux   arm64  ELF    |  ~440 ms / 2.5 MiB | ~663 ms / 1.5 MiB | **−39 %** size |
-| **Fat binary (all 8)**| — | **~4.07 s / 6.9 MiB** | (IR all 8 slices) |
+| linux   x86_64 ELF    |  ~453 ms / 3.0 MiB | ~654 ms / 1.9 MiB | **−36 %** size |
+| linux   arm64  ELF    |  ~440 ms / 2.6 MiB | ~663 ms / 1.6 MiB | **−39 %** size |
+| **Fat binary (all 8)**| — | **~4.07 s / 7.1 MiB** | (IR all 8 slices) |
 
 The IR path now produces smaller binaries than legacy on both architectures. Two things landed since v2.8.8 to flip the size story: a partial used-callee-save prologue + cross-register spill-reload peephole (v2.8.21 RA work), and v2.8.24's Briggs/George copy coalescer. The function inliner (v2.8.24) also folds pure single-expression callees so DCE can drop the originals.
 
@@ -219,12 +226,14 @@ echo "deb [signed-by=/usr/share/keyrings/kernrift-archive-keyring.gpg] https://a
 sudo apt update && sudo apt install kernrift
 ```
 
+From v2.12.0 the package also provides `krc` and `kr`, so `sudo apt install krc` installs the same package.
+
 (If you previously used the install script above, its copies in
 `~/.local/bin` will **shadow** the packaged ones — `apt install` succeeds and
 `krc --version` still reports the older version. Run `which krc` and
 `which kr` to check: both should print `/usr/bin/…`. If they point at
-`~/.local/bin`, remove `~/.local/bin/krc`, `~/.local/bin/kr` and
-`~/.local/share/kernrift/` so the package's binaries and its
+`~/.local/bin`, remove `~/.local/bin/krc`, `~/.local/bin/kr` (and
+`~/.local/bin/kr-bin`, if there is one) and `~/.local/share/kernrift/` so the package's binaries and its
 `/usr/share/kernrift/std` are the ones in use.)
 
 **Arch Linux** — AUR (amd64 + arm64):
@@ -236,6 +245,10 @@ yay -S kernrift
 ```bash
 brew install heniokhos-systems/kernrift/kernrift
 ```
+
+From v2.12.1 the packages (apt, AUR, Homebrew) install the `make install` layout: `kr` is a small
+bash wrapper (`packaging/kr.sh`) that runs the runner, `kr-bin`, installed beside it. The Windows packages install
+`kr.exe`.
 
 **Windows** — `winget` (recommended):
 ```powershell
@@ -259,7 +272,7 @@ cargo install --git https://github.com/Heniokhos-Systems/KernRift-bootstrap kern
 make build && make install
 ```
 
-This installs `krc` and `kr` to `~/.local/bin/` and the standard library to `~/.local/share/kernrift/`. On Windows, the installer puts `krc.exe` and `kr.exe` into `%LOCALAPPDATA%\KernRift\bin\`.
+This installs `krc`, `kr` (the wrapper) and `kr-bin` (the runner) to `~/.local/bin/` and the standard library to `~/.local/share/kernrift/`. On Windows, the installer puts `krc.exe` and `kr.exe` into `%LOCALAPPDATA%\KernRift\bin\`.
 
 ## Language
 
@@ -409,15 +422,16 @@ Compiler intrinsics — no imports needed.
 
 ## Standard Library
 
-55 modules, 731 functions, 12 176 lines in `std/`. The table below covers the
-19 general-purpose ones; the other 36 are the bare-metal drivers added for the
+56 modules, 781 functions, 13 026 lines in `std/`. The table below covers the
+19 general-purpose ones; the other 37 are the bare-metal drivers added for the
 boot work (`vga_text`, `serial`, `uart_16550`, `uart_pl011`, `ps2`, `mouse`,
 `pci`, `pci_core`, `pci_ecam`, `pci_port`, `idt`, `x86`, `ramfb`, `fw_cfg`,
 `fw_cfg_mmio`, `console`, `cstr`, `heap_bump`, `gzip`), the thirteen AMD GPU
 bring-up modules (`gc_init`, `gmc`, `gmc_constants`, `gpu_activate`,
 `gpu_cp_load`, `gpu_imu_load`, `gpu_mes_load`, `gpu_mes_queue`, `gpu_navi32`,
 `gpu_pm4`, `gpu_portable`, `gpu_queue`, `gpu_rlc_load`), the portable system
-layer (`sys`, `args`, `win32`) and `apexrift`, and are
+layer (`sys`, `args`, `win32`), `apexrift` and `android` (the NDK / EGL / AAudio
+bindings `--emit=apk` programs use), and are
 **not yet written up** in
 [docs/STDLIB.md](docs/STDLIB.md) — read the source for those.
 
@@ -435,13 +449,28 @@ layer (`sys`, `args`, `win32`) and `apexrift`, and are
 | `std/fixedpoint.kr` | 16.16 fixed-point math |
 | `std/memfast.kr` | Fast block memory ops |
 | `std/fb.kr` | Framebuffer primitives |
-| `std/font.kr` | 8x16 bitmap font renderer |
-| `std/widget.kr` | UI widgets: panel, label, button, progress bar, text field |
+| `std/font.kr` | 8x16 bitmap font renderer. Does not compile for `arm32`, `x86` and `riscv32`. |
+| `std/widget.kr` | UI widgets: panel, label, button, progress bar, text field. Does not compile for `arm32`, `x86` and `riscv32`. |
 | `std/time.kr` | `time_now`, `time_sleep_ns`, `time_sleep_ms`, `time_elapsed` |
 | `std/log.kr` | `log_set_level`, `log_debug`, `log_info`, `log_warn`, `log_error`, `log_info_kv`, `log_error_int` |
 | `std/math_float.kr` | `sqrt`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `floor`, `ceil`, `abs_f`, `fmt_f64`, `fmt_f32`, `f64_pi`, `f64_e` |
 | `std/net.kr` | `net_socket`, `net_bind`, `net_listen`, `net_accept`, `net_connect`, `net_send`, `net_recv`, `net_close`, `net_setsockopt`, `net_htons`, `net_htonl`, `net_addr_ipv4` (Linux, Android, Windows; delegates to `sys.kr`) |
-| `std/sha256.kr` | `sha256_init`, `sha256_update`, `sha256_final`, `sha256_hash` — FIPS 180-4, streaming. **Host-only**: every declaration is `u64`, so it does not compile for riscv32/xtensa. |
+| `std/sha256.kr` | `sha256_init`, `sha256_update`, `sha256_final`, `sha256_hash` — FIPS 180-4, streaming. |
+
+**Which modules compile for which architecture.** "Compiles", not "works": no function is run by this check.
+
+| Architecture | Modules that compile | x86_64-only | Do not compile |
+|---|---|---|---|
+| `x86_64` | 56 of 56 | 0 | — |
+| `arm64` | 43 of 56 | 13 | — |
+| `arm32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
+| `x86` | 41 of 56 | 13 | `font`, `widget` |
+| `riscv32` | 40 of 56 | 13 | `font`, `gc_init`, `widget` |
+
+x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
+
+Measured by `scripts/std-arch-table.py`: each module compiled to an object file (`-c`) with every function kept,
+together with the modules whose functions it calls. The x86_64-only ones use x86_64 registers in inline assembly.
 
 Import with `import "std/string.kr"` etc. The compiler searches `~/.local/share/kernrift/` automatically.
 
@@ -458,7 +487,7 @@ See the [`examples/`](examples/) directory for runnable programs covering every 
 
 ## Architecture
 
-About 103 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.8 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.5 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5159 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.11.0 either).
+About 105 000 lines of KernRift across the 37 source files the compiler is built from, plus 56 stdlib modules (about 13 000 lines). Self-compiles to a 1.9 MiB x86_64 native binary in ~0.65 s (IR, default), a 1.6 MiB ARM64 binary, or an 8-slice fat binary (BCJ + LZ-Rift compression) in ~4.07 s on an AMD Ryzen 9 7900X. **5233 tests** run on this tree; every row passes but the 1 known red row listed in `tests/pe_unwind_known_reds.lst` (#160). Bootstrap fixed point is verified **natively on Linux x86_64, Linux ARM64, and a physical Android ARM64 handset**; Windows and macOS run their own chains on real runners. Android x86_64 is the one target executed only under a glibc loader on Linux. See [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) for micro-benchmarks vs gcc / rustc and peak-memory numbers (a v2.8.33 run, not re-measured for v2.12.0 either).
 
 | File | Purpose |
 |------|---------|
@@ -480,7 +509,7 @@ About 103 000 lines of KernRift across the 37 source files the compiler is built
 | `bcj.kr` | BCJ filters (x86_64 + AArch64) for compression |
 | `format_*.kr` | ELF, Mach-O, PE, AR, KRBO, KrboFat, esp-image, ARX |
 | `runner.kr` | `kr` — fat-binary slice extractor / launcher |
-| `std/*.kr` | Standard library (55 modules, 731 functions, 12 176 lines) |
+| `std/*.kr` | Standard library (56 modules, 781 functions, 13 026 lines) |
 
 ## Bootstrap
 
@@ -499,7 +528,7 @@ a thing works, that column says who watched it work.
 
 | Platform | Compile | Run | Self-host | File I/O | How it is checked |
 |----------|---------|-----|-----------|----------|-------------------|
-| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5159-test suite |
+| Linux x86_64 | ✅ | ✅ | ✅ | ✅ | CI, native runner; bootstrap fixed point + full 5233-test suite |
 | Linux ARM64 | ✅ | ✅ | ✅ | ✅ | CI, native ARM64 runner; bootstrap fixed point |
 | Windows x86_64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-latest`; self-compile chain |
 | Windows ARM64 | ✅ | ✅ | ✅ | ✅ | CI, `windows-11-arm`; self-compile chain to fixed point |
@@ -535,7 +564,7 @@ exercises the feature.
 | `.o` relocatable (`-c`) + C struct-by-value ABI | Yes | Yes (`R_ARM_CALL`, AAPCS32 verified vs `clang`) | Yes (`R_386_PC32`, i386 SysV verified vs `clang`) | Yes (ILP32 **#307 closed**, verified vs `clang`) | **No** |
 | Bare-metal flat binary (`--emit=image` / raw) | Yes (Multiboot1 / arm64 Image / UEFI / reset-vector) | **Yes** (`--emit=image` PIC + zImage `--image-header` + VFPv3 stub, `qemu-system-arm` verified) | **Yes** (`--emit=image` PIC + Multiboot1 + SSE2 stub, `qemu-system-i386` verified) | **Yes** (`--freestanding` raw flat binary, `qemu-system-riscv32` verified) | **Yes** (`--freestanding` lx60 ELF / `--target=esp32` esp-image) |
 | Self-hosting fixed point (`krc3 == krc4`) | Yes (CI + HW) | **Yes** (Pi `3.10 s`, Watch 7 `3.65 s`, Moto G22, Lenovo A6020a41) | **Yes** (Linux `1.96 s` + Win32 Wine `6.07 s` + CI `test-32bit`) | Not yet tested | **No** (320 KiB SRAM) |
-| `std/` modules | Yes (56 modules) | Partial (freestanding HW modules compile; 64-bit OS modules target 64-bit) | Partial | Partial (`std/uart_pl011.kr` compiles) | Partial (`std/uart_pl011.kr` compiles) |
+| `std/` modules that compile ([table](#standard-library)) | 56 / 43 of 56 | 40 of 56 | 41 of 56 | 40 of 56 | Not measured (`std/uart_pl011.kr` compiles) |
 
 The remaining limitations are hard compile errors, not silent miscompiles:
 
@@ -548,9 +577,8 @@ The remaining limitations are hard compile errors, not silent miscompiles:
 - **64-bit integers (`u64` / `i64`):** Legalized target-independently via
   `ir_legalize_i64()` into `(lo, hi)` 32-bit register pairs (plus 1-instruction
   `IR_MULHU`) on all four 32-bit backends, with zero impact on 64-bit codegen.
-  Because `u64` is no longer refused, freestanding hardware modules such as
-  `std/uart_pl011.kr` compile on `riscv32`/`xtensa`; OS-bound 64-bit `std/`
-  modules still target 64-bit hosts.
+  Because `u64` is no longer refused, 40 to 41 of the 56 `std/` modules compile for
+  `arm32`, `x86` and `riscv32` ([table](#standard-library)).
 - **No `alloc()` when freestanding (structs ≤ 4 KiB work on the stack).** Local
   structs, struct literals, and struct arrays up to 4096 bytes lower to
   stack-allocated `IR_STACK_ADDR` when `--freestanding` is active, so they work

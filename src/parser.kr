@@ -1227,6 +1227,7 @@ fn parser_init(uint64 tokens, uint64 count_val) {
     p_last_err_pos = 0xFFFFFFFF
     p_fence_end = 0
     p_alias_types()
+    p_wide_aliases()
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1341,138 @@ fn p_alias_run_len(uint64 i) -> uint64 {
 // FStrEnd 102 closes; an interpolation's tokens lie between them).
 static uint64 p_alias_in_fstr = 0
 
+// The `type` declaration whose uses are looked for (its NAME token), or 0 for
+// the built-in `byte`/`addr`. The uses of a declared alias are found as the
+// parser finds them, without regard to lines (p_alias_type_pos).
+static uint64 p_alias_decl = 0
+
+// What the walk in p_wide_alias_uses has passed, so that a use needs no search
+// back: the kind (72, 73) of the `struct` or `enum` whose body it is in, or 0;
+// where the next field of that struct starts; the end of the function whose
+// type parameter hides the alias; and a word of the last run of words that
+// starts a statement (p_alias_type_pos), or 0.
+static uint64 p_alias_body = 0
+static uint64 p_alias_field = 0
+static uint64 p_alias_hidden = 0
+static uint64 p_alias_slot = 0
+
+// The NAME tokens of all `struct` and `type` declarations, in order.
+static uint64 p_type_names = 0
+static uint64 p_type_name_count = 0
+
+fn p_collect_type_names() {
+    uint64 pass = 0
+    while pass < 2 {
+        uint64 n = 0
+        uint64 d = 1
+        while d < p_tok_count {
+            uint64 k = tok_kind_at(d - 1)
+            if k == 72 || k == 89 {
+                if pass == 1 { store32(p_type_names + n * 4, d) }
+                n = n + 1
+            }
+            d = d + 1
+        }
+        if pass == 0 { p_type_names = alloc(n * 4 + 4) }
+        p_type_name_count = n
+        pass = pass + 1
+    }
+}
+
+// 1 when token i is a type for parse_stmt: a keyword, or a name that a `struct`
+// or a `type` above it declares.
+fn p_is_type_word(uint64 i) -> uint64 {
+    uint64 ik = tok_kind_at(i)
+    if ik != 1 { return is_type_keyword(ik) }
+    uint64 st = src_ptr + tok_start_at(i)
+    uint64 n = tok_len_at(i)
+    uint64 t = 0
+    while t < p_type_name_count {
+        uint64 d = load32(p_type_names + t * 4)
+        if d >= i { return 0 }
+        if p_tok_is(d, st, n) != 0 { return 1 }
+        t = t + 1
+    }
+    return 0
+}
+
+// 1 when a `struct` has the name at token i. It wins over an alias of that name.
+fn p_is_struct_name(uint64 i) -> uint64 {
+    uint64 st = src_ptr + tok_start_at(i)
+    uint64 n = tok_len_at(i)
+    uint64 t = 0
+    while t < p_type_name_count {
+        uint64 d = load32(p_type_names + t * 4)
+        if tok_kind_at(d - 1) == 72 && p_tok_is(d, st, n) != 0 { return 1 }
+        t = t + 1
+    }
+    return 0
+}
+
+// The token after the word at i and a `[...]` that belongs to it.
+fn p_word_end(uint64 i) -> uint64 {
+    uint64 j = i + 1
+    if tok_kind_at(j) != 14 { return j }
+    uint64 depth = 0
+    while j < p_tok_count {
+        uint64 k = tok_kind_at(j)
+        j = j + 1
+        if k == 14 { depth = depth + 1 }
+        if k == 15 {
+            depth = depth - 1
+            if depth == 0 { break }
+        }
+    }
+    return j
+}
+
+// #451: 1 when the declared alias at token i stands where the parser takes a
+// type. A line break means nothing to it, so go back over the words (names, type
+// keywords, each with its `[...]`) to the token before them, and from there
+// forward as parse_stmt does. After `static`, `const`, `(` and `,` there is one
+// TYPE NAME only. Elsewhere: the operand that token waits for, if any, then
+// statements: TYPE NAME, or a name alone. An alias declared further down is no
+// type in a statement.
+fn p_alias_type_pos(uint64 i) -> uint64 {
+    uint64 s = i
+    while s > 0 && s != p_alias_slot {
+        uint64 w = s - 1
+        if tok_kind_at(w) == 15 {
+            uint64 depth = 0
+            while w > 0 {
+                uint64 gk = tok_kind_at(w)
+                if gk == 15 { depth = depth + 1 }
+                if gk == 14 { depth = depth - 1 }
+                if depth == 0 { break }
+                w = w - 1
+            }
+            if w == 0 { break }
+            w = w - 1
+        }
+        uint64 wk = tok_kind_at(w)
+        if wk != 1 && is_type_keyword(wk) == 0 { break }
+        s = w
+    }
+    uint64 p = s
+    if s == 0 || s != p_alias_slot {
+        uint64 before = 12
+        if s > 0 { before = tok_kind_at(s - 1) }
+        if before == 70 || before == 71 || before == 10 || before == 16 { return 1 }
+        if p_alias_value_ctx(before) != 0 { p = p_word_end(p) }
+    }
+    while p < i {
+        p_alias_slot = p
+        uint64 t = p_is_type_word(p)
+        p = p_word_end(p)
+        if t != 0 {
+            if p == i { return 0 }
+            p = p + 1
+        }
+    }
+    if p == i { p_alias_slot = p }
+    return p == i && p_alias_decl < i
+}
+
 fn p_alias_is_type(uint64 i) -> uint64 {
     uint64 pk = 12                              // as if after `{`: statement start
     if i > 0 { pk = tok_kind_at(i - 1) }
@@ -1367,14 +1500,31 @@ fn p_alias_is_type(uint64 i) -> uint64 {
     // stream of f"{addr}{x}" carries no braces, so it reads `addr x`.
     if p_alias_in_fstr != 0 { return 0 }
     if p_alias_value_ctx(pk) != 0 { return 0 }
+    if pk == 65 { return 0 }                    // `for NAME a..b`, without `in`
+    if p_alias_decl != 0 {
+        // A struct body is TYPE NAME pairs, whatever the lines; the names in an
+        // enum body are members (commas are optional there).
+        if p_alias_body == 73 { return 0 }
+        if p_alias_body == 72 {
+            while p_alias_field < i {           // and `;` or `,` after the pair
+                p_alias_field = p_alias_field + 2
+                if tok_kind_at(p_alias_field) == 18 { p_alias_field = p_alias_field + 1 }
+                if tok_kind_at(p_alias_field) == 16 { p_alias_field = p_alias_field + 1 }
+            }
+            return p_alias_field == i
+        }
+        if p_alias_type_pos(i) == 0 { return 0 }
+    }
     // The NAME of a declaration, by declaration PARITY along the line:
     // several declarations may share a line (`uint64 n  S addr  T m`), and
     // each is TYPE NAME, so the words before `addr` on its line alternate
     // type, name, type, name. p_alias_run_len counts them; an odd count
     // makes `addr` a name (`uint64 addr  x = 4`, `u8[2] byte`,
     // `uint64 n  P2 addr`), an even one a type (`uint64 a  addr b`).
-    if (p_alias_run_len(i) & 1) != 0 { return 0 }
-    if nk == 1 && tok_line_at(i + 1) == ln && p_tok_is(i + 1, "as", 2) == 0 { return 1 }
+    if p_alias_decl == 0 && (p_alias_run_len(i) & 1) != 0 { return 0 }
+    if nk == 1 && p_tok_is(i + 1, "as", 2) == 0 {
+        if tok_line_at(i + 1) == ln || p_alias_decl != 0 { return 1 }
+    }
     if nk == 14 {
         uint64 j = i + 1
         uint64 depth = 0
@@ -1388,8 +1538,9 @@ fn p_alias_is_type(uint64 i) -> uint64 {
             if jk == 0 { return 0 }
             j = j + 1
         }
-        if j + 1 < p_tok_count && tok_kind_at(j + 1) == 1 && tok_line_at(j + 1) == ln
-           && p_tok_is(j + 1, "as", 2) == 0 { return 1 }
+        if j + 1 < p_tok_count && tok_kind_at(j + 1) == 1 && p_tok_is(j + 1, "as", 2) == 0 {
+            if tok_line_at(j + 1) == ln || p_alias_decl != 0 { return 1 }
+        }
     }
     return 0
 }
@@ -1436,6 +1587,115 @@ fn p_alias_types() {
             }
         }
         i = i + 1
+    }
+}
+
+// The token after the function at token f (its `fn`) when the name at token i is
+// one of its type parameters, else 0: `fn NAME<T, U>(...) -> R { ... }`, also
+// without a body.
+fn p_type_param_end(uint64 f, uint64 i) -> uint64 {
+    if f + 2 >= p_tok_count || tok_kind_at(f) != 60 || tok_kind_at(f + 2) != 37 { return 0 }
+    uint64 st = src_ptr + tok_start_at(i)
+    uint64 n = tok_len_at(i)
+    uint64 found = 0
+    uint64 j = f + 3
+    while j < p_tok_count && tok_kind_at(j) != 39 && tok_kind_at(j) != 0 {
+        if p_tok_is(j, st, n) != 0 { found = 1 }
+        j = j + 1
+    }
+    if found == 0 { return 0 }
+    uint64 depth = 0                            // the parameters
+    while j < p_tok_count {
+        uint64 pk = tok_kind_at(j)
+        j = j + 1
+        if pk == 10 { depth = depth + 1 }
+        if pk == 11 {
+            depth = depth - 1
+            if depth == 0 { break }
+        }
+    }
+    if j < p_tok_count && tok_kind_at(j) == 20 { j = j + 2 }
+    if j >= p_tok_count || tok_kind_at(j) != 12 { return j }
+    depth = 0                                   // the body
+    while j < p_tok_count {
+        uint64 bk = tok_kind_at(j)
+        j = j + 1
+        if bk == 12 { depth = depth + 1 }
+        if bk == 13 {
+            depth = depth - 1
+            if depth == 0 { break }
+        }
+    }
+    return j
+}
+
+// 1 when the name at token i is a type parameter of the function it is in.
+// Functions do not nest, so the last `fn` before i is the one.
+@export
+fn p_is_type_param(uint64 i) -> uint64 {
+    uint64 f = i
+    while f > 0 && tok_kind_at(f) != 60 { f = f - 1 }
+    return i < p_type_param_end(f, i)
+}
+
+// #451: `type Big = uint64` on a 32-bit target. An alias resolves by SIZE only,
+// so a parameter, a result, a local or a field declared `Big` was one word and
+// lost its high half, and one declared with an alias of f32 or f64 was an
+// integer. Give every use of such an alias in a type position the kind of its
+// target, as for `byte`/`addr` above; an alias of an alias needs another round.
+// Aliases of the other integer types have the right width as they are, and a
+// 64-bit target has nothing to widen.
+// A type parameter of a generic function hides an alias of the same name from
+// its list to the end of the function.
+fn p_wide_alias_uses(uint64 name_i, uint64 kind) -> uint64 {
+    uint64 name_p = src_ptr + tok_start_at(name_i)
+    uint64 name_n = tok_len_at(name_i)
+    uint32 k32 = kind
+    uint64 n = 0
+    uint64 i = 0
+    p_alias_in_fstr = 0
+    p_alias_decl = name_i
+    p_alias_body = 0
+    p_alias_hidden = 0
+    p_alias_slot = 0
+    while i < p_tok_count {
+        uint64 fk = tok_kind_at(i)
+        if fk == 100 { p_alias_in_fstr = p_alias_in_fstr + 1 }
+        if fk == 102 && p_alias_in_fstr > 0 { p_alias_in_fstr = p_alias_in_fstr - 1 }
+        if fk == 60 {
+            uint64 he = p_type_param_end(i, name_i)
+            if he != 0 { p_alias_hidden = he }
+        }
+        if fk == 13 || fk == 60 || fk == 70 || fk == 71 || fk == 89 { p_alias_body = 0 }
+        if fk == 12 {
+            p_alias_body = 0
+            if i > 1 && (tok_kind_at(i - 2) == 72 || tok_kind_at(i - 2) == 73) { p_alias_body = tok_kind_at(i - 2) }
+            p_alias_field = i + 1
+        }
+        if fk == 1 && i >= p_alias_hidden && p_tok_is(i, name_p, name_n) != 0 && p_alias_is_type(i) != 0 {
+            store32(p_tok_buf + i * 16, k32)
+            n = n + 1
+        }
+        i = i + 1
+    }
+    p_alias_decl = 0
+    return n
+}
+
+fn p_wide_aliases() {
+    if target_word_size() != 4 { return }
+    uint64 again = 1
+    p_collect_type_names()
+    while again != 0 {
+        again = 0
+        uint64 d = 0
+        while d + 3 < p_tok_count {
+            if tok_kind_at(d) == 89 && tok_kind_at(d + 2) == 34 {
+                uint64 k = tok_kind_at(d + 3)
+                if (k == 83 || k == 87 || (k >= 94 && k <= 96)) && p_is_struct_name(d + 1) == 0 { again = again + p_wide_alias_uses(d + 1, k) }
+            }
+            d = d + 1
+        }
     }
 }
 
