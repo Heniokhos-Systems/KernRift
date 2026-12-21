@@ -157,3 +157,5 @@ _wine
 # script the allow-list of wine_scripts_stop_before_rm names
 kr_wine_prefix_stop
 winemenubuilder
+wineboot
+diff_ir_legacy_stdout_win

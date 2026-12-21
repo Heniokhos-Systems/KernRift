@@ -18289,6 +18289,75 @@ WSW_WHY=$("$DIR/helpers/wine_helper_check.sh" --stop-waits "$WSW_D" 2>&1 | tr '\
 rm -rf "$WSW_D"
 if [ -z "$WSW_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_prefix_stop_waits: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_stop_waits $WSW_WHY"; fi
+# wine_scripts_stop_before_rm (#534): a script under tests/ that starts Wine
+# (a code line runs helpers/wine/wine, or a variable set to it, with an
+# argument) stops its prefix's wineserver (kr_wine_prefix_stop) in its EXIT trap
+# before the trap's rm -rf, or the rm races wineserver's registry save and
+# leaves *.reg files behind; and it makes the prefix with `wineboot -i` through
+# the helper under `timeout 300` before its first timed Wine row, so no row's
+# own limit has to fit a wineboot. run_tests.sh is no script here: its own EXIT trap
+# stops its prefixes.
+# The allow-list says why a script may differ, and each entry must still be found.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_scripts_stop_before_rm "no python3"
+else
+    WSR_O=$(python3 -B - "$DIR" <<'WSREOF' 2>&1
+import os, re, sys
+tests = sys.argv[1]
+ALLOW = {   # script: why it may keep its prefix, unstopped
+    'gates/diff_ir_legacy_stdout_win.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+    'gates/pe_unwind_fold_diff.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+}
+Q = '["\']'
+def code(line):
+    if re.match(r'\s*#', line):
+        return ''
+    return re.sub(r'\s+#\s.*$', '', line)
+found, bad = [], []
+for root, dirs, files in os.walk(tests):
+    for f in sorted(files):
+        p = os.path.join(root, f)
+        rel = os.path.relpath(p, tests)
+        if not f.endswith('.sh') or rel == 'run_tests.sh':
+            continue
+        lines = [code(l) for l in open(p, encoding='utf-8', errors='replace').read().split('\n')]
+        names = set()
+        for l in lines:
+            m = re.match(r'\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=' + Q + r'?[^"\'\s]*helpers/wine/wine' + Q + r'?(\s|$)', l)
+            if m:
+                names.add(m.group(2))
+        run = [r'helpers/wine/wine' + Q + r'?\s+[^\s|;&)]'] + [r'"\$\{?%s\}?"\s+[^\s|;&)]' % n for n in names]
+        starts = [i for i, l in enumerate(lines, 1) if any(re.search(r, l) for r in run)]
+        if not starts:
+            continue
+        found.append(rel)
+        if rel in ALLOW:
+            continue
+        why = []
+        traps = [l for l in lines if re.search(r'\btrap\b.*\bEXIT\b', l)]
+        if not any('kr_wine_prefix_stop' in t and 'rm -rf' in t and t.index('kr_wine_prefix_stop') < t.index('rm -rf')
+                   for t in traps):
+            why.append('its EXIT trap does not run kr_wine_prefix_stop before rm -rf')
+        if not any(re.search(r'^\s*\.\s+"[^"]*/helpers/wine/prefix\.sh"', l) for l in lines):
+            why.append('it does not source helpers/wine/prefix.sh')
+        boot = [i for i in starts if re.search(r'\btimeout 300\s+\S+\s+wineboot -i\b', lines[i - 1])]
+        rows = [i for i in starts if i not in boot]
+        if not boot or (rows and min(boot) > min(rows)):
+            why.append('no `timeout 300 <helper> wineboot -i` before its first Wine row (line %s)' % (min(rows) if rows else '?'))
+        if why:
+            bad.append('%s: %s' % (rel, '; '.join(why)))
+stale = sorted(set(ALLOW) - set(found))
+if stale:
+    bad.append('allow-list entries that start no Wine: %s' % ', '.join(stale))
+print('FAIL: ' + ' | '.join(bad) if bad else 'PASS (%d scripts start Wine: %s; allow-listed: %s)'
+      % (len(found), ', '.join(sorted(set(found) - set(ALLOW))) or 'none', ', '.join(sorted(ALLOW))))
+WSREOF
+)
+    case "$WSR_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_scripts_stop_before_rm: ${WSR_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_scripts_stop_before_rm ($(printf '%s' "${WSR_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
 rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE

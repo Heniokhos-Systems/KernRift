@@ -102,6 +102,12 @@ S
     out=$(. "$H/prefix.sh"; KR_WINE_REAL="$P/bin/stand-in" KR_WINE_PREFIX_ROOT="$R" kr_wine_prefix_stop "$R/a" 2>&1); rc=$?
     [ "$rc/$out" = 0/ ] && [ "$(tr '\n' '|' < "$P/ran")" = "server -k|server -w|" ] \
         || bad "kr_wine_prefix_stop: rc $rc '$out', ran '$(tr '\n' '|' < "$P/ran")'; want 0, silent, -k then -w"
+    # under set -e (the 32-bit scripts' EXIT trap), a -k that fails (no server running)
+    # still leads to -w, and the caller goes on to its rm
+    printf '#!/bin/bash\necho "server $*" >> "$(dirname "$0")/../ran"; exit 1\n' > "$P/bin/wineserver"; : > "$P/ran"
+    out=$(set -e; . "$H/prefix.sh"; KR_WINE_REAL="$P/bin/stand-in" KR_WINE_PREFIX_ROOT="$R" kr_wine_prefix_stop "$R/a"; echo after 2>&1); rc=$?
+    [ "$rc/$out" = 0/after ] && [ "$(tr '\n' '|' < "$P/ran")" = "server -k|server -w|" ] \
+        || bad "kr_wine_prefix_stop under set -e, -k failing: rc $rc '$out', ran '$(tr '\n' '|' < "$P/ran")'; want 0, 'after', -k then -w"
     exit 0
 fi
 mkdir -p "$D/nobox" "$D/opt/bin" "$D/deb/bin" "$D/deb/lib/arch/wine" "$D/none"
