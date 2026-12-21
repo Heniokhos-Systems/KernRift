@@ -20221,7 +20221,7 @@ for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
 done
 # kr-w32-affinity-imports: six kernel32 imports for #439 / FT-K1 (GetCurrentThread, GetLogicalProcessorInformationEx,
 # SetThreadGroupAffinity, GetThreadGroupAffinity, GetCurrentProcessorNumberEx, GetActiveProcessorCount), declared in
-# std/win32.kr. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
+# std/win32_threads.kr, which std/win32.kr imports. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
 # of its descriptor, hint/name read back by NAME -- never a slot number).
 mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
     local f="$1" want="$2" idt d nm o oft k e out=""
@@ -41359,7 +41359,8 @@ else
     fi
 fi
 # --- Task 11: the Windows backend of std/sys.kr (spec C3 Windows, C5 win32.kr) --
-# win32.kr owns every Win32 extern (`_kr_w32_<Export>`), the Winsock
+# win32.kr owns every Win32 extern (`_kr_w32_<Export>`; GetLastError and the
+# threads library's six it takes from std/win32_threads.kr), the Winsock
 # lifecycle, the 32-bit return masking, the WSAGetLastError -> errno map and
 # the Win64 fd_set / timeval builders; sys.kr's os==2 arms use them. The SAME
 # fixtures run on Linux (x86_64 native, arm64 under qemu) and on Windows

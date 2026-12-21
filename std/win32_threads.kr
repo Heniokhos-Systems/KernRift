@@ -1,0 +1,30 @@
+// KernRift Standard Library -- the Win32 imports of the threads library
+// (Windows only; declarations, no code, no statics)
+//
+// std/thread.kr imports this file, not std/win32.kr: win32.kr also holds the
+// Winsock lifecycle and its statics, and the compiler keeps every static of an
+// imported file in the image, so importing it would put those bytes into every
+// Linux, Android, macOS and --target=none image of a program that uses threads.
+// Importing this file costs a non-Windows image nothing (an extern nobody calls
+// emits nothing). std/win32.kr imports it, so every name below is declared
+// there too, exactly as before; the two files are the only ones in std/ that
+// declare Win32 externs, all under the reserved prefix `_kr_w32_<Export>`.
+// The externs are only ever CALLED from `get_target_os() == 2` (Windows) arms.
+
+// arsh Stage 1b (spec S1): the reason a file builtin failed. Read it
+// IMMEDIATELY after the failing call (sys_last_errno, std/sys.kr).
+extern fn _kr_w32_GetLastError() -> u64
+// #439 / FT-K1 (kr-w32-affinity-imports): core types, thread-group affinity, the
+// CPU count. Return rules, per function:
+//   GetCurrentThread -> a HANDLE: the pseudo-handle -2, all 64 bits -- NOT masked.
+//   GetLogicalProcessorInformationEx, SetThreadGroupAffinity,
+//   GetThreadGroupAffinity -> a BOOL: mask `& 0xFFFFFFFF` before testing it.
+//   GetCurrentProcessorNumberEx -> void: its result is the PROCESSOR_NUMBER it
+//   writes (+0 Group u16, +2 Number u8).
+//   GetActiveProcessorCount -> a DWORD: mask `& 0xFFFFFFFF`.
+extern fn _kr_w32_GetCurrentThread() -> u64
+extern fn _kr_w32_GetLogicalProcessorInformationEx(u64 relationship, u64 buf, u64 lenptr) -> u64
+extern fn _kr_w32_SetThreadGroupAffinity(u64 thread, u64 ga, u64 prev) -> u64
+extern fn _kr_w32_GetThreadGroupAffinity(u64 thread, u64 ga) -> u64
+extern fn _kr_w32_GetCurrentProcessorNumberEx(u64 pn) -> u64
+extern fn _kr_w32_GetActiveProcessorCount(u64 group) -> u64
