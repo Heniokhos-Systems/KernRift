@@ -513,3 +513,4 @@ win_table_externs_refused_on_x86_pe32
 wine_helper_refuses_home_prefix
 wine_prefix_stop_waits
 wine_scripts_stop_before_rm
+wine_runner_kills_group

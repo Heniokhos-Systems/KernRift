@@ -18358,6 +18358,138 @@ WSREOF
         *) FAIL=$((FAIL + 1)); echo "FAIL: wine_scripts_stop_before_rm ($(printf '%s' "${WSR_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
     esac
 fi
+# wine_runner_kills_group (#532): a Python runner leaves nothing of a Windows
+# program running. helpers/proc_group.run_group, through helpers/wine/wine with
+# a stand-in for Wine that starts a child (a sleep, detached from its pipes)
+# and then exits at once or outlives a 2 s limit: the child dies either way, by
+# argv and by executable=; after the timeout, and from stop_wine(), the
+# stand-in wineserver beside it gets -k then -w for exactly the run's prefix.
+# check_options.py, run through the stand-in, leaves no child and stops the
+# prefix once, at its end; check_windows.py, check_options.py and
+# check_backup.py start every program through run_group and stop the prefix
+# at exit; run without -B, their import of proc_group writes no
+# helpers/__pycache__ into the checkout.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runner_kills_group "no python3"
+else
+    WRK_D=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
+    WRK_O=$(python3 -B - "$DIR" "$WRK_D" <<'WRKEOF' 2>&1
+import os, re, shutil, subprocess, sys, time
+tests, d = sys.argv[1], sys.argv[2]
+helpers = os.path.join(tests, 'helpers')
+sys.path.insert(0, helpers)
+import proc_group
+helper = os.path.join(helpers, 'wine', 'wine')
+os.makedirs(os.path.join(d, 'bin'))
+os.makedirs(os.path.join(d, 'root'))
+stand, log, pids = os.path.join(d, 'bin', 'stand-in'), os.path.join(d, 'server.log'), os.path.join(d, 'pids')
+pfx = os.path.join(d, 'root', 'pfx')
+open(stand, 'w').write('#!/bin/bash\nsleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
+                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 10\n' % pids)
+open(os.path.join(d, 'bin', 'wineserver'), 'w').write('#!/bin/bash\necho "$* $WINEPREFIX" >> "%s"\n' % log)
+for f in ('stand-in', 'wineserver'):
+    os.chmod(os.path.join(d, 'bin', f), 0o755)
+for k in ('KR_WINE_START_LOG',):
+    os.environ.pop(k, None)
+os.environ.update(KR_WINE_REAL=stand, KR_WINE_PREFIX_ROOT=os.path.join(d, 'root'), WINEPREFIX=pfx)
+bad = []
+def alive(pid):
+    try:
+        return open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+def reset():
+    for f in (log, pids):
+        open(f, 'w').close()
+def read(f):
+    return open(f).read()
+def children(name):
+    got = [int(x) for x in read(pids).split()]
+    if not got:
+        bad.append('%s: the stand-in started no child' % name)
+    time.sleep(0.3)
+    for pid in got:
+        if alive(pid):
+            bad.append('%s: the child %d still runs' % (name, pid))
+            os.kill(pid, 9)
+STOP = '-k %s|-w %s|' % (pfx, pfx)
+for mode in ('exit', 'sleep'):
+    for how in ('argv', 'executable='):
+        name = '%s, %s' % (mode, how)
+        reset()
+        env = dict(os.environ, WRK_MODE=mode)
+        argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
+        timed = False
+        try:
+            r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+            if r.returncode != 0:
+                bad.append('%s: rc %d' % (name, r.returncode))
+        except subprocess.TimeoutExpired:
+            timed = True
+        if timed != (mode == 'sleep'):
+            bad.append('%s: timed out: %s' % (name, timed))
+        children(name)
+        got = read(log).replace('\n', '|')
+        if got != (STOP if mode == 'sleep' else ''):
+            bad.append('%s: the wineserver helper got %r, want %r' % (name, got, STOP if mode == 'sleep' else ''))
+reset()
+proc_group.stop_wine(helper)
+if read(log).replace('\n', '|') != STOP:
+    bad.append('stop_wine: the wineserver helper got %r, want %r' % (read(log), STOP))
+reset()
+proc_group.stop_wine('/bin/true')
+os.environ.pop('WINEPREFIX')
+proc_group.stop_wine(helper)
+if read(log):
+    bad.append('stop_wine for another runner, or with no WINEPREFIX: %r' % read(log))
+os.environ['WINEPREFIX'] = pfx
+# a runner through the stand-in: check_options.py with a ".exe" krc (its Wine mode)
+reset()
+r = subprocess.run([sys.executable, '-B', os.path.join(tests, 'check_options.py'), os.path.join(d, 'krc.exe'), d, helper],
+                   capture_output=True, text=True, timeout=120, env=dict(os.environ, WRK_MODE='exit'))
+if 'Traceback' in r.stderr:
+    bad.append('check_options.py: %s' % r.stderr.strip().split('\n')[-1][:120])
+children('check_options.py')
+if read(log).replace('\n', '|') != STOP:
+    bad.append('check_options.py: the wineserver helper got %r, want %r once, at its end' % (read(log), STOP))
+# the three runners: every start through run_group, the prefix stopped at exit
+for rel in ('apk/check_windows.py', 'check_options.py', 'apk/check_backup.py'):
+    src = open(os.path.join(tests, rel)).read()
+    why = []
+    if not re.search(r'^import proc_group', src, re.M):
+        why.append('does not import proc_group')
+    if not re.search(r'^atexit\.register\(proc_group\.stop_wine, ', src, re.M):
+        why.append('does not stop the prefix at exit')
+    if re.search(r'subprocess\.run\(\[\*\(?runner', src):
+        why.append('starts the runner with subprocess.run')
+    if not re.search(r'^def run\(.*\n(    .*\n)*?    r = proc_group\.run_group\(', src, re.M):
+        why.append('its run() does not use run_group')
+    # run without -B (the AL rows and test_so_apk.sh do), its import of proc_group
+    # must not write helpers/__pycache__ into the checkout: a copy of the runner and
+    # proc_group in the same layout, started with no arguments (it stops after the import)
+    s = os.path.join(d, 'pyc', rel.replace('/', '_'))
+    os.makedirs(os.path.join(s, 'tests', 'helpers')); os.makedirs(os.path.join(s, 'tests', 'apk'))
+    shutil.copy(os.path.join(tests, rel), os.path.join(s, 'tests', rel))
+    shutil.copy(os.path.join(helpers, 'proc_group.py'), os.path.join(s, 'tests', 'helpers'))
+    env = {k: v for k, v in os.environ.items() if k not in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX')}
+    r = subprocess.run([sys.executable, os.path.join(s, 'tests', rel)], capture_output=True, text=True, timeout=60, env=env)
+    if 'IndexError' not in r.stderr:
+        why.append('started with no arguments, it did not stop at sys.argv after the import: %r' % r.stderr.strip()[-120:])
+    if os.path.exists(os.path.join(s, 'tests', 'helpers', '__pycache__')):
+        why.append('imported without -B, proc_group writes helpers/__pycache__ into the checkout')
+    if why:
+        bad.append('%s: %s' % (rel, ', '.join(why)))
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (the child dies after a normal exit and after a timeout, by argv and '
+      'by executable=; -k then -w for the prefix after a timeout and from stop_wine; check_options.py through the '
+      'stand-in leaves nothing and stops once; the three runners use run_group and leave no helpers/__pycache__)')
+WRKEOF
+)
+    rm -rf "$WRK_D"
+    case "$WRK_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_runner_kills_group: ${WRK_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_runner_kills_group ($(printf '%s' "${WRK_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
 rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
