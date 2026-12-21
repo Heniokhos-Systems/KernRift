@@ -18,6 +18,10 @@
 # setpriv repeats it on the inside. Programs that the Windows program started
 # itself are not killed, and without util-linux's setpriv the program is not.
 #
+# WINEPREFIX must be set, absolute, not ~/.wine (nor the passwd home's) or under
+# it, and strictly under KR_WINE_PREFIX_ROOT when that is set; otherwise Wine is
+# not started (126). See kr_wine_prefix_check in real.sh; wineserver checks the same.
+#
 # winemenubuilder is off (it writes menu entries and file associations into the
 # caller's home); the caller's own WINEDLLOVERRIDES are kept.
 #
@@ -26,6 +30,7 @@
 #                              be written, Wine is not started (status 126).
 #                              Only this helper logs; wineserver never does.
 . "$(dirname "$(realpath -- "$0")")/real.sh"
+kr_wine_prefix_check   # WINEPREFIX must be a private prefix of the run (real.sh), else 126
 unset DISPLAY WAYLAND_DISPLAY
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winemenubuilder.exe=d"
 log_start() {

@@ -69,6 +69,28 @@ S
         out=$(env "${e[@]}" KR_WINE_REAL="$P/bin/stand-in" "$H/wine" "$@" 2>&1 < /dev/null); rc=$?
         [ "$rc" = "$wrc" ] && [[ $out == $wout ]] || bad "$name: rc $rc '${out:0:160}', want $wrc '$wout'"
     }
+    # the prefix rules: each of these is refused (126) by both helpers, and nothing is started
+    PH=$(getent passwd "$(id -u)" | cut -d: -f6); mkdir -p "$P/home" "$P/out" "$R/x"; ln -sfn "$P/out" "$R/lnk"
+    for c in "unset|-u WINEPREFIX" "empty|WINEPREFIX=" "relative|WINEPREFIX=pfx" \
+             "HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine" "under HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine/sub" \
+             "the passwd home's .wine, HOME elsewhere|HOME=$P/home WINEPREFIX=$PH/.wine" \
+             "outside the root|WINEPREFIX=$P/out/pfx KR_WINE_PREFIX_ROOT=$R" "a sibling of the root|WINEPREFIX=${R}2/pfx KR_WINE_PREFIX_ROOT=$R" \
+             "the root itself|WINEPREFIX=$R KR_WINE_PREFIX_ROOT=$R" "the root, with a slash|WINEPREFIX=$R/ KR_WINE_PREFIX_ROOT=$R" \
+             "through a symlink out of the root|WINEPREFIX=$R/lnk/pfx KR_WINE_PREFIX_ROOT=$R" \
+             "the template, the rows' root set|WINEPREFIX=$P/s/wine/tmpl/ready KR_WINE_PREFIX_ROOT=$P/s/wine/pfx"; do
+        IFS='|' read -r name vars <<< "$c"
+        for h in wine wineserver; do   # WINE-START-OK: the two helpers themselves, with the stand-in
+            : > "$P/ran"
+            # shellcheck disable=SC2086
+            out=$(env $vars KR_WINE_REAL="$P/bin/stand-in" KR_WINE_START_LOG="$P/refused.log" "$H/$h" -k < /dev/null 2>&1); rc=$?
+            [ "$rc" = 126 ] && [[ $out == *"not started: "*WINEPREFIX* ]] && [ ! -s "$P/ran" ] && [ ! -e "$P/refused.log" ] \
+                || bad "$h, prefix $name: rc $rc '${out:0:120}', ran '$(head -1 "$P/ran")'; want 126, refused, nothing started or logged"
+        done
+    done
+    # no exemption: a bare --version (no WINEPREFIX) is refused like anything else
+    : > "$P/ran"
+    pl "--version with no prefix" 126 "*not started: WINEPREFIX is unset*" -u WINEPREFIX KR_WINE_PREFIX_ROOT="$R" -- --version
+    [ ! -s "$P/ran" ] || bad "--version with no prefix: the stand-in was started"
     # winemenubuilder: off, and the caller's own overrides are kept
     pl "winemenubuilder, caller's overrides kept" 0 "wine x <winedbg.exe=d;winemenubuilder.exe=d>" \
         WINEDLLOVERRIDES=winedbg.exe=d WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
@@ -111,6 +133,7 @@ S
     exit 0
 fi
 mkdir -p "$D/nobox" "$D/opt/bin" "$D/deb/bin" "$D/deb/lib/arch/wine" "$D/none"
+export KR_WINE_PREFIX_ROOT="$D/root" WINEPREFIX="$D/root/pfx"   # a private prefix (never created) for these legs
 cat > "$D/stand-in" <<'S'
 #!/bin/bash
 [ "$1" != sleep ] || { echo $$ > "$2"; exec sleep 100; }
@@ -168,6 +191,7 @@ for c in "opt/bin/wine|-k|3 server -k" "deb/bin/wine|-w|3 server -w" "wine|-k|3 
     out=$(KR_WINE_REAL="$D/$w" "$H/wineserver" "$a" 2>&1); out="$? $out"
     [[ $out == $want ]] || bad "wineserver $a for $w: '$out', want '$want'"
 done
+unset KR_WINE_PREFIX_ROOT WINEPREFIX   # the real call below must name its own prefix, or it is refused (126)
 if [ -n "${2-}" ]; then   # the real one: --version opens no prefix, so this one is never created
     out=$(KR_WINE_REAL=$2 KR_WINE_PREFIX_ROOT="$D/vers" WINEPREFIX="$D/vers/pfx" "$H/wineserver" --version 2>&1) || bad "wineserver of $2: $out"
     [ ! -e "$D/vers" ] || bad "wineserver --version of $2 created $D/vers"

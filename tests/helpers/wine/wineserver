@@ -2,7 +2,10 @@
 # The wineserver of the real Wine (see wine in this directory), for a row that
 # waits for it or stops it: beside wine, or in the lib directory next to its bin
 # (Debian and Ubuntu: /usr/lib/x86_64-linux-gnu/wine). A wait ends after a minute.
+# WINEPREFIX follows the same rules as for wine (kr_wine_prefix_check, real.sh);
+# this one never writes KR_WINE_START_LOG.
 . "$(dirname "$(realpath -- "$0")")/real.sh"
+kr_wine_prefix_check   # WINEPREFIX must be a private prefix of the run (real.sh), else 126
 bin=$(dirname "$(realpath -- "$real")")
 for server in "$(dirname "$real")/wineserver" "$bin"/wineserver "$bin"/../lib{/*,,64,32}/wine/wineserver; do
     [ -x "$server" ] || continue

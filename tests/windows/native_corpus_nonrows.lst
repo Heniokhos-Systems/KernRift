@@ -157,6 +157,26 @@ _wine
 # script the allow-list of wine_scripts_stop_before_rm names
 kr_wine_prefix_stop
 stop_wine
-winemenubuilder
+wine_canary
+wine_clone
+wine_inf_mtime
+wine_links_ok
+wine_manifest
+wine_prefix_cur
+wine_prefix_done
+wine_prefix_new
+wine_prefix_rebuild
+wine_stamp_ok
+wine_starts_check
+wine_stop_all
+wine_template_ready
+wine_tmpl_fail
+wine_tmpl_ro_effective
 wineboot
+winemenubuilder
 diff_ir_legacy_stdout_win
+# their FAIL lines append the reason ($WES_WHY, $WGS_WHY, $WNH_WHY) to the row's
+# whole name, as defect-sweep's does; the checker reads that as a $-template
+wine_exit_stops_prefixes$WES_WHY
+wine_group_stop_kills_orphans$WGS_WHY
+wine_rows_never_use_home$WNH_WHY
