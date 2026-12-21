@@ -506,3 +506,9 @@ min_imports_bcrypt_runs_x86_64_legacy_wine
 w32_affinity_imports_run_windows_wine
 w32_affinity_imports_run_legacy_windows_wine
 win_table_externs_refused_on_x86_pe32
+
+# S1 suite hygiene (#535, #532, #534): the Wine helpers' prefix rules, the
+# prefix stop, the scripts' and runners' cleanup, and each run's private Wine
+# prefixes. They run with stand-ins, the same natively.
+wine_helper_refuses_home_prefix
+wine_prefix_stop_waits

@@ -375,6 +375,14 @@ if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$
     else export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"; fi
 fi
 wine_path() { echo "$KR_WINE_RUN"; }
+# Wine's state for this run, all under $SUITE_TMP/wine (#535): pfx/ is the root of
+# every prefix a row may use (KR_WINE_PREFIX_ROOT; the header's --version passes
+# pfx/.version, which is never created), and the helper logs each start to
+# starts (KR_WINE_START_LOG). Set, not defaulted: a nested run_tests.sh has its own.
+# Made here, before the header's start below, which is the first one logged.
+mkdir -p "$SUITE_TMP/wine/pfx" "$SUITE_TMP/wine/tmpl" "$SUITE_TMP/wine/home" "$SUITE_TMP/wine/cur"
+KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/pfx"; KR_WINE_START_LOG="$SUITE_TMP/wine/starts"
+export KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
 wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_WINE is wrong
     if [ -n "$KR_WINE_BAD" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($KR_WINE_BAD)"
     else skip_row "$1" "no wine; set KR_WINE=<path to wine>"; fi
@@ -392,7 +400,7 @@ if [ -z "$KR_WINE_BAD" ] && [ -n "$(wine_path)" ]; then
     if [ "$(realpath -- "$(wine_path)" 2> /dev/null)" = "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
         WINE_RUNNER_IS=native
     else
-        WINE_RUNNER_IS="wine ($(timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
+        WINE_RUNNER_IS="wine ($(WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
     fi
 fi
 echo "wine runner: $WINE_RUNNER_IS"
@@ -18258,6 +18266,29 @@ NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
 if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
+# with a stand-in for Wine (helpers/wine_helper_check.sh --prefix): the helper
+# turns winemenubuilder off and keeps the caller's WINEDLLOVERRIDES; it logs
+# each start (the resolved WINEPREFIX) to KR_WINE_START_LOG, and does not start
+# Wine when that line cannot be written (126); a --version start in a prefix
+# that is never created leaves it uncreated; the wineserver helper never
+# writes the log; kr_wine_prefix_stop (helpers/wine/prefix.sh) stops with -k
+# then -w, and is a silent no-op with no prefix or no Wine.
+TOTAL=$((TOTAL + 1))
+WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
+WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --prefix "$WRH_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WRH_D"
+if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_refuses_home_prefix: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_refuses_home_prefix $WRH_WHY"; fi
+# kr_wine_prefix_stop returns only once the prefix's wineserver has gone, so
+# the rm -rf after it cannot race wineserver's registry save (#534): a stand-in
+# wineserver whose server lingers 0.5 s on -k must be dead when it returns.
+TOTAL=$((TOTAL + 1))
+WSW_D=$(mktemp -d "$SUITE_TMP/wsw.XXXXXX")
+WSW_WHY=$("$DIR/helpers/wine_helper_check.sh" --stop-waits "$WSW_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WSW_D"
+if [ -z "$WSW_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_prefix_stop_waits: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_stop_waits $WSW_WHY"; fi
 rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
@@ -43735,7 +43766,10 @@ done
 #    exits 2 (input error) on a log whose runner header says wine, has none, or
 #    repeats the native header after a row, and not on a log with the native
 #    header; (d) run_tests.sh prints the runner header at exactly one site, in
-#    its preamble, and no other file under tests/ but native_judge.py spells it.
+#    its preamble, and no other file under tests/ but native_judge.py spells it;
+#    (e) the header's `wine --version` passes the never-created prefix
+#    WINEPREFIX="$SUITE_TMP/wine/pfx/.version", and with Wine as the runner the
+#    header names a version: it does not read `wine ()` (a refused start).
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_unwind_chain_formats "no python3"
 else
@@ -43801,9 +43835,9 @@ fi
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_fault_text_not_native_accepted "no python3"
 else
-    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" <<'WFNEOF' 2>&1
+    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" "$WINE_RUNNER_IS" <<'WFNEOF' 2>&1
 import os, re, shutil, subprocess, sys
-tests, d = sys.argv[1], sys.argv[2]
+tests, d, runner_is = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(d, exist_ok=True)
 sys.path.insert(0, os.path.join(tests, 'windows'))
 import native_judge
@@ -43866,9 +43900,16 @@ for root, dirs, files in os.walk(tests):
             others.append(os.path.relpath(p, tests))
 if others:
     bad.append('(d) also spelled in %s' % ', '.join(sorted(others)[:5]))
+vers = [i for i, l in enumerate(rt, 1) if re.match(r'^\s*WINE_RUNNER_IS="wine \(', l)]
+if len(vers) != 1 or 'WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version' not in rt[vers[0] - 1]:
+    bad.append('(e) the header\'s wine --version (lines %s) does not pass WINEPREFIX="$SUITE_TMP/wine/pfx/.version"' % vers)
+if runner_is == 'wine ()':
+    bad.append('(e) the runner header reads "wine ()": the header\'s wine --version gave nothing')
 shutil.rmtree(d)
 print('FAIL: ' + '; '.join(bad) if bad else 'PASS (4 Wine-mode failure texts rejected by the fault rule, the native '
-      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site)')
+      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site, '
+      'its --version in the never-created prefix pfx/.version%s)' % (
+          ', header %s' % runner_is if runner_is.startswith('wine (') else ''))
 WFNEOF
 )
     case "$WFN_O" in

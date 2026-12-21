@@ -150,3 +150,10 @@ _windows
 _windows_x86_64_wine
 _windows_arm64_overflow_refused
 _wine
+
+# S1 suite hygiene (#535, #532, #534): the prefix functions of run_tests.sh and
+# helpers/wine/prefix.sh, the Python runners' stop_wine (helpers/proc_group.py),
+# the Wine programs the rows name (wineboot, winemenubuilder), and a gate
+# script the allow-list of wine_scripts_stop_before_rm names
+kr_wine_prefix_stop
+winemenubuilder

@@ -1,9 +1,109 @@
 #!/bin/bash
-# wine_helper_check.sh SCRATCH [WINE]: prints what is wrong with helpers/wine/wine and
-# helpers/wine/wineserver, nothing when they are right. Real Wine is not started:
-# a stand-in says what it was given. With WINE, its wineserver must be found.
+# wine_helper_check.sh [--prefix | --stop-waits] SCRATCH [WINE]: prints what is wrong
+# with helpers/wine/wine and helpers/wine/wineserver, nothing when they are right.
+# Real Wine is not started: a stand-in says what it was given. With WINE, its
+# wineserver must be found (that one real call gets a prefix that is never created).
+#   (no option)    the display, GPU, bwrap and wineserver-lookup legs (row
+#                  no_display_no_gpu_for_pe_programs)
+#   --prefix       WINEPREFIX, the start log (KR_WINE_START_LOG), winemenubuilder and
+#                  kr_wine_prefix_stop's no-op legs (row wine_helper_refuses_home_prefix)
+#   --stop-waits   kr_wine_prefix_stop returns only after the prefix's wineserver has
+#                  gone (row wine_prefix_stop_waits)
+# The suite's own prefix root and start log are not this script's: each leg sets its own.
+unset KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
+MODE=""; case "${1-}" in --prefix|--stop-waits) MODE=$1; shift ;; esac
 D=$1; H=$(dirname "$(realpath -- "$0")")/wine
 bad() { echo "[$1]"; }
+mkdir -p "$D"
+alive() { [ -n "$1" ] && kill -0 "$1" 2> /dev/null && [ "$(awk '{ print $3 }' "/proc/$1/stat" 2> /dev/null)" != Z ]; }
+
+if [ "$MODE" = --stop-waits ]; then
+    # A stand-in wineserver beside a stand-in wine: -k sends TERM to a fake server, which
+    # lingers 0.5 s writing *.reg files before it exits (wineserver's save on exit); -w
+    # waits until that server is gone. When kr_wine_prefix_stop returns, it must be gone.
+    S="$D/sw"; mkdir -p "$S/bin" "$S/root/pfx"
+    printf '#!/bin/bash\nexit 0\n' > "$S/bin/stand-in"
+    cat > "$S/bin/wineserver" <<'W'
+#!/bin/bash
+p=$(cat "$WINEPREFIX/server.pid")
+echo "$* $WINEPREFIX" >> "$WINEPREFIX/../server.log"
+case "$1" in
+    -k) kill -TERM "$p" 2> /dev/null ;;
+    -w) while kill -0 "$p" 2> /dev/null && [ "$(awk '{ print $3 }' "/proc/$p/stat" 2> /dev/null)" != Z ]; do sleep 0.05; done ;;
+esac
+W
+    cat > "$S/server" <<'F'
+#!/bin/bash
+trap 'sleep 0.5; : > "$1/system.reg"; exit 0' TERM
+while :; do sleep 0.05; done
+F
+    chmod +x "$S/bin/stand-in" "$S/bin/wineserver" "$S/server"
+    ( setsid "$S/server" "$S/root/pfx" > /dev/null 2>&1 < /dev/null & echo $! > "$S/root/pfx/server.pid" )
+    p=$(cat "$S/root/pfx/server.pid"); sleep 0.2
+    alive "$p" || bad "stop waits: the fake server did not start"
+    out=$(. "$H/prefix.sh"; KR_WINE_REAL="$S/bin/stand-in" KR_WINE_PREFIX_ROOT="$S/root" kr_wine_prefix_stop "$S/root/pfx" 2>&1); rc=$?
+    if alive "$p"; then bad "stop waits: kr_wine_prefix_stop returned while the prefix's wineserver still ran"; kill -9 "$p" 2> /dev/null
+    elif [ ! -e "$S/root/pfx/system.reg" ]; then bad "stop waits: the fake server was not stopped through -k"; fi
+    [ "$rc/$out" = 0/ ] || bad "stop waits: rc $rc '$out', want 0 and no output"
+    want="-k $S/root/pfx|-w $S/root/pfx|"; got=$(tr '\n' '|' < "$S/root/server.log" 2> /dev/null)
+    [ "$got" = "$want" ] || bad "stop waits: the wineserver helper got '$got', want '$want'"
+    exit 0
+fi
+
+if [ "$MODE" = --prefix ]; then
+    P="$D/pl"; R="$P/root"; mkdir -p "$P/bin" "$R"
+    # The stand-in wine says what it was given; its wineserver says it ran. Both log
+    # their start to $P/ran, so a leg can tell that nothing was started.
+    cat > "$P/bin/stand-in" <<'S'
+#!/bin/bash
+echo "wine $* <${WINEDLLOVERRIDES-unset}>" | tee -a "$(dirname "$0")/../ran"; exit 0
+S
+    cat > "$P/bin/wineserver" <<'S'
+#!/bin/bash
+echo "server $*" >> "$(dirname "$0")/../ran"; exit 0
+S
+    chmod +x "$P/bin/stand-in" "$P/bin/wineserver"
+    pl() {   # NAME WANT-STATUS WANT-OUTPUT [VAR=VALUE...] -- ARGS: the wine helper with the stand-in
+        local name=$1 wrc=$2 wout=$3 out rc; shift 3; local e=()
+        while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
+        out=$(env "${e[@]}" KR_WINE_REAL="$P/bin/stand-in" "$H/wine" "$@" 2>&1 < /dev/null); rc=$?
+        [ "$rc" = "$wrc" ] && [[ $out == $wout ]] || bad "$name: rc $rc '${out:0:160}', want $wrc '$wout'"
+    }
+    # winemenubuilder: off, and the caller's own overrides are kept
+    pl "winemenubuilder, caller's overrides kept" 0 "wine x <winedbg.exe=d;winemenubuilder.exe=d>" \
+        WINEDLLOVERRIDES=winedbg.exe=d WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
+    pl "winemenubuilder, no caller overrides" 0 "wine x <winemenubuilder.exe=d>" \
+        -u WINEDLLOVERRIDES WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
+    # the start log: one line, the resolved prefix, per start
+    L="$P/starts"; rm -f "$L"
+    pl "start log" 0 "wine x *" WINEPREFIX="$R/b/../a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- x
+    [ "$(cat "$L" 2> /dev/null)" = "$R/a" ] || bad "start log: '$(cat "$L" 2> /dev/null)', want '$R/a'"
+    # --version with a prefix that is never created: started, and the prefix is still absent
+    pl "--version, never-created prefix" 0 "wine --version *" WINEPREFIX="$R/.version" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- --version
+    [ ! -e "$R/.version" ] || bad "--version: the never-created prefix $R/.version exists"
+    [ "$(tail -1 "$L" 2> /dev/null)" = "$R/.version" ] || bad "--version: start log ends '$(tail -1 "$L" 2> /dev/null)', want '$R/.version'"
+    # a start log that cannot be written (a path under a regular file: ENOTDIR, even as root): not started
+    : > "$P/f"; : > "$P/ran"
+    pl "start log not writable" 126 "*cannot write the start log $P/f/log*" WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$P/f/log" -- x
+    [ ! -s "$P/ran" ] || bad "start log not writable: the stand-in was started: $(head -1 "$P/ran")"
+    # the wineserver helper never writes the start log
+    printf '%s\n' "$R/a" "done $R/a" > "$L"; cp "$L" "$L.before"
+    for a in -k -w; do
+        out=$(KR_WINE_REAL="$P/bin/stand-in" WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" "$H/wineserver" $a 2>&1); rc=$?
+        [ "$rc" = 0 ] || bad "wineserver $a: rc $rc '$out'"
+    done
+    cmp -s "$L" "$L.before" || bad "wineserver -k/-w changed the start log: $(tr '\n' '|' < "$L")"
+    # kr_wine_prefix_stop: silent and status 0 with no prefix, and with no Wine (127)
+    : > "$P/ran"
+    out=$(. "$H/prefix.sh"; KR_WINE_REAL="$P/bin/stand-in" kr_wine_prefix_stop "" 2>&1); rc=$?
+    [ "$rc/$out" = 0/ ] && [ ! -s "$P/ran" ] || bad "kr_wine_prefix_stop '': rc $rc '$out', ran '$(head -1 "$P/ran")'; want 0, silent, nothing run"
+    out=$(. "$H/prefix.sh"; KR_WINE_REAL="$P/missing" KR_WINE_PREFIX_ROOT="$R" kr_wine_prefix_stop "$R/a" 2>&1); rc=$?
+    [ "$rc/$out" = 0/ ] || bad "kr_wine_prefix_stop with no Wine: rc $rc '$out', want 0 and silent"
+    out=$(. "$H/prefix.sh"; KR_WINE_REAL="$P/bin/stand-in" KR_WINE_PREFIX_ROOT="$R" kr_wine_prefix_stop "$R/a" 2>&1); rc=$?
+    [ "$rc/$out" = 0/ ] && [ "$(tr '\n' '|' < "$P/ran")" = "server -k|server -w|" ] \
+        || bad "kr_wine_prefix_stop: rc $rc '$out', ran '$(tr '\n' '|' < "$P/ran")'; want 0, silent, -k then -w"
+    exit 0
+fi
 mkdir -p "$D/nobox" "$D/opt/bin" "$D/deb/bin" "$D/deb/lib/arch/wine" "$D/none"
 cat > "$D/stand-in" <<'S'
 #!/bin/bash
@@ -62,4 +162,7 @@ for c in "opt/bin/wine|-k|3 server -k" "deb/bin/wine|-w|3 server -w" "wine|-k|3 
     out=$(KR_WINE_REAL="$D/$w" "$H/wineserver" "$a" 2>&1); out="$? $out"
     [[ $out == $want ]] || bad "wineserver $a for $w: '$out', want '$want'"
 done
-if [ -n "$2" ]; then out=$(KR_WINE_REAL=$2 "$H/wineserver" --version 2>&1) || bad "wineserver of $2: $out"; fi
+if [ -n "${2-}" ]; then   # the real one: --version opens no prefix, so this one is never created
+    out=$(KR_WINE_REAL=$2 KR_WINE_PREFIX_ROOT="$D/vers" WINEPREFIX="$D/vers/pfx" "$H/wineserver" --version 2>&1) || bad "wineserver of $2: $out"
+    [ ! -e "$D/vers" ] || bad "wineserver --version of $2 created $D/vers"
+fi
