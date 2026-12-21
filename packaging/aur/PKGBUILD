@@ -1,6 +1,6 @@
 # Maintainer: Pantelis Christou <contact@heniokhos.com>
 pkgname=kernrift
-pkgver=2.12.1
+pkgver=2.13.0
 pkgrel=1
 pkgdesc="Self-hosted systems language compiler for kernel and bare-metal development"
 arch=('x86_64' 'aarch64')
@@ -147,8 +147,8 @@ source_aarch64=(
 )
 
 sha256sums_x86_64=(
-    '96f04d8bd5210ae0658cf126e3ad4479c882330e59fbd760c6f739f9c6e83ed6'  # krc
-    'd9895ab0dd2a1d59e4cbd2422fb9ed5737c3f36bd58a8325954cfaf0985f9e33'  # kr-bin
+    '016b137d0878bc92f166da9ca0b992ed8e7fcacce5a4135e6a4210c315e8c444'  # krc
+    '20d96911fa248a6381cce74f6197d25c2e18774daff78e29ab4c75c0c026b441'  # kr-bin
     'c8108dfeddd04b9c4d9f36545c03614217c0a74cb13551ef85477be0afc5e314'  # kr.sh
     '4312b9434db1f461a27690b817a20d1a55c5afe38749269f9c86b67f2a1b7c62'  # alloc
     '9f1c93ef22673931aa0a2b621cfe64c1e9efbd6b31132da1eef7c50e3ffd0f0e'  # android
@@ -210,8 +210,8 @@ sha256sums_x86_64=(
 )
 
 sha256sums_aarch64=(
-    '7be0a519d5c1c71361e6305f5a14906c8e7aa28252707876c7288fb880b6ffc6'  # krc
-    '40a8208be7a37cc48cba434855e1c0d3bcde8bcfc91b631a2690accc52c9ccd6'  # kr-bin
+    'db8ae4ceced0ddefb66467dcd1a098e9053845fde2caa29ef31c39ac6d9e9009'  # krc
+    'dda35d6985f734e1f57156df54a4113753092c21645816a3773ea36f8b97ee7b'  # kr-bin
     'c8108dfeddd04b9c4d9f36545c03614217c0a74cb13551ef85477be0afc5e314'  # kr.sh
     '4312b9434db1f461a27690b817a20d1a55c5afe38749269f9c86b67f2a1b7c62'  # alloc
     '9f1c93ef22673931aa0a2b621cfe64c1e9efbd6b31132da1eef7c50e3ffd0f0e'  # android

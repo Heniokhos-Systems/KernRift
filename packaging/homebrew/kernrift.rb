@@ -7,7 +7,7 @@
 class Kernrift < Formula
   desc "Self-hosted systems language compiler for kernel and bare-metal development"
   homepage "https://kernrift.org"
-  version "2.12.1"
+  version "2.13.0"
   license "Apache-2.0"
 
   REL = "https://github.com/Heniokhos-Systems/KernRift/releases/download/v#{version}".freeze
@@ -22,18 +22,18 @@ class Kernrift < Formula
   on_macos do
     on_arm do
       url "#{REL}/krc-macos-arm64"
-      sha256 "cbde5b9da41efe73c9900902cc09d66c0f10fbce76b56ca7f2e43746c5f59448"
+      sha256 "586d193f079a9403cdaa1be5437a260fa0e5f1495be3cbef06abc8b91d8dd11f"
       resource "kr-bin" do
         url "#{REL}/kr-macos-arm64"
-        sha256 "e4accff15eef65a24505d3cebc5f6d81986f807c416b152fb056876571dce2d3"
+        sha256 "d2b1d2d1fd4e074416ba88c0c33a8ae224022ddbfa825483f106c6d3fe7120c2"
       end
     end
     on_intel do
       url "#{REL}/krc-macos-x86_64"
-      sha256 "7e2077ae6487f0a7dc036e062834ce8ffb90851d7213bb0a1ec9fac3b9f0ebc0"
+      sha256 "2693ce4c3caac30742aa37c3d1e9e2254166ef890488c1e16f321ca4e31870bb"
       resource "kr-bin" do
         url "#{REL}/kr-macos-x86_64"
-        sha256 "6b9fc32493ade83cded3b3e6cf4a5b147fb8116122533484ad11746dd3f2f28d"
+        sha256 "94271bbb3daa45bd54286cd2f9662963137e6157e18da932b63a2b4ee01dafb8"
       end
     end
   end
@@ -41,18 +41,18 @@ class Kernrift < Formula
   on_linux do
     on_arm do
       url "#{REL}/krc-linux-arm64"
-      sha256 "7be0a519d5c1c71361e6305f5a14906c8e7aa28252707876c7288fb880b6ffc6"
+      sha256 "db8ae4ceced0ddefb66467dcd1a098e9053845fde2caa29ef31c39ac6d9e9009"
       resource "kr-bin" do
         url "#{REL}/kr-linux-arm64"
-        sha256 "40a8208be7a37cc48cba434855e1c0d3bcde8bcfc91b631a2690accc52c9ccd6"
+        sha256 "dda35d6985f734e1f57156df54a4113753092c21645816a3773ea36f8b97ee7b"
       end
     end
     on_intel do
       url "#{REL}/krc-linux-x86_64"
-      sha256 "96f04d8bd5210ae0658cf126e3ad4479c882330e59fbd760c6f739f9c6e83ed6"
+      sha256 "016b137d0878bc92f166da9ca0b992ed8e7fcacce5a4135e6a4210c315e8c444"
       resource "kr-bin" do
         url "#{REL}/kr-linux-x86_64"
-        sha256 "d9895ab0dd2a1d59e4cbd2422fb9ed5737c3f36bd58a8325954cfaf0985f9e33"
+        sha256 "20d96911fa248a6381cce74f6197d25c2e18774daff78e29ab4c75c0c026b441"
       end
     end
   end
@@ -97,8 +97,8 @@ class Kernrift < Formula
     KR
     system bin/"krc", "t.kr", "-o", "t.krbo"
     assert_predicate testpath/"t.krbo", :exist?
-    assert_match "2.12.1", shell_output("#{bin}/krc --version")
+    assert_match "2.13.0", shell_output("#{bin}/krc --version")
     # kr is the wrapper: it must find kr-bin beside it and pass --version through
-    assert_match "2.12.1", shell_output("#{bin}/kr --version")
+    assert_match "2.13.0", shell_output("#{bin}/kr --version")
   end
 end

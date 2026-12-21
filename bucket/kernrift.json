@@ -1,16 +1,16 @@
 {
-    "version": "2.12.1",
+    "version": "2.13.0",
     "description": "Self-hosted systems language compiler for kernel and bare-metal development",
     "homepage": "https://kernrift.org",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.12.1/krc-windows-x86_64.zip",
-            "hash": "e5810063cb5699574609be3287281c268f1b053cdeb919ab63f123e56dfce6d2"
+            "url": "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.13.0/krc-windows-x86_64.zip",
+            "hash": "94178a0d76335cd33e0d78bb14c8c97bcaad43378bfbfd14242696f3bf679c91"
         },
         "arm64": {
-            "url": "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.12.1/krc-windows-arm64.zip",
-            "hash": "1b9596cb0b3e3e5d775d6846cda9e8d9cad87d773fc167aa14e35ccf5e8d856a"
+            "url": "https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.13.0/krc-windows-arm64.zip",
+            "hash": "9ff37e08f22f58d812c24934bd99cc360d2adef9dda3f3f7447430946a6ad505"
         }
     },
     "bin": [
