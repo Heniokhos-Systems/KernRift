@@ -44670,6 +44670,31 @@ for TH_V in "ncpu;    while w < 16 {\n        n = n + _kr_thr_pop64(;    while w
         rm -rf $TH_D/m_s_$TH_N
     fi
 done
+# What a non-Windows image pays for the Windows arms is the jump each folded
+# `get_target_os() == 2` arm leaves behind (review of #439, finding 1): the
+# four table queries test _kr_thr_provider_l() inline, as before the Windows
+# code, and take the Windows answer in an arm of their own -- no wrapper
+# function that every slice would compile and call. Each of thr_core_type,
+# thr_core_count, thr_hybrid and thr_core_mask must hold these three lines in
+# order, and no _kr_thr_topo_tables may remain.
+TH_R=threads_os2_arms_fold_out_of_table_queries; TOTAL=$((TOTAL + 1))
+TH_BAD=$(python3 - "$DIR/../std/thread.kr" <<'THPY'
+import re, sys
+s = open(sys.argv[1]).read()
+bad = []
+want = ["    u64 tt = _kr_thr_provider_l()", "    if get_target_os() == 2 { tt = _kr_thr_win_ok() }", "    if tt == 0 {"]
+for f in ("thr_core_type", "thr_core_count", "thr_hybrid", "thr_core_mask"):
+    m = re.search(r"^fn " + f + r"\(.*?^}\n", s, re.S | re.M)
+    if not m: bad.append(f + ": not found"); continue
+    L = m.group(0).split("\n")
+    k = next((i for i, l in enumerate(L) if l == want[0]), None)
+    if k is None or L[k + 1] != want[1] or not L[k + 2].startswith(want[2]): bad.append(f + ": the inline provider test and its Windows arm are not there")
+if "_kr_thr_topo_tables" in s: bad.append("_kr_thr_topo_tables still exists")
+print("; ".join(bad))
+THPY
+)
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "thr_core_type/count/hybrid/mask test _kr_thr_provider_l() inline and take Windows in a get_target_os() == 2 arm; no wrapper function"
+else th_fail $TH_R "$TH_BAD"; fi
 # win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must
 # stay declarations only (the compiler keeps every static of an imported file
 # in every image, and a function body would be compiled for every slice).

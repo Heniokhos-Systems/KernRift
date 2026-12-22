@@ -151,8 +151,10 @@ _windows_x86_64_wine
 _windows_arm64_overflow_refused
 _wine
 # #439 on Windows: std/thread.kr helpers that Linux rows name -- the P/E-swap
-# mutant's FAIL line (threads_w32_pe_swap_mutant_red_*) and the word-scan
-# mutants' messages (threads_w32_scan_mutant_*_red)
+# mutant's FAIL line (threads_w32_pe_swap_mutant_red_*), the word-scan
+# mutants' messages (threads_w32_scan_mutant_*_red) and the fold-shape check
+# (threads_os2_arms_fold_out_of_table_queries)
 _kr_thr_win_map
 _kr_thr_win_any
 _kr_thr_win_ncpu
+_kr_thr_win_ok
