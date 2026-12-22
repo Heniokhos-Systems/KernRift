@@ -44798,6 +44798,107 @@ else
     rm -f "$T10_D/thw.exe"
 fi
 
+# --- #556: i386 Windows (--arch=x86 --target=windows, get_arch_id() 15) ----
+# Its PE32 writer (codegen_x86.kr pe_finalize_x86) routes no _kr_w32_ externs
+# (row win_table_externs_refused_on_x86_pe32), but get_target_os() is 2 there,
+# so every Windows arm of the threads library must open an inner
+# `if get_arch_id() != 15 {` arm that folds out on id 15.
+# threads_win32_gate_grep: every code line of std/thread.kr, fiber.kr and
+# sync.kr whose condition is get_target_os() == 2 opens that inner arm as its
+# first statement (same line, or the next code line); comment lines and the text
+# after // are not code. Control: a copy of thread.kr whose thr_cpu_count arm
+# is written without the inner arm must be reported, at that line.
+TH_R=threads_win32_gate_grep; TOTAL=$((TOTAL + 1))
+cp "$DIR/../std/thread.kr" $TH_D/gate_ctl.kr
+python3 - $TH_D/gate_ctl.kr <<'THPY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read().split('\n')
+k = [i for i, l in enumerate(s) if 'return _kr_thr_win_ncpu(_kr_thr_topo_online)' in l and 'get_target_os()' in l]
+if len(k) != 1: sys.exit(1)
+s[k[0]] = '    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_ncpu(_kr_thr_topo_online) } }'
+open(p, 'w').write('\n'.join(s))
+THPY
+TH_GCTL=$?
+TH_GCHK=$TH_D/gate_check.py
+cat > $TH_GCHK <<'THPY'
+import re, sys
+COND = re.compile(r'get_target_os\(\)\s*==\s*2\b|\b2\s*==\s*get_target_os\(\)')
+INNER = re.compile(r'^if\s+get_arch_id\(\)\s*!=\s*15\s*\{')
+def code(l):
+    t = l.strip()
+    if t.startswith('//'): return ''
+    i = l.find('//')
+    return l if i < 0 else l[:i]
+n, bad = 0, []
+for p in sys.argv[1:]:
+    ls = open(p).read().split('\n')
+    for i, raw in enumerate(ls):
+        l = code(raw)
+        m = COND.search(l)
+        if not m: continue
+        n += 1
+        b = l.find('{', m.end())
+        if b < 0: bad.append('%s:%d (no { on the line)' % (p.split('/')[-1], i + 1)); continue
+        rest = l[b + 1:].strip()
+        if not rest:
+            j = i + 1
+            while j < len(ls) and code(ls[j]).strip() == '': j += 1
+            rest = code(ls[j]).strip() if j < len(ls) else ''
+        if not INNER.match(rest): bad.append('%s:%d' % (p.split('/')[-1], i + 1))
+print(n)
+for b in bad: print(b)
+THPY
+TH_GOUT=$(python3 $TH_GCHK "$DIR/../std/thread.kr" "$DIR/../std/fiber.kr" "$DIR/../std/sync.kr" 2>&1)
+TH_GN=$(printf '%s\n' "$TH_GOUT" | head -1); TH_GBAD=$(printf '%s\n' "$TH_GOUT" | tail -n +2 | tr '\n' ' ')
+TH_CLINE=$(grep -n 'return _kr_thr_win_ncpu(_kr_thr_topo_online)' $TH_D/gate_ctl.kr | head -1 | cut -d: -f1)
+TH_COUT=$(python3 $TH_GCHK $TH_D/gate_ctl.kr 2>&1 | tail -n +2)
+TH_BAD=""
+[ "$TH_GCTL" = 0 ] || TH_BAD="$TH_BAD control copy not made (thr_cpu_count's Windows arm not found once);"
+case "$TH_GN" in ''|*[!0-9]*) TH_BAD="$TH_BAD checker did not run: $(printf '%s' "$TH_GOUT" | head -c 120);" ;; 0) TH_BAD="$TH_BAD no get_target_os() == 2 arm found;" ;; esac
+[ -z "$TH_GBAD" ] || TH_BAD="$TH_BAD arms without the inner get_arch_id() != 15 arm: $TH_GBAD;"
+printf '%s\n' "$TH_COUT" | grep -qx "gate_ctl.kr:$TH_CLINE" || TH_BAD="$TH_BAD control: the ungated thr_cpu_count arm (gate_ctl.kr:$TH_CLINE) was not reported (got '$(printf '%s' "$TH_COUT" | tr '\n' ' ' | head -c 80)');"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "$TH_GN get_target_os() == 2 arms in thread.kr/fiber.kr/sync.kr, each opens the get_arch_id() != 15 arm; the copy with thr_cpu_count's arm ungated is reported at that line"
+else th_fail $TH_R "$TH_BAD"; fi
+# threads_win32_i386_builds_and_runs_serial: tests/threads/w32_i386.kr (the
+# no-provider row: cpu 1, UNKNOWN, ENOSYS, all ones, spawn 0, thr_exit ends the
+# process -> 42) and tests/threads/pool_hello.kr (serial pool, counter=6000)
+# build as i386 PE32 and run. When the runner is Wine, w32_i386.exe runs once
+# more with WINEDEBUG=warn+module and any "No implementation" line on its
+# stderr fails the row (an import Wine stubs would otherwise pass silently;
+# the shared helper for this arrives with the thread imports).
+TH_R=threads_win32_i386_builds_and_runs_serial; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$TH_R"
+else
+    TH_BAD=""
+    for TH_P in w32_i386 pool_hello; do
+        rm -f $TH_D/$TH_P.exe "$T10_D/th_$TH_P.exe"
+        TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86 --target=windows --emit=pe "$DIR/threads/$TH_P.kr" -o $TH_D/$TH_P.exe 2>&1)
+        if [ ! -s $TH_D/$TH_P.exe ]; then TH_BAD="$TH_BAD $TH_P build: $(printf '%s\n' "$TH_E" | grep -m1 'error' | cut -c1-160);"; continue; fi
+        python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(); o=struct.unpack_from("<I",d,0x3c)[0]; sys.exit(0 if d[o:o+4]==b"PE\0\0" and struct.unpack_from("<H",d,o+24)[0]==0x10b else 1)' $TH_D/$TH_P.exe || TH_BAD="$TH_BAD $TH_P: not a PE32 (optional-header magic is not 0x10b);"
+        cp $TH_D/$TH_P.exe "$T10_D/th_$TH_P.exe"
+    done
+    if [ -f "$T10_D/th_w32_i386.exe" ]; then
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" th_w32_i386.exe; T10_RC=$?
+        [ "$T10_RC" = 42 ] || TH_BAD="$TH_BAD w32_i386 exited $T10_RC, want 42 (9: thr_exit returned; 1-6: the numbered check of tests/threads/w32_i386.kr); wine output tail: $(t10_errtail);"
+        case "$WINE_RUNNER_IS" in
+            wine*)
+                (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout 300 "$T10_WINE" th_w32_i386.exe > "$T10_D/win.out" 2> "$T10_D/win.mod")
+                grep -q 'No implementation' "$T10_D/win.mod" && TH_BAD="$TH_BAD stub import under Wine: $(grep -m1 'No implementation' "$T10_D/win.mod" | cut -c1-140);" ;;
+        esac
+    fi
+    if [ -f "$T10_D/th_pool_hello.exe" ]; then
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" th_pool_hello.exe; T10_RC=$?
+        TH_GOT=$(tr -d '\r' < "$T10_D/win.out")
+        if [ "$T10_RC" != 0 ] || ! printf '%s\n' "$TH_GOT" | grep -q '^counter=6000  expected=6000$' || ! printf '%s\n' "$TH_GOT" | grep -qx PASS; then
+            TH_BAD="$TH_BAD pool_hello rc=$T10_RC, got '$(printf '%s' "$TH_GOT" | tr '\n' ' ' | head -c 80)';"
+        fi
+    fi
+    rm -f "$T10_D/th_w32_i386.exe" "$T10_D/th_pool_hello.exe" "$T10_D/win.mod"
+    if [ -z "$TH_BAD" ]; then t10_ok "$TH_R" "i386 PE32 (id 15): thread.kr builds; the queries take the no-provider row (cpu 1, UNKNOWN, ENOSYS, all ones), spawn 0, thr_exit ends the process (42); pool_hello serial counter=6000; no stub import$(t10_note)"
+    else t10_bad "$TH_R" "$TH_BAD"; fi
+fi
+
 rm -rf $TH_D
 
 # --- #440: exit() ends the process (exit_group) ----------------------------
