@@ -13577,7 +13577,7 @@ elif d[:4] == b'\xcf\xfa\xed\xfe':
         if sz < 8 or o + sz > len(d):        # #548: the same load-command checks as macho_errno_fixup / s2_objcheck
             print('Mach-O load command %d at %#x: cmdsize %d' % (i, o, sz)); sys.exit()
         if cmd == 0x19 and (sz < 72 or struct.unpack_from('<I', d, o + 64)[0] > (sz - 72) // 80):
-            print('Mach-O load command %d at %#x: nsects %d' % (i, o, struct.unpack_from('<I', d, o + 64)[0] if sz >= 68 else -1)); sys.exit()
+            print('Mach-O load command %d at %#x: nsects %d in cmdsize %d' % (i, o, struct.unpack_from('<I', d, o + 64)[0] if sz >= 68 else -1, sz)); sys.exit()
         if cmd == 0x19:
             fileoff, filesize = struct.unpack_from('<QQ', d, o + 40)
             regions.append((fileoff, filesize, bool(struct.unpack_from('<i', d, o + 60)[0] & 2)))
@@ -20329,7 +20329,8 @@ pe_section() {   # <file> <rva | .text> -> "va size rawptr" of the section holdi
     local f="$1" want="$2" lf nsec osz sh i b vs va rs rp sz nm
     lf=$(pe_lfanew "$f"); nsec=$(pe_u "$f" $((lf + 6)) 2); osz=$(pe_u "$f" $((lf + 20)) 2)
     sh=$((lf + 24 + osz))
-    # #548: at most 96 sections (the loader's limit), and the whole table inside the file; else not found
+    # #548: at most 96 sections (the loader's limit), and the whole table inside the file; else not found.
+    # The two are DELIBERATELY REDUNDANT (65535 sections fail both): either alone bounds the walk; keep both.
     [ "${nsec:-0}" -le 96 ] && [ $((sh + 40 * ${nsec:-0})) -le "$(pe_fsize "$f")" ] || return 0
     for ((i = 0; i < nsec; i++)); do
         b=$((sh + i * 40))
@@ -21619,6 +21620,10 @@ mo_hdr() {   # <macho> -> 0 when the 64-bit header and every load command fit th
     # A count read from the file bounds nothing by itself (#548): ncmds must fit sizeofcmds (8 bytes a command at
     # least, at most 4096), sizeofcmds the file, every cmdsize (>= 8) the command area, and every LC_SEGMENT_64's
     # nsects its own cmdsize. Anything else is malformed: rejected, never capped.
+    # DELIBERATELY REDUNDANT, keep them all: `32 + sc <= size`, `n <= sc / 8`, `n <= 4096`, `cs >= 8` and the
+    # command-area check back each other up (any one of them alone still bounds the walk), so no single image can
+    # turn one red alone; the magic, cs >= 72 and nsects checks each have their own image in
+    # macho_helpers_bounded_on_malformed.
     local f="$1" sc i off c cs ns
     mo_size=$(pe_fsize "$f"); [ "$mo_size" -ge 32 ] && [ "$(mo_u "$f" 0 4)" = $((0xfeedfacf)) ] || return 1
     mo_n=$(mo_u "$f" 16 4); sc=$(mo_u "$f" 20 4)
@@ -21644,7 +21649,8 @@ macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CH
             d=$(mo_u "$f" $((off + 8)) 4)
             [ $((d + 28)) -le "$mo_size" ] || { echo "malformed"; return; }   # the 7-word dyld_chained_fixups_header
             io=$(mo_u "$f" $((d + 8)) 4); so=$(mo_u "$f" $((d + 12)) 4); ic=$(mo_u "$f" $((d + 16)) 4)
-            # the symbol pool may be empty and end the file, hence <= size
+            # the symbol pool may be empty and end the file, hence <= size. `ic <= 4096` is a deliberately redundant
+            # backup of the import-table check; the other three each have an image (mo_fx_*)
             [ "$ic" -le 4096 ] && [ $((d + io + 4 * ic)) -le "$mo_size" ] && [ $((d + so)) -le "$mo_size" ] || { echo "malformed"; return; }
             local out="$ic"
             for ((k = 0; k < ic; k++)); do
@@ -21764,6 +21770,17 @@ bp_mo() { bp_le 4 $((0xfeedfacf)); bp_le 4 $((0x0100000c)); bp_le 4 0; bp_le 4 2
 { bp_mo $((0xffffffff)) 8; bp_le 4 $((0x19)); bp_le 4 0; bp_z 64; } > "$BP_D/mo_zero"        # cmdsize 0
 { bp_mo $((0x10000000)) 72; bp_le 4 $((0x19)); bp_le 4 72; } > "$BP_D/mo_trunc"              # commands past EOF
 { bp_mo 1 72; bp_le 4 $((0x19)); bp_le 4 72; printf '__TEXT'; bp_z 50; bp_le 4 $((0xffffffff)); bp_le 4 0; } > "$BP_D/mo_bigns"   # nsects 2^32-1
+{ bp_mo 1 16; bp_le 4 $((0x19)); bp_le 4 16; bp_z 8; } > "$BP_D/mo_seg16"                     # LC_SEGMENT_64 of 16 bytes
+bp_fx() {   # DATAOFF IMPORTS_OFF SYMBOLS_OFF IMPORTS_COUNT NAME_OFF -> one LC_DYLD_CHAINED_FIXUPS; the 28-byte header and
+    # one import (ordinal 1) follow at offset 48 when DATAOFF is 48
+    bp_mo 1 16; bp_le 4 $((0x80000034)); bp_le 4 16; bp_le 4 "$1"; bp_le 4 36
+    bp_le 4 0; bp_le 4 0; bp_le 4 "$2"; bp_le 4 "$3"; bp_le 4 "$4"; bp_le 4 1; bp_le 4 0; bp_le 4 $(( ($5 << 9) | 1 )); printf '_f\0\0'
+}
+bp_fx 1000 28 32 1 0 > "$BP_D/mo_fx_eof"       # the fixups header past EOF
+{ bp_mo 1 16; bp_le 4 $((0x80000034)); bp_le 4 16; bp_le 4 48; bp_le 4 36; bp_le 4 0; bp_le 4 0; bp_le 4 32; bp_le 4 28
+  bp_le 4 2; bp_le 4 1; bp_le 4 0; printf '_f\0\0'; bp_le 4 1; } > "$BP_D/mo_fx_imp"   # names first, then 2 imports with room for 1
+bp_fx 48 28 900 0 0 > "$BP_D/mo_fx_sym"        # the symbol pool past EOF
+bp_fx 48 28 32 1 1000 > "$BP_D/mo_fx_name"     # the import's name past EOF
 { printf '\177ELF\2\1\1'; bp_z 57; } > "$BP_D/elf"; : > "$BP_D/empty"
 bp_pe() {   # NSEC IDATA_SIZE -> a PE32+ header, 0x200 bytes: DataDirectory[1] = .idata at RVA 0x1000, file offset 0x200
     printf 'MZ'; bp_z 58; bp_le 4 64; printf 'PE\0\0'; bp_le 2 $((0x8664)); bp_le 2 "$1"; bp_z 12; bp_le 2 240; bp_le 2 0
@@ -21775,7 +21792,7 @@ bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8;
 { bp_pe 1 512; bp_desc 25; printf 'AAAAAAAAAAAA'; } > "$BP_D/pe_unterm"                        # 25 descriptors, no null one
 { bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
 { bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
-  for ((BP_I = 0; BP_I < 300; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 1440; } > "$BP_D/pe_thunks"   # one DLL, 300 thunks, then the null descriptor
+  for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
 bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines"
     local s=$1 o; shift
     o=$( export -f mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py 2> /dev/null
@@ -21783,11 +21800,11 @@ bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines"
     echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')"
 }
 TOTAL=$((TOTAL + 1)); BP_WHY=""
-for BP_F in mo_zero mo_trunc mo_bigns elf empty; do
+for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
     BP_G=$(bp_run 10 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
     BP_G=$(bp_run 10 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
 done
-if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (5 images: malformed / no __text, no hang)"
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (10 images: malformed / no __text, no hang)"
 else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<bad-cap>|0" "mi_dlls pe_unterm|0|<bad-cap>|0" \
@@ -21796,7 +21813,7 @@ for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<ba
     set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
     BP_G=$(bp_run 15 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
 done
-if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap)"
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64)"
 else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 if ! command -v python3 > /dev/null 2>&1; then skip_row parser_py_helpers_bounded_on_malformed "no python3"
@@ -21820,20 +21837,21 @@ pkg = struct.pack("<HHII", 0x200, 288, 288 + len(body), 0x7F) + "p".encode("utf-
 pkg = pkg.ljust(288, b"\0") + body; files = pool(["f"])
 open(sys.argv[1] + "/cb_table", "wb").write(struct.pack("<HHII", 2, 12, 12 + len(files) + len(pkg), 1) + files + pkg)
 PY
-    for BP_F in mo_zero mo_trunc mo_bigns; do
-        BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects
-        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1); BP_RC=$?
+    # Python under a memory cap: a regressed guard must show as a FAIL here, not grow a list to many GB
+    for BP_F in mo_zero mo_trunc mo_bigns mo_seg16; do
+        BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects; [ $BP_F = mo_seg16 ] && BP_W="cmdsize 16"
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
-        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1); BP_RC=$?
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
-        BP_G=$(bp_run 20 s1_layout_py "$BP_D/$BP_F"); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
+        BP_G=$( ulimit -v 1000000; bp_run 20 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
     done
     for BP_C in "xml cb_xml|refused: xml chunk size" "table cb_table|refused: type chunk"; do
         set -- ${BP_C%%|*}
-        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1); BP_RC=$?
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1 ); BP_RC=$?
         [ $BP_RC = 1 ] && [ "$BP_O" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [check_backup $1: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 '${BP_C#*|}']"
     done
-    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 3 images, check_backup xml / table)"
+    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
     else FAIL=$((FAIL + 1)); echo "  parser_py_helpers_bounded_on_malformed: FAIL (124 = hung:$BP_WHY)"; fi
 fi
 rm -rf "$BP_D"
