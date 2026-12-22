@@ -59,9 +59,9 @@ PERF + 16 EFF, each agreeing with CPUID on that CPU (24/24), `thr_hybrid` 1; und
 machine every CPU is UNIFORM. The Windows code has no static of its own and `std/thread.kr` imports
 the new declarations-only `std/win32_threads.kr` instead of `std/win32.kr` (whose Winsock statics
 the compiler would keep in every image), so a Linux, Android, macOS or `--target=none` image of a
-threads program carries no Windows data. Its code grows by the jump each of the ten Windows arms
-leaves behind when the compiler drops it (5 bytes on x86_64, 4 on arm64) and by a local in the four
-table queries; measured (code = entry-point shift, x86_64 / arm64): `tests/threads/hybrid_all.kr`
+threads program carries no Windows data. Its code grows by the jump each Windows arm leaves behind
+when the compiler drops it (5 bytes on x86_64, 4 on arm64) plus a few bytes of register moves around
+the folded arms (x86_64 `hybrid_all.kr`: nine jumps, 45 bytes, and two moves, 9); measured (code = entry-point shift, x86_64 / arm64): `tests/threads/hybrid_all.kr`
 +54 / +48 bytes, `topo.kr` +33 / +32, `affinity.kr` +26 / +20, `spawn_on.kr` +10 (x86_64),
 `noprov.kr` +5 / +4, `pool_hello.kr` and `stress_mutex.kr` byte-identical; the `--target=none`
 `bare_all.kr` image +56 / +48 bytes of file; the Android and macOS images of `hybrid_all.kr` keep
