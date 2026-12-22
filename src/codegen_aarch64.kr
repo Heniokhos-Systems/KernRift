@@ -7604,21 +7604,10 @@ fn resolve_fixups_a64() {
         } else if dead_arm_fn(wtt) != 0 {
             patch_u32(patch_off, 0xD4200000)    // BL -> BRK #0: see resolve_fixups
         } else {
-            // Undefined function — mirror the x86 resolver. Without this the
-            // BL keeps its placeholder (BL #0 = branch to self) and the binary
-            // hangs at runtime instead of failing to compile.
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            // Undefined function (fixup_resolve_name, codegen.kr). Without
+            // this the BL keeps its placeholder (BL #0 = branch to self) and
+            // the binary hangs at runtime instead of failing to compile.
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }

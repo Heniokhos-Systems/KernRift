@@ -4371,7 +4371,8 @@ fn routed_win_import_by_name(uint64 name_ptr, uint64 name_len) -> uint64 {
 // fn_addr("X") found no KernRift function named X. If X is a routed Windows
 // import, say so: the name IS declared (`extern fn`), it just has no address
 // in this image -- the loader binds it in the IAT. Otherwise the plain
-// "undefined function" error. Shared by the x86_64 and arm64 resolvers.
+// "undefined function" error. Shared by every backend's fn_addr resolver
+// (#460: x86, arm32 and xtensa printed no name; riscv32 had a copy).
 @export
 fn fnaddr_undefined_error(uint64 name_ptr, uint64 name_len) {
     if routed_win_import_by_name(name_ptr, name_len) != PE_IMPORT_NO_SLOT {
@@ -17311,6 +17312,26 @@ fn find_main_offset() -> uint64 {
     return 0xFFFFFFFF
 }
 
+// A call fixup whose callee is no function of the image: the one located
+// report of every backend's call resolver (#460) -- `<file>:<l>:<c>: error:
+// undefined function '<name>'`, a did-you-mean over the retained functions,
+// the caret span, exit 1. x86 and arm32 used to print fixed text with no
+// location and no name.
+fn fixup_resolve_name(uint64 wtt) {
+    diag_loc_head(wtt, 0)
+    write(2, "undefined function '", 20)
+    uint64 ts = tok_text_start(wtt)
+    uint64 tl = tok_text_len(wtt)
+    write(2, cg_source + ts, tl)
+    write(2, "'", 1)
+    diag_sugg_reset()
+    diag_sugg_scan(wtt, fn_table, fn_count)
+    diag_sugg_print()
+    write(2, "\n", 1)
+    diag_span_of(wtt)
+    fatal_exit()
+}
+
 // Resolve call fixups
 @export
 fn resolve_fixups() {
@@ -17334,18 +17355,7 @@ fn resolve_fixups() {
             uint64 dead = out_buf + patch_off - 1
             if load8(dead) == 0xE8 { store32(dead, 0x0B0F0B0F); store8(dead + 4, 0x90) }
         } else {
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }

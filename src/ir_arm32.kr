@@ -821,8 +821,9 @@ fn ir_emit_arm32_insn(uint64 ii) {
     if op == 50 {
         uint64 call_patch = out_len
         uint64 ext_idx_a32 = extern_fn_lookup(imm)
-        if ext_idx_a32 != 0xFFFFFFFF && cg_emit_mode == 3 {
+        if ext_idx_a32 != 0xFFFFFFFF && (cg_emit_mode == 3 || cg_emit_mode == 5) {
             // Relocatable .o: ARM REL R_ARM_CALL (28) addend = -8 -> 0xEBFFFFFE
+            // (--emit=asm too, #554: the listing shows the object's bytes)
             emit_u32_le(0xEBFFFFFE)
             extern_call_record(call_patch, ext_idx_a32)
             ir_overflow_arg_count = 0
@@ -1656,9 +1657,8 @@ fn resolve_fixups_arm32() {
         unsafe { *(ep as uint32) -> patch_off }
         unsafe { *((ep + 4) as uint32) -> callee_tok }
         uint64 target = fn_lookup(callee_tok)
-        if target == 0xFFFFFFFF {
-            a32_err("error: arm32: undefined function call\n")
-        }
+        uint64 wct = callee_tok
+        if target == 0xFFFFFFFF { fixup_resolve_name(wct) }   // #460: located, named
         patch_u32(patch_off, a32_bl_word(target - patch_off))
         i = i + 1
     }
@@ -1727,9 +1727,7 @@ fn resolve_fnaddr_fixups_arm32() {
             }
             fi = fi + 1
         }
-        if target == 0xFFFFFFFF {
-            a32_err("error: arm32: fn_addr target not found\n")
-        }
+        if target == 0xFFFFFFFF { fnaddr_undefined_error(cg_source + ts, tl) }   // #460: named
         a32_patch_pcrel_triple(site, target)
         i = i + 1
     }

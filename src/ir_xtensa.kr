@@ -3638,21 +3638,10 @@ fn resolve_fixups_xtensa() {
             uint64 w = 0x5 | (imm18 << 6)
             xt_patch24(wpo, w)
         } else {
-            // Undefined function — mirror resolve_fixups_riscv
-            // (ir_riscv.kr:3235): without this the placeholder call0 would
-            // reach its own (rounded) PC at runtime.
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            // Undefined function (fixup_resolve_name, codegen.kr): without
+            // this the placeholder call0 would reach its own (rounded) PC at
+            // runtime.
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }
@@ -3743,9 +3732,7 @@ fn xt_fnaddr_code_off(uint64 payload) -> uint64 {
         }
         fi = fi + 1
     }
-    if found == 0 {
-        xt_err("error: xtensa: fn_addr references an undefined function\n")
-    }
+    if found == 0 { fnaddr_undefined_error(cg_source + name_start, name_len) }   // #460: named
     return target2
 }
 

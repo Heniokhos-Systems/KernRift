@@ -832,7 +832,9 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         emit_byte(0xE8)
         uint64 call_patch = out_len
         uint64 ext_idx = extern_fn_lookup(imm)
-        if ext_idx != 0xFFFFFFFF && cg_emit_mode == 3 {
+        // -c, and --emit=asm (#554): the listing shows the bytes the object
+        // holds; there is no body to resolve the call to.
+        if ext_idx != 0xFFFFFFFF && (cg_emit_mode == 3 || cg_emit_mode == 5) {
             emit_u32_le(0xFFFFFFFC) // R_386_PC32 addend = -4
             extern_call_record(call_patch, ext_idx)
         } else {
@@ -1721,7 +1723,8 @@ fn resolve_fixups_x86() {
         unsafe { *(ep as uint32) -> po }
         unsafe { *((ep + 4) as uint32) -> ct }
         uint64 target = fn_lookup(ct)
-        if target == 0xFFFFFFFF { x86_err("error: x86: undefined function call\n") }
+        uint64 wct = ct
+        if target == 0xFFFFFFFF { fixup_resolve_name(wct) }   // #460: located, named
         patch_u32(po, (target - (po + 4)) & 0xFFFFFFFF)
         i = i + 1
     }
@@ -1809,7 +1812,7 @@ fn resolve_fnaddr_fixups_x86() {
             }
             fi = fi + 1
         }
-        if target == 0xFFFFFFFF { x86_err("error: x86: fn_addr target not found\n") }
+        if target == 0xFFFFFFFF { fnaddr_undefined_error(cg_source + ts, tl) }   // #460: named
         if pic != 0 {
             patch_u32(site, (target - (site - 3)) & 0xFFFFFFFF)
         } else {
