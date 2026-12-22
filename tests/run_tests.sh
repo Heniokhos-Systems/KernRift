@@ -44719,6 +44719,26 @@ THPY
 )
 if [ -z "$TH_BAD" ]; then th_pass $TH_R "thr_core_type/count/hybrid/mask test _kr_thr_provider_l() inline and take Windows in a get_target_os() == 2 arm; no wrapper function"
 else th_fail $TH_R "$TH_BAD"; fi
+# The two-call read's block: the records' size rounded up to 8, plus 8 KiB for
+# the classification's values behind them (review of #439, round 2, R2-1).
+# Each mutant must fail the unit (fake final size 196: block 200 + 8192, rcap
+# 200): no scratch (100), no round-up (100), the unrounded size reported as
+# the capacity (85).
+for TH_V in "scratch;        buf = call_ptr(al, cap + 8192)\n;        buf = call_ptr(al, cap)\n;100;the block lacks the 8 KiB scratch" \
+            "roundup;        u64 cap = (need + 7) / 8 * 8\n;        u64 cap = need\n;100;the records' size is not rounded up to 8" \
+            "capacity;        store64(capp, cap)\n;        store64(capp, need)\n;85;the unrounded size is reported as the capacity"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_read_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant r_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the line was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/wr_$TH_N $TH_D/m_r_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/wr_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "when $TH_T the unit fails check $TH_X"
+            else th_fail $TH_R "when $TH_T the unit exited $TH_RC, want $TH_X"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_r_$TH_N
+    fi
+done
 # win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must
 # stay declarations only (the compiler keeps every static of an imported file
 # in every image, and a function body would be compiled for every slice).
