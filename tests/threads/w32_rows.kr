@@ -7,8 +7,11 @@
 //           leaf-0x1A type, else UNIFORM; agree counts the CPUs whose
 //           EfficiencyClass type equals it. Exit 0 iff agree = cpus, on a
 //           hybrid machine perf + eff = cpus, and thr_cpu_count() = cpus (else
-//           4). (G-WIN on the laptop additionally requires hybrid=1 with
-//           nonzero perf and eff -- the native judge.)
+//           4). The row accepts hybrid=0 (Wine on a uniform machine); on the
+//           hybrid laptop G-WIN additionally needs hybrid=1 with nonzero perf
+//           and eff, and that is a MANUAL check of the native run's log (spec
+//           section 6, Q3): neither this program nor tests/windows/
+//           native_judge.py enforces it.
 //   pin     threads_affinity_pin_each_cpu_windows_wine: every CPU in turn:
 //           thr_set_affinity(0, {i}) = 0, thr_current_cpu() reaches i (bounded),
 //           thr_get_affinity(0) = exactly {i}; a two-group or empty mask is

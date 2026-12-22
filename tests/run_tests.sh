@@ -44609,8 +44609,10 @@ else th_fail $TH_R "$TH_BAD"; fi
 # (tests/threads/w32_topo_unit.kr), with a P/E-swap mutant that must make the
 # unit fail; the arms themselves run as Windows x86_64 programs
 # (tests/threads/w32_rows.kr) under Wine here -- a uniform machine -- and
-# natively on the hybrid laptop (G-WIN: the query line must show hybrid=1,
-# nonzero perf and eff, agree=<cpus>/<cpus>).
+# natively on the hybrid laptop. The query row accepts hybrid=0; G-WIN's
+# hybrid=1 with nonzero perf and eff (and agree=<cpus>/<cpus>) on the laptop is
+# a MANUAL check of the native run's log (spec section 6, Q3) -- neither this
+# row nor tests/windows/native_judge.py enforces it.
 for TH_A in x86_64 arm64; do
     TH_R=threads_w32_topo_helpers_unit_$TH_A; TOTAL=$((TOTAL + 1))
     if or_runner $TH_A "$TH_R"; then
