@@ -44635,6 +44635,24 @@ for TH_A in x86_64 arm64; do
         else th_fail $TH_R "mutant does not compile"; fi
     fi
 done
+# The four guards of the record walk (_kr_thr_win_map), each removed in turn:
+# the unit must fail at that guard's own fixture (review of #439, finding 3).
+for TH_V in "relationship;        if rel == 0 && sz >= 32 {\n;        if sz >= 32 {\n;24;a 48-byte cache record is counted" \
+            "group_bound;            while g < gc && 32 + g * 16 + 16 <= sz {\n;            while g < gc {\n;25;a GroupCount past the record's Size reads the next record" \
+            "end_stop;        if sz < 8 || off + sz > len { return n }\n;        if sz < 8 { return n }\n;26;a record running past len is walked" \
+            "cpu_cap;                    if ((m >> b) & 1) != 0 && n < 1024 {\n;                    if ((m >> b) & 1) != 0 {\n;27;more than 1024 CPUs are mapped"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_walk_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant w_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the guard was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/ww_$TH_N $TH_D/m_w_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/ww_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "without the guard $TH_T and the unit fails check $TH_X"
+            else th_fail $TH_R "without the guard the unit exited $TH_RC, want $TH_X -- its fixture does not exercise the guard"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_w_$TH_N
+    fi
+done
 # win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must
 # stay declarations only (the compiler keeps every static of an imported file
 # in every image, and a function body would be compiled for every slice).
