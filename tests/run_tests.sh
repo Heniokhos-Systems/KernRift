@@ -44700,24 +44700,25 @@ done
 # code, and take the Windows answer in an arm of their own -- no wrapper
 # function that every slice would compile and call. Each of thr_core_type,
 # thr_core_count, thr_hybrid and thr_core_mask must hold these three lines in
-# order, and no _kr_thr_topo_tables may remain.
+# order (the Windows arm opens the get_arch_id() != 15 arm, #556; a trailing
+# // comment is ignored), and no _kr_thr_topo_tables may remain.
 TH_R=threads_os2_arms_fold_out_of_table_queries; TOTAL=$((TOTAL + 1))
 TH_BAD=$(python3 - "$DIR/../std/thread.kr" <<'THPY'
 import re, sys
 s = open(sys.argv[1]).read()
 bad = []
-want = ["    u64 tt = _kr_thr_provider_l()", "    if get_target_os() == 2 { tt = _kr_thr_win_ok() }", "    if tt == 0 {"]
+want = ["    u64 tt = _kr_thr_provider_l()", "    if get_target_os() == 2 { if get_arch_id() != 15 { tt = _kr_thr_win_ok() } }", "    if tt == 0 {"]
 for f in ("thr_core_type", "thr_core_count", "thr_hybrid", "thr_core_mask"):
     m = re.search(r"^fn " + f + r"\(.*?^}\n", s, re.S | re.M)
     if not m: bad.append(f + ": not found"); continue
     L = m.group(0).split("\n")
     k = next((i for i, l in enumerate(L) if l == want[0]), None)
-    if k is None or L[k + 1] != want[1] or not L[k + 2].startswith(want[2]): bad.append(f + ": the inline provider test and its Windows arm are not there")
+    if k is None or L[k + 1].split("//")[0].rstrip() != want[1] or not L[k + 2].startswith(want[2]): bad.append(f + ": the inline provider test and its Windows arm are not there")
 if "_kr_thr_topo_tables" in s: bad.append("_kr_thr_topo_tables still exists")
 print("; ".join(bad))
 THPY
 )
-if [ -z "$TH_BAD" ]; then th_pass $TH_R "thr_core_type/count/hybrid/mask test _kr_thr_provider_l() inline and take Windows in a get_target_os() == 2 arm; no wrapper function"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "thr_core_type/count/hybrid/mask test _kr_thr_provider_l() inline and take Windows in a get_target_os() == 2 arm that opens the get_arch_id() != 15 arm; no wrapper function"
 else th_fail $TH_R "$TH_BAD"; fi
 # The two-call read's block: the records' size rounded up to 8, plus 8 KiB for
 # the classification's values behind them (review of #439, round 2, R2-1).
