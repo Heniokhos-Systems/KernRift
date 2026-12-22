@@ -6,6 +6,16 @@ All notable changes to `kernriftc` are documented in this file.
 
 ### Added
 
+**Inline asm: CRC32C instructions, x86_64 `crc32` and arm64 `crc32cb` / `crc32cx`.** `crc32 r64, r8`
+(`F2 REX.W 0F 38 F0 /r`) and `crc32 r64, r64` (`F2 REX.W 0F 38 F1 /r`) take the 8-bit names `al`..`dil`,
+`r8b`..`r15b` for the byte form; `ah`..`bh` (unencodable beside REX), 32/16-bit registers and memory operands
+are refused, located. arm64 `crc32cb wD, wN, wM` (`0x1AC05000`) and `crc32cx wD, wN, xM` (`0x9AC05C00`) are
+width-checked in every field. ApexRift needs them for its filesystem block checksums. Seven new suite rows
+(5100 tests): every form byte-compared against llvm-mc on the IR path and `--legacy` (27 x86, 16 arm64; the x86
+twin written from llvm-mc's bytes at run time by `tests/helpers/x86_asm_reference.py`; `a64_asm_reference.py`
+now passes `-mattr=+crc`), the refusals, the wrong-architecture hint, and the standard check value
+CRC32C("123456789") = `0xE3069283` computed by each instruction pair through `in()`/`out()` on both arches.
+
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
 `clflush [reg+disp]` (`0F AE /7`) takes any 64-bit base register and a 0..0x7FFFFFFF displacement

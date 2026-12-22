@@ -37259,6 +37259,159 @@ else
 fi
 rm -rf "$R7_D"
 
+# CRC32C IN INLINE ASM (x86_64 `crc32`, arm64 `crc32cb` / `crc32cx`). ApexRift
+# checksums every filesystem block with CRC32C, and the table version costs
+# about 7.8 us per 4 KiB under KVM -- over its 25% budget against a real NVMe
+# read. The instruction does the same work about 20x faster. Its forms here:
+#   x86_64: crc32 r64, r8   F2 REX.W 0F 38 F0 /r   (crc32 rax, bl)
+#           crc32 r64, r64  F2 REX.W 0F 38 F1 /r   (crc32 rax, rbx)
+#   arm64:  crc32cb wD, wN, wM   and   crc32cx wD, wN, xM
+# x86_crc32_encoding_llvm / a64_crc32c_encoding_llvm: every string below is
+# assembled by krc and by llvm-mc (the x86 twin is written from llvm-mc's
+# bytes at run time, tests/helpers/x86_asm_reference.py; arm64 reuses
+# a64_asm_reference.py). Both sides cover r8-r15 / w16-w30 and register 31.
+CRC_D=$(mktemp -d)
+cat > $CRC_D/x86.txt <<'CRCENC'
+crc32 rax, al
+crc32 rcx, bl
+crc32 rdx, spl
+crc32 rbx, bpl
+crc32 rsi, sil
+crc32 rdi, dil
+crc32 rbp, dl
+crc32 rsp, r13b
+crc32 r8, al
+crc32 rax, r8b
+crc32 r12, cl
+crc32 r9, r11b
+crc32 r15, r15b
+crc32 rax, rax
+crc32 rax, rcx
+crc32 rcx, rdx
+crc32 rbx, rsp
+crc32 rsp, rbp
+crc32 rbp, rsi
+crc32 rdi, r8
+crc32 r8, rdi
+crc32 r9, r10
+crc32 r12, r13
+crc32 r13, r12
+crc32 r14, rbx
+crc32 r15, r15
+crc32 rax,rbx
+CRCENC
+cat > $CRC_D/a64.txt <<'CRCENC'
+crc32cb w0, w1, w2
+crc32cb w3, w4, w5
+crc32cb w15, w16, w8
+crc32cb w9, w18, w17
+crc32cb w20, w21, w22
+crc32cb w30, w29, w28
+crc32cb w1, w0, w30
+crc32cb wzr, w0, wzr
+crc32cx w0, w1, x2
+crc32cx w7, w6, x30
+crc32cx w15, w16, x8
+crc32cx w9, w18, x17
+crc32cx w19, w20, x21
+crc32cx w30, w29, x28
+crc32cx w0, w0, xzr
+crc32cx w2, wzr, x0
+CRCENC
+for CRC_P in "x86_crc32_encoding_llvm|x86|x86_asm_reference.py" "a64_crc32c_encoding_llvm|a64|a64_asm_reference.py"; do
+    CRC_N=${CRC_P%%|*}; CRC_R=${CRC_P#*|}; CRC_H=${CRC_R#*|}; CRC_R=${CRC_R%%|*}
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1; then
+        skip_row $CRC_N "needs python3 and llvm-mc (the independent encoder)"; continue
+    fi
+    CRC_O=$(timeout 900 python3 -B "$DIR/helpers/$CRC_H" $CRC_D/$CRC_R.txt $CRC_D/ref_$CRC_R "$KRC" 2>&1); CRC_RC=$?
+    CRC_WANT=$(grep -c . $CRC_D/$CRC_R.txt)
+    if [ $CRC_RC = 0 ] && [ "$(grep -c '^ok ' <<< "$CRC_O")" = "$CRC_WANT" ]; then PASS=$((PASS + 1)); echo "  $CRC_N: PASS ($(tail -1 <<< "$CRC_O"))"
+    else echo "FAIL: $CRC_N (rc=$CRC_RC: $(grep -v '^ok ' <<< "$CRC_O" | tr '\n' ' ' | cut -c1-400))"; FAIL=$((FAIL + 1)); fi
+done
+# x86_crc32_refusals / a64_crc32c_refusals: a form neither encoding models is
+# refused, never assembled as something else -- ah..bh (no encoding beside a
+# REX prefix), 32/16-bit registers, a memory operand, a missing or extra
+# operand; on arm64 the wrong register width in any field, sp/wsp, w31.
+CRC_F="--arch=x86_64 --freestanding --target=none --asm-strict --emit=image --load-addr=0x400000 --stack-top=0x3F0000"
+CRC_A="--arch=arm64 --freestanding --target=none --asm-strict --emit=image --load-addr=0x400000 --stack-top=0x3F0000"
+crc_refused() {   # flags, then the strings; sets crc_acc (accepted count) and crc_n
+    local fl="$1"; shift
+    crc_acc=0; crc_n=0
+    for crc_i in "$@"; do
+        crc_n=$((crc_n + 1))
+        printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$crc_i" > "$CRC_D/bad.kr"
+        if $KRC $fl "$CRC_D/bad.kr" -o "$CRC_D/bad.bin" > "$CRC_D/bad.out" 2>&1; then crc_acc=$((crc_acc + 1)); echo "    accepted: $crc_i"
+        elif ! grep -q "bad.kr:2:.*crc32" "$CRC_D/bad.out"; then crc_acc=$((crc_acc + 1)); echo "    refused, but not located at the string: $crc_i"; fi
+    done
+}
+TOTAL=$((TOTAL + 1))
+crc_refused "$CRC_F" "crc32 rax, ah" "crc32 rax, bh" "crc32 eax, bl" "crc32 rax, eax" "crc32 rax, ax" "crc32 rax, [rsi]" \
+    "crc32 al, rax" "crc32 rax" "crc32 rax, bl, cl" "crc32 rax, r16" "crc32 rax , rbx" "crc32 [rax], bl"
+if [ "$crc_acc" = 0 ]; then PASS=$((PASS + 1)); echo "  x86_crc32_refusals: PASS ($crc_n unmodelled forms refused, located)"
+else FAIL=$((FAIL + 1)); echo "FAIL: x86_crc32_refusals ($crc_acc of $crc_n accepted or refused blind)"; fi
+TOTAL=$((TOTAL + 1))
+crc_refused "$CRC_A" "crc32cb x0, w1, w2" "crc32cb w0, x1, w2" "crc32cb w0, w1, x2" "crc32cx w0, w1, w2" "crc32cx x0, w1, x2" \
+    "crc32cx w0, x1, x2" "crc32cb wsp, w1, w2" "crc32cb w0, w1" "crc32cb w0, w1, w2, w3" "crc32cb w31, w1, w2" "crc32cx w0, w1, sp" "crc32cb w0, w1, #2"
+if [ "$crc_acc" = 0 ]; then PASS=$((PASS + 1)); echo "  a64_crc32c_refusals: PASS ($crc_n unmodelled forms refused, located)"
+else FAIL=$((FAIL + 1)); echo "FAIL: a64_crc32c_refusals ($crc_acc of $crc_n accepted or refused blind)"; fi
+# crc32_wrong_arch_hint: each architecture's form in the other's build is
+# refused with the architecture hint, not as an unknown mnemonic.
+TOTAL=$((TOTAL + 1))
+crc_h=0
+printf 'fn main() -> uint64 {\n    asm { "crc32 rax, bl" }\n    return 0\n}\n' > "$CRC_D/w.kr"
+$KRC $CRC_A "$CRC_D/w.kr" -o "$CRC_D/w.bin" > "$CRC_D/w.out" 2>&1 || { grep -q 'LOOKS LIKE x86_64 ASSEMBLY' "$CRC_D/w.out" && crc_h=$((crc_h + 1)); }
+printf 'fn main() -> uint64 {\n    asm { "crc32cx w0, w1, x2" }\n    return 0\n}\n' > "$CRC_D/w.kr"
+$KRC $CRC_F "$CRC_D/w.kr" -o "$CRC_D/w.bin" > "$CRC_D/w.out" 2>&1 || { grep -q 'LOOKS LIKE arm64 ASSEMBLY' "$CRC_D/w.out" && crc_h=$((crc_h + 1)); }
+if [ "$crc_h" = 2 ]; then PASS=$((PASS + 1)); echo "  crc32_wrong_arch_hint: PASS (both refused with the architecture hint)"
+else FAIL=$((FAIL + 1)); echo "FAIL: crc32_wrong_arch_hint ($crc_h of 2 refused with the hint)"; fi
+# crc32c_check_value_runs_x86_64 / _arm64: the instructions COMPUTE CRC32C
+# through in()/out(): "123456789" as one 8-byte step ("12345678") and one
+# byte step ("9") from ~0 must give the standard check value 0xE3069283 after
+# the final inversion (exit 42). A swapped opcode (F0/F1), a dropped REX.W or
+# a crc32b/crc32cb mix-up gives a different value.
+cat > $CRC_D/run_x86.kr <<'CRCRUN'
+fn main() {
+    uint64 c = 0xFFFFFFFF
+    uint64 w = 0x3837363534333231
+    asm { "crc32 rax, rcx" } in(c -> rax, w -> rcx) out(rax -> c)
+    uint64 b = 0x39
+    asm { "crc32 rax, cl" } in(c -> rax, b -> rcx) out(rax -> c)
+    c = c ^ 0xFFFFFFFF
+    if c == 0xE3069283 { exit(42) }
+    exit(1)
+}
+CRCRUN
+cat > $CRC_D/run_a64.kr <<'CRCRUN'
+fn main() {
+    uint64 c = 0xFFFFFFFF
+    uint64 w = 0x3837363534333231
+    asm { "crc32cx w0, w0, x1" } in(c -> x0, w -> x1) out(x0 -> c)
+    uint64 b = 0x39
+    asm { "crc32cb w0, w0, w1" } in(c -> x0, b -> x1) out(x0 -> c)
+    c = c ^ 0xFFFFFFFF
+    if c == 0xE3069283 { exit(42) }
+    exit(1)
+}
+CRCRUN
+for CRC_P in "x86_64|x86" "arm64|a64"; do
+    CRC_ARCH=${CRC_P%%|*}; CRC_S=${CRC_P#*|}; CRC_N=crc32c_check_value_runs_$CRC_ARCH
+    TOTAL=$((TOTAL + 1))
+    if ! arch_runner $CRC_ARCH; then skip_row $CRC_N "$ARCH_NORUN"; continue; fi
+    if [ "$CRC_ARCH" = x86_64 ] && [ -z "$ARCH_RUNNER" ] && ! grep -qw sse4_2 /proc/cpuinfo 2> /dev/null; then
+        skip_row $CRC_N "this CPU has no SSE4.2 (CPUID.1:ECX bit 20)"; continue
+    fi
+    for CRC_M in "" "--legacy"; do
+        rm -f $CRC_D/run_$CRC_S
+        $KRC --arch=$CRC_ARCH $CRC_M $CRC_D/run_$CRC_S.kr -o $CRC_D/run_$CRC_S > $CRC_D/run.out 2>&1
+        CRC_RC=$( ( timeout -k 5 "$RUN_TEST_TIMEOUT" $ARCH_RUNNER $CRC_D/run_$CRC_S > /dev/null 2>&1; echo $? ) 2> /dev/null )
+        [ "$CRC_RC" = 42 ] || break
+    done
+    if [ "$CRC_RC" = 42 ]; then PASS=$((PASS + 1)); echo "  $CRC_N: PASS (CRC32C(\"123456789\") == 0xE3069283, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $CRC_N (${CRC_M:-IR}: exit $CRC_RC, want 42; $(head -1 $CRC_D/run.out | cut -c1-160))"; fi
+done
+rm -rf "$CRC_D"
+
 # std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
 # small -- KernRift gives every expression its own frame slot and never reuses one, so the single
 # 94-call function had a 14432-byte frame, too big for a 16 KiB interrupt stack. The split must not

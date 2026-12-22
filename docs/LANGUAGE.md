@@ -1432,7 +1432,10 @@ asm("0xD503201F")        // nop (ARM64)
 `wbinvd`, `invd`, `sfence`/`lfence`/`mfence`, `clflush [reg]` / `clflush [reg+d]` (any 64-bit base,
 d 0..0x7FFFFFFF), control-register moves (`mov cr0, rax`, etc.), port I/O
 (`in al, dx`, `out dx, al`, wide variants), register-to-register `mov`,
-`push`/`pop` of a register, and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`).
+`push`/`pop` of a register, **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`), and
+**`crc32 r64, r8`** / **`crc32 r64, r64`** (SSE4.2 CRC32C, `F2 REX.W 0F 38 F0 /r` and `F1 /r`: the
+source register's name picks the width, `crc32 rax, bl` or `crc32 rax, rbx`; `ah`..`bh`, 32/16-bit
+registers and memory operands are refused). Check CPUID.1:ECX bit 20 before running `crc32`.
 
 Every form is matched exactly: `mov cr3, rax junk` or `invlpg [rax]; nop` is
 an error, not the first instruction. A `gs:` displacement (`mov rax, gs:[d]`,
@@ -1468,7 +1471,12 @@ leading zeros):
 - `ldr`/`str xT, [xN{, #0..32760}]` (a multiple of 8), pre-index `[xN,
   #-256..255]!` and post-index `[xN], #-256..255` (they write back, #245);
   `ldp`/`stp xA, xB, [xN{, #imm}]`, `[xN, #imm]!`, `[xN], #imm` (imm a
-  multiple of 8 from -512 to 504).
+  multiple of 8 from -512 to 504);
+- `crc32cb wD, wN, wM` and `crc32cx wD, wN, xM` (CRC32C, the CRC extension:
+  mandatory from ARMv8.1, optional in ARMv8.0 -- check ID_AA64ISAR0_EL1.CRC32).
+  These are the one place `w` registers are written: every field is
+  register-width checked (`wzr`/`xzr` for register 31; `sp`/`wsp` refused).
+  `crc32b`/`crc32x` (the IEEE polynomial) are not encoded.
 
 Register 31 must be spelled as the register the field means: `sp` as a
 load/store base, in `add`/`sub` with an immediate, as the destination of a
@@ -1478,7 +1486,7 @@ writeback whose base is also a transfer register and an `ldp` naming one
 register twice (the architecture leaves them UNPREDICTABLE, #278), `[xN]!`,
 an out-of-range offset or an immediate past 2^64. Forms the assembler does
 not encode are refused as "not supported by the inline assembler" -- `w`
-registers, the `fp`/`lr` aliases (write `x29`/`x30`), shifted or extended
+registers (outside `crc32cb`/`crc32cx`), the `fp`/`lr` aliases (write `x29`/`x30`), shifted or extended
 operands (`, lsl #12`), unscaled and register offsets, literal loads, other
 barrier options (`dsb ishst`), other `dc`/`ic`/`tlbi` operations and other
 mnemonics (`ldadd`, `swp`, `cmp`, `ldur`, …): use a raw hex word for them.
