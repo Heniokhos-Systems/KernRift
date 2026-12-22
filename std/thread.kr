@@ -1179,7 +1179,9 @@ fn _kr_thr_topo_init() {
 }
 
 fn thr_core_type(u64 cpu) -> u64 {
-    if _kr_thr_topo_tables() == 0 { return _kr_thr_small_type(cpu) }
+    u64 tt = _kr_thr_provider_l()
+    if get_target_os() == 2 { tt = _kr_thr_win_ok() }
+    if tt == 0 { return _kr_thr_small_type(cpu) }
     _kr_thr_topo_init()
     if cpu >= 1024 { return THR_CORE_UNKNOWN }
     if _kr_thr_bit(_kr_thr_topo_online, cpu) == 0 { return THR_CORE_UNKNOWN }
@@ -1194,7 +1196,9 @@ fn _kr_thr_kind_ok(u64 kind) -> u64 {
 
 fn thr_core_count(u64 kind) -> u64 {
     if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_count(kind) }
-    if _kr_thr_topo_tables() == 0 { return _kr_thr_np_count(kind) }
+    u64 tt = _kr_thr_provider_l()
+    if get_target_os() == 2 { tt = _kr_thr_win_ok() }
+    if tt == 0 { return _kr_thr_np_count(kind) }
     _kr_thr_topo_init()
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     u64 n = 0
@@ -1210,7 +1214,9 @@ fn thr_core_count(u64 kind) -> u64 {
 
 fn thr_hybrid() -> u64 {
     if _kr_thr_provider_b0() != 0 { return _kr_thr_b0_hybrid() }
-    if _kr_thr_topo_tables() == 0 { return _kr_thr_np_hybrid() }
+    u64 tt = _kr_thr_provider_l()
+    if get_target_os() == 2 { tt = _kr_thr_win_ok() }
+    if tt == 0 { return _kr_thr_np_hybrid() }
     _kr_thr_topo_init()
     if _kr_thr_topo_flag != 0 { return 1 }
     if thr_core_count(THR_CORE_PERF) != 0 && thr_core_count(THR_CORE_EFF) != 0 { return 1 }
@@ -1222,7 +1228,9 @@ fn thr_core_mask(u64 kind, u64 mask, u64 mask_bytes) -> u64 {
     if mask_bytes == 0 || (mask_bytes % 8) != 0 { return n }
     if _kr_thr_kind_ok(kind) == 0 { return 0 }
     memset(mask, 0, mask_bytes)
-    if _kr_thr_topo_tables() == 0 {
+    u64 tt = _kr_thr_provider_l()
+    if get_target_os() == 2 { tt = _kr_thr_win_ok() }
+    if tt == 0 {
         // B0 / no provider: CPUs 0 .. thr_cpu_count()-1, typed by thr_core_type
         u64 j = 0
         while j < thr_cpu_count() && j < mask_bytes * 8 {
@@ -1512,14 +1520,6 @@ fn _kr_thr_win_any(u64 online) -> u64 {
 fn _kr_thr_win_ok() -> u64 {
     _kr_thr_topo_init()
     return _kr_thr_win_any(_kr_thr_topo_online)
-}
-
-// Linux and Windows (when its topology call worked) fill the topology tables;
-// B0 and no provider do not.
-fn _kr_thr_topo_tables() -> u64 {
-    if _kr_thr_provider_l() != 0 { return 1 }
-    if get_target_os() == 2 { return _kr_thr_win_ok() }
-    return 0
 }
 
 // GetLastError -> THR_E* (pure): 87 ERROR_INVALID_PARAMETER -> EINVAL, 5
