@@ -1473,15 +1473,34 @@ fn _kr_thr_np_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask
 // The location word of a dense CPU (pure): group | bit << 16.
 fn _kr_thr_win_loc(u64 g, u64 b) -> u64 { return (g & 0xFFFF) | ((b & 0xFF) << 16) }
 
-// The mapped CPU count: the population of the online set (pure; dense numbering).
+// The set bits of a word (pure; no loop).
+fn _kr_thr_pop64(u64 x) -> u64 {
+    x = x - ((x >> 1) & 0x5555555555555555)
+    x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0F
+    return (x * 0x0101010101010101) >> 56
+}
+
+// The mapped CPU count: the population of the online set's 16 words (pure;
+// dense numbering).
 fn _kr_thr_win_ncpu(u64 online) -> u64 {
     u64 n = 0
-    u64 i = 0
-    while i < 1024 {
-        if ((load64(online + (i / 64) * 8) >> (i % 64)) & 1) != 0 { n = n + 1 }
-        i = i + 1
+    u64 w = 0
+    while w < 16 {
+        n = n + _kr_thr_pop64(load64(online + w * 8))
+        w = w + 1
     }
     return n
+}
+
+// 1 if any of the online set's 16 words is nonzero (pure).
+fn _kr_thr_win_any(u64 online) -> u64 {
+    u64 w = 0
+    while w < 16 {
+        if load64(online + w * 8) != 0 { return 1 }
+        w = w + 1
+    }
+    return 0
 }
 
 // 1 once the topology call has mapped at least one CPU. Called only inside the
@@ -1492,8 +1511,7 @@ fn _kr_thr_win_ncpu(u64 online) -> u64 {
 // thr_cpu_count() = 1.
 fn _kr_thr_win_ok() -> u64 {
     _kr_thr_topo_init()
-    if _kr_thr_win_ncpu(_kr_thr_topo_online) != 0 { return 1 }
-    return 0
+    return _kr_thr_win_any(_kr_thr_topo_online)
 }
 
 // Linux and Windows (when its topology call worked) fill the topology tables;
