@@ -25,6 +25,44 @@ extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was trea
 undefined function call` (or `fn_addr target not found`), with no location and no name. It now gets the usual
 diagnostic at the `extern fn` line, as any other undefined extern does.
 
+### Tests / infrastructure
+
+**Wine rows never use `~/.wine` (#535, #421).** Every Wine row of the suite ran in the caller's own
+`~/.wine` and could change it. Each Wine group now runs in a private prefix, cloned (PE files
+hardlinked, the rest copied) from one template that the run builds with `wineboot` under a fake `HOME`;
+a group gets it with `wine_prefix_new` and gives it back with `wine_prefix_done`, which stops its
+wineserver and removes it, and the EXIT trap and `suite_abort` stop every prefix of the run. The Wine
+helpers refuse (exit 126, Wine not started) an unset or relative `WINEPREFIX`, `~/.wine` or anything
+under it, and any prefix outside the run's root, with no exemption. With the refusal on and no group
+moved to the private prefixes, 224 Wine rows went red (222 of them on exit 126, among them
+`no_display_no_gpu_for_pe_programs`; `pe_unwind_no_unwind_switch` and
+`sys_net_ifaces_windows_wine_truncates_at_max` on what the refused start left), the known red
+`pe_unwind_host_rsi_across_kr` skipped because its control failed, and no Wine row passed on exit 126.
+New rows check the refusal, that every start of a run was in a private prefix
+(`wine_starts_all_private`), that no row reaches a home (`wine_rows_never_use_home`), and that the
+template is as built (`wine_template_untouched`). The helper also turns `winemenubuilder` off.
+
+**A child of the Windows program outlives a normal exit or timeout (#532).** The original symptom, a
+timed-out Windows program that kept running, was fixed by 00643fa7. What was left: a program the
+Windows program started itself survived it. The Python Wine runners (`check_windows.py`,
+`check_options.py`, `check_backup.py`) now run each program in its own process group, kill the group
+when it ends, and stop the prefix's wineserver (`-k`, then `-w`) at exit; a suite group's
+`wine_prefix_done` does the same. The failing row, `wine_group_stop_kills_orphans`, is the
+`cmd /c start /b loop.exe` repro with a bounded loop (`sleeper.exe`, 120 s).
+
+**The 32-bit suites leave nothing in `/tmp` (#534).** The two 32-bit scripts that start Wine removed
+their scratch directory while its wineserver was still saving the registry, so `*.reg` files and the
+prefix were left behind. They now make the prefix up front (`wineboot -i` under `timeout 300`) and stop
+it (`-k`, then `-w`) in their EXIT trap before the `rm -rf`; all eight 32-bit scripts export `TMPDIR`
+into their own scratch directory. Inside the main suite the F1, AL, WFE and ALI groups ran
+`wineserver -k` without `-w` and could race the same save; their prefixes now go through
+`wine_prefix_done`.
+
+**`suite_tmp_headroom_reads_quota` no longer flakes (#536).** It compared a live free-space reading
+against another one taken a moment later, so any other writer on `/tmp` could turn it red. It now
+replays the helper's own `statvfs` and `quotactl` calls, checks the arithmetic with injected buffers,
+and keeps a live comparison only inside a quiet window.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added
