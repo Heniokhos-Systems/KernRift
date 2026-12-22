@@ -9291,7 +9291,7 @@ sdd_lkm() {
 }
 SDD_T=$(mktemp -d)
 SDD_NF="error: inline-asm constraint variable not found: 'gs' (asm in()/out() operands must be local variables)"
-SDD_LKM_X86="krc: --emit=lkm currently supports x86_64 only"
+SDD_LKM_X86="error: --emit=lkm has no arm64 form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)"
 # asm_out_static_rejected <arch>: out(reg -> gs), gs a static.
 printf 'static u64 gs = 0\nfn getgs() -> u64 { return gs }\nfn setit() { asm { "0x48 0xC7 0xC0 0x2A 0x00 0x00 0x00" } out(rax -> gs) }\nfn main() {\n    setit()\n    exit(getgs())\n}\n' > $SDD_T/ox.kr
 printf 'static u64 gs = 0\nfn getgs() -> u64 { return gs }\nfn setit() { asm { "mov x0, #42" } out(x0 -> gs) }\nfn main() {\n    setit()\n    exit(getgs())\n}\n' > $SDD_T/oa.kr
@@ -11702,11 +11702,15 @@ alr_unk() {
         arm64)   pre="unknown arm64 inline-asm constraint register"; want="x0-x30" ;;
         riscv32) pre="unknown riscv32 inline-asm constraint register"; want="x0-x31 or zero/ra/gp/tp/t0-t6/s0-s11/a0-a7/fp" ;;
         xtensa)  pre="unknown xtensa inline-asm constraint register"; want="a0 or a2-a15" ;;
+        x86)     pre="unknown x86 inline-asm constraint register"; want="eax ecx edx ebx esi edi" ;;
+        arm32)   pre="unknown arm32 inline-asm constraint register"; want="r0-r12, r14 or fp/ip/lr" ;;
     esac
     case $1:$2 in
         *:memory|*:cc) hint="; drop it: an asm block is already ordered with the memory accesses around it, and flags are never live across one)" ;;
-        x86_64:xmm0|arm64:v8|arm64:d8|riscv32:fa0|xtensa:f0) hint="; only integer registers can be constraints)" ;;
+        x86_64:xmm0|arm64:v8|arm64:d8|riscv32:fa0|xtensa:f0|x86:xmm0|arm32:s0|arm32:d1|arm32:q2) hint="; only integer registers can be constraints)" ;;
         x86_64:eax) hint="; there are no 32-, 16- or 8-bit names)" ;;
+        x86:rax|x86:r8|x86:r8d|x86:r10w) hint="; --arch=x86 is 32-bit: rax-r15 and their sub-registers (r8d, r8w, r8b) do not exist)" ;;
+        x86:ax|x86:al|x86:sil) hint="; there are no 16- or 8-bit names)" ;;
         arm64:w19) hint="; there are no 32-bit (w) names)" ;;
         arm64:lr) hint="; the link register is x30)" ;;
     esac
@@ -11715,15 +11719,20 @@ alr_unk() {
 alr_spmsg() {
     if [ $1:$2 = xtensa:sp ]; then
         printf 'the xtensa stack pointer is a1, and the stack pointer cannot be an inline-asm in()/out()/clobbers() register'
+    elif [ $1 = x86 ] && [ $2 = ebp ]; then
+        printf "the frame pointer ('%s') cannot be an inline-asm in()/out()/clobbers() register on x86: the compiler reads this function's locals through it" $2
+    elif [ $1 = arm32 ] && { [ $2 = pc ] || [ $2 = r15 ]; }; then
+        printf "the program counter ('%s') cannot be an inline-asm in()/out()/clobbers() register on arm32: writing it is a jump" $2
     else
         printf "the stack pointer ('%s') cannot be an inline-asm in()/out()/clobbers() register" $2
     fi
 }
 # alr_diag_row ROW ARCH KIND CLAUSES NAMES CONFIGS: every NAME in every CLAUSE
-# under every CONFIG is refused with its located message (KIND unk|sp).
+# under every CONFIG is refused with its located message (KIND unk|sp; sp
+# also covers the x86 frame pointer and the arm32 program counter, #550/#551).
 alr_diag_row() {
     local row=$1 a=$2 kind=$3 cl nm cf bad="" w=uint64 msg col n=0
-    [ $a = riscv32 ] || [ $a = xtensa ] && w=uint32
+    case $a in riscv32|xtensa|x86|arm32) w=uint32 ;; esac
     TOTAL=$((TOTAL + 1))
     for cl in $4; do
         col=$(alr_col $cl)
@@ -11753,8 +11762,12 @@ ALR_CF_x86_64="IR --legacy -c --emit=lkm"
 ALR_CF_arm64="IR --legacy -c --emit=lkm"
 ALR_CF_riscv32="IR"
 ALR_CF_xtensa="--freestanding"
+# x86 and arm32 are IR-only: --legacy is a no-op there, run as one.
+ALR_CF_x86="--target=linux --target=windows --legacy"
+ALR_CF_arm32="IR --legacy"
 ALR_FP_x86_64="xmm0"; ALR_FP_arm64="v8 d8"; ALR_FP_riscv32="fa0"; ALR_FP_xtensa="f0"
 ALR_SP_x86_64="rsp"; ALR_SP_arm64="sp wsp"; ALR_SP_riscv32="sp x2"; ALR_SP_xtensa="a1 sp"
+ALR_SP_x86="esp"; ALR_SP_arm32="sp r13"
 # asm_constraint_bad_name_<arch>_<clause>: eax, memory, cc, xmm0, w19, lr,
 # foo and the arch's own FP/SIMD names. Red on 2.11.0 and main: every
 # clobbers() case built (exit 0); in()/out() were refused unlocated with no
@@ -11766,13 +11779,34 @@ for ALR_A in x86_64 arm64 riscv32 xtensa; do
         alr_diag_row "asm_constraint_bad_name_${ALR_A}_$ALR_CL" $ALR_A unk $ALR_CL "eax memory cc xmm0 w19 lr foo $ALR_FP" "$ALR_CF"
     done
 done
+# asm_constraint_bad_name_<x86|arm32>_<clause> (#503): each arch's own list
+# and hints, never the x86_64 list. x86: a 64-bit name or a sub-register of
+# one (rax, r8, r8d, r10w) gets the 32-bit hint, before the 16/8-bit one (ax,
+# al, sil); arm32: VFP/NEON names (s0, d1, q2) get the integer-only hint. Red
+# on 2.13.0: both arches printed "(want rax rcx rdx rbx rbp rsi rdi r8-r15)",
+# on x86 also for 'rax'.
+ALR_BN_x86="foo rax r8 r8d r10w ax al sil xmm0 memory cc"
+ALR_BN_arm32="foo eax x0 s0 d1 q2 memory cc"
+for ALR_A in x86 arm32; do
+    eval "ALR_CF=\$ALR_CF_$ALR_A; ALR_BN=\$ALR_BN_$ALR_A"
+    for ALR_CL in in out clobbers; do
+        alr_diag_row "asm_constraint_bad_name_${ALR_A}_$ALR_CL" $ALR_A unk $ALR_CL "$ALR_BN" "$ALR_CF"
+    done
+done
 # asm_constraint_sp_refused_<arch> (#218): the stack pointer by every name,
 # in every clause. Red: built (exit 0) on x86_64/riscv32/xtensa; arm64's
-# `sp` was an unknown name, unlocated.
-for ALR_A in x86_64 arm64 riscv32 xtensa; do
+# `sp` was an unknown name, unlocated. x86 esp and arm32 sp/r13 (pins).
+for ALR_A in x86_64 arm64 riscv32 xtensa x86 arm32; do
     eval "ALR_CF=\$ALR_CF_$ALR_A; ALR_SP=\$ALR_SP_$ALR_A"
     alr_diag_row asm_constraint_sp_refused_$ALR_A $ALR_A sp "in out clobbers" "$ALR_SP" "$ALR_CF"
 done
+# asm_constraint_fp_refused_x86 (#550): ebp holds the frame on x86, and the
+# compiler reads locals through it; writing it in an asm block corrupted every
+# later local read (p/ebp.kr shape: SIGSEGV). Red on 2.13.0: built.
+alr_diag_row asm_constraint_fp_refused_x86 x86 sp "in out clobbers" "ebp" "--target=linux --target=windows"
+# asm_constraint_pc_refused_arm32 (#551): writing pc is a jump (in(x -> pc)
+# crashed under qemu-arm). Quoted as typed, pc or r15. Red on 2.13.0: built.
+alr_diag_row asm_constraint_pc_refused_arm32 arm32 sp "in out clobbers" "pc r15" "IR --legacy"
 # asm_xtensa_x86_names_refused (#215): x86_64 names on xtensa. Red: built.
 alr_diag_row asm_xtensa_x86_names_refused xtensa unk "in out clobbers" "rax rcx r12 r15" "--freestanding"
 
@@ -11783,10 +11817,23 @@ ALR_OK_x86_64="rax rcx rdx rbx rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
 ALR_OK_arm64="$(seq -s ' ' -f 'x%g' 0 30)"
 ALR_OK_riscv32="zero ra gp tp t0 t1 t2 fp s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6 x0 x1 x3 x4 x5 x8 x10 x17 x18 x27 x28 x31"
 ALR_OK_xtensa="a0 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15"
-for ALR_A in x86_64 arm64 riscv32 xtensa; do
+ALR_OK_x86="eax ecx edx ebx esi edi"
+ALR_OK_arm32="r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r14 fp ip lr"
+# x86 and arm32 (#503, #550, #551) also RUN a function whose local is read
+# after an asm block that writes the register (the shape that crashed with
+# ebp and pc): 5 + 37 = exit 42, x86 natively, arm32 under qemu-arm.
+ALR_RUN_x86="ebx esi edi"; ALR_RUN_arm32="r4 r7 r12 fp ip lr"
+ALR_NOP_x86='0x90'; ALR_NOP_arm32='0xE1A00000'
+for ALR_A in x86_64 arm64 riscv32 xtensa x86 arm32; do
     eval "ALR_OK=\$ALR_OK_$ALR_A; ALR_CF=\$ALR_CF_$ALR_A"
     [ $ALR_A = arm64 ] && ALR_CF="IR --legacy -c"
-    ALR_W=uint64; [ $ALR_A = riscv32 ] || [ $ALR_A = xtensa ] && ALR_W=uint32
+    ALR_W=uint64; case $ALR_A in riscv32|xtensa|x86|arm32) ALR_W=uint32 ;; esac
+    ALR_RQ=""
+    if [ $ALR_A = arm32 ]; then
+        ALR_RQ=arm; ALR_RQ=$(qemu_bin $ALR_RQ) || { TOTAL=$((TOTAL + 1)); skip_row asm_constraint_good_names_still_build_arm32 "no qemu-arm for the run legs"; continue; }
+    elif [ $ALR_A = x86 ] && { [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; }; then
+        TOTAL=$((TOTAL + 1)); skip_row asm_constraint_good_names_still_build_x86 "the run legs need an x86_64 Linux host"; continue
+    fi
     { printf 'fn main() {\n    %s v = 1\n    %s o = 0\n' $ALR_W $ALR_W
       for ALR_G in $ALR_OK; do printf '    asm { "nop" } in(v -> %s)\n    asm { "nop" } out(%s -> o)\n    asm { "nop" } clobbers(%s)\n' $ALR_G $ALR_G $ALR_G; done
       printf '    exit(0)\n}\n'; } > $ALR_T/g.kr
@@ -11802,9 +11849,23 @@ for ALR_A in x86_64 arm64 riscv32 xtensa; do
         fi
     done
     rm -f $ALR_T/out
+    ALR_RUNS=""
+    case $ALR_A in x86|arm32) eval "ALR_RUNS=\$ALR_RUN_$ALR_A; ALR_NOP=\$ALR_NOP_$ALR_A" ;; esac
+    for ALR_G in $ALR_RUNS; do
+        printf 'fn f(uint32 a) -> uint32 {\n    uint32 x = 5\n    uint32 y = 0\n    uint32 keep = a + 30\n    asm { "%s" } in(x -> %s) out(%s -> y)\n    return keep + y\n}\nfn main() {\n    exit(f(7))\n}\n' "$ALR_NOP" $ALR_G $ALR_G > $ALR_T/r.kr
+        rm -f $ALR_T/out
+        ALR_F=""; [ $ALR_A = x86 ] && ALR_F=--target=linux
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$ALR_A $ALR_F $ALR_T/r.kr -o $ALR_T/out > $ALR_T/err 2>&1 || [ ! -f $ALR_T/out ]; then
+            ALR_BAD="$ALR_BAD run $ALR_G: $(grep -m1 'error:' $ALR_T/err | cut -c1-140);"; continue
+        fi
+        chmod +x $ALR_T/out
+        timeout -k 2 10 $ALR_RQ $ALR_T/out > /dev/null 2>&1; ALR_RC=$?
+        [ $ALR_RC = 42 ] || ALR_BAD="$ALR_BAD run $ALR_G: exit $ALR_RC, want 42;"
+    done
+    rm -f $ALR_T/out
     if [ -z "$ALR_BAD" ]; then
         PASS=$((PASS + 1))
-        echo "  asm_constraint_good_names_still_build_$ALR_A: PASS ($(echo $ALR_OK | wc -w) names x in/out/clobbers build on $ALR_CF)"
+        echo "  asm_constraint_good_names_still_build_$ALR_A: PASS ($(echo $ALR_OK | wc -w) names x in/out/clobbers build on $ALR_CF${ALR_RUNS:+; $ALR_RUNS read a live local after the block: exit 42})"
     else
         echo "FAIL: asm_constraint_good_names_still_build_$ALR_A (want every name to build:$ALR_BAD)"
         FAIL=$((FAIL + 1))
@@ -26482,15 +26543,14 @@ t6_builds "t6_emit_obj_arm64_debug_builds" -- --arch=arm64 --emit=obj --debug "$
 # --emit=lkm on arm64 is STILL refused -- but now for the unrelated,
 # pre-existing reason (loadable kernel modules are x86_64-only), which used
 # to be masked because the --debug refusal ran first and won. Pinned on the
-# x86_64-only wording precisely to assert that the message CHANGED: a row
-# that only asserted "some refusal fired" would have passed unchanged
-# across this whole commit and proved nothing.
+# exact arch refusal (#552: it names the arch) precisely to assert that the
+# message CHANGED: a row that only asserted "some refusal fired" would have
+# passed unchanged across this whole commit and proved nothing.
 TOTAL=$((TOTAL + 1))
 T6_LKM_ERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$T6_KRC" --arch=arm64 --emit=lkm --debug "$T6_D/arr.kr" -o "$T6_D/lkm_out" 2>&1); T6_LKM_ST=$?
-if [ "$T6_LKM_ST" != "0" ] && echo "$T6_LKM_ERR" | grep -q -- "--emit=lkm" \
-   && echo "$T6_LKM_ERR" | grep -q "x86_64" \
+if [ "$T6_LKM_ST" != "0" ] && echo "$T6_LKM_ERR" | grep -qxF "error: --emit=lkm has no arm64 form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)" \
    && ! echo "$T6_LKM_ERR" | grep -q -- "--debug"; then
-    PASS=$((PASS + 1)); echo "  t6_emit_lkm_arm64_debug_refused_for_arch: PASS (x86_64-only message, no --debug refusal left)"
+    PASS=$((PASS + 1)); echo "  t6_emit_lkm_arm64_debug_refused_for_arch: PASS (the arm64 LKM refusal, no --debug refusal left)"
 else
     echo "FAIL: t6_emit_lkm_arm64_debug_refused_for_arch (exit $T6_LKM_ST: '$T6_LKM_ERR')"; FAIL=$((FAIL + 1))
 fi
@@ -46441,6 +46501,311 @@ C1HELPEOF
 if [ -z "$C1_WHY" ]; then c1_ok c1_help_mentions_rules "the five --target/--targets/--emit/-g lines"
 else c1_bad c1_help_mentions_rules "$C1_WHY"; fi
 rm -rf "$C1_D"
+
+# --- S2: messages and loud refusals (#502 #497 #469 #460 #552 #553 #554) -------
+# Every build here runs with XDG_CONFIG_HOME and HOME on its own command line,
+# pointed into this block's scratch directory: an --emit=apk build without
+# --apk-key= creates a signing key there, never in the config of whoever runs
+# the suite. Fixtures: tests/fixtures/s2/.
+S2_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
+S2_FX="$DIR/fixtures/s2"
+mkdir -p "$S2_D/xdg" "$S2_D/home"
+# s2_cc ARGS...: one build into $S2_D/o (removed first): S2_RC, $S2_D/err.
+s2_cc() {
+    rm -rf "$S2_D/o"
+    XDG_CONFIG_HOME="$S2_D/xdg" HOME="$S2_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" -o "$S2_D/o" > /dev/null 2> "$S2_D/err"
+    S2_RC=$?
+}
+# s2_chk ARGS...: `krc check ARGS`: S2_RC, $S2_D/err.
+s2_chk() {
+    XDG_CONFIG_HOME="$S2_D/xdg" HOME="$S2_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC check "$@" > /dev/null 2> "$S2_D/err"
+    S2_RC=$?
+}
+s2_args() { printf '%s ' "$@" | sed "s|$S2_FX/||g; s| \$||"; }
+# s2_ref WANT ARGS... -> "" when the build exits 1, writes no output, prints
+# no `tokens,` summary and its first stderr line is exactly WANT; else what
+# happened.
+s2_ref() {
+    local want=$1; shift
+    s2_cc "$@"
+    if [ $S2_RC = 1 ] && [ ! -e "$S2_D/o" ] && [ "$(head -1 "$S2_D/err")" = "$want" ] && ! grep -q 'tokens, ' "$S2_D/err"; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$([ -e "$S2_D/o" ] && echo 'output written' || echo 'no output')" "$(head -1 "$S2_D/err" | cut -c1-160)"
+}
+# s2_chkref WANT ARGS... -> "" when `krc check ARGS` exits 1 with WANT first.
+s2_chkref() {
+    local want=$1; shift
+    s2_chk "$@"
+    if [ $S2_RC = 1 ] && [ "$(head -1 "$S2_D/err")" = "$want" ]; then return; fi
+    printf ' [check %s]: exit %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$(head -1 "$S2_D/err" | cut -c1-160)"
+}
+# s2_ok ARGS... -> "" when the build exits 0 and writes a non-empty output.
+s2_ok() {
+    s2_cc "$@"
+    if [ $S2_RC = 0 ] && [ -s "$S2_D/o" ]; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$([ -s "$S2_D/o" ] && echo 'output written' || echo 'no output')" "$(grep -m1 'error' "$S2_D/err" | cut -c1-160)"
+}
+# s2_row ROW BAD PASS-TEXT
+s2_row() {
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+s2_pair() { printf 'error: --arch=%s --target=%s is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)' $1 $2; }
+S2_ESP="error: --target=esp32 requires --arch=xtensa --freestanding"
+S2_XTFAT="error: fat binaries (--targets) have no xtensa slice; use --arch=xtensa without --targets"
+S2_G_C="error: -g conflicts with -c: debug information for relocatable objects (ELF .o, Mach-O .o, COFF .obj) is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g"
+
+# android_exe_message_names_arch (#502, pin; fixed in a250d14e): an Android
+# executable exists for x86_64 and arm64 only, and the message names the arch
+# that was asked for; riscv32 has no Android pair at all.
+S2_BAD=""
+for S2_A in x86 arm32; do
+    S2_BAD="$S2_BAD$(s2_ref "error: --target=android: no executable for $S2_A; use --emit=apk or --emit=so, or --arch=x86_64 or arm64" --arch=$S2_A --target=android "$S2_FX/hello.kr")"
+done
+S2_BAD="$S2_BAD$(s2_ref "$(s2_pair riscv32 android)" --arch=riscv32 --target=android "$S2_FX/hello.kr")"
+s2_row android_exe_message_names_arch "$S2_BAD" "x86 and arm32 named in the refusal; riscv32 gets the pair message"
+
+# xtensa_obj_refused_up_front (#497): krc writes no xtensa object, and said so
+# only by accident -- `undefined function 'static'` (the file's first token,
+# from a __xt_pcbase fixup with no token), `xtensa fixup resolution not yet
+# implemented`, or an unrelated IR-op message -- and `krc check` said OK. The
+# refusal comes after the pair check, the esp32 check, the --targets= refusal
+# and R10, so each of those keeps its own message.
+S2_XO=" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead"
+S2_BAD=""; S2_N=0
+for S2_F in st nost str; do
+    for S2_C in "-c" "--emit=obj" "--freestanding -c" "--legacy -c"; do
+        S2_FL=-c; case "$S2_C" in --emit=obj) S2_FL=--emit=obj ;; esac
+        S2_BAD="$S2_BAD$(s2_ref "error: $S2_FL$S2_XO" --arch=xtensa $S2_C "$S2_FX/$S2_F.kr")"
+        S2_BAD="$S2_BAD$(s2_chkref "error: $S2_FL$S2_XO" --arch=xtensa $S2_C "$S2_FX/$S2_F.kr")"
+        S2_N=$((S2_N + 2))
+    done
+done
+S2_BAD="$S2_BAD$(s2_ref "$S2_XTFAT" --arch=xtensa --targets=linux-x64 -c "$S2_FX/st.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$S2_ESP" --arch=xtensa --target=esp32 -c "$S2_FX/st.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$S2_G_C" --arch=xtensa -c -g "$S2_FX/st.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_pair xtensa windows)" --arch=xtensa --target=windows -c "$S2_FX/st.kr")"
+s2_row xtensa_obj_refused_up_front "$S2_BAD" "$S2_N builds and checks refused with the flag as typed; --targets=, esp32, -g and the pair keep their messages"
+
+# xtensa_asm_refused_up_front (#553): there is no xtensa disassembler, so no
+# listing; the same accidental messages as above, now one refusal.
+S2_XA="error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)"
+S2_BAD=""
+for S2_F in st nost; do
+    for S2_C in "" "--freestanding"; do
+        S2_BAD="$S2_BAD$(s2_ref "$S2_XA" --arch=xtensa $S2_C --emit=asm "$S2_FX/$S2_F.kr")"
+        S2_BAD="$S2_BAD$(s2_chkref "$S2_XA" --arch=xtensa $S2_C --emit=asm "$S2_FX/$S2_F.kr")"
+    done
+done
+S2_BAD="$S2_BAD$(s2_ref "$S2_ESP" --arch=xtensa --freestanding --target=esp32 --emit=asm "$S2_FX/st.kr")"
+s2_row xtensa_asm_refused_up_front "$S2_BAD" "hosted and --freestanding, build and check; esp32 keeps its message"
+
+# lkm_arch_message (#552): a .ko is built for x86_64 only. The other arches are
+# still refused after code generation (codegen errors come first), now with a
+# message that names the arch: it was `krc: --emit=lkm currently supports
+# x86_64 only` (no error: prefix, arch not named), riscv32's NYI, and on xtensa
+# 'static' / an IR-op message -- xtensa is refused up front. The --targets=,
+# windows, macos and none LKM refusals still come first.
+s2_lkm() { printf 'error: --emit=lkm has no %s form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)' $1; }
+S2_BAD=""
+S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm64)" --arch=arm64 --emit=lkm "$S2_FX/lkm.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm64)" --arch=arm64 --legacy --emit=lkm "$S2_FX/lkm.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm32)" --arch=arm32 --emit=lkm "$S2_FX/lkm.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm x86)" --arch=x86 --emit=lkm "$S2_FX/lkm.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm riscv32)" --arch=riscv32 --emit=lkm "$S2_FX/lkm.kr")"
+for S2_F in st nost; do
+    S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm xtensa)" --arch=xtensa --emit=lkm "$S2_FX/$S2_F.kr")"
+    S2_BAD="$S2_BAD$(s2_chkref "$(s2_lkm xtensa)" --arch=xtensa --emit=lkm "$S2_FX/$S2_F.kr")"
+done
+for S2_A in arm64 x86; do
+    S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --targets=: a loadable kernel module (.ko) is a single-target Linux/Android kernel module, not a fat binary; drop --targets= and build it with --arch=x86_64 --target=linux (or android)" --arch=$S2_A --targets=linux-x64 --emit=lkm "$S2_FX/lkm.kr")"
+    for S2_O in windows macos; do
+        S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --target=$S2_O: a loadable kernel module (.ko) is a Linux/Android kernel module, which $S2_O cannot load" --arch=$S2_A --target=$S2_O --emit=lkm "$S2_FX/lkm.kr")"
+    done
+    S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --target=none: a loadable kernel module has no kernel to load into" --arch=$S2_A --target=none --emit=lkm "$S2_FX/lkm.kr")"
+done
+S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --emit=lkm "$S2_FX/lkm.kr")"
+[ -s "$S2_D/o" ] && [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' ')" != 7f454c46 ] && S2_BAD="$S2_BAD x86_64 .ko is not an ELF;"
+s2_row lkm_arch_message "$S2_BAD" "arm64 (IR, --legacy), arm32, x86, riscv32 after codegen and xtensa up front name the arch; the target refusals win; x86_64 builds a .ko"
+
+# so_apk_refused_for_unloadable_targets (#469): a single-arch .so (or the
+# APK's libmain.so) built with --target=windows or macos carried that OS's
+# code paths in an ELF that neither that OS nor Linux/Android can run (the
+# x86_64 windows one segfaulted under ctypes). Refused, build and check, and
+# no signing key is made. The pair check, R8 and R10 come first.
+s2_soconf() {
+    if [ $1 = so ]; then printf 'error: --emit=so conflicts with --target=%s: an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=' $2
+    else printf 'error: --emit=apk conflicts with --target=%s: an APK installs only on Android. Use --target=android, or drop --target=' $2; fi
+}
+rm -rf "$S2_D/xdg" "$S2_D/home"; mkdir -p "$S2_D/xdg" "$S2_D/home"
+S2_BAD=""; S2_N=0
+for S2_V in x86_64:windows arm64:windows x86:windows x86_64:macos arm64:macos; do
+    for S2_M in so apk; do
+        S2_BAD="$S2_BAD$(s2_ref "$(s2_soconf $S2_M ${S2_V#*:})" --arch=${S2_V%%:*} --target=${S2_V#*:} --emit=$S2_M "$S2_FX/lib.kr")"
+        S2_BAD="$S2_BAD$(s2_chkref "$(s2_soconf $S2_M ${S2_V#*:})" --arch=${S2_V%%:*} --target=${S2_V#*:} --emit=$S2_M "$S2_FX/lib.kr")"
+        S2_N=$((S2_N + 2))
+    done
+done
+[ -z "$(ls -A "$S2_D/xdg" "$S2_D/home")" ] || S2_BAD="$S2_BAD a refused build left files in the scratch config: $(cd "$S2_D" && find xdg home -type f | tr '\n' ' ');"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_pair x86 macos)" --arch=x86 --target=macos --emit=so "$S2_FX/lib.kr")"
+S2_BAD="$S2_BAD$(s2_ref "$(s2_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$S2_FX/lib.kr")"
+S2_BAD="$S2_BAD$(s2_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$S2_FX/lib.kr")"
+S2_BAD="$S2_BAD$(s2_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$S2_FX/lib.kr")"
+s2_row so_apk_refused_for_unloadable_targets "$S2_BAD" "$S2_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
+
+# so_apk_fat_and_none_still_build (#469, pin): a fat APK's slices are android
+# whatever --target= says (its lib/x86_64/libmain.so is the android build's,
+# byte for byte), and --target=none keeps building so and apk (plain.kr: no
+# println, which bare metal does not have).
+S2_BAD=""
+if ! command -v python3 > /dev/null 2>&1; then
+    TOTAL=$((TOTAL + 1)); skip_row so_apk_fat_and_none_still_build "needs python3 (zipfile)"
+else
+    s2_somd5() { python3 -I -c 'import hashlib, sys, zipfile; print(hashlib.md5(zipfile.ZipFile(sys.argv[1]).read("lib/x86_64/libmain.so")).hexdigest())' "$1" 2> /dev/null; }
+    for S2_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=android $S2_FAT --emit=apk "$S2_FX/lib.kr")"
+        S2_REF=$(s2_somd5 "$S2_D/o")
+        [ -n "$S2_REF" ] || S2_BAD="$S2_BAD [$S2_FAT android]: no lib/x86_64/libmain.so;"
+        for S2_O in windows macos; do
+            S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=$S2_O $S2_FAT --emit=apk "$S2_FX/lib.kr")"
+            [ "$(s2_somd5 "$S2_D/o")" = "$S2_REF" ] || S2_BAD="$S2_BAD [$S2_FAT $S2_O]: lib/x86_64/libmain.so differs from the android build's;"
+        done
+    done
+    for S2_M in so apk; do S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=none --emit=$S2_M "$S2_FX/plain.kr")"; done
+    s2_row so_apk_fat_and_none_still_build "$S2_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's; --target=none builds so and apk"
+fi
+
+# so_apk_arch_message_names_flag (#469 N2): riscv32/xtensa have no .so writer.
+# The refusal used to come in compile(), after codegen, saying --emit=so for
+# an --emit=apk build too, and `krc check` let both through. It now names the
+# flag, at the command line. riscv32 with --target=none is a supported pair,
+# so it reaches this refusal. A fat APK ignores --arch=, so riscv32/xtensa
+# --apk-fat* keep building.
+S2_BAD=""
+for S2_A in riscv32 xtensa; do
+    for S2_M in so apk; do
+        S2_BAD="$S2_BAD$(s2_ref "error: --emit=$S2_M supports x86_64, arm64, arm32 and x86 only" --arch=$S2_A --emit=$S2_M "$S2_FX/lib.kr")"
+        S2_BAD="$S2_BAD$(s2_chkref "error: --emit=$S2_M supports x86_64, arm64, arm32 and x86 only" --arch=$S2_A --emit=$S2_M "$S2_FX/lib.kr")"
+    done
+    for S2_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_FAT --emit=apk "$S2_FX/lib.kr")"
+    done
+done
+S2_BAD="$S2_BAD$(s2_ref "error: --emit=so supports x86_64, arm64, arm32 and x86 only" --arch=riscv32 --target=none --emit=so "$S2_FX/lib.kr")"
+s2_row so_apk_arch_message_names_flag "$S2_BAD" "riscv32/xtensa so and apk refused by name, build and check; --apk-fat* still build"
+
+# so_apk_linux_android_still_build (#469, pin): linux, android and no
+# --target= build so (an ELF ET_DYN) and apk (a zip with AndroidManifest.xml)
+# on every arch with a .so writer.
+S2_BAD=""; S2_N=0
+for S2_A in x86_64 arm64 arm32 x86; do
+    for S2_T in --target=linux --target=android ""; do
+        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_T --emit=so "$S2_FX/lib.kr")"
+        if [ -s "$S2_D/o" ] && [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' '):$(od -An -tx1 -j16 -N1 "$S2_D/o" | tr -d ' ')" != 7f454c46:03 ]; then
+            S2_BAD="$S2_BAD [$S2_A $S2_T so]: not an ELF ET_DYN;"
+        fi
+        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_T --emit=apk "$S2_FX/lib.kr")"
+        if [ -s "$S2_D/o" ] && { [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' ')" != 504b0304 ] || ! grep -aq AndroidManifest.xml "$S2_D/o"; }; then
+            S2_BAD="$S2_BAD [$S2_A $S2_T apk]: not a zip holding AndroidManifest.xml;"
+        fi
+        S2_N=$((S2_N + 2))
+    done
+done
+s2_row so_apk_linux_android_still_build "$S2_BAD" "$S2_N builds: .so is ET_DYN, .apk holds AndroidManifest.xml"
+# ..._ctypes: the x86_64 linux .so, loaded by ctypes, prints and returns 1.
+TOTAL=$((TOTAL + 1))
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row so_apk_linux_android_still_build_ctypes "needs an x86_64 Linux host with python3"
+else
+    s2_cc --arch=x86_64 --target=linux --emit=so "$S2_FX/lib.kr"
+    S2_O=$(timeout -k 2 10 python3 -I -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).f())' "$S2_D/o" 2>&1); S2_RC=$?
+    if [ $S2_RC = 0 ] && [ "$S2_O" = "hi
+1" ]; then PASS=$((PASS + 1)); echo "  so_apk_linux_android_still_build_ctypes: PASS (f() printed hi and returned 1)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: so_apk_linux_android_still_build_ctypes (exit $S2_RC, output '$(printf '%s' "$S2_O" | tr '\n' '|' | cut -c1-120)', want 'hi|1')"; fi
+fi
+
+# undefined_call_located_all_arches (#460): one reporter for every backend --
+# x86 and arm32 printed `error: x86: undefined function call` with no
+# location and no name. The did-you-mean needs a retained helper (dym.kr).
+S2_BAD=""
+S2_W1="$S2_FX/dym.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?"
+S2_W2="     4 |     uint32 y = helpr(x)"
+S2_W3="       |                ^~~~~"
+for S2_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "riscv32 --freestanding" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r S2_A S2_F <<< "$S2_C"
+    S2_X=$(s2_ref "$S2_W1" --arch=$S2_A $S2_F "$S2_FX/dym.kr")
+    if [ -z "$S2_X" ] && { [ "$(sed -n 2p "$S2_D/err")" != "$S2_W2" ] || [ "$(sed -n 3p "$S2_D/err")" != "$S2_W3" ]; }; then
+        S2_X=" [$S2_C]: no caret span under the call;"
+    fi
+    S2_BAD="$S2_BAD$S2_X"
+done
+s2_row undefined_call_located_all_arches "$S2_BAD" "10 configs: dym.kr:4:16 'helpr', did you mean 'helper', with the span"
+
+# fn_addr_undefined_named_all_arches (#460): every fn_addr() reporter names
+# the function (x86/arm32 said `fn_addr target not found`, xtensa `fn_addr
+# references an undefined function`).
+S2_BAD=""
+for S2_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r S2_A S2_F <<< "$S2_C"
+    S2_BAD="$S2_BAD$(s2_ref "error: fn_addr: undefined function 'nosuch'" --arch=$S2_A $S2_F "$S2_FX/fa.kr")"
+done
+s2_row fn_addr_undefined_named_all_arches "$S2_BAD" "9 configs: error: fn_addr: undefined function 'nosuch'"
+
+# asm_listing_extern_call_32bit (#460, #554): --emit=asm of a call to a
+# declared extern. The 32-bit backends routed it as a relocation only for -c,
+# so the listing stopped at "undefined function" (x86/arm32 unlocated,
+# riscv32 located at the call). The listing now holds the bytes the -c object
+# holds for that call.
+S2_BAD=""; S2_X86OB=""
+if ! command -v python3 > /dev/null 2>&1; then
+    TOTAL=$((TOTAL + 1)); skip_row asm_listing_extern_call_32bit "needs python3 (ELF reader)"
+else
+    # s2_callbytes OBJ BACK N: N bytes of .text, from BACK bytes before the
+    # first relocation of .rel.text / .rela.text (the call to the extern) of
+    # the ELF32 object OBJ; hex, spaced.
+    s2_callbytes() {
+        python3 -I - "$1" "$2" "$3" <<'S2PYEOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); back = int(sys.argv[2]); n = int(sys.argv[3])
+shoff, = struct.unpack_from('<I', d, 0x20); shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2E)
+sh = [struct.unpack_from('<IIIIIIIIII', d, shoff + i * shentsize) for i in range(shnum)]
+strs = sh[shstrndx][4]
+name = lambda s: d[strs + s[0]:d.index(b'\0', strs + s[0])].decode()
+text = [s for s in sh if name(s) == '.text'][0]
+rel = [s for s in sh if name(s) in ('.rel.text', '.rela.text')][0]
+off, = struct.unpack_from('<I', d, rel[4])
+print(' '.join('%02x' % b for b in d[text[4] + off - back:text[4] + off - back + n]))
+S2PYEOF
+    }
+    # s2_listbytes LISTING -> every byte of the listing, hex, spaced.
+    s2_listbytes() { sed 's/$/ /' "$1" | sed -n 's/^  [0-9a-f]\{6,8\}: \(\([0-9a-f][0-9a-f] \)*\).*/\1/p' | tr -s ' \n' '  ' | sed 's/ *$//'; }
+    # x86: the relocation is the rel32 after the e8 opcode, one byte back;
+    # arm32: the bl word; riscv32: the auipc+jalr pair.
+    for S2_C in "x86 --target=linux|1|5" "arm32 |0|4" "riscv32 |0|8" "riscv32 --freestanding|0|8"; do
+        IFS='|' read -r S2_AF S2_BK S2_NB <<< "$S2_C"
+        read -r S2_A S2_F <<< "$S2_AF"
+        s2_cc --arch=$S2_A $S2_F -c "$S2_FX/ext.kr"
+        if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ]; then S2_BAD="$S2_BAD [$S2_AF -c]: exit $S2_RC;"; continue; fi
+        S2_OB=$(s2_callbytes "$S2_D/o" $S2_BK $S2_NB)
+        [ $S2_A = x86 ] && S2_X86OB=$S2_OB
+        s2_cc --arch=$S2_A $S2_F --emit=asm "$S2_FX/ext.kr"
+        if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ] || grep -q 'undefined function' "$S2_D/err"; then
+            S2_BAD="$S2_BAD [$S2_AF --emit=asm]: exit $S2_RC, $(grep -m1 error "$S2_D/err" | cut -c1-120);"; continue
+        fi
+        case " $(s2_listbytes "$S2_D/o") " in *" $S2_OB "*) : ;; *) S2_BAD="$S2_BAD [$S2_AF]: the listing does not hold the -c call bytes '$S2_OB';" ;; esac
+    done
+    # x86 windows: no -c there (#459); its listing holds the literal call and
+    # the x86 linux -c bytes.
+    s2_cc --arch=x86 --target=windows --emit=asm "$S2_FX/ext.kr"
+    if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ] || grep -q 'undefined function' "$S2_D/err"; then
+        S2_BAD="$S2_BAD [x86 --target=windows --emit=asm]: exit $S2_RC, $(grep -m1 error "$S2_D/err" | cut -c1-120);"
+    else
+        [ "${S2_X86OB:-}" = "e8 fc ff ff ff" ] || S2_BAD="$S2_BAD [x86 linux -c]: call bytes '${S2_X86OB:-}', want 'e8 fc ff ff ff';"
+        case " $(s2_listbytes "$S2_D/o") " in *" e8 fc ff ff ff "*) : ;; *) S2_BAD="$S2_BAD [x86 --target=windows]: the listing does not hold 'e8 fc ff ff ff';" ;; esac
+    fi
+    s2_row asm_listing_extern_call_32bit "$S2_BAD" "x86 linux/windows, arm32, riscv32 (hosted, --freestanding): the listing holds the -c call bytes"
+fi
+rm -rf "$S2_D"
 
 # --- suite_tmp_nothing_outside_root (#250, #261) ------------------------------
 # The last scratch check of the run: nothing this run wrote is left OUTSIDE

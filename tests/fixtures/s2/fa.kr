@@ -1,0 +1,4 @@
+fn main() {
+    uint32 p = fn_addr("nosuch")
+    exit(p & 1)
+}

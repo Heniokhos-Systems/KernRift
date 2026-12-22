@@ -1,0 +1,5 @@
+extern fn puts(uint32 s) -> uint32
+fn main() {
+    uint32 r = puts(0)
+    exit(r & 1)
+}
