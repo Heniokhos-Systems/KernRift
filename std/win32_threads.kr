@@ -28,3 +28,28 @@ extern fn _kr_w32_SetThreadGroupAffinity(u64 thread, u64 ga, u64 prev) -> u64
 extern fn _kr_w32_GetThreadGroupAffinity(u64 thread, u64 ga) -> u64
 extern fn _kr_w32_GetCurrentProcessorNumberEx(u64 pn) -> u64
 extern fn _kr_w32_GetActiveProcessorCount(u64 group) -> u64
+// FT-K1 (P2-K): threads, TLS, fibers and park / wake, for provider W (P2-L).
+// Return rules, per function:
+//   CreateThread -> a HANDLE, all 64 bits -- NOT masked (0 = failure).
+//   ExitThread -> does not return.
+//   SwitchToThread, TlsSetValue -> a BOOL: mask `& 0xFFFFFFFF` before testing it.
+//   TlsAlloc -> a DWORD: mask `& 0xFFFFFFFF` (0xFFFFFFFF = TLS_OUT_OF_INDEXES).
+//   TlsGetValue -> an LPVOID, NOT masked. It clears the last error on success.
+//   ConvertThreadToFiber, CreateFiber -> an LPVOID (the fiber), NOT masked (0 = failure).
+//   SwitchToFiber, DeleteFiber, WakeByAddressSingle, WakeByAddressAll -> void.
+//   WaitOnAddress -> a BOOL: mask `& 0xFFFFFFFF`. It and the two wakes come from
+//   api-ms-win-core-synch-l1-2-0.dll (Windows 8+): an image imports that DLL
+//   when, and only when, it calls one of the three.
+extern fn _kr_w32_CreateThread(u64 sa, u64 stack, u64 start, u64 param, u64 flags, u64 tidp) -> u64
+extern fn _kr_w32_ExitThread(u64 code) -> u64
+extern fn _kr_w32_SwitchToThread() -> u64
+extern fn _kr_w32_TlsAlloc() -> u64
+extern fn _kr_w32_TlsGetValue(u64 idx) -> u64
+extern fn _kr_w32_TlsSetValue(u64 idx, u64 v) -> u64
+extern fn _kr_w32_ConvertThreadToFiber(u64 param) -> u64
+extern fn _kr_w32_CreateFiber(u64 stack, u64 start, u64 param) -> u64
+extern fn _kr_w32_SwitchToFiber(u64 fiber) -> u64
+extern fn _kr_w32_DeleteFiber(u64 fiber) -> u64
+extern fn _kr_w32_WaitOnAddress(u64 addr, u64 cmp, u64 size, u64 ms) -> u64
+extern fn _kr_w32_WakeByAddressSingle(u64 addr) -> u64
+extern fn _kr_w32_WakeByAddressAll(u64 addr) -> u64

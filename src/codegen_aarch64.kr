@@ -710,7 +710,7 @@ fn resolve_a64_win_iat_fixups(uint64 text_start, uint64 iat_rva) {
         uint64 wslot = slot
         // ADRP is at wpatch (file offset), its RVA = 0x1000 + (wpatch - text_start)
         uint64 adrp_rva = 0x1000 + wpatch - text_start
-        uint64 target_rva = iat_rva + wslot * 8
+        uint64 target_rva = a64_win_iat_slot_rva(iat_rva, wslot)   // refuses a slot that is not 8-aligned
         // ADRP: page delta = (target_rva >> 12) - (adrp_rva >> 12)
         uint64 target_page = target_rva >> 12
         uint64 adrp_page = adrp_rva >> 12
@@ -7978,3 +7978,24 @@ fn a64_leg_cs_unwind() {
 // epilogue and --debug trap of both arm64 backends uses this; syscall_raw never maps its number (std/thread.kr's
 // thread exit passes 93 on purpose).
 const u64 A64_LINUX_EXIT_GROUP = 94
+
+// The RVA of IAT slot `slot` for resolve_a64_win_iat_fixups. The second
+// instruction there takes the slot's page offset scaled by 8 (imm12 =
+// page_off >> 3), so a slot that is not 8-aligned would silently load the
+// wrong qword: refuse it where the truncation happens, whatever moved the
+// IAT (the .idata layout, a second page, ...). FT-K1 review K2; row
+// win32_iat_misaligned_mutant_red.
+fn a64_win_iat_slot_rva(uint64 iat_rva, uint64 slot) -> uint64 {
+    uint64 rva = iat_rva + slot * 8
+    if (rva & 7) != 0 {
+        uint64 mis_m = "error: internal: PE .idata: IAT slot "
+        write(2, mis_m, str_len(mis_m))
+        uint8[24] mis_b
+        uint64 mis_l = fmt_uint(mis_b, slot)
+        write(2, mis_b, mis_l)
+        uint64 mis_t = " is not 8-byte aligned, and an arm64 ldr/str offset is scaled by 8 (resolve_a64_win_iat_fixups)\n"
+        write(2, mis_t, str_len(mis_t))
+        fatal_exit()
+    }
+    return rva
+}

@@ -1,10 +1,14 @@
 // KernRift self-hosted compiler — PE/COFF output format (Windows)
 //
 // PE32+ with .text + .idata sections for Windows x86_64 and AArch64.
-// Import table: kernel32.dll, ws2_32.dll and bcrypt.dll, ALWAYS emitted whole
-// (see the slot map below), so every program one compiler builds gets the
-// same slots. Slots are internal to each binary and may move between
-// compiler versions when the table grows; nothing outside the image sees them.
+// Import table: kernel32.dll, ws2_32.dll, bcrypt.dll and
+// api-ms-win-core-synch-l1-2-0.dll. The thunks and hint/name entries are ALWAYS
+// emitted whole (see the slot map below), so every program one compiler builds
+// gets the same slots; the synch DLL's import DESCRIPTOR is written only when
+// the image calls one of its three imports (FT-K1: its WaitOnAddress family
+// needs Windows 8, so a program that does not park keeps loading on Windows
+// 7). Slots are internal to each binary and may move between compiler
+// versions when the table grows; nothing outside the image sees them.
 
 // ---------------------------------------------------------------------------
 // PE import table (IAT) layout
@@ -24,7 +28,7 @@
 // region, and each IDT entry's FirstThunk points at its DLL's sub-range of it.
 // That is legal PE: the loader walks each FirstThunk until a null qword, and
 // the null qwords between DLLs (IAT_KERNEL32_TERM, IAT_WS2_32_TERM,
-// IAT_BCRYPT_TERM) are exactly those terminators. Interleaving ILT/IAT per DLL would break the flat formula.
+// IAT_BCRYPT_TERM, IAT_SYNCH_TERM) are exactly those terminators. Interleaving ILT/IAT per DLL would break the flat formula.
 
 // IAT slot indices (used by codegen to generate indirect calls).
 // --- kernel32.dll: FirstThunk = IAT region + 0 (slot 0) ---
@@ -69,57 +73,82 @@ static uint64 IAT_SetThreadGroupAffinity = 27
 static uint64 IAT_GetThreadGroupAffinity = 28
 static uint64 IAT_GetCurrentProcessorNumberEx = 29
 static uint64 IAT_GetActiveProcessorCount = 30
-// slot 31 (IAT_KERNEL32_TERM): null qword -- kernel32's thunk terminator.
-// --- ws2_32.dll: FirstThunk = IAT region + IAT_WS2_32_FIRST * 8 (slot 32) ---
+// Appended for FT-K1 (Windows threads, P2-K): create / exit / yield, the TLS
+// identity slot, and fibers. std/win32_threads.kr declares them as _kr_w32_<Export>.
+static uint64 IAT_CreateThread = 31
+static uint64 IAT_ExitThread = 32
+static uint64 IAT_SwitchToThread = 33
+static uint64 IAT_TlsAlloc = 34
+static uint64 IAT_TlsGetValue = 35
+static uint64 IAT_TlsSetValue = 36
+static uint64 IAT_ConvertThreadToFiber = 37
+static uint64 IAT_CreateFiber = 38
+static uint64 IAT_SwitchToFiber = 39
+static uint64 IAT_DeleteFiber = 40
+// slot 41 (IAT_KERNEL32_TERM): null qword -- kernel32's thunk terminator.
+// --- ws2_32.dll: FirstThunk = IAT region + IAT_WS2_32_FIRST * 8 (slot 42) ---
 static uint64 pe_minimal_imports = 0
 static uint64 pe_used_ws2_32     = 0
 static uint64 pe_used_bcrypt     = 0
+static uint64 pe_used_synch      = 0
 
 fn pe_set_minimal_imports(uint64 v) { pe_minimal_imports = v }
 // #424: the flags describe the image being written. emit_pe_headers_x64 / _a64
 // (once per PE image, before its codegen) clear them -- a fat build compiles the
 // win-x64 and win-arm64 slices in one process.
+// pe_used_synch is not a --minimal-imports flag: the synch descriptor is ALWAYS
+// conditional (FT-K1). On --legacy a call in a folded-away arm is still emitted
+// and routed (#430), so it counts as a use.
 fn pe_reset_import_use() {
     pe_used_ws2_32 = 0
     pe_used_bcrypt = 0
+    pe_used_synch = 0
 }
 fn pe_note_iat_slot(uint64 slot) {
     if slot >= IAT_WS2_32_FIRST && slot < IAT_WS2_32_TERM { pe_used_ws2_32 = 1 }
     if slot >= IAT_BCRYPT_FIRST && slot < IAT_BCRYPT_TERM { pe_used_bcrypt = 1 }
+    if slot >= IAT_SYNCH_FIRST && slot < IAT_SYNCH_TERM { pe_used_synch = 1 }
 }
 
-static uint64 IAT_WSAStartup = 32
-static uint64 IAT_WSAGetLastError = 33
-static uint64 IAT_socket = 34
-static uint64 IAT_connect = 35
-static uint64 IAT_send = 36
-static uint64 IAT_recv = 37
-static uint64 IAT_closesocket = 38
-static uint64 IAT_setsockopt = 39
-static uint64 IAT_shutdown = 40
-static uint64 IAT_bind = 41
-static uint64 IAT_listen = 42
-static uint64 IAT_accept = 43
-static uint64 IAT_select = 44
+static uint64 IAT_WSAStartup = 42
+static uint64 IAT_WSAGetLastError = 43
+static uint64 IAT_socket = 44
+static uint64 IAT_connect = 45
+static uint64 IAT_send = 46
+static uint64 IAT_recv = 47
+static uint64 IAT_closesocket = 48
+static uint64 IAT_setsockopt = 49
+static uint64 IAT_shutdown = 50
+static uint64 IAT_bind = 51
+static uint64 IAT_listen = 52
+static uint64 IAT_accept = 53
+static uint64 IAT_select = 54
 // Appended for the Windows loopback tests (a listener learns its port).
-static uint64 IAT_getsockname = 45
+static uint64 IAT_getsockname = 55
 // Reserved now (Stage 2 console/socket multiplex).
-static uint64 IAT_WSAEventSelect = 46
-static uint64 IAT_WSAEnumNetworkEvents = 47
-static uint64 IAT_WSACreateEvent = 48
+static uint64 IAT_WSAEventSelect = 56
+static uint64 IAT_WSAEnumNetworkEvents = 57
+static uint64 IAT_WSACreateEvent = 58
 // Appended for arsh discovery (spec S3/S4): datagrams with an address, and the
 // timed connect (non-blocking mode, then the connect's own result).
-static uint64 IAT_sendto = 49
-static uint64 IAT_recvfrom = 50
-static uint64 IAT_ioctlsocket = 51
-static uint64 IAT_getsockopt = 52
+static uint64 IAT_sendto = 59
+static uint64 IAT_recvfrom = 60
+static uint64 IAT_ioctlsocket = 61
+static uint64 IAT_getsockopt = 62
 // Appended for arsh's per-interface discovery: sys_net_ifaces' Windows arm
 // (WSAIoctl SIO_GET_INTERFACE_LIST, nine arguments).
-static uint64 IAT_WSAIoctl = 53
-// slot 54 (IAT_WS2_32_TERM): null qword -- ws2_32's thunk terminator.
-// --- bcrypt.dll: FirstThunk = IAT region + IAT_BCRYPT_FIRST * 8 (slot 55) ---
-static uint64 IAT_BCryptGenRandom = 55
-// slot 56 (IAT_BCRYPT_TERM): null qword -- bcrypt's thunk terminator.
+static uint64 IAT_WSAIoctl = 63
+// slot 64 (IAT_WS2_32_TERM): null qword -- ws2_32's thunk terminator.
+// --- bcrypt.dll: FirstThunk = IAT region + IAT_BCRYPT_FIRST * 8 (slot 65) ---
+static uint64 IAT_BCryptGenRandom = 65
+// slot 66 (IAT_BCRYPT_TERM): null qword -- bcrypt's thunk terminator.
+// --- api-ms-win-core-synch-l1-2-0.dll: FirstThunk = IAT region + IAT_SYNCH_FIRST * 8 (slot 67) ---
+// FT-K1 park / wake (Windows 8+). The api-set name, not kernel32.dll: kernel32 does
+// not export these on the laptop's NT 10.0.26300 nor under Wine 10 (design note §2).
+static uint64 IAT_WaitOnAddress = 67
+static uint64 IAT_WakeByAddressSingle = 68
+static uint64 IAT_WakeByAddressAll = 69
+// slot 70 (IAT_SYNCH_TERM): null qword -- the synch DLL's thunk terminator.
 // SLOT NUMBERS ARE INTERNAL TO EACH BINARY: nothing outside the image depends
 // on them, so the table may grow again (an append shifts every later slot).
 // Tests key routed calls on the import NAME read back from the image, never on
@@ -134,7 +163,7 @@ static uint64 IAT_BCryptGenRandom = 55
 // (IAT_SLOT_COUNT, PE_IMPORT_NO_SLOT) is declared inside it.
 // @@pe-known-imports-begin
 // Qwords in the ILT region, and again in the IAT region, nulls included.
-static uint64 IAT_SLOT_COUNT = 57
+static uint64 IAT_SLOT_COUNT = 71
 // Each DLL's run of slots: FIRST .. TERM-1 are named, TERM is its null
 // terminator. The runs tile the table: kernel32 starts at 0, each TERM + 1 is
 // the next DLL's FIRST, and the last TERM is IAT_SLOT_COUNT - 1
@@ -142,18 +171,20 @@ static uint64 IAT_SLOT_COUNT = 57
 // (--minimal-imports) and emit_pe_idata's thunk offsets use these, never
 // literal slot numbers.
 static uint64 IAT_KERNEL32_FIRST = 0
-static uint64 IAT_KERNEL32_TERM = 31
-static uint64 IAT_WS2_32_FIRST = 32
-static uint64 IAT_WS2_32_TERM = 54
-static uint64 IAT_BCRYPT_FIRST = 55
-static uint64 IAT_BCRYPT_TERM = 56
+static uint64 IAT_KERNEL32_TERM = 41
+static uint64 IAT_WS2_32_FIRST = 42
+static uint64 IAT_WS2_32_TERM = 64
+static uint64 IAT_BCRYPT_FIRST = 65
+static uint64 IAT_BCRYPT_TERM = 66
+static uint64 IAT_SYNCH_FIRST = 67
+static uint64 IAT_SYNCH_TERM = 70
 // A hint/name entry is 2 (hint) + name + NUL, padded to this size: a name may
 // have at most PE_HINT_ENTRY - 3 = 37 bytes (GetLogicalProcessorInformationEx
 // has 32).
 static uint64 PE_HINT_ENTRY = 40
 
 // Known-import table: IAT slot -> function name (C string), or 0 for one of the
-// three null terminator slots (IAT_*_TERM) and for anything past the table.
+// four null terminator slots (IAT_*_TERM) and for anything past the table.
 // The ONE place the names live: emit_pe_idata writes the hint/name entries and
 // the ILT/IAT thunks by walking this, so a name and its slot cannot disagree.
 // Every name must fit a PE_HINT_ENTRY-byte hint/name entry (pe_import_name_fits):
@@ -191,29 +222,42 @@ fn pe_import_name_at_slot(uint64 slot) -> uint64 {
     if slot == 28 { return "GetThreadGroupAffinity" }
     if slot == 29 { return "GetCurrentProcessorNumberEx" }
     if slot == 30 { return "GetActiveProcessorCount" }
-    if slot == 32 { return "WSAStartup" }
-    if slot == 33 { return "WSAGetLastError" }
-    if slot == 34 { return "socket" }
-    if slot == 35 { return "connect" }
-    if slot == 36 { return "send" }
-    if slot == 37 { return "recv" }
-    if slot == 38 { return "closesocket" }
-    if slot == 39 { return "setsockopt" }
-    if slot == 40 { return "shutdown" }
-    if slot == 41 { return "bind" }
-    if slot == 42 { return "listen" }
-    if slot == 43 { return "accept" }
-    if slot == 44 { return "select" }
-    if slot == 45 { return "getsockname" }
-    if slot == 46 { return "WSAEventSelect" }
-    if slot == 47 { return "WSAEnumNetworkEvents" }
-    if slot == 48 { return "WSACreateEvent" }
-    if slot == 49 { return "sendto" }
-    if slot == 50 { return "recvfrom" }
-    if slot == 51 { return "ioctlsocket" }
-    if slot == 52 { return "getsockopt" }
-    if slot == 53 { return "WSAIoctl" }
-    if slot == 55 { return "BCryptGenRandom" }
+    if slot == 31 { return "CreateThread" }
+    if slot == 32 { return "ExitThread" }
+    if slot == 33 { return "SwitchToThread" }
+    if slot == 34 { return "TlsAlloc" }
+    if slot == 35 { return "TlsGetValue" }
+    if slot == 36 { return "TlsSetValue" }
+    if slot == 37 { return "ConvertThreadToFiber" }
+    if slot == 38 { return "CreateFiber" }
+    if slot == 39 { return "SwitchToFiber" }
+    if slot == 40 { return "DeleteFiber" }
+    if slot == 42 { return "WSAStartup" }
+    if slot == 43 { return "WSAGetLastError" }
+    if slot == 44 { return "socket" }
+    if slot == 45 { return "connect" }
+    if slot == 46 { return "send" }
+    if slot == 47 { return "recv" }
+    if slot == 48 { return "closesocket" }
+    if slot == 49 { return "setsockopt" }
+    if slot == 50 { return "shutdown" }
+    if slot == 51 { return "bind" }
+    if slot == 52 { return "listen" }
+    if slot == 53 { return "accept" }
+    if slot == 54 { return "select" }
+    if slot == 55 { return "getsockname" }
+    if slot == 56 { return "WSAEventSelect" }
+    if slot == 57 { return "WSAEnumNetworkEvents" }
+    if slot == 58 { return "WSACreateEvent" }
+    if slot == 59 { return "sendto" }
+    if slot == 60 { return "recvfrom" }
+    if slot == 61 { return "ioctlsocket" }
+    if slot == 62 { return "getsockopt" }
+    if slot == 63 { return "WSAIoctl" }
+    if slot == 65 { return "BCryptGenRandom" }
+    if slot == 67 { return "WaitOnAddress" }
+    if slot == 68 { return "WakeByAddressSingle" }
+    if slot == 69 { return "WakeByAddressAll" }
     return 0
 }
 
@@ -341,10 +385,10 @@ fn pe_idata_layout_ok(uint64 names, uint64 count, uint64 first, uint64 term, uin
 }
 
 // The real table through the same rule (emit_pe_idata calls this). The arrays
-// hold PE_IDATA_MAX_SLOTS = 73 slots: the most one 4096-byte .idata page fits
-// (80 + 16N + 40(N-3) + 35 <= 4096; see pe_idata_size). A larger table is its own
+// hold up to 73 slots; PE_IDATA_MAX_SLOTS = 72 is the most one 4096-byte .idata
+// page fits (104 + 16N + 40(N-4) + 68 <= 4096; see pe_idata_size). A larger table is its own
 // refusal (5), not a tiling error.
-static uint64 PE_IDATA_MAX_SLOTS = 73
+static uint64 PE_IDATA_MAX_SLOTS = 72
 static uint64[73] pe_layout_names
 static uint64[4] pe_layout_first
 static uint64[4] pe_layout_term
@@ -361,7 +405,9 @@ fn pe_idata_layout_real() -> uint64 {
     store64(pe_layout_term + 8, IAT_WS2_32_TERM)
     store64(pe_layout_first + 16, IAT_BCRYPT_FIRST)
     store64(pe_layout_term + 16, IAT_BCRYPT_TERM)
-    return pe_idata_layout_ok(pe_layout_names, IAT_SLOT_COUNT, pe_layout_first, pe_layout_term, 3)
+    store64(pe_layout_first + 24, IAT_SYNCH_FIRST)
+    store64(pe_layout_term + 24, IAT_SYNCH_TERM)
+    return pe_idata_layout_ok(pe_layout_names, IAT_SLOT_COUNT, pe_layout_first, pe_layout_term, 4)
 }
 // @@pe-known-imports-end
 
@@ -441,6 +487,19 @@ fn pe_iat_constants_ok() -> uint64 {
     if pe_cstr_eq(pe_import_name_at_slot(IAT_getsockopt), "getsockopt") == 0 { return "IAT_getsockopt" }
     if pe_cstr_eq(pe_import_name_at_slot(IAT_WSAIoctl), "WSAIoctl") == 0 { return "IAT_WSAIoctl" }
     if pe_cstr_eq(pe_import_name_at_slot(IAT_BCryptGenRandom), "BCryptGenRandom") == 0 { return "IAT_BCryptGenRandom" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CreateThread), "CreateThread") == 0 { return "IAT_CreateThread" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_ExitThread), "ExitThread") == 0 { return "IAT_ExitThread" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_SwitchToThread), "SwitchToThread") == 0 { return "IAT_SwitchToThread" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_TlsAlloc), "TlsAlloc") == 0 { return "IAT_TlsAlloc" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_TlsGetValue), "TlsGetValue") == 0 { return "IAT_TlsGetValue" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_TlsSetValue), "TlsSetValue") == 0 { return "IAT_TlsSetValue" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_ConvertThreadToFiber), "ConvertThreadToFiber") == 0 { return "IAT_ConvertThreadToFiber" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_CreateFiber), "CreateFiber") == 0 { return "IAT_CreateFiber" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_SwitchToFiber), "SwitchToFiber") == 0 { return "IAT_SwitchToFiber" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_DeleteFiber), "DeleteFiber") == 0 { return "IAT_DeleteFiber" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WaitOnAddress), "WaitOnAddress") == 0 { return "IAT_WaitOnAddress" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WakeByAddressSingle), "WakeByAddressSingle") == 0 { return "IAT_WakeByAddressSingle" }
+    if pe_cstr_eq(pe_import_name_at_slot(IAT_WakeByAddressAll), "WakeByAddressAll") == 0 { return "IAT_WakeByAddressAll" }
     return 0
 }
 
@@ -448,21 +507,27 @@ fn pe_iat_constants_ok() -> uint64 {
 // It is read BEFORE codegen (emit_pe_headers_x64 / _a64) to fill the .idata
 // section header and the Import Directory size, so it cannot depend on which
 // imports a program uses.
-//   IDT: 4 entries x 20 (kernel32, ws2_32, bcrypt, null)        =   80
-//   ILT region: kernel32 31 + null, ws2_32 22 + null,
-//               bcrypt 1 + null = 57 qwords x 8                  =  456
-//   IAT region: identical                                        =  456
-//   Hint/Name table: 54 named functions x 40 (PE_HINT_ENTRY)     = 2160
+//   IDT: 5 entries x 20 (kernel32, ws2_32, bcrypt, synch, null) = 100,
+//        padded to 104 so the ILT/IAT qwords are 8-byte aligned (arm64
+//        ldr offsets are scaled by 8)                              =  104
+//        (the synch entry is written only when the image calls one of
+//        its imports; the space is reserved either way)
+//   ILT region: kernel32 41 + null, ws2_32 22 + null,
+//               bcrypt 1 + null, synch 3 + null = 71 qwords x 8  =  568
+//   IAT region: identical                                        =  568
+//   Hint/Name table: 67 named functions x 40 (PE_HINT_ENTRY)     = 2680
 //   DLL names: "kernel32.dll\0" 13 + "ws2_32.dll\0" 11
-//              + "bcrypt.dll\0" 11                               =   35
-//   Total: 80 + 456 + 456 + 2160 + 35 = 3187, padded to 4096
+//              + "bcrypt.dll\0" 11
+//              + "api-ms-win-core-synch-l1-2-0.dll\0" 33        =   68
+//   Total: 104 + 568 + 568 + 2680 + 68 = 3988, padded to 4096
 //   (kr-w32-affinity-imports added six kernel32 imports and widened the
 //   hint/name entry 32 -> 40 bytes for GetLogicalProcessorInformationEx's 32
 //   characters. 4096 is a multiple of FileAlignment 0x200 and EXACTLY one
-//   0x1000 page, so the one-page invariant below still holds; headroom: a
-//   table of N slots needs 80 + 16N + 40(N-3) + 35 <= 4096, so N <= 73 --
-//   16 more single appends. PE_IDATA_MAX_SLOTS (73) is that limit; emit
-//   refuses a larger table by name.)
+//   0x1000 page, so the one-page invariant below still holds. FT-K1 added ten
+//   kernel32 imports and the synch DLL's three: headroom is now a table of N
+//   slots needing 104 + 16N + 40(N-4) + 68 <= 4096, so N <= 72 -- 1 more
+//   single append. PE_IDATA_MAX_SLOTS (72) is that limit; emit refuses a
+//   larger table by name. The next import family needs a second .idata page.)
 //
 // ONE PAGE IS LOAD-BEARING. Every PE ImageSize computation assumes .idata fits
 // in a single 0x1000 page: main.kr's arm64-PE and x86_64-PE finalize arms
@@ -520,7 +585,7 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     // Layout offsets within .idata (see pe_idata_size for the arithmetic):
     // Derived from the table (kr-w32-affinity-imports), never hand-written:
     uint64 lay = pe_idata_layout_real()
-    if lay == 5 { pe_idata_fail("the import table has more slots than one .idata page holds (PE_IDATA_MAX_SLOTS = 73)") }
+    if lay == 5 { pe_idata_fail("the import table has more slots than one .idata page holds (PE_IDATA_MAX_SLOTS = 72)") }
     if lay != 0 { pe_idata_fail("the import table's DLL runs do not tile it (pe_idata_layout_ok)") }
     uint64 badc = pe_iat_constants_ok()
     if badc != 0 {
@@ -536,18 +601,26 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
         ns = ns + 1
     }
     uint64 idt_off = 0
-    uint64 ilt_off = 80                                  // idt_off + 4 * 20
-    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8        // 536
-    uint64 hints_off = iat_off + IAT_SLOT_COUNT * 8      // 992
-    uint64 dllname_off = hints_off + named * PE_HINT_ENTRY   // 3152
+    // ILT and IAT start on an 8-byte boundary: arm64 reaches a slot with
+    // `ldr x16, [x16, #imm]`, whose offset is scaled by 8, so an IAT at an odd
+    // multiple of 4 would load half a slot off (FT-K1: 5 * 20 = 100 is rounded up).
+    uint64 ilt_off = (5 * 20 + 7) / 8 * 8               // 104
+    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8        // 672
+    // Documentation of the invariant; the guard that fires on any cause is in
+    // resolve_a64_win_iat_fixups (codegen_aarch64.kr), where the offset is scaled.
+    if (iat_off & 7) != 0 { pe_idata_fail("the IAT is not 8-byte aligned (arm64 ldr offsets are scaled by 8)") }
+    uint64 hints_off = iat_off + IAT_SLOT_COUNT * 8      // 1240
+    uint64 dllname_off = hints_off + named * PE_HINT_ENTRY   // 3920
     // DLL name strings, back to back from dllname_off:
     uint64 kernel32_name = dllname_off        // "kernel32.dll\0" (13)
     uint64 ws2_32_name = dllname_off + 13     // "ws2_32.dll\0"   (11)
     uint64 bcrypt_name = dllname_off + 24     // "bcrypt.dll\0"   (11)
+    uint64 synch_name = dllname_off + 35      // "api-ms-win-core-synch-l1-2-0.dll\0" (33)
     // Each DLL's first slot, as a byte offset into the ILT/IAT regions:
     uint64 kernel32_thunk = IAT_KERNEL32_FIRST * 8     // 0
-    uint64 ws2_32_thunk = IAT_WS2_32_FIRST * 8         // 256
-    uint64 bcrypt_thunk = IAT_BCRYPT_FIRST * 8         // 440
+    uint64 ws2_32_thunk = IAT_WS2_32_FIRST * 8         // 336
+    uint64 bcrypt_thunk = IAT_BCRYPT_FIRST * 8         // 520
+    uint64 synch_thunk = IAT_SYNCH_FIRST * 8           // 536
 
     // IDT entry: kernel32.dll (20 bytes)
     emit_u32_le(idata_rva + ilt_off + kernel32_thunk)  // OriginalFirstThunk
@@ -574,7 +647,18 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
         emit_u32_le(idata_rva + iat_off + bcrypt_thunk)
     }
 
-    // Null IDT terminator + zero-pad to fixed ilt_off (80 bytes)
+    // IDT entry: api-ms-win-core-synch-l1-2-0.dll -- only when this image calls one
+    // of its imports, with or without --minimal-imports (FT-K1: Windows 8+ only, so
+    // a program that never parks must not depend on it)
+    if pe_used_synch != 0 {
+        emit_u32_le(idata_rva + ilt_off + synch_thunk)
+        emit_u32_le(0)
+        emit_u32_le(0)
+        emit_u32_le(idata_rva + synch_name)
+        emit_u32_le(idata_rva + iat_off + synch_thunk)
+    }
+
+    // Null IDT terminator + zero-pad to fixed ilt_off (104 bytes)
     while out_len - base < ilt_off { emit_byte(0) }
 
     if out_len - base != ilt_off { pe_idata_fail("IDT size drifted from ilt_off") }
@@ -608,6 +692,8 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     pe_emit_cstr("ws2_32.dll")
     if out_len - base != bcrypt_name { pe_idata_fail("ws2_32.dll name drifted") }
     pe_emit_cstr("bcrypt.dll")
+    if out_len - base != synch_name { pe_idata_fail("bcrypt.dll name drifted") }
+    pe_emit_cstr("api-ms-win-core-synch-l1-2-0.dll")
 
     // Pad to the constant section size the headers already declared
     if out_len - base > pe_idata_size() { pe_idata_fail("table exceeds pe_idata_size()") }

@@ -40136,6 +40136,10 @@ wfe_win win_alloc_wrap_windows_wine_legacy legacy win_alloc_wrap "$WFE_FX/win_al
 # entries): every PE's .idata and IAT references moved; the four old/new pairs
 # were checked import-reference by import-reference (each moved reference names
 # the same import), so print's code itself did not change.
+# Re-pinned by FT-K1 (ten kernel32 thread imports and the api-set synch DLL; the
+# IAT moved to +672 in the page): tests/helpers/pe_outside_idata_diff.py found
+# each old/new pair SAME outside .idata, every moved reference naming the same
+# import (44 references IR, 56 --legacy, on each arch).
 TOTAL=$((TOTAL + 1))
 WFE_PB=""
 for WFE_V in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy"; do

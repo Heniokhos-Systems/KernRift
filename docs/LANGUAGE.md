@@ -2151,7 +2151,7 @@ signed_le(a, b)    signed_ge(a, b)
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
-**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend, and functions that only that arm calls, or takes the address of with `fn_addr`, are not compiled. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including those calls (to an extern left unresolved, to a function of the program a trap instruction) and addresses (#430) — harmless (the branch is never taken; no relocation, import or binding is made for it), but portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
+**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend, and functions that only that arm calls, or takes the address of with `fn_addr`, are not compiled. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including those calls (to an extern left unresolved, to a function of the program a trap instruction) and addresses (#430) — harmless (the branch is never taken; for an extern that only another target can resolve, such as a Windows import in a Linux build, no relocation, import or binding is made), but a call to a name in the Windows import table, in the other Windows architecture's arm (the ARM64 arm of an x86_64 build, or the reverse), is routed and bound under `--legacy` like any call: its DLL is imported, which for the synch DLL brings the Windows 8 floor (see "Windows executables need no linker for the built-in import table" below). Portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
 
 ### Function pointers
 
@@ -3870,9 +3870,13 @@ imports every x86_64 and ARM64 KernRift PE carries — the kernel32 set (`ExitPr
 `VirtualAlloc`, `VirtualFree`, ..., and for threads `GetCurrentThread`,
 `GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`,
 `GetThreadGroupAffinity`, `GetCurrentProcessorNumberEx`,
-`GetActiveProcessorCount`), the ws2_32 set (`WSAStartup`, `socket`,
-`connect`, `send`, `recv`, `bind`, `listen`, `accept`, `select`, ...) and
-`BCryptGenRandom` — is bound by the Windows loader: each call is an indirect
+`GetActiveProcessorCount`, `CreateThread`, `ExitThread`, `SwitchToThread`,
+`TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `ConvertThreadToFiber`,
+`CreateFiber`, `SwitchToFiber`, `DeleteFiber`), the ws2_32 set (`WSAStartup`,
+`socket`, `connect`, `send`, `recv`, `bind`, `listen`, `accept`, `select`,
+...), `BCryptGenRandom`, and `WaitOnAddress`, `WakeByAddressSingle` and
+`WakeByAddressAll` from `api-ms-win-core-synch-l1-2-0.dll` — is bound by the
+Windows loader: each call is an indirect
 call through that import's IAT slot, using the Windows calling convention
 (x86_64: Microsoft x64 — `rcx`/`rdx`/`r8`/`r9`, the rest on the stack above a
 32-byte shadow area; ARM64: AAPCS64, `x0`–`x7` then the stack). Routed imports
@@ -3895,9 +3899,18 @@ error saying it is bound through the IAT. Routing happens only when an
 executable is produced, so `--emit=asm` and `--emit=ir` dumps for
 `--target=windows` show the pre-routing form (a stub body for the extern and
 a direct call to it), while the `.exe` calls through the IAT; `--emit=obj`
-keeps ordinary linker relocations. Every such PE lists all three DLLs; with
-`--minimal-imports` it lists ws2_32 and bcrypt only when the image calls one of
-their imports (on x86_64 and ARM64 alike, and per slice in a fat build).
+keeps ordinary linker relocations. Every such PE lists kernel32, ws2_32 and
+bcrypt; with `--minimal-imports` it lists ws2_32 and bcrypt only when the image
+calls one of their imports (on x86_64 and ARM64 alike, and per slice in a fat
+build). It lists the synch DLL (`api-ms-win-core-synch-l1-2-0.dll`) only when
+the image calls `WaitOnAddress`, `WakeByAddressSingle` or `WakeByAddressAll`,
+with or without `--minimal-imports`: that API set exists from Windows 8 on, so
+a program that calls one of them does not load on Windows 7, and one that calls
+none of them carries no such dependency. A `--legacy` build counts a call in
+an arm folded away by a compile-time OS branch (for example the ARM64 arm of an
+x86_64 build), because it still emits that arm (#430): the synch DLL, and with
+it the Windows 8 floor, is then listed for a call that can never run; the IR
+backend drops the arm and the import with it.
 A 32-bit x86 PE (`--arch=x86 --emit=pe`) binds no `extern fn`: it imports only
 the kernel32 functions the compiler itself calls, and a called extern is
 refused there, whatever its name (importing `std/win32.kr` is fine as long as
