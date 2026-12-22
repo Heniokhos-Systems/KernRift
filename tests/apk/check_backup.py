@@ -72,7 +72,7 @@ def xml(b):
     ids, root, stack, spaces = (), None, [], 0
     while o < len(b):
         kind, head, size = struct.unpack_from("<HHI", b, o)
-        need(size % 4 == 0 and o + size <= len(b), "xml chunk size")
+        need(size >= 8 and size % 4 == 0 and o + size <= len(b), "xml chunk size")             # >= its header (#548)
         if kind == 0x180:
             ids = struct.unpack_from(f"<{(size - 8) // 4}I", b, o + 8)
             need(list(ids) == sorted(set(ids)), "the resource map is not in order")
@@ -122,7 +122,7 @@ def table(b):
     values, flags, names, n = {}, {}, {}, {}
     while o < len(b):
         kind, head, size, t, r0, r1, count = struct.unpack_from("<HHIBBHI", b, o)
-        need(size % 4 == 0 and o + size <= len(b) and 1 <= t <= len(types) and r0 == r1 == 0, "type chunk")
+        need(size >= 16 and size % 4 == 0 and o + size <= len(b) and 1 <= t <= len(types) and r0 == r1 == 0, "type chunk")   # >= its header (#548)
         if kind == 0x202:
             need(head == 16 and size == 16 + 4 * count and t not in n, "type spec")
             n[t] = count

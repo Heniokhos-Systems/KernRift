@@ -13573,7 +13573,11 @@ if d[:2] == b'MZ':
 elif d[:4] == b'\xcf\xfa\xed\xfe':
     o = 32
     for i in range(struct.unpack_from('<I', d, 16)[0]):
-        cmd, sz = struct.unpack_from('<II', d, o)
+        cmd, sz = struct.unpack_from('<II', d, o) if o + 8 <= len(d) else (0, 0)
+        if sz < 8 or o + sz > len(d):        # #548: the same load-command checks as macho_errno_fixup / s2_objcheck
+            print('Mach-O load command %d at %#x: cmdsize %d' % (i, o, sz)); sys.exit()
+        if cmd == 0x19 and (sz < 72 or struct.unpack_from('<I', d, o + 64)[0] > (sz - 72) // 80):
+            print('Mach-O load command %d at %#x: nsects %d' % (i, o, struct.unpack_from('<I', d, o + 64)[0] if sz >= 68 else -1)); sys.exit()
         if cmd == 0x19:
             fileoff, filesize = struct.unpack_from('<QQ', d, o + 40)
             regions.append((fileoff, filesize, bool(struct.unpack_from('<i', d, o + 60)[0] & 2)))
@@ -19760,6 +19764,8 @@ pei_check() {
         sec=$((lfa + 24 + optsz))
         ptr=""
         i=0
+        # #548: at most 96 sections (the loader's limit), the table inside the file; else no .idata is found
+        [ "${nsec:-0}" -le 96 ] && [ $((sec + 40 * ${nsec:-0})) -le $(( $(wc -c < "$PEI_OUT") )) ] || nsec=0
         while [ "$i" -lt "${nsec:-0}" ]; do
             h=$((sec + i * 40))
             nm=$(dd if="$PEI_OUT" bs=1 skip="$h" count=8 2>/dev/null | tr -d '\000')
@@ -20312,6 +20318,7 @@ rm -f "$OSP_BIN"
 pe_u() {   # <file> <offset> <2|4> -> unsigned decimal
     od -An -tu"$3" -j "$2" -N"$3" "$1" | tr -d ' \n'
 }
+pe_fsize() { echo $(( $(wc -c < "$1" 2> /dev/null || echo 0) )); }   # <file> -> its size in bytes (0 when unreadable)
 pe_lfanew() { pe_u "$1" 60 4; }
 pe_image_base() {
     local lf; lf=$(pe_lfanew "$1")
@@ -20322,6 +20329,8 @@ pe_section() {   # <file> <rva | .text> -> "va size rawptr" of the section holdi
     local f="$1" want="$2" lf nsec osz sh i b vs va rs rp sz nm
     lf=$(pe_lfanew "$f"); nsec=$(pe_u "$f" $((lf + 6)) 2); osz=$(pe_u "$f" $((lf + 20)) 2)
     sh=$((lf + 24 + osz))
+    # #548: at most 96 sections (the loader's limit), and the whole table inside the file; else not found
+    [ "${nsec:-0}" -le 96 ] && [ $((sh + 40 * ${nsec:-0})) -le "$(pe_fsize "$f")" ] || return 0
     for ((i = 0; i < nsec; i++)); do
         b=$((sh + i * 40))
         vs=$(pe_u "$f" $((b + 8)) 4); va=$(pe_u "$f" $((b + 12)) 4)
@@ -20340,12 +20349,19 @@ pe_rva_off() {   # <file> <rva> -> file offset
     set -- $s "$2"; echo $(( $3 + $4 - $1 ))
 }
 pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
-    local f="$1" d k oft ft j e o
+    # #548: the descriptor list must end (a null descriptor) inside the file, else <bad-eof>; a krc image imports
+    # from at most 3 DLLs and has 57 IAT slots (format_pe.kr), so more than 16 descriptors or 256 thunks in one
+    # is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
+    local f="$1" d k oft ft j e o size
+    size=$(pe_fsize "$f")
     for ((k = 0; ; k++)); do
+        [ $k -lt 16 ] || { echo "<bad-cap>"; return; }
         d=$(($2 + k * 20))
+        [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
         oft=$(pe_u "$f" "$d" 4); ft=$(pe_u "$f" $((d + 16)) 4)
         [ "$oft" = "0" ] && [ "$ft" = "0" ] && break
         for ((j = 0; ; j++)); do
+            [ $j -lt 256 ] || { echo "<bad-cap>"; return; }
             e=$(pe_u "$f" "$(pe_rva_off "$f" $((ft + j * 8)))" 8)
             { [ -z "$e" ] || [ "$e" = "0" ]; } && break
             [ $((ft + j * 8)) = "$3" ] || continue
@@ -20570,6 +20586,8 @@ for rwi_a in x86_64 arm64; do
     RWI_RP=$(pe_u "$RWI_DIR/o.obj" 44 4)
     RWI_CT=4; [ $rwi_a = arm64 ] && RWI_CT=3
     RWI_NCALL=0; RWI_I=0
+    # #548: the relocation table must lie inside the object
+    if [ $((RWI_RP + 10 * ${RWI_NREL:-0})) -gt $(( $(wc -c < "$RWI_DIR/o.obj") )) ]; then RWI_WHY="$RWI_WHY $rwi_a:relocations-past-EOF"; continue; fi
     while [ $RWI_I -lt "$RWI_NREL" ]; do
         [ "$(pe_u "$RWI_DIR/o.obj" $((RWI_RP + RWI_I * 10 + 8)) 2)" = "$RWI_CT" ] && RWI_NCALL=$((RWI_NCALL + 1))
         RWI_I=$((RWI_I + 1))
@@ -21079,9 +21097,13 @@ rm -rf "$WSR_DIR"
 # the null one, each Name) with od only, so the rows run on every host.
 MI_DIR=$SUITE_TMP/krc_mi_$$; rm -rf "$MI_DIR"; mkdir -p "$MI_DIR"
 mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separated
-    local f="$1" idt d nm o out=""
+    # #548: <bad-eof> when the list runs to EOF without its null descriptor, <bad-cap> past 16 (as pe_slot_name)
+    local f="$1" idt d nm o out="" size
     idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
+    size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
+        [ $(((d - idt) / 20)) -lt 16 ] || { echo "<bad-cap>"; return; }
+        [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
         o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
@@ -21154,9 +21176,13 @@ done
 # std/win32.kr. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
 # of its descriptor, hint/name read back by NAME -- never a slot number).
 mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
-    local f="$1" want="$2" idt d nm o oft k e out=""
+    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors
+    local f="$1" want="$2" idt d nm o oft k e out="" size
     idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
+    size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
+        [ $(((d - idt) / 20)) -lt 16 ] || return 3
+        [ $((d + 20)) -le "$size" ] || return 2
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
         o=$(pe_rva_off "$f" "$nm") || return
@@ -21589,17 +21615,42 @@ rm -f $SUITE_TMP/krc_extir_$$.kr $SUITE_TMP/krc_extir_bin_$$ $SUITE_TMP/krc_exti
 # stub decision). arm64 IR binds EVERY name: a name libSystem lacks fails at LAUNCH ("Symbol not found"), which
 # CI's macos-26 job checks; here the images are decoded (macho_imports: LC_DYLD_CHAINED_FIXUPS' imports).
 mo_u() { od -An -tu"$3" -j "$2" -N"$3" "$1" | tr -d ' \n'; }
-macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CHAINED_FIXUPS, or "nofixups"
-    local f="$1" n off i c cs d io so ic k w
-    n=$(mo_u "$f" 16 4); off=32
-    for ((i = 0; i < n; i++)); do
+mo_hdr() {   # <macho> -> 0 when the 64-bit header and every load command fit the file; sets mo_size mo_n
+    # A count read from the file bounds nothing by itself (#548): ncmds must fit sizeofcmds (8 bytes a command at
+    # least, at most 4096), sizeofcmds the file, every cmdsize (>= 8) the command area, and every LC_SEGMENT_64's
+    # nsects its own cmdsize. Anything else is malformed: rejected, never capped.
+    local f="$1" sc i off c cs ns
+    mo_size=$(pe_fsize "$f"); [ "$mo_size" -ge 32 ] && [ "$(mo_u "$f" 0 4)" = $((0xfeedfacf)) ] || return 1
+    mo_n=$(mo_u "$f" 16 4); sc=$(mo_u "$f" 20 4)
+    [ $((32 + sc)) -le "$mo_size" ] && [ "$mo_n" -le $((sc / 8)) ] && [ "$mo_n" -le 4096 ] || return 1
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        [ "${cs:-0}" -ge 8 ] && [ $((off + cs)) -le $((32 + sc)) ] || return 1
+        if [ "$c" = $((0x19)) ]; then
+            [ "$cs" -ge 72 ] || return 1
+            ns=$(mo_u "$f" $((off + 64)) 4); [ "${ns:-0}" -le $(((cs - 72) / 80)) ] || return 1
+        fi
+        off=$((off + cs))
+    done
+}
+macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CHAINED_FIXUPS, "nofixups", or "malformed"
+    local f="$1" off i c cs d io so ic k w no
+    mo_hdr "$f" || { echo "malformed"; return; }
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
         c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
         if [ "$c" = $((0x80000034)) ]; then
-            d=$(mo_u "$f" $((off + 8)) 4); io=$(mo_u "$f" $((d + 8)) 4); so=$(mo_u "$f" $((d + 12)) 4); ic=$(mo_u "$f" $((d + 16)) 4)
+            d=$(mo_u "$f" $((off + 8)) 4)
+            [ $((d + 28)) -le "$mo_size" ] || { echo "malformed"; return; }   # the 7-word dyld_chained_fixups_header
+            io=$(mo_u "$f" $((d + 8)) 4); so=$(mo_u "$f" $((d + 12)) 4); ic=$(mo_u "$f" $((d + 16)) 4)
+            # the symbol pool may be empty and end the file, hence <= size
+            [ "$ic" -le 4096 ] && [ $((d + io + 4 * ic)) -le "$mo_size" ] && [ $((d + so)) -le "$mo_size" ] || { echo "malformed"; return; }
             local out="$ic"
             for ((k = 0; k < ic; k++)); do
-                w=$(mo_u "$f" $((d + io + k * 4)) 4)
-                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$((d + so + (w >> 9))) count=64 2>/dev/null | tr '\0' '\n' | head -1)"
+                w=$(mo_u "$f" $((d + io + k * 4)) 4); no=$((d + so + (w >> 9)))
+                [ "$no" -lt "$mo_size" ] || { echo "malformed"; return; }
+                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$no count=64 2>/dev/null | tr '\0' '\n' | head -1)"
             done
             echo "$out"; return
         fi
@@ -21608,10 +21659,12 @@ macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CH
     echo "nofixups"
 }
 mo_text() {   # <macho> -> "<file offset> <size>" of the code: __TEXT,__text (arm64 executables), else (x86_64
-             # executables have no sections: LC_UNIXTHREAD) the entry rip to the end of the __TEXT segment
-    local f="$1" n off i c cs k ns so tvm=0 tfo=0 tfs=0 rip=""
-    n=$(mo_u "$f" 16 4); off=32
-    for ((i = 0; i < n; i++)); do
+             # executables have no sections: LC_UNIXTHREAD) the entry rip to the end of the __TEXT segment;
+             # nothing for a malformed image (mo_hdr)
+    local f="$1" off i c cs k ns so tvm=0 tfo=0 tfs=0 rip=""
+    mo_hdr "$f" || return 0
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
         c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
         if [ "$c" = $((0x19)) ]; then
             if [ "$(dd if="$f" bs=1 skip=$((off + 8)) count=16 2>/dev/null | tr -d '\0')" = "__TEXT" ]; then
