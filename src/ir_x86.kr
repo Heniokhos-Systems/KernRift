@@ -1150,6 +1150,13 @@ fn ir_emit_x86_32_insn(uint64 ii) {
         return
     }
 
+    // IR_DMB (130): dmb() -> MFENCE, as on x86_64 (this backend's baseline
+    // is i686 + SSE2, and atomic_load already uses it) (#544).
+    if op == 130 {
+        emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0) // mfence
+        return
+    }
+
     // ----- Hardware x86 lock atomics -----
     if op == 90 {
         uint64 p_r = x86_resolve_src(s1_v, X86_ECX)

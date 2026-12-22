@@ -1137,6 +1137,13 @@ fn ir_emit_arm32_insn(uint64 ii) {
     }
 
     // ----- Atomics (ARMv7-A ldrex/strex + dmb ish) -----
+    // IR_DMB (130): dmb() -> DMB ISH, the barrier the atomics below already
+    // use (#544: std/heap_bump.kr's init ends in one).
+    if op == 130 {
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        return
+    }
+
     // IR_ATOMIC_STORE (90): *(s1) = s2
     if op == 90 {
         uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)

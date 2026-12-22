@@ -676,7 +676,7 @@ function-level loop rather than the instruction dispatch.
 
 Consequences worth stating plainly:
 
-- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2448`
+- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2454`
   opens `if freestanding != 0 { rv_nyi_op(op); return }`) **and absent on
   `xtensa` entirely.** Under `--freestanding`, local structs and struct arrays
   up to 4 KiB lower to stack `IR_STACK_ADDR` (op 32) instead of `IR_ALLOC`, so
@@ -720,7 +720,7 @@ internal `fixup_table`; it never calls `extern_fn_lookup`. Extern symbols are
 the reason `--emit=obj` and `--emit=lkm` are routed to the legacy backend
 (§2).
 
-**One exception, and it is real:** `src/ir_riscv.kr:1957`–`1986` *does* emit
+**One exception, and it is real:** `src/ir_riscv.kr:1963`–`1992` *does* emit
 `R_RISCV_CALL_PLT` for an extern callee when `cg_emit_mode == 3`. riscv32 has
 no legacy backend, so `--emit=obj` there necessarily goes through the IR, and
 the relocation had to be implemented in it. Verified:
@@ -767,7 +767,7 @@ anonymous `IR_SYSCALL` by accident.
 
 Readers: `ir_insn_origin_at()` (`src/ir.kr:712`), called from the op-52
 handler on all three IR backends that have one (`src/ir.kr:13076`,
-`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2751`). Each falls back to
+`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2757`). Each falls back to
 `"an unnamed syscall lowering"` when the slot is 0 — never a guessed name.
 The table is also read by **codegen**: on Windows the op-52 dispatch copies the
 origin into `ir_win_sc_origin`, and the x86_64 and arm64 write arms read it
@@ -839,7 +839,7 @@ Under `--emit=pe` the same program's binary contains `VirtualAlloc` and
 |---|---|
 | 126 `IR_ISB` | real `ISB` on arm64 (`src/ir_aarch64.kr:3161`); **complete no-op on x86_64**, zero bytes emitted (`src/ir.kr:14025`) |
 | 128 `IR_ICACHE_INV` | `IC IVAU; DSB ISH; ISB` on arm64; **no-op on x86_64** (`src/ir.kr:14052`) |
-| 129 / 130 `IR_DSB` / `IR_DMB` | distinct instructions on arm64 (`DSB SY` / `DMB ISH`); **both collapse to the same `MFENCE`** on x86 — two IR ops, one instruction |
+| 129 / 130 `IR_DSB` / `IR_DMB` | distinct instructions on arm64 (`DSB SY` / `DMB ISH`); **both collapse to the same `MFENCE`** on x86_64 — two IR ops, one instruction. On the 32-bit backends only `IR_DMB` is lowered (#544): `dmb ish` on arm32, `mfence` on x86, `fence rw,rw` on riscv32; `IR_DSB` (and `IR_ISB`) stop there with the backend's unimplemented-opcode error |
 | 127 `IR_DCACHE_FLUSH` | `CLFLUSH; MFENCE` on x86 vs `DC CIVAC; DSB ISH; ISB` to Point of Coherency on arm64 — different reach; the arm64 form needs EL1+ on real hardware |
 | 131 `IR_ARR_CHECK` | absent on arm64 + Windows (above) |
 | 5/6 `IR_DIV`/`IR_MOD` | x86 faults on divide-by-zero, arm64 returns 0 (§5.1) |
@@ -923,7 +923,7 @@ document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:15044`, written only at
 `src/main.kr:11576`) and each backend skips the whole call
-(`src/ir.kr:17227`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2854`,
+(`src/ir.kr:17227`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2860`,
 `src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 

@@ -1507,6 +1507,12 @@ fn ir_emit_riscv_insn(uint64 ii) {
         return
     }
 
+    // IR_DMB (130): dmb() -> FENCE RW,RW, the fence atomic_load uses (#544).
+    if op == 130 {
+        emit_u32_le(0x0330000F) // fence rw, rw
+        return
+    }
+
     // ----- RV32A hardware atomics (90..93, 109..112) -----
     if op == 90 {
         // atomic_store(ptr, val): amoswap.w.aqrl zero, t6, (t5)
@@ -2668,7 +2674,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             //
             // The code is NOT in `imm` — `imm` is 231, the exit_group syscall
             // number (ir.kr:2603). The code arrives in a0 via IR_ARG (op 51,
-            // ir_riscv.kr:1919 places arg i at RV_A0 + i), so the magic word
+            // ir_riscv.kr:1925 places arg i at RV_A0 + i), so the magic word
             // must be built at RUNTIME from a0.
             //
             // Only the fail encoding is used: 0x3333 | (0 << 16) exits qemu
@@ -2953,7 +2959,7 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:2078-2083) — NOT sp-relative.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:2084-2089) — NOT sp-relative.
         // Mirror of codegen_aarch64.kr:7006-7059 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
@@ -3266,7 +3272,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3229-3234). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3235-3240). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.
