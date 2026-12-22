@@ -45,23 +45,29 @@ of fiber stack. macOS reports UNKNOWN / `THR_ENOSYS` until its provider. IR only
 
 **`std/thread.kr` on Windows: core types and the caller's affinity (#439).** The core types come
 from `GetLogicalProcessorInformationEx` (each core's EfficiencyClass: one value UNIFORM, the lowest
-EFF, the rest PERF), read with the two-call pattern into an allocation that is freed at once (no size
-limit; CPUs past 1024 are not mapped). CPU numbers are dense, in record order, over every processor
+EFF, the rest PERF), read with the two-call pattern: a first call for the size, then at most three
+sized calls if the records grow in between, each into one fresh allocation freed at once (no fixed
+size limit; CPUs past 1024 are not mapped). CPU numbers are dense, in record order, over every processor
 group. `thr_set_affinity(0, ...)` / `thr_get_affinity(0, ...)` move the calling thread through its
 group affinity (a mask over two groups, or any handle until the Windows thread provider, is
 `THR_EINVAL`; `GetLastError` 87/5/50 map to `THR_EINVAL`/`THR_EPERM`/`THR_ENOSYS`), `thr_current_cpu`
 uses `GetCurrentProcessorNumberEx`, `thr_core_type_here` reads CPUID on x86_64, and `thr_cpu_count()`
-is the mapped count (= `thr_core_count(THR_CORE_ALL)`) although only one thread runs until the
-provider; `thr_spawn_on` returns 0. If the topology call fails, every answer is the no-provider one
+is the mapped count (= `thr_core_count(THR_CORE_ALL)`, read from the online set's 16 words) although
+only one thread runs until the provider; `thr_spawn_on` returns 0. If the topology call fails, every answer is the no-provider one
 (`thr_cpu_count()` 1). Measured natively on a Core Ultra 9 275HX (one processor group): 24 CPUs, 8
 PERF + 16 EFF, each agreeing with CPUID on that CPU (24/24), `thr_hybrid` 1; under Wine on a uniform
 machine every CPU is UNIFORM. The Windows code has no static of its own and `std/thread.kr` imports
 the new declarations-only `std/win32_threads.kr` instead of `std/win32.kr` (whose Winsock statics
 the compiler would keep in every image), so a Linux, Android, macOS or `--target=none` image of a
-threads program carries no Windows data; it gains 31 bytes of code, the jump each Windows arm
-leaves behind when the compiler drops it (0 to 96 bytes of file in the measured images).
-`std/win32.kr` imports
-`std/win32_threads.kr`, so its names are declared there as before. IR only, x86_64 and arm64.
+threads program carries no Windows data. Its code grows by the jump each of the ten Windows arms
+leaves behind when the compiler drops it (5 bytes on x86_64, 4 on arm64) and by a local in the four
+table queries; measured (code = entry-point shift, x86_64 / arm64): `tests/threads/hybrid_all.kr`
++54 / +48 bytes, `topo.kr` +33 / +32, `affinity.kr` +26 / +20, `spawn_on.kr` +10 (x86_64),
+`noprov.kr` +5 / +4, `pool_hello.kr` and `stress_mutex.kr` byte-identical; the `--target=none`
+`bare_all.kr` image +56 / +48 bytes of file; the Android and macOS images of `hybrid_all.kr` keep
+their sizes. The Windows images carry the Windows code: `hybrid_all.kr` +6144 bytes (x86_64) and
++5120 (arm64). `std/win32.kr` imports `std/win32_threads.kr`, so its names are declared there as
+before. IR only, x86_64 and arm64.
 
 **`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
 leaf module, so every module of the threads library shares one body.
@@ -79,6 +85,13 @@ asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp
 `mov [rbp], r` is allowed.
 
 ### Fixed — standard library
+
+**`dmb()` on arm32, x86 and riscv32 (#544).** The 32-bit backends had no lowering for it, so once
+`heap_bump_init` ended in a `dmb()` (#335, below) `std/heap_bump.kr` no longer compiled for arm32,
+x86 or riscv32, as it did before. `dmb()` is now `dmb ish` on arm32, `mfence` on x86 and
+`fence rw,rw` on riscv32 (the barriers their atomics already use); rows build heap_bump's hosted
+test for each and run it under qemu-user. `dsb()` and `isb()` are still not lowered on those
+backends.
 
 **`std/heap_bump.kr` is safe with several CPUs (#335).** `alloc` moved the cursor with a plain
 read-modify-write, so two CPUs could be handed the same block (measured with four CPUs under QEMU:
@@ -140,8 +153,7 @@ nothing: shared words use `atomic_load`.
 **The std/ architecture table covers the threads library.** `scripts/std-arch-table.py` compiles
 `ctx`, `fiber`, `relax`, `sync` and `thread` as programs that take `fn_addr` of every function they
 define, not with `-c`: they are IR-only, and `-c` is legacy codegen, which assembles every
-`get_arch_id()` arm. All five compile for x86_64, arm64, arm32 and x86, not for riscv32. `heap_bump`
-(now SMP-safe, #335) no longer compiles for arm32, x86 and riscv32: its `dmb()` had no lowering there.
+`get_arch_id()` arm. All five compile for x86_64, arm64, arm32 and x86, not for riscv32.
 
 **LANGUAGE.md §14 lists every x86_64 inline-asm form (#333).** The list had 20 of the 57 accepted
 forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sysretq`, `clflush`,

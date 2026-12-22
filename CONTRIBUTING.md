@@ -132,7 +132,7 @@ The default backend is the **IR** path (`ir.kr` + `ir_aarch64.kr`); the
 second implementation and a differential oracle — see the IR vs legacy
 harnesses. New language features should land on the IR path.
 
-The standard library is in `std/` (62 modules, 937 functions) — see
+The standard library is in `std/` (62 modules, 939 functions) — see
 [docs/STDLIB.md](docs/STDLIB.md) for the per-function reference, which
 currently covers 19 of them.
 

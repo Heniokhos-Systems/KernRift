@@ -1,8 +1,8 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **62 modules, 937 functions**. This
+The standard library lives in `std/*.kr` — **62 modules, 939 functions**. This
 document covers the **19 general-purpose modules** in the index below (315 of
-those functions). The other **43 modules (622 functions) are not documented
+those functions). The other **43 modules (624 functions) are not documented
 here** — read their source directly. They fall into six groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
@@ -26,7 +26,7 @@ here** — read their source directly. They fall into six groups:
   `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`), `fiber` (cooperative
   fibers), `thread` (`thr_*` threads and bare-metal fibers, the pool, core
   types, affinity, `thr_spawn_on`) and `sync` (spin, mutex, condvar, semaphore,
-  barrier, once); the API is in each file's header (5 modules, 156 functions);
+  barrier, once); the API is in each file's header (5 modules, 158 functions);
 - `apexrift` (18 functions).
 
 **Four of those modules define no functions at all** — `gmc_constants`,
@@ -41,9 +41,9 @@ count of zero is the honest number for them and not a sign the count is broken.
 |---|---|---|---|
 | `x86_64` | 62 of 62 | 0 | — |
 | `arm64` | 49 of 62 | 13 | — |
-| `arm32` | 45 of 62 | 13 | `font`, `gc_init`, `heap_bump`, `widget` |
-| `x86` | 46 of 62 | 13 | `font`, `heap_bump`, `widget` |
-| `riscv32` | 40 of 62 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `heap_bump`, `relax`, `sync`, `thread`, `widget` |
+| `arm32` | 46 of 62 | 13 | `font`, `gc_init`, `widget` |
+| `x86` | 47 of 62 | 13 | `font`, `widget` |
+| `riscv32` | 41 of 62 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `relax`, `sync`, `thread`, `widget` |
 
 x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
 
