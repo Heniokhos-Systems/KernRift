@@ -1,0 +1,4 @@
+@export
+fn f() -> uint64 {
+    return 1
+}

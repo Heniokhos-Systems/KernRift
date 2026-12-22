@@ -991,7 +991,7 @@ fn rv_emit_pcrel_pair(uint64 rd, uint64 table_sel, uint64 payload) {
 // ---------------------------------------------------------------------------
 // Inline assembly (IR_ASM_BLOCK, op 96)
 //
-// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:14291). Like it,
+// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:14333). Like it,
 // this is NOT a general assembler — it is a raw-hex-word passthrough plus a
 // small fixed intrinsic/CSR table. Accepted forms:
 //   1. "0xXXXXXXXX"       -> one 32-bit word, emitted verbatim (escape hatch).
@@ -1131,7 +1131,7 @@ fn asm_emit_rv(uint64 str_tok) {
     slen = asm_cur_sl                        // trailing blanks trimmed once
 
     // ----- Raw hex word: "0xXXXXXXXX" -> one 32-bit word (LE). Primary
-    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:14300). -----
+    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:14342). -----
     uint64 fc = 0
     unsafe { *(sptr as uint8) -> fc }
     if fc == 48 && slen >= 4 {
@@ -1967,12 +1967,15 @@ fn ir_emit_riscv_insn(uint64 ii) {
         // codegen_aarch64.kr:5630-5641. Use cg_emit_mode (the readable global,
         // codegen.kr:117, set by set_emit_mode), NOT the compile()-local
         // emit_mode which is not in scope here; cg_emit_mode == 3 is --emit=obj.
+        // --emit=asm (mode 5) takes the same path (#554): its listing shows
+        // the bytes the object holds, and an extern has no body to resolve
+        // to (it used to fall through and be reported as undefined).
         // This returns BEFORE the internal fixup_table append, so extern calls
         // never reach resolve_fixups_riscv — which still hard-errors on a
-        // genuinely undefined internal call (non-obj mode leaves cg_emit_mode
-        // != 3, so an extern there correctly falls through to that error).
+        // genuinely undefined internal call (an executable leaves
+        // cg_emit_mode != 3/5, so an extern there falls through to that error).
         uint64 ext_idx_rv = extern_fn_lookup(imm)
-        if ext_idx_rv != 0xFFFFFFFF && cg_emit_mode == 3 {
+        if ext_idx_rv != 0xFFFFFFFF && (cg_emit_mode == 3 || cg_emit_mode == 5) {
             extern_call_record(call_patch, ext_idx_rv)
             // #399: an int8/int16 return, sign-extended in a0 (slli/srai);
             // int32 is the word here.
@@ -2562,7 +2565,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // interned name id and NOT the callee-name token IR_CALL's fixups use,
     // so it can't be resolved via fn_lookup(); resolve_fnaddr_fixups_riscv()
     // below strips the quotes and byte-scans fn_table, exactly like
-    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774). Lower to the
+    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7662-7763). Lower to the
     // same pcrel auipc+addi pair as STR_CONST/STATIC_ADDR (table_sel=2 =
     // fnaddr_fixup_table) — full auipc+addi, NOT arm64's ADR+NOP shortcut:
     // riscv has no single-instruction ±1 MiB pcrel-address op, and jal is a
@@ -2959,7 +2962,7 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:2084-2089) — NOT sp-relative.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:2087-2092) — NOT sp-relative.
         // Mirror of codegen_aarch64.kr:7006-7059 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
@@ -3239,21 +3242,10 @@ fn resolve_fixups_riscv() {
             // jalr ra, lo(ra)  (I-type: imm[11:0]<<20 | rs1=ra | f3=0 | rd=ra | 0x67)
             patch_u32(wpo + 4, (lo << 20) | ((RV_RA & 0x1F) << 15) | ((RV_RA & 0x1F) << 7) | 0x67)
         } else {
-            // Undefined function — mirror resolve_fixups_a64
-            // (codegen_aarch64.kr:7599): without this the placeholder
-            // pair would jump to its own auipc at runtime.
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            // Undefined function (fixup_resolve_name, codegen.kr): without
+            // this the placeholder pair would jump to its own auipc at
+            // runtime.
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }
@@ -3272,7 +3264,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3235-3240). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3238-3243). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.
@@ -3373,8 +3365,8 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 // fn_lookup compares token IDENTITY against that table, not raw source
 // bytes against an arbitrary string-literal payload. Strip the quotes and
 // byte-compare against fn_table instead — ported from
-// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774), identical to
-// the x86 resolver (codegen.kr:17321-17385).
+// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7662-7763), identical to
+// the x86 resolver (codegen.kr:17372-17436).
 fn resolve_fnaddr_fixups_riscv() {
     uint64 i = 0
     while i < fnaddr_fixup_count {
@@ -3386,7 +3378,7 @@ fn resolve_fnaddr_fixups_riscv() {
         unsafe { *(fe4 as uint32) -> str_tok }
 
         // str_tok's text includes the surrounding quotes; strip them to
-        // get the bare function name (mirrors codegen_aarch64.kr:7687-7688).
+        // get the bare function name (mirrors codegen_aarch64.kr:7676-7677).
         uint64 wst = str_tok
         uint64 sstart = tok_text_start(wst)
         uint64 slen = tok_text_len(wst)
@@ -3439,14 +3431,10 @@ fn resolve_fnaddr_fixups_riscv() {
             // addi rd, rd, lo  (I-type: imm<<20 | rs1=rd<<15 | f3=0 | rd<<7 | 0x13)
             patch_u32(wpo + 4, (lo << 20) | (rd << 15) | (rd << 7) | 0x13)
         } else {
-            // Undefined function — mirror the x86/arm64 fn_addr resolvers
-            // (codegen.kr:17380-17381, codegen_aarch64.kr:7769-7770): without
+            // Undefined function (fnaddr_undefined_error, codegen.kr): without
             // this the placeholder pair would silently resolve to disp=0
             // (pointing at its own auipc) instead of failing to compile.
-            write(2, "error: fn_addr: undefined function '", 36)
-            write(2, cg_source + name_start, name_len)
-            write(2, "'\n", 2)
-            fatal_exit()
+            fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1
     }

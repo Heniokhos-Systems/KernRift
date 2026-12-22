@@ -3,10 +3,14 @@
 The files krc writes are read here by a parser that shares nothing with it, and followed as Android does: manifest attribute,
 resource id, the configuration for the API level, the file, its elements. With --like: <krc>, started by the runner (qemu,
 wine), writes the same bytes as the other krc."""
-import hashlib, os, shutil, struct, subprocess, sys, zipfile
+import atexit, hashlib, os, shutil, struct, subprocess, sys, zipfile
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers"))
+sys.dont_write_bytecode = True   # the import below writes no helpers/__pycache__ into the checkout
+import proc_group   # every start in its own process group; the Wine prefix stopped at exit (#532)
 
 krc, tmp, runner = os.path.abspath(sys.argv[1]), os.path.join(os.path.abspath(sys.argv[2]), "backuptest"), sys.argv[5:]
 like = os.path.abspath(sys.argv[4]) if sys.argv[3:4] == ["--like"] else None
+atexit.register(proc_group.stop_wine, runner[0] if runner else None)
 helper = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers/apk_check.py")
 fails = total = 0
 shutil.rmtree(tmp, ignore_errors=True)
@@ -36,7 +40,7 @@ def need(ok, what):
 def run(*args, who=None, out="o.apk"):
     """(exit status, the first error line, whether an APK was written)"""
     if os.path.exists(out): os.remove(out)
-    r = subprocess.run([*(runner if who is None else ()), who or krc, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=300, env=env)
+    r = proc_group.run_group([*(runner if who is None else ()), who or krc, *args], 300, stdin=subprocess.DEVNULL, capture_output=True, env=env)
     err = [l for l in r.stderr.decode(errors="replace").splitlines() if l.startswith("error: ")]
     return r.returncode, err[0] if err else "", os.path.exists(out)
 
@@ -68,7 +72,7 @@ def xml(b):
     ids, root, stack, spaces = (), None, [], 0
     while o < len(b):
         kind, head, size = struct.unpack_from("<HHI", b, o)
-        need(size % 4 == 0 and o + size <= len(b), "xml chunk size")
+        need(size >= 8 and size % 4 == 0 and o + size <= len(b), "xml chunk size")             # >= its header (#548)
         if kind == 0x180:
             ids = struct.unpack_from(f"<{(size - 8) // 4}I", b, o + 8)
             need(list(ids) == sorted(set(ids)), "the resource map is not in order")
@@ -118,7 +122,7 @@ def table(b):
     values, flags, names, n = {}, {}, {}, {}
     while o < len(b):
         kind, head, size, t, r0, r1, count = struct.unpack_from("<HHIBBHI", b, o)
-        need(size % 4 == 0 and o + size <= len(b) and 1 <= t <= len(types) and r0 == r1 == 0, "type chunk")
+        need(size >= 16 and size % 4 == 0 and o + size <= len(b) and 1 <= t <= len(types) and r0 == r1 == 0, "type chunk")   # >= its header (#548)
         if kind == 0x202:
             need(head == 16 and size == 16 + 4 * count and t not in n, "type spec")
             n[t] = count

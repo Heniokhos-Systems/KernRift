@@ -45,10 +45,15 @@ def code_of(b):
         arch = {0x01000007: 'x86_64', 0x0100000C: 'arm64'}.get(u('<I', b, 4)[0])
         ncmds, size = u('<II', b, 16)
         start, o, seg = 32 + size, 32, None
-        for _ in range(ncmds):
+        for i in range(ncmds):
             cmd, sz = u('<II', b, o)
+            if sz < 8 or o + sz > len(b):                       # #548: a count from the file bounds nothing by itself
+                raise Bad('Mach-O load command %d at %#x: cmdsize %d' % (i, o, sz))
             if cmd == 0x19:                                     # LC_SEGMENT_64
-                for k in range(u('<I', b, o + 64)[0]):
+                nsects = u('<I', b, o + 64)[0] if sz >= 72 else -1
+                if not 0 <= nsects <= (sz - 72) // 80:
+                    raise Bad('Mach-O load command %d at %#x: nsects %d in cmdsize %d' % (i, o, nsects, sz))
+                for k in range(nsects):
                     s = o + 72 + 80 * k
                     if b[s:s + 16].rstrip(b'\0') == b'__text':
                         off, n = u('<I', b, s + 48)[0], u('<Q', b, s + 40)[0]

@@ -23,3 +23,7 @@ runner_windows_slots_are_claimed               | concurrent | native_concurrent.
 legacy_file_open_write_holds_the_file_wine     | concurrent | native_concurrent.sh
 sys_so_broadcast_windows_wine                  | hostrows  | native_hostrows.sh
 sys_net_ifaces_windows_wine_matches_ip_addr    | hostrows  | native_hostrows.sh
+wine_group_stop_kills_orphans                  | wine-only | Wine-only (its wineserver ends what a Windows program left running); natively no Wine runs
+wine_starts_all_private                        | wine-only | Wine-only (the Wine helper's start log); natively no Wine runs
+wine_rows_never_use_home                       | wine-only | Wine-only (a program run in a Wine prefix clone); natively no Wine runs
+wine_template_untouched                        | wine-only | Wine-only (the Wine prefix template); natively no Wine runs

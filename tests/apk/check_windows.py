@@ -2,10 +2,14 @@
 """Text arguments of a Windows krc, in the ANSI code page and outside it: check_windows.py <krc.exe> <scratch dir> [runner ...]
 The runner starts a Windows program: tests/helpers/wine/wine, or tests/windows/native_exec.sh for the laptop. Everything
 that goes into the APK must arrive letter by letter, or krc must refuse."""
-import os, shutil, struct, subprocess, sys, zipfile
+import atexit, os, shutil, struct, subprocess, sys, zipfile
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "helpers"))
+sys.dont_write_bytecode = True   # the import below writes no helpers/__pycache__ into the checkout
+import proc_group   # every start in its own process group; the Wine prefix stopped at exit (#532)
 
 krc, tmp, runner = os.path.abspath(sys.argv[1]), os.path.abspath(os.path.join(sys.argv[2], "wintest")), sys.argv[3:]
 if runner: runner[0] = os.path.abspath(shutil.which(runner[0]) or runner[0])
+atexit.register(proc_group.stop_wine, runner[0] if runner else None)
 shutil.rmtree(tmp, ignore_errors=True)
 os.makedirs(tmp)
 os.chdir(tmp)
@@ -27,7 +31,7 @@ def check(name, got, want=True):
 
 def run(*args):
     if os.path.exists("o.apk"): os.remove("o.apk")
-    r = subprocess.run([a if os.name == "nt" else a.encode() for a in (*runner, *args)], stdin=subprocess.DEVNULL, capture_output=True, timeout=300, env=env)
+    r = proc_group.run_group([a if os.name == "nt" else a.encode() for a in (*runner, *args)], 300, stdin=subprocess.DEVNULL, capture_output=True, env=env)
     return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
 
 

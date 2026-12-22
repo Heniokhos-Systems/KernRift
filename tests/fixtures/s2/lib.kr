@@ -1,0 +1,5 @@
+@export
+fn f() -> uint64 {
+    println("hi")
+    return 1
+}

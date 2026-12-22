@@ -12,8 +12,21 @@ WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 KRC="${1:?usage: $0 <path-to-krc>}"
 QEMU_I386="$(qemu_bin i386 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_x86_test.XXXXXX")"
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
 . "$ROOT/tests/helpers/apk_test_key.sh"; kr_apk_test_key "$TMP/xdg"
-trap 'rm -rf "$TMP"' EXIT
+. "$ROOT/tests/helpers/wine/prefix.sh"
+trap 'kr_wine_prefix_stop "$TMP/wpfx"; rm -rf "$TMP"' EXIT
+# The PE32 rows' Wine prefix, made once here under its own limit, so that a row's
+# limit need not fit a wineboot (#534). The helper's prefix root is this run's
+# scratch dir; the suite's start log, when there is one, is not this script's.
+# The EXIT trap stops the prefix's wineserver before the rm, which would race
+# its registry save on exit and leave *.reg files behind.
+export KR_WINE_PREFIX_ROOT="$TMP"; unset KR_WINE_START_LOG
+WINE_INIT=""   # why the prefix could not be made: the Wine rows fail with it
+if command -v wine > /dev/null 2>&1; then
+    WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 300 "$WINE_RUN" wineboot -i > "$TMP/wineboot.log" 2>&1 \
+        || WINE_INIT="the Wine prefix was not made: wineboot -i rc $? ($(tail -n 1 "$TMP/wineboot.log"))"
+fi
 
 # Probe once whether this host kernel supports native 32-bit IA-32 execution.
 CAN_NATIVE_X86=0
@@ -696,10 +709,15 @@ fn main() -> u32 {
 }
 EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.exe" >/dev/null 2>"$TMP/14.err"; then
-    if command -v wine >/dev/null 2>&1; then
+    if [ -n "$WINE_INIT" ]; then
+        fail "14_pe32_fileio ($WINE_INIT)"
+    elif command -v wine >/dev/null 2>&1; then
         set +e
-        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        # The status is Wine's, read with no pipeline in between (#547): a `| tr` would make it tr's
+        # unless pipefail happened to be on.
+        ( cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" ) > "$TMP/14.out" 2>/dev/null
         RC14=$?
+        OUT14="$(tr -d '\r' < "$TMP/14.out")"
         set -e
         if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
             ok "14_pe32_fileio (Win32 PE32 live under wine: VirtualAlloc + CreateFileA/ReadFile/WriteFile/GetFileSize, rc=42)"
@@ -844,10 +862,13 @@ fn main() -> u32 {
 }
 EOF
 if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >/dev/null 2>"$TMP/17.err"; then
-    if command -v wine >/dev/null 2>&1; then
+    if [ -n "$WINE_INIT" ]; then
+        fail "17_pe32_cli ($WINE_INIT)"
+    elif command -v wine >/dev/null 2>&1; then
         set +e
-        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
-        RC17=$?
+        ( cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega ) > "$TMP/17.out" 2>/dev/null
+        RC17=$?   # Wine's status, no pipeline (#547)
+        OUT17="$(tr -d '\r' < "$TMP/17.out")"
         set -e
         if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
             ok "17_pe32_cli (Win32 PE32 GetCommandLineA + quoted args live under wine, rc=42)"

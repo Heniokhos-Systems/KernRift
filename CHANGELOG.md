@@ -210,6 +210,114 @@ extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was trea
 undefined function call` (or `fn_addr target not found`), with no location and no name. It now gets the usual
 diagnostic at the `extern fn` line, as any other undefined extern does.
 
+**Inline-asm registers on `--arch=x86` and `--arch=arm32` (#503, #550, #551).** An unknown constraint register on
+either arch was refused with the x86_64 list (`(want rax rcx rdx rbx rbp rsi rdi r8-r15)`, on x86 even for `rax`). Each
+now lists its own names, `(want eax ecx edx ebx esi edi` on x86 and `(want r0-r12, r14 or fp/ip/lr` on arm32, with a
+hint: a 64-bit name or an r8-r15 sub-register does not exist on 32-bit x86, `ax`/`al` are 16/8-bit names, `xmm0` and
+arm32's `s0`/`d1`/`q2` are not integer registers. x86 `ebp` and arm32 `pc`/`r15` were accepted, and the program then
+crashed: x86 reads a function's locals through `ebp`, and writing `pc` is a jump. Both are refused at the register:
+`the frame pointer ('ebp') cannot be an inline-asm in()/out()/clobbers() register on x86: ...` and `the program
+counter ('pc') cannot be ... on arm32: writing it is a jump`.
+
+**xtensa objects, listings and kernel modules are refused up front (#497, #553).** `--arch=xtensa -c` (or
+`--emit=obj`) and `--emit=asm` failed by accident: `undefined function 'static'` (the file's first token, when the
+file had a static, a string or an `fn_addr`), `xtensa fixup resolution not yet implemented`, or an IR-op message; and
+`krc check` said OK. krc has no xtensa object writer and no xtensa disassembler, and now says so before compiling:
+`error: -c has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF)
+or --target=esp32 (esp-image) instead` and `error: --emit=asm has no xtensa form: krc has no xtensa disassembler.
+...`. The `--targets=`, `--target=esp32`, `-g` and target-pair refusals keep their own messages.
+
+**The `--emit=lkm` refusal names the arch (#552).** A kernel module is built for x86_64 only. arm64, arm32 and x86 were
+refused with `krc: --emit=lkm currently supports x86_64 only` (no `error:`, arch not named), riscv32 and xtensa with
+not-implemented messages. All now get `error: --emit=lkm has no <arch> form: a loadable kernel module (.ko) is built
+for x86_64 only. Use --arch=x86_64 --target=linux (or android)` (xtensa before compiling, the others after it, so a
+code error still comes first).
+
+**A single-arch `.so` or `.apk` for macOS or Windows is refused (#469).** `--emit=so` and `--emit=apk` with
+`--target=windows` or `--target=macos` built an ELF shared library with that OS's code paths in it, which neither that
+OS nor Linux/Android can run (the x86_64 one crashed when Linux loaded it). They are now refused, also by `krc check`:
+`error: --emit=so conflicts with --target=windows: an ELF shared library (.so) loads only on Linux or Android. ...`
+(for apk: `an APK installs only on Android`). `--target=none` and fat APKs (`--apk-fat*`, whose slices are Android
+whatever `--target=` says) build as before. On riscv32 and xtensa, which have no `.so` writer, the refusal now names
+the flag that was typed (`error: --emit=apk supports x86_64, arm64, arm32 and x86 only`; it said `--emit=so` for an
+APK) and comes before compiling, so `krc check` reports it too.
+
+**Undefined functions are located on every arch (#460, #554).** On x86 and arm32 a call to an undefined function gave
+`error: x86: undefined function call` (or `arm32:`), with no location and no name. It now gets the same diagnostic as
+every other backend: `file.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?` with the source line.
+`fn_addr("name")` of an undefined function names it on every arch (`error: fn_addr: undefined function 'name'`;
+x86/arm32 said `fn_addr target not found`, xtensa gave no name). `--emit=asm` of a call to a declared `extern fn` on
+x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows the call as the `-c` object holds it.
+
+**Line citations outside IR_REFERENCE.md are checked (#445).** `scripts/gen-ir-reference-citations.py` also
+fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
+wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
+
+### Tests / infrastructure
+
+**Wine rows never use `~/.wine` (#535, #421).** Every Wine row of the suite ran in the caller's own
+`~/.wine` and could change it. Each Wine group now runs in a private prefix, cloned (PE files
+hardlinked, the rest copied) from one template that the run builds with `wineboot` under a fake `HOME`;
+a group gets it with `wine_prefix_new` and gives it back with `wine_prefix_done`, which stops its
+wineserver and removes it, and the EXIT trap and `suite_abort` stop every prefix of the run. The Wine
+helpers refuse (exit 126, Wine not started) an unset or relative `WINEPREFIX`, `~/.wine` or anything
+under it, and any prefix outside the run's root, with no exemption. With the refusal on and no group
+moved to the private prefixes, 224 Wine rows went red (222 of them on exit 126, among them
+`no_display_no_gpu_for_pe_programs`; `pe_unwind_no_unwind_switch` and
+`sys_net_ifaces_windows_wine_truncates_at_max` on what the refused start left), the known red
+`pe_unwind_host_rsi_across_kr` skipped because its control failed, and no Wine row passed on exit 126.
+New rows check the refusal, that every start of a run was in a private prefix
+(`wine_starts_all_private`), that no row reaches a home (`wine_rows_never_use_home`), and that the
+template is as built (`wine_template_untouched`). The helper also turns `winemenubuilder` off.
+
+**A child of the Windows program outlives a normal exit or timeout (#532).** The original symptom, a
+timed-out Windows program that kept running, was fixed by 00643fa7. What was left: a program the
+Windows program started itself survived it. The Python Wine runners (`check_windows.py`,
+`check_options.py`, `check_backup.py`) now run each program in its own process group, kill the group
+when it ends, and stop the prefix's wineserver (`-k`, then `-w`) at exit; a suite group's
+`wine_prefix_done` does the same. The failing row, `wine_group_stop_kills_orphans`, is the
+`cmd /c start /b loop.exe` repro with a bounded loop (`sleeper.exe`, 120 s).
+
+**The 32-bit suites leave nothing in `/tmp` (#534).** The two 32-bit scripts that start Wine removed
+their scratch directory while its wineserver was still saving the registry, so `*.reg` files and the
+prefix were left behind. They now make the prefix up front (`wineboot -i` under `timeout 300`) and stop
+it (`-k`, then `-w`) in their EXIT trap before the `rm -rf`; all eight 32-bit scripts export `TMPDIR`
+into their own scratch directory. Inside the main suite the F1, AL, WFE and ALI groups ran
+`wineserver -k` without `-w` and could race the same save; their prefixes now go through
+`wine_prefix_done`.
+
+**`suite_tmp_headroom_reads_quota` no longer flakes (#536).** It compared a live free-space reading
+against another one taken a moment later, so any other writer on `/tmp` could turn it red. It now
+replays the helper's own `statvfs` and `quotactl` calls, checks the arithmetic with injected buffers,
+and keeps a live comparison only inside a quiet window.
+
+**The suite's image decoders stop on a malformed image (#548).** `macho_imports` and `mo_text` looped
+over the header's ncmds with nothing else bounding the walk, so a load command of size 0, commands past
+the end of the file or a 2^32−1 section count hung them (seen with krc-2.11.0 on the macho_extern
+rows). The same class was in `pe_section` (65535 sections), `pe_slot_name` (an import table with no
+null descriptor before EOF), `macho_errno_fixup.py`, `s2_objcheck.py`, the `s1_layout_py` check and
+`tests/apk/check_backup.py` (an XML or table chunk of size 0). Every count read from the file is now
+checked against the file, and a malformed image is reported, never walked:
+- `macho_imports` prints `malformed` and `mo_text` nothing (a bad header, command, section count or
+  chained-fixups table);
+- `pe_slot_name` and `mi_dlls` print `<bad-eof>` (no null descriptor before EOF) or `<bad-cap>` (more
+  than 16 descriptors, or more than 64 thunks in one; a krc image has 3 DLLs and 57 IAT slots), and
+  `mi_names` returns 2 / 3 for the same two cases;
+- `pe_section` and `pei_check` accept at most 96 sections, with the table inside the file, and
+  `win_import_obj_keeps_relocations` needs its relocation table inside the object;
+- the Python decoders print a `PROBLEM:` line or `refused: …`.
+
+Three rows feed each decoder such images (`macho_helpers_bounded_on_malformed`,
+`pe_helpers_bounded_on_malformed`, `parser_py_helpers_bounded_on_malformed`); each row hung on at least
+one image before.
+
+**Exit statuses are not read through a filter (#547).** `tests/x86/run_x86_tests.sh` rows 14 and 17 took
+Wine's status from `$(wine … | tr -d '\r')`, which is Wine's only because the script sets `pipefail`. The
+rows never passed falsely: without `pipefail` they would always have failed. Wine now writes to a file and
+the status is read before `tr` runs. Of the four `tests/windows` scripts with the same shape, three get the
+same change and `native_perf.sh` reads `${PIPESTATUS[0]}`. `cross-platform.yml`'s dyld diagnostic no longer
+prints `head`'s status as the program's.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added

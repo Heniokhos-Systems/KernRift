@@ -62,7 +62,7 @@ run() {
     scp -q "${NATIVE_SSH_OPTS[@]}" "$2" "$NATIVE_HOST:$RDF/pairs.txt" < /dev/null || { cleanup; return 2; }
     rps "\$ErrorActionPreference='Stop'; Set-Location '$RD'; \$pairs = Get-Content 'pairs.txt'; \$sw = [Diagnostics.Stopwatch]::new(); for (\$k=1; \$k -le $1; \$k++) { foreach (\$p in \$pairs) { \$order = @('b','n'); if ((\$k -band 1) -eq 0) { \$order = @('n','b') }; \$t = @{}; foreach (\$w in \$order) { \$exe = Join-Path '$RD' (\$p + '_' + \$w + '.exe'); \$sw.Restart(); for (\$i=0; \$i -lt 10; \$i++) { & \$exe; if (\$LASTEXITCODE -ne 0) { [Console]::Out.WriteLine('BADEXIT ' + \$p + ' ' + \$w + ' ' + \$LASTEXITCODE); exit 3 } }; \$sw.Stop(); \$t[\$w] = \$sw.Elapsed.TotalMilliseconds }; [Console]::Out.WriteLine('S ' + \$p + ' ' + \$k + ' ' + \$t['b'] + ' ' + \$t['n']) } }; exit 0" \
         | tr -d '\r' >> "$OUT/samples.txt"
-    local rc=$?
+    local rc=${PIPESTATUS[0]}   # rps's status, not tr's (#547)
     cleanup || return 2
     [ "$rc" = 0 ] || { echo "native_perf.sh: the timing run failed ($(grep -m1 BADEXIT "$OUT/samples.txt"))" >&2; return 2; }
 }

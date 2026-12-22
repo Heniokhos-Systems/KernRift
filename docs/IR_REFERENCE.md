@@ -126,8 +126,8 @@ nothing, i.e. that mode was already using the legacy backend.
 | **`--emit=obj` / `-c`** | **legacy** | byte-identical with and without `--legacy` (160 B both) |
 | **`--emit=lkm`** | **legacy** | byte-identical with and without `--legacy` |
 | `--emit=image`, `--emit=uefi` | **IR** | the gate excludes only modes 3 and 7; the usual "differs from `--legacy`" evidence is *unavailable* here — both require `--target=none`, and `--legacy` is refused under it (`t6_legacy_tnone_*`), so there is no legacy build to diff against |
-| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11820`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
-| `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10369`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
+| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11818`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
+| `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10367`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
 | `--arch=arm32`, `--arch=x86`, `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these 32-bit arches; `--legacy` is a silent no-op |
 | `--emit=ir` | neither — lowering only | the `if emit_mode == 6` block in `compile()`, `src/main.kr` — exits before codegen |
 
@@ -214,8 +214,8 @@ $ krc --emit=ir prog.kr     # prog.kr does `println(some_f64)`
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (parsed at `src/main.kr:11315`, derived from `--emit` at
-`src/main.kr:11792`–`11792`, reset per slice by `compile_fat` at `src/main.kr:7896` and `src/main.kr:8720`):
+`target_os` values (parsed at `src/main.kr:11313`, derived from `--emit` at
+`src/main.kr:11788`–`11790`, reset per slice by `compile_fat` at `src/main.kr:7894` and `src/main.kr:8718`):
 
 <!-- The previous version of this line read "assigned in 9011-5258, defaults at
      3631/3859/4113/4361/4486/4618". The range ran backwards and every one of
@@ -276,7 +276,7 @@ by the command above).
   guard cannot see it, because no trap instruction is emitted. Three such
   sites shipped in this compiler; see §9.
 - **A new arch × OS pair is validated by an allow-list**, not a blacklist:
-  `arch_os_pair_supported()` (`src/main.kr:9386`) is per-row
+  `arch_os_pair_supported()` (`src/main.kr:9384`) is per-row
   `if os == n { return 1 }` with a `return 0` fall-through, checked on the
   resolved pair before every compile entry. Adding an arch without adding its
   row is a hard error at the first build. Before it existed,
@@ -441,7 +441,7 @@ is false; it is still present in MLRift's copy of this document.)*
 - **`IR_FTOI` saturates.** Verified on both arches: `1e21 → 9223372036854775807`,
   `NaN → 0`. The two arches agree.
 - **105/106 are not x86-only** (a claim the old text made). arm64 implements
-  both as software bit manipulation, `src/ir_aarch64.kr:3359` and `3393`.
+  both as software bit manipulation, `src/ir_aarch64.kr:3359` and `3399`.
 - **Float literals are materialised at runtime.** `1.5` lowers to
   `itof(1) + itof(5)/itof(10)`, and `ir_opt_const_fold` does not fold float
   ops, so the `cvtsi2sd`/`divsd` survive to codegen. Verified by disassembly:
@@ -598,7 +598,7 @@ The old text called all six "riscv32-only". **That is wrong for 143**, which
 is created by the pow2-`MUL`→`SHL` strength reduction for *every* arch
 (`src/ir.kr:15338`) and has handlers on all four backends. 140–142 and
 144–145 are created only under `target_arch == 2` (`src/ir.kr:15577`), even
-though xtensa carries handlers for them (`src/ir_xtensa.kr:2109`, `2130`) —
+though xtensa carries handlers for them (`src/ir_xtensa.kr:2114`, `2135`) —
 those xtensa arms are dead code today.
 
 Shift-amount width is enforced in the *producer*, not the consumer:
@@ -619,7 +619,7 @@ Four emitters, one dispatch function each:
 | ARM32 (ARMv7-A) | `ir_emit_arm32_insn` | `src/ir_arm32.kr` | `a32_nyi_op` |
 | x86 (IA-32) | `ir_emit_x86_32_insn` | `src/ir_x86.kr` | `x86_32_nyi_op` |
 | RV32IMAFD | `ir_emit_riscv_insn` | `src/ir_riscv.kr:1236` | `rv_nyi_op`, `src/ir_riscv.kr:133` |
-| Xtensa LX6 | `ir_emit_xtensa_insn` | `src/ir_xtensa.kr:1721` | `xt_nyi_op`, `src/ir_xtensa.kr:157` |
+| Xtensa LX6 | `ir_emit_xtensa_insn` | `src/ir_xtensa.kr:1726` | `xt_nyi_op`, `src/ir_xtensa.kr:157` |
 
 All six NYI helpers write `error: <arch>: IR op <N> not yet implemented\n`
 to fd 2 and `exit(1)`. **There is never a silent fallback.** All four 32-bit
@@ -676,7 +676,7 @@ function-level loop rather than the instruction dispatch.
 
 Consequences worth stating plainly:
 
-- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2454`
+- **`IR_ALLOC` (70) is hosted-only on `arm32`, `x86`, and `riscv32`** (`src/ir_riscv.kr:2457`
   opens `if freestanding != 0 { rv_nyi_op(op); return }`) **and absent on
   `xtensa` entirely.** Under `--freestanding`, local structs and struct arrays
   up to 4 KiB lower to stack `IR_STACK_ADDR` (op 32) instead of `IR_ALLOC`, so
@@ -720,7 +720,7 @@ internal `fixup_table`; it never calls `extern_fn_lookup`. Extern symbols are
 the reason `--emit=obj` and `--emit=lkm` are routed to the legacy backend
 (§2).
 
-**One exception, and it is real:** `src/ir_riscv.kr:1963`–`1992` *does* emit
+**One exception, and it is real:** `src/ir_riscv.kr:1963`–`1995` *does* emit
 `R_RISCV_CALL_PLT` for an extern callee when `cg_emit_mode == 3`. riscv32 has
 no legacy backend, so `--emit=obj` there necessarily goes through the IR, and
 the relocation had to be implemented in it. Verified:
@@ -767,7 +767,7 @@ anonymous `IR_SYSCALL` by accident.
 
 Readers: `ir_insn_origin_at()` (`src/ir.kr:712`), called from the op-52
 handler on all three IR backends that have one (`src/ir.kr:13076`,
-`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2757`). Each falls back to
+`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2760`). Each falls back to
 `"an unnamed syscall lowering"` when the slot is 0 — never a guessed name.
 The table is also read by **codegen**: on Windows the op-52 dispatch copies the
 origin into `ir_win_sc_origin`, and the x86_64 and arm64 write arms read it
@@ -900,7 +900,7 @@ DCE-able: it reads the image's own data by name and cannot fault.
   diagnostic that lands on line 6. Print the *whole* output before concluding
   the compiler did not diagnose something.)
 - **AST-level DCE seeds only `main` and `@export`** (`dce_scan`,
-  `src/codegen.kr:18012`). `_start` is not a seed, so freestanding riscv32 and
+  `src/codegen.kr:18063`). `_start` is not a seed, so freestanding riscv32 and
   xtensa (and `--emit=image`) entry points had to be added explicitly
   (`src/main.kr:4881`–`4896`).
 - **A provider reached only through override resolution gets pruned.** Under
@@ -908,7 +908,7 @@ DCE-able: it reads the image's own data by name and cannot fault.
   provider, and an f-string's buffer reroutes to the `alloc` provider — but
   neither reroute is a `Call` node in the AST, so the provider is dead to
   `dce_scan` and is pruned. Both needed explicit seeds
-  (`src/codegen.kr:17842`–`17862`). The seeds are deliberately *narrow* —
+  (`src/codegen.kr:17893`–`17913`). The seeds are deliberately *narrow* —
   gated on `target_os == 4`, on the callee really being one of the four print
   builtins, and on that name not itself being overridden — so that the test
   proving the seed is load-bearing cannot pass vacuously.
@@ -922,9 +922,9 @@ The driver is `ir_optimize()` (`src/ir.kr:16307`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:15044`, written only at
-`src/main.kr:11576`) and each backend skips the whole call
-(`src/ir.kr:17227`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2860`,
-`src/ir_xtensa.kr:3039`). Note the spelling: **`--O0`**, two dashes. There is
+`src/main.kr:11574`) and each backend skips the whole call
+(`src/ir.kr:17227`, `src/ir_aarch64.kr:3714`, `src/ir_riscv.kr:2863`,
+`src/ir_xtensa.kr:3044`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
 **What `--O0` does *not* disable**, because these live outside
@@ -1424,9 +1424,9 @@ An asm statement lowers to an **asm window**: one `IR_ARG` (51) per `in()`
 with `imm` = register + 100 (`src1` the variable), the `IR_ASM_BLOCK` (96;
 `src1` = the AST node), and one `IR_COPY` (61) per `out()` with `src1` 0 and
 `imm` = register + 100 (`dest` the variable's new vreg). Every register in
-the window comes from `asm_reg_try` (`src/codegen.kr:5116`), after
-`asm_check_constraints` (`src/codegen.kr:5241`) has refused unknown names and
-the stack pointer in all three lowerings.
+the window comes from `asm_reg_try` (`src/codegen.kr:5117`), after
+`asm_check_constraints` (`src/codegen.kr:5273`) has refused unknown names, the
+stack pointer, x86 `ebp` and arm32 `pc` (#550, #551) in all three lowerings.
 
 `ir_seed_asm_bans` (`src/ir.kr:8798`), the first thing `ir_graph_color` does
 (`src/ir.kr:9052`), gives each vreg a **ban**: a colour mask it may not take.
@@ -1684,12 +1684,12 @@ removed; do not re-add them without re-verifying.
 11. **Closed: inline-asm register names were resolved with the x86 table on
     other arches.** arm64 since 2e26c18; xtensa since #215. Both kind-43 sites,
     `src/ir.kr:6176`/`6209`, call the one resolver `asm_reg_try` (x86_64,
-    arm64 x0-x30, riscv32, xtensa a0-a15), after `asm_check_constraints`
+    arm64 x0-x30, riscv32, xtensa a0-a15, arm32, x86), after `asm_check_constraints`
     (`src/ir.kr:6147`) has refused, located, any name it does not know and the
     stack pointer (#218); the source comment above the first site
     (`src/ir.kr:6170`) says so.
 12. **Dead handler arms.** Xtensa's `IR_AND_IMM`/`OR_IMM`/`XOR_IMM`/
-    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2109`, `2130`) are
+    `SHR_IMM`/`SAR_IMM` cases (`src/ir_xtensa.kr:2114`, `2135`) are
     unreachable — their only producer (`src/ir.kr:15577`) is gated to
     `target_arch == 2` and xtensa is arch 3. Harmless, but do not mistake
     their presence for coverage. Relatedly, 140–145 are absent from **both**
@@ -1880,7 +1880,7 @@ opcodes that were never emitted.
 | cmp-with-immediate fusion | arch 0 **and** 1 (`src/ir.kr:15320`, arm64 capped at imm12 4095) | arch 0 only (`ir.mlr:11590`) |
 | pow2 `MUL` → `SHL_IMM` | ungated, with a shamt guard for arch 2/3 | present, gated to arch 0/1 — *not* absent, contrary to an older project note |
 | `--emit=lkm` | yes; the IR gate is `emit_mode != 3 && emit_mode != 7` | no; the gate is `emit_mode != 3` alone |
-| `arch_os_pair_supported()` | yes (`src/main.kr:9386`) | **absent** — no arch × OS allow-list |
+| `arch_os_pair_supported()` | yes (`src/main.kr:9384`) | **absent** — no arch × OS allow-list |
 | `--target=amdgpu-native` | no | yes |
 | var map | FNV-1a open-addressed 4096-slot hash (`src/ir.kr:1198`) | linear scan (`ir.mlr:1013`) |
 | per-BB instruction lists for colouring | flat lists via `ir_build_bb_lists` (`src/ir.kr:16060`) | a 65536-entry walk stack |

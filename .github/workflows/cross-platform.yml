@@ -438,7 +438,7 @@ jobs:
           echo
           echo "--- attempt 4: re-sign and run with DYLD_* ---"
           codesign -f -s - bins/macos-arm-exit42 2>&1 || true
-          DYLD_PRINT_APIS=1 DYLD_PRINT_LIBRARIES=1 bins/macos-arm-exit42 2>&1 | head -30; echo "dyld-print exit: $?"
+          DYLD_PRINT_APIS=1 DYLD_PRINT_LIBRARIES=1 bins/macos-arm-exit42 > /tmp/dyld.log 2>&1; echo "dyld-print exit: $?"; head -30 /tmp/dyld.log
           echo
           echo "--- last 2 min of kernel log (unfiltered) ---"
           sleep 2

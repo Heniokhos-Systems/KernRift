@@ -12,7 +12,9 @@ KRC="$(realpath "$KRC")"
 FX="$ROOT/tests/fixtures/errno32"
 WINE_RUN="$ROOT/tests/helpers/wine/wine"   # no display, no GPU
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_errno.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
+. "$ROOT/tests/helpers/wine/prefix.sh"
+trap 'kr_wine_prefix_stop "$TMP/wpfx"; rm -rf "$TMP"' EXIT
 
 PASS=0
 FAIL=0
@@ -27,6 +29,17 @@ QEMU_I386=""
 if [ "$(uname -m)" != x86_64 ]; then QEMU_I386="$(qemu_bin i386 || true)"; fi
 if [ -z "$QEMU_ARM" ] || [ -z "$QEMU_RV32" ]; then echo "error: qemu-arm and qemu-riscv32 are needed" >&2; exit 1; fi
 emu() { case "$1" in x86) echo "$QEMU_I386" ;; arm32) echo "$QEMU_ARM" ;; riscv32) echo "$QEMU_RV32" ;; esac; }
+# The PE32 rows' Wine prefix, made once here under its own limit, so that a row's
+# limit need not fit a wineboot (#534). The helper's prefix root is this run's
+# scratch dir; the suite's start log, when there is one, is not this script's.
+# The EXIT trap stops the prefix's wineserver before the rm, which would race
+# its registry save on exit and leave *.reg files behind.
+export KR_WINE_PREFIX_ROOT="$TMP"; unset KR_WINE_START_LOG
+WINE_INIT=""   # why the prefix could not be made: the Wine rows fail with it
+if command -v wine > /dev/null 2>&1; then
+    WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 300 "$WINE_RUN" wineboot -i > "$TMP/wineboot.log" 2>&1 \
+        || WINE_INIT="the Wine prefix was not made: wineboot -i rc $? ($(tail -n 1 "$TMP/wineboot.log"))"
+fi
 
 # run_one ARCH SOURCE FLAGS...: sets RC (or "build") and OUT (one line)
 run_one() {
@@ -100,6 +113,8 @@ EOF
 sed -i "s#\"std/#\"$ROOT/std/#" "$TMP/pe.kr"
 if ! "$KRC" --arch=x86 --target=windows "$TMP/pe.kr" -o "$TMP/pe.exe" > /dev/null 2> "$TMP/err"; then
     fail "E5_pe32 (build: $(head -n 1 "$TMP/err"))"
+elif [ -n "$WINE_INIT" ]; then
+    fail "E5_pe32 ($WINE_INIT)"
 elif command -v wine > /dev/null 2>&1; then
     truncate -s 4294965248 "$TMP/sparse.dat"
     RC=0
@@ -286,6 +301,8 @@ row "E26o_print_64bit_O0" "$FX/print64.kr" 42 "$P64" "$ALL" --O0
 row "E26n_print_64bit_no_coalesce" "$FX/print64.kr" 42 "$P64" "$ALL" --no-coalesce
 if ! "$KRC" --arch=x86 --target=windows "$FX/print64.kr" -o "$TMP/p64.exe" > /dev/null 2> "$TMP/err"; then
     fail "E26w_print_64bit_pe32 (build: $(head -n 1 "$TMP/err"))"
+elif [ -n "$WINE_INIT" ]; then
+    fail "E26w_print_64bit_pe32 ($WINE_INIT)"
 elif command -v wine > /dev/null 2>&1; then
     RC=0
     (cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 60 "$WINE_RUN" ./p64.exe) > "$TMP/out" 2> /dev/null || RC=$?
