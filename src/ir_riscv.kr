@@ -991,7 +991,7 @@ fn rv_emit_pcrel_pair(uint64 rd, uint64 table_sel, uint64 payload) {
 // ---------------------------------------------------------------------------
 // Inline assembly (IR_ASM_BLOCK, op 96)
 //
-// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:14286). Like it,
+// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:14328). Like it,
 // this is NOT a general assembler — it is a raw-hex-word passthrough plus a
 // small fixed intrinsic/CSR table. Accepted forms:
 //   1. "0xXXXXXXXX"       -> one 32-bit word, emitted verbatim (escape hatch).
@@ -1131,7 +1131,7 @@ fn asm_emit_rv(uint64 str_tok) {
     slen = asm_cur_sl                        // trailing blanks trimmed once
 
     // ----- Raw hex word: "0xXXXXXXXX" -> one 32-bit word (LE). Primary
-    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:14295). -----
+    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:14337). -----
     uint64 fc = 0
     unsafe { *(sptr as uint8) -> fc }
     if fc == 48 && slen >= 4 {
@@ -2559,7 +2559,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // interned name id and NOT the callee-name token IR_CALL's fixups use,
     // so it can't be resolved via fn_lookup(); resolve_fnaddr_fixups_riscv()
     // below strips the quotes and byte-scans fn_table, exactly like
-    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774). Lower to the
+    // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7662-7763). Lower to the
     // same pcrel auipc+addi pair as STR_CONST/STATIC_ADDR (table_sel=2 =
     // fnaddr_fixup_table) — full auipc+addi, NOT arm64's ADR+NOP shortcut:
     // riscv has no single-instruction ±1 MiB pcrel-address op, and jal is a
@@ -2956,7 +2956,7 @@ fn ir_riscv_gen(uint64 fn_node) {
         // [sp+4]=&argv[0] (ILP32, 4-byte slots). The prologue already lowered sp
         // by total_frame, so argc/argv live at sp+total_frame+{0,4}. Stores go to
         // the data-segment statics via the pcrel pair (table_sel 1 = statics),
-        // exactly like IR_STATIC_STORE (ir_riscv.kr:2078-2083) — NOT sp-relative.
+        // exactly like IR_STATIC_STORE (ir_riscv.kr:2081-2086) — NOT sp-relative.
         // Mirror of codegen_aarch64.kr:7006-7059 (Linux branch), 4-byte words.
         uint32 fn_name_tok_tr = ast_data1(fn_node)
         uint64 wnt_tr = fn_name_tok_tr
@@ -3258,7 +3258,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3229-3234). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3232-3237). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.
@@ -3359,8 +3359,8 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 // fn_lookup compares token IDENTITY against that table, not raw source
 // bytes against an arbitrary string-literal payload. Strip the quotes and
 // byte-compare against fn_table instead — ported from
-// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7673-7774), identical to
-// the x86 resolver (codegen.kr:17314-17378).
+// resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7662-7763), identical to
+// the x86 resolver (codegen.kr:17365-17429).
 fn resolve_fnaddr_fixups_riscv() {
     uint64 i = 0
     while i < fnaddr_fixup_count {
@@ -3372,7 +3372,7 @@ fn resolve_fnaddr_fixups_riscv() {
         unsafe { *(fe4 as uint32) -> str_tok }
 
         // str_tok's text includes the surrounding quotes; strip them to
-        // get the bare function name (mirrors codegen_aarch64.kr:7687-7688).
+        // get the bare function name (mirrors codegen_aarch64.kr:7676-7677).
         uint64 wst = str_tok
         uint64 sstart = tok_text_start(wst)
         uint64 slen = tok_text_len(wst)

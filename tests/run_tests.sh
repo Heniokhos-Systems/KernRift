@@ -15283,8 +15283,8 @@ fi
 #
 # Both halves of that have changed since. The passes are reachable, and
 # the analysis_ctx_fires, analysis_eff_fires and lock-check rows run them.
-# The three messages are now diag_emit_str calls (src/analysis.kr:149,
-# :210 and :410), which take a pointer and no length, so a wrong length
+# The three messages are now diag_emit_str calls
+# (src/analysis.kr:149, :210, :410), which take a pointer and no length, so a wrong length
 # can no longer be written. The row below keeps it that way.
 #
 TOTAL=$((TOTAL + 1))
@@ -24311,8 +24311,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:4478 emits IR_STACK_ADDR only ever
-# paired with an unconditional IR_MEMSET zero-init for every local array, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -24403,8 +24403,8 @@ fi
 # --- Xtensa LX6 inline assembly (Task 8): IR_ASM_BLOCK(96) ---
 # inline_asm.kr prints 'X', then an operand-less multi-line `asm { "memw" "nop" }`
 # block, then 'Y'. Boot equality (XY) proves the block did not perturb the
-# surrounding putc calls. The block is deliberately operand-less — the upstream
-# constraint binding hardcodes x86 reg codes (ir.kr:5481), out of scope here.
+# surrounding putc calls. The block is deliberately operand-less (written when
+# constraint binding still used x86 register codes; fixed by #215).
 # Structural gate (when the xtensa objdump is present): assert a `nop` is emitted.
 # A `memw` grep would NOT discriminate — putc emits its own MEMW MMIO barriers on
 # every device access — but NOTHING else in the backend emits `nop`, so a present
@@ -30603,8 +30603,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5150 and arm64 through the one at
-# :4005 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5431 and arm64 through the one at
+# src/main.kr:5446 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -30642,7 +30642,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9366) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9408) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -31904,13 +31904,13 @@ fi
 # claimed every site. Three live wrong lengths sat behind that blind spot the
 # whole time, all in the --emit=asm listing writer, which writes to an opened
 # file rather than to stdout/stderr:
-#   main.kr:1952  "; KernRift assembly listing\n" declared 27, real 28 -- the
-#                 listing header lost its newline and ran straight into
-#                 "; Architecture: x86_64". Observed on the wire.
-#   main.kr:2587  "           mfence"            declared 18, real 17 -- a NUL
-#                 byte after every disassembled mfence.
-#   main.kr:2696  "...          lock ..."        declared 20, real 21 -- the
-#                 lock-prefix line lost its last ".".
+#   main.kr:903 at be885c6c   "; KernRift assembly listing\n" declared 27, real 28 -- the
+#                             listing header lost its newline and ran straight
+#                             into "; Architecture: x86_64". Observed on the wire.
+#   main.kr:1461 at be885c6c  "           mfence"            declared 18, real 17 -- a NUL
+#                             byte after every disassembled mfence.
+#   main.kr:1535 at be885c6c  "...          lock ..."        declared 20, real 21 -- the
+#                             lock-prefix line lost its last ".".
 # A guard whose scope is narrower than its comment is worse than no guard: it
 # reads as coverage. Two lessons are wired in below rather than written down.
 #
@@ -33345,7 +33345,7 @@ fi
 # Measured 2026-08-17: 72 citations had drifted, uniformly -8 across ir.kr and
 # +8/+72/+94 in three regions of codegen.kr, while every manifest entry still
 # resolved and this suite stayed green. The doc claimed `tok_text_eq()` was at
-# codegen.kr:1467, which is `str_len = str_len + 1`.
+# a codegen.kr line that held `str_len = str_len + 1`.
 #
 # This row stays as the simplest, independent form of that check (the first
 # number of each citation only). ir_reference_citations above now runs the
