@@ -17,7 +17,8 @@
 // The CPU count and the "any CPU mapped" test read the online set a word at a
 // time (_kr_thr_pop64, 70-76). The two-call read (_kr_thr_win_read) runs
 // against a fake GetLogicalProcessorInformationEx, GetLastError, alloc and
-// dealloc (f_*), passed in by fn_addr: grow once, grow on every call (gives
+// dealloc (f_*), passed in by fn_addr: grow once (to 196 bytes: a block of
+// 200 + 8192, the scratch 8-aligned), grow on every call (gives
 // up after three sized calls, nothing left allocated), an error other than
 // 122, a size of 0, a failed allocation, and a grow followed by another error
 // (80-99).
@@ -44,6 +45,7 @@ static u64 f_frees = 0
 static u64 f_err = 0
 static u64 f_buf2 = 0              // the buffer the second call got
 static u64 f_len2 = 0              // and the length it was offered
+static u64 f_last_n = 0            // the size of the last allocation
 static u8[65536] f_pool
 static u64 f_pool_off = 0
 static u64[1] rlen
@@ -137,9 +139,9 @@ fn f_glpi(u64 b, u64 lenp) -> u64 {
         f_buf2 = b
         f_len2 = load64(lenp) & 0xFFFFFFFF
     }
-    if f_mode == 1 {                    // grow once: 100, then 200, then the records
+    if f_mode == 1 {                    // grow once: 100, then 196, then the records
         if f_calls == 1 { store64(lenp, 100); f_err = 122; return 0 }
-        if f_calls == 2 { store64(lenp, 200); f_err = 122; return 0 }
+        if f_calls == 2 { store64(lenp, 196); f_err = 122; return 0 }
         store32(b, 0)
         store32(b + 4, 48)
         store16(b + 30, 1)
@@ -170,6 +172,7 @@ fn f_lasterr() -> u64 { return f_err }
 fn f_alloc(u64 n) -> u64 {
     if f_mode == 5 { return 0 }
     f_allocs = f_allocs + 1
+    f_last_n = n
     u64 p = f_pool + f_pool_off
     f_pool_off = f_pool_off + ((n + 15) / 16) * 16
     return p
@@ -185,6 +188,7 @@ fn read_mode(u64 mode) -> u64 {
     f_err = 0
     f_buf2 = 0
     f_len2 = 0
+    f_last_n = 0
     f_pool_off = 0
     return _kr_thr_win_read(fn_addr("f_glpi"), fn_addr("f_lasterr"), fn_addr("f_alloc"), fn_addr("f_free"), rlen, rcap)
 }
@@ -210,7 +214,11 @@ fn two_call_read() {
     eq(f_allocs, 2, 82)
     eq(f_frees, 1, 83)
     eq(load64(rlen) & 0xFFFFFFFF, 48, 84)
+    // the second block: 196 rounded up to 200, plus 8 KiB of scratch behind
+    // the records, which starts 8-aligned
+    eq(f_last_n, 200 + 8192, 100)
     eq(load64(rcap), 200, 85)
+    eq((b + load64(rcap)) % 8, 0, 101)
     eq(f_len2, 100, 86)
     if f_buf2 == 0 || f_buf2 == b { die(87) }
     // grows on every call: a first call and three sized calls, then 0, every
