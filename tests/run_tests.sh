@@ -44619,7 +44619,7 @@ for TH_A in x86_64 arm64; do
         if ! th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wu_$TH_A; then th_fail $TH_R "tests/threads/w32_topo_unit.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"
         else
             TH_RC=$(th_exec $TH_A $TH_D/wu_$TH_A 30)
-            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a 24-byte cache record, a Size-0 stop; a 48-byte cache record, a GroupCount past the Size, a record past len and 17 x 64 CPUs, each stopped by its guard), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL"
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a 24-byte cache record, a Size-0 stop; a 48-byte cache record, a GroupCount past the Size, a record past len and 17 x 64 CPUs, each stopped by its guard), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL, the 16-word CPU count and any-CPU test, the two-call read against a fake GLPIEx (grow once, grow every time, other error, size 0, failed alloc, grow then error)"
             else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/w32_topo_unit.kr)"; fi
         fi
     fi
@@ -44651,6 +44651,23 @@ for TH_V in "relationship;        if rel == 0 && sz >= 32 {\n;        if sz >= 3
             else th_fail $TH_R "without the guard the unit exited $TH_RC, want $TH_X -- its fixture does not exercise the guard"; fi
         else th_fail $TH_R "mutant does not compile"; fi
         rm -rf $TH_D/m_w_$TH_N
+    fi
+done
+# The CPU count and the "any CPU mapped" test read the online set's 16 words,
+# not its 1024 bits (review of #439, finding 5): reading one word fewer must
+# fail the unit (CPU 1023 alone: checks 19 and 76).
+for TH_V in "ncpu;    while w < 16 {\n        n = n + _kr_thr_pop64(;    while w < 15 {\n        n = n + _kr_thr_pop64(;19;_kr_thr_win_ncpu" \
+            "any;    while w < 16 {\n        if load64(online + w * 8) != 0 { return 1 };    while w < 15 {\n        if load64(online + w * 8) != 0 { return 1 };76;_kr_thr_win_any"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_scan_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant s_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the word loop of $TH_T was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/ws_$TH_N $TH_D/m_s_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/ws_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "$TH_T reading 15 of the 16 words misses CPU 1023: the unit fails check $TH_X"
+            else th_fail $TH_R "with $TH_T reading 15 words the unit exited $TH_RC, want $TH_X"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_s_$TH_N
     fi
 done
 # win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must

@@ -14,6 +14,13 @@
 // 25), a record running past len (the end stop, 26), and 17 records of 64 CPUs
 // each (the 1024-CPU cap: n = 1024, 27, and the words after the 1024 entries of
 // loc and the 16 of the online set untouched, 28).
+// The CPU count and the "any CPU mapped" test read the online set a word at a
+// time (_kr_thr_pop64, 70-76). The two-call read (_kr_thr_win_read) runs
+// against a fake GetLogicalProcessorInformationEx, GetLastError, alloc and
+// dealloc (f_*), passed in by fn_addr: grow once, grow on every call (gives
+// up after three sized calls, nothing left allocated), an error other than
+// 122, a size of 0, a failed allocation, and a grow followed by another error
+// (80-99).
 // Exit 42 = pass; other values name the failing check.
 import "../../std/thread.kr"
 
@@ -28,6 +35,19 @@ static u64[1024] vals
 static u8[1024] typ
 static u64[16] m
 static u64[2] ga
+
+// the fakes of the two-call read
+static u64 f_mode = 0
+static u64 f_calls = 0
+static u64 f_allocs = 0
+static u64 f_frees = 0
+static u64 f_err = 0
+static u64 f_buf2 = 0              // the buffer the second call got
+static u64 f_len2 = 0              // and the length it was offered
+static u8[65536] f_pool
+static u64 f_pool_off = 0
+static u64[1] rlen
+static u64[1] rcap
 
 fn die(u64 code) {
     // exit_group itself (#440); no thread is alive here, kept for uniformity
@@ -111,6 +131,108 @@ fn walk_guards() {
     }
 }
 
+fn f_glpi(u64 b, u64 lenp) -> u64 {
+    f_calls = f_calls + 1
+    if f_calls == 2 {
+        f_buf2 = b
+        f_len2 = load64(lenp) & 0xFFFFFFFF
+    }
+    if f_mode == 1 {                    // grow once: 100, then 200, then the records
+        if f_calls == 1 { store64(lenp, 100); f_err = 122; return 0 }
+        if f_calls == 2 { store64(lenp, 200); f_err = 122; return 0 }
+        store32(b, 0)
+        store32(b + 4, 48)
+        store16(b + 30, 1)
+        store64(b + 32, 0x3)
+        store64(lenp, 48)
+        return 1
+    }
+    if f_mode == 2 {                    // grows on every call (gives up: 6 calls)
+        if f_calls > 6 { return 1 }
+        store64(lenp, 100 * f_calls)
+        f_err = 122
+        return 0
+    }
+    if f_mode == 3 { store64(lenp, 100); f_err = 5; return 0 }
+    if f_mode == 4 { store64(lenp, 0); f_err = 122; return 0 }
+    if f_mode == 5 { store64(lenp, 100); f_err = 122; return 0 }
+    if f_mode == 6 {                    // grow, then ERROR_ACCESS_DENIED
+        store64(lenp, 100)
+        f_err = 122
+        if f_calls == 2 { f_err = 5 }
+        return 0
+    }
+    return 0
+}
+
+fn f_lasterr() -> u64 { return f_err }
+
+fn f_alloc(u64 n) -> u64 {
+    if f_mode == 5 { return 0 }
+    f_allocs = f_allocs + 1
+    u64 p = f_pool + f_pool_off
+    f_pool_off = f_pool_off + ((n + 15) / 16) * 16
+    return p
+}
+
+fn f_free(u64 p) { f_frees = f_frees + 1 }
+
+fn read_mode(u64 mode) -> u64 {
+    f_mode = mode
+    f_calls = 0
+    f_allocs = 0
+    f_frees = 0
+    f_err = 0
+    f_buf2 = 0
+    f_len2 = 0
+    f_pool_off = 0
+    return _kr_thr_win_read(fn_addr("f_glpi"), fn_addr("f_lasterr"), fn_addr("f_alloc"), fn_addr("f_free"), rlen, rcap)
+}
+
+fn word_scans() {
+    eq(_kr_thr_pop64(0), 0, 70)
+    eq(_kr_thr_pop64(0xFFFFFFFFFFFFFFFF), 64, 71)
+    eq(_kr_thr_pop64(0x8000000000000001), 2, 72)
+    eq(_kr_thr_pop64(0x5555555555555555), 32, 73)
+    memset(m, 0xFF, 128)
+    eq(_kr_thr_win_ncpu(m), 1024, 74)
+    memset(m, 0, 128)
+    eq(_kr_thr_win_any(m), 0, 75)
+    store64(m + 15 * 8, 0x8000000000000000)    // CPU 1023 alone
+    eq(_kr_thr_win_any(m), 1, 76)
+}
+
+fn two_call_read() {
+    // grow once: the records arrive on the third call, in the second block
+    u64 b = read_mode(1)
+    if b == 0 { die(80) }
+    eq(f_calls, 3, 81)
+    eq(f_allocs, 2, 82)
+    eq(f_frees, 1, 83)
+    eq(load64(rlen) & 0xFFFFFFFF, 48, 84)
+    eq(load64(rcap), 200, 85)
+    eq(f_len2, 100, 86)
+    if f_buf2 == 0 || f_buf2 == b { die(87) }
+    // grows on every call: a first call and three sized calls, then 0, every
+    // block freed
+    eq(read_mode(2), 0, 88)
+    eq(f_calls, 4, 89)
+    eq(f_allocs, 3, 90)
+    eq(f_frees, 3, 91)
+    // any error but 122: no allocation
+    eq(read_mode(3), 0, 92)
+    eq(f_calls + f_allocs, 1, 93)
+    // ERROR_INSUFFICIENT_BUFFER with a size of 0: no allocation
+    eq(read_mode(4), 0, 94)
+    eq(f_calls + f_allocs, 1, 95)
+    // the allocation fails: 0, one call, nothing to free
+    eq(read_mode(5), 0, 96)
+    eq(f_calls * 16 + f_frees, 16, 97)
+    // a grow, then ERROR_ACCESS_DENIED: the block is freed
+    eq(read_mode(6), 0, 98)
+    eq(f_allocs * 16 + f_frees, 17, 99)
+}
+
 fn one(u64 c) {
     memset(m, 0, 128)
     store64(m + (c / 64) * 8, 1 << (c % 64))
@@ -176,6 +298,8 @@ fn main() {
     eq(_kr_thr_win_cpu_of(0, 2, n, loc), 2, 51)
     eq(_kr_thr_win_cpu_of(1, 0, n, loc), 0xFFFFFFFFFFFFFFFF, 52)
     walk_guards()
+    word_scans()
+    two_call_read()
     // GetLastError -> THR_E*
     eq(_kr_thr_win_errno(87), THR_EINVAL, 60)
     eq(_kr_thr_win_errno(5), THR_EPERM, 61)
