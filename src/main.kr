@@ -4946,7 +4946,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 5 {
             emit_elf32_so_header(3)
         } else {
-            write(2, "error: --emit=so supports x86_64, arm64, arm32 and x86 only\n", 60)
+            // refused at the command line (#469 N2); unreachable
+            uint64 so_m = "error: internal: --emit=so/--emit=apk reached the ELF .so writer for an architecture the command line refuses\n"
+            write(2, so_m, str_len(so_m))
             fatal_exit()
         }
         header_size = 1024
@@ -12839,6 +12841,32 @@ fn main() {
         fatal_exit()
     }
     if arch == 3 && emit_mode == 7 { lkm_arch_refuse(3) }
+    // #469: a single-arch .so (or an APK's libmain.so) built for macos or
+    // windows carried that OS's code paths in an ELF that neither that OS nor
+    // Linux/Android loads (the x86_64 windows one segfaulted under ctypes).
+    // --target=none keeps building; a fat APK's slices are android whatever
+    // --target= says, so it is exempt.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && (target_os == 1 || target_os == 2) {
+        if emit_mode == 12 {
+            c1_w("error: --emit=so conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=\n")
+        } else {
+            c1_w("error: --emit=apk conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an APK installs only on Android. Use --target=android, or drop --target=\n")
+        }
+        fatal_exit()
+    }
+    // #469 N2: only these four arches have a .so writer. This used to be
+    // found in compile(), after codegen, naming --emit=so for an APK too, and
+    // krc check let it through. A fat APK ignores --arch=.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && arch != 0 && arch != 1 && arch != 4 && arch != 5 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" supports x86_64, arm64, arm32 and x86 only\n")
+        fatal_exit()
+    }
 
     // Derive output name from input if not specified with -o (#257: by
     // whether -o was typed, never by comparing the name with the default)
