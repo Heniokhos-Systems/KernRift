@@ -47843,6 +47843,16 @@ SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --ta
 SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
 sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
 
+# s2_apk_rows_sign_under_ci (#584): with CI set (GitHub sets CI=true) krc makes no signing key, because a build
+# server would get a new identity on every run. This block's builds run with their own empty HOME and
+# XDG_CONFIG_HOME, so the rows below that build an APK passed only where CI was unset. One leg with CI=1: it
+# builds, signed with the suite's key in the block's own config, and no key is made.
+SM_BAD="$(CI=1 sm_ok --arch=x86_64 --target=android --emit=apk "$SM_FX/lib.kr")"
+grep -qF "note: signed with $SM_D/xdg/kernrift/apk-signing.key, certificate SHA-256 " "$SM_D/err" \
+    || SM_BAD="$SM_BAD not signed with $SM_D/xdg/kernrift/apk-signing.key: $(grep -m1 -e '^note: signed' -e '^error' "$SM_D/err" | cut -c1-160);"
+! grep -q 'created your APK signing key' "$SM_D/err" || SM_BAD="$SM_BAD a key was made;"
+sm_row s2_apk_rows_sign_under_ci "$SM_BAD" "CI=1: the APK is signed with the suite's key in the block's config; no key made"
+
 # so_apk_fat_and_none_still_build (#469, pin): a fat APK's slices are android
 # whatever --target= says (its lib/x86_64/libmain.so is the android build's,
 # byte for byte), and --target=none keeps building so and apk (plain.kr: no
