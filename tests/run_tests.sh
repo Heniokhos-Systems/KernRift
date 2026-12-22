@@ -21657,7 +21657,7 @@ csh_check s4nofile 1 "EFFECT_SYSTEM.md:$csh_l: src/nosuch.kr does not exist"
 csh_reset; csh_plant "$csh_lang" '\nbare (`ir.kr:%s`)\n' 99999999 > /dev/null
 csh_check s4bare 0
 if [ -z "$CSH_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  ir_reference_citations_md_src_cite: PASS (a LANGUAGE.md src/ citation is recorded and its edited line fails; backwards, past-the-end and missing-file citations in EFFECT_SYSTEM.md fail at their line; a bare name is not read)"
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_md_src_cite: PASS (a LANGUAGE.md src/ citation is recorded and its edited line fails; backwards, past-the-end and nonexistent-file citations in EFFECT_SYSTEM.md fail at their line; a bare name is not read)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_md_src_cite$CSH_WHY"
 fi
@@ -46612,9 +46612,11 @@ SM_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
 SM_FX="$DIR/fixtures/s2"
 mkdir -p "$SM_D/xdg" "$SM_D/home"
 # sm_cc ARGS...: one build into $SM_D/o (removed first): SM_RC, $SM_D/err.
+# SM_K names another compiler for one leg: $KRC_RAW_CC where $KRC's own
+# --arch= would change the answer (`make test`'s $KRC adds one).
 sm_cc() {
     rm -rf "$SM_D/o"
-    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" -o "$SM_D/o" > /dev/null 2> "$SM_D/err"
+    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" ${SM_K:-$KRC} "$@" -o "$SM_D/o" > /dev/null 2> "$SM_D/err"
     SM_RC=$?
 }
 # sm_chk ARGS...: `krc check ARGS`: SM_RC, $SM_D/err.
@@ -46751,7 +46753,7 @@ SM_X=$(cd "$SM_D" && find xdg home -mindepth 1 | tr '\n' ' ')
 [ -z "$SM_X" ] || SM_BAD="$SM_BAD a refused build left entries in the scratch config: $SM_X;"
 SM_BAD="$SM_BAD$(sm_ref "$(sm_pair x86 macos)" --arch=x86 --target=macos --emit=so "$SM_FX/lib.kr")"
 SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$SM_FX/lib.kr")"
-SM_BAD="$SM_BAD$(sm_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$SM_FX/lib.kr")"
 SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
 sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
 
