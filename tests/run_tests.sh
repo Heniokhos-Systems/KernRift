@@ -21466,6 +21466,11 @@ rm -f "$UEX_IMG"
 # at the last audit 146 of 153 pointed at unrelated code while still being IN
 # RANGE, so they read as valid. This checks each citation still points at the
 # same source line it was recorded against, and names the ones that moved.
+# The same holds for src/ citations elsewhere (#445, scope 4): in the other
+# .md files at the top and under docs/ (spelled with src/), and in this
+# file's comment lines (with or without src/; a diagnostic such as
+# name.kr:<line>:<column>, a backquoted span and a line named "at <commit>"
+# are not citations). They get the shape checks, not the two meaning checks.
 #
 # Regenerate after editing src/ or the doc's citations:
 #   python3 scripts/gen-ir-reference-citations.py
@@ -21606,6 +21611,102 @@ if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_refuses_bad_shapes$CSH_WHY"
+fi
+
+# Scope 4 (#445): src/ citations outside IR_REFERENCE.md -- in the other .md
+# files at the top and under docs/ (spelled with src/), and in this file's
+# comment lines -- are fingerprinted and shape-checked, but not given the two
+# meaning checks. Each case runs on a fresh copy of the tree's prose (the copy
+# above, restored). As above, no literal wrong citation is written here: the
+# planted ones are printf data, in files of the copy.
+csh_reset() {
+    cp "$CSH_D/doc.orig" "$csh_doc"; cp "$CSH_D/main.orig" "$CSH_D/src/main.kr"
+    cp "$DIR/../src/ir.kr" "$CSH_D/src/ir.kr"; cp "$DIR/../docs/LANGUAGE.md" "$DIR/../docs/EFFECT_SYSTEM.md" "$CSH_D/docs/"
+    cp "$DIR/run_tests.sh" "$CITE_MANIFEST" "$CSH_D/tests/"
+}
+csh_gen() { python3 "$CSH_D/scripts/gen-ir-reference-citations.py" > "$CSH_D/gen.out" 2>&1; }
+# csh_fresh: an ir.kr function line the manifest does not record, so a
+# citation of it can only be recorded through the planted one.
+csh_fresh=""
+for csh_n in $(grep -n '^fn ' "$DIR/../src/ir.kr" | cut -d: -f1); do
+    grep -qF "src/ir.kr:$csh_n " "$CITE_MANIFEST" || { csh_fresh=$csh_n; break; }
+done
+csh_lang="$CSH_D/docs/LANGUAGE.md"; csh_eff="$CSH_D/docs/EFFECT_SYSTEM.md"; csh_rt="$CSH_D/tests/run_tests.sh"
+csh_plant() { printf "$2" "${@:3}" >> "$1"; wc -l < "$1"; }   # FILE FORMAT ARGS -> the planted line's number
+
+# ir_reference_citations_md_src_cite: (i) a LANGUAGE.md citation of a src/
+# line is recorded, and editing that line fails --check; (ii) a backwards
+# range, (iii) a line past the end and (iv) a missing file in EFFECT_SYSTEM.md
+# fail with the shape message at their line; (v) the unchanged copy passes;
+# (vi) a bare name without src/ is not read in markdown.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_check s4control 0
+[ -n "$csh_fresh" ] || CSH_WHY="$CSH_WHY [no unrecorded fn line in src/ir.kr]"
+csh_plant "$csh_lang" '\nSee `src/ir.kr:%s`.\n' "$csh_fresh" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [could not record the LANGUAGE.md citation: $(head -1 "$CSH_D/gen.out")]"
+grep -qF "src/ir.kr:$csh_fresh " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" || CSH_WHY="$CSH_WHY [the manifest has no src/ir.kr:$csh_fresh entry from LANGUAGE.md]"
+csh_check s4mdrecorded 0
+sed -i "${csh_fresh}s/\$/ \\/\\/ (edited)/" "$CSH_D/src/ir.kr"
+csh_check s4mdmoved 1 "src/ir.kr:$csh_fresh moved"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\nbackwards (`src/ir.kr:20`\342\200\223`10`)\n')
+csh_check s4back 1 "EFFECT_SYSTEM.md:$csh_l: range src/ir.kr:20-10 runs backwards"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\npast the end (`src/ir.kr:%s`)\n' 99999999)
+csh_check s4eof 1 "EFFECT_SYSTEM.md:$csh_l: src/ir.kr:99999999 is past the end of the file"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\nno such file (`src/%s.kr:1`)\n' nosuch)
+csh_check s4nofile 1 "EFFECT_SYSTEM.md:$csh_l: src/nosuch.kr does not exist"
+csh_reset; csh_plant "$csh_lang" '\nbare (`ir.kr:%s`)\n' 99999999 > /dev/null
+csh_check s4bare 0
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_md_src_cite: PASS (a LANGUAGE.md src/ citation is recorded and its edited line fails; backwards, past-the-end and missing-file citations in EFFECT_SYSTEM.md fail at their line; a bare name is not read)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_md_src_cite$CSH_WHY"
+fi
+
+# ir_reference_citations_runtests_comment_cite: in this file's comment lines,
+# (i) a citation is recorded and its edited line fails; (ii) a same-line
+# `, :<n>` follow-on past the end fails at its line. Not citations: (iii) the
+# same text on a code line, (iv) in backquotes, (v) followed by `at <commit>`,
+# (vi) a diagnostic (`name.kr:<line>:<col>`) -- the same text without the
+# column is read, and fails as a missing file.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_plant "$csh_rt" '# see ir.kr:%s\n' "$csh_fresh" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [could not record the run_tests.sh citation: $(head -1 "$CSH_D/gen.out")]"
+grep -qF "src/ir.kr:$csh_fresh " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" || CSH_WHY="$CSH_WHY [the manifest has no src/ir.kr:$csh_fresh entry from run_tests.sh]"
+csh_check s4rtrecorded 0
+sed -i "${csh_fresh}s/\$/ \\/\\/ (edited)/" "$CSH_D/src/ir.kr"
+csh_check s4rtmoved 1 "src/ir.kr:$csh_fresh moved"
+csh_reset; csh_l=$(csh_plant "$csh_rt" '# see ir.kr:%s, :%s\n' "$csh_fresh" 99999999)
+csh_check s4rtmore 1 "run_tests.sh:$csh_l: src/ir.kr:99999999 is past the end of the file"
+csh_reset; csh_plant "$csh_rt" 'printf "%s\\n"\n' "ir.kr:99999999" > /dev/null
+csh_check s4rtcode 0
+csh_reset; csh_plant "$csh_rt" '# an example: `ir.kr:%s`\n' 99999999 > /dev/null
+csh_check s4rttick 0
+csh_reset; csh_plant "$csh_rt" '# was ir.kr:%s at 0123abc\n' 99999999 > /dev/null
+csh_check s4rthist 0
+csh_reset; csh_plant "$csh_rt" '# The located lines (%s:3:11, the string).\n' f.kr > /dev/null
+csh_check s4rtdiag 0
+csh_reset; csh_l=$(csh_plant "$csh_rt" '# The located lines (%s:3, the string).\n' f.kr)
+csh_check s4rtnodiag 1 "run_tests.sh:$csh_l: src/f.kr does not exist"
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_runtests_comment_cite: PASS (a comment citation is recorded and its edited line fails; a follow-on past the end fails at its line; code lines, backquotes, 'at <commit>' and diagnostics are not read)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_runtests_comment_cite$CSH_WHY"
+fi
+
+# ir_reference_citations_meaning_checks_scope: the two meaning checks stay
+# IR_REFERENCE-only -- a backquoted function name before a citation outside
+# that function passes in LANGUAGE.md, and fails in IR_REFERENCE.md (control).
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_plant "$csh_lang" '\n`ir_opt_cse_is_pure` (`src/ir.kr:%s`) is the whitelist.\n' "$csh_other" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [LANGUAGE.md: the generator refused: $(head -1 "$CSH_D/gen.out")]"
+csh_check s4meanlang 0
+csh_reset; csh_plant "$csh_doc" '\n`ir_opt_cse_is_pure` (`src/ir.kr:%s`) is the whitelist.\n' "$csh_other" > /dev/null
+csh_gen && CSH_WHY="$CSH_WHY [IR_REFERENCE.md: the generator wrote the manifest]"
+csh_check s4meanir 1 "src/ir.kr:$csh_other is cited for ir_opt_cse_is_pure but is not in it and does not mention it"
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_meaning_checks_scope: PASS (a citation outside its backquoted function passes in LANGUAGE.md and fails in IR_REFERENCE.md)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_meaning_checks_scope$CSH_WHY"
 fi
 rm -rf "$CSH_D"
 
