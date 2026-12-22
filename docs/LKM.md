@@ -350,8 +350,8 @@ test suite; the suite does not load modules.
 This is experimental. Known constraints, in rough order of how likely they
 are to bite:
 
-- **x86_64 only.** `--emit=lkm` errors out for arm64
-  (`krc: --emit=lkm currently supports x86_64 only`).
+- **x86_64 only.** `--emit=lkm` errors out for every other arch, naming it
+  (`error: --emit=lkm has no arm64 form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)`).
 - **Kernel 6.x assumed.** Internal struct layouts are baked in for 6.x
   x86_64 (verified against 6.17): `struct module` size/offsets,
   `file_operations.unlocked_ioctl` @ 0x50 and `.mmap` @ 0x60,

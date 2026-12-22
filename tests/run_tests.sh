@@ -9254,7 +9254,7 @@ rm -rf "$SDD_T"
 # backend, `out(r -> s)` after `*(p as T) -> s` in the same function used to
 # write the hidden local of #203; it is now the same error.
 # (arm64 --emit=lkm is not an output format -- the build stops with
-# "--emit=lkm currently supports x86_64 only" after code generation -- so
+# "error: --emit=lkm has no arm64 form: ..." after code generation -- so
 # its configs below check which of the two errors comes first.)
 #
 # sdd_ref ARCH CONFIG SRC WANT -> "" when building SRC for ARCH with CONFIG
@@ -35727,7 +35727,7 @@ emit_recipe() {
         # this list that refuses a host arch. `--emit=lkm` without it takes the
         # NATIVE arch, so this row passed on x86_64 and failed on the Linux
         # ARM64 runner with "krc: --emit=lkm currently supports x86_64 only"
-        # (exit 1) -- measured, run 30959429718. The pre-existing LKM section
+        # (the text before v2.13.1; exit 1) -- measured, run 30959429718. The pre-existing LKM section
         # below pins the same flag for the same reason; this arm was written
         # without it and only CI could see the difference.
         lkm)   echo "7f454c46|--arch=x86_64|$EV_LKM" ;;

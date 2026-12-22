@@ -19148,12 +19148,19 @@ fn _lkm_modinfo_kv_lit(uint64 buf, uint64 off,
 //   offsetof(init)        = 0x138 (= 312)
 //   offsetof(exit)        = 0x4a8 (= 1192)
 // These are hardcoded for now; A.1.5 wires kernel-version probing.
+// #552: a .ko is built for x86_64 only. Refused here, after code generation
+// (so a codegen error still comes first), for arm64, arm32 and x86; from
+// main.kr for riscv32; up front (main.kr) for xtensa.
+fn lkm_arch_refuse(uint64 arch) {
+    c1_w("error: --emit=lkm has no ")
+    c1_w(arch_flag_name(arch))
+    c1_w(" form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)\n")
+    fatal_exit()
+}
+
 @export
 fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
-    if arch != 0 {
-        write(2, "krc: --emit=lkm currently supports x86_64 only\n", 47)
-        fatal_exit()
-    }
+    if arch != 0 { lkm_arch_refuse(arch) }
 
     uint64 init_fn_tok = module_info_init_fn_tok()
     uint64 exit_fn_tok = module_info_exit_fn_tok()

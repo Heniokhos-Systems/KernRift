@@ -6366,11 +6366,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // violation"). String-literal refs stay intra-.text and need no
         // relocation; static-var refs cross .text→.data and DO — see
         // emit_elf_lkm's static-fixup relocation pass.
-        if arch == 2 {
-            riscv32_nyi("LKM (.ko) emission")
-        } else if arch == 3 {
-            xtensa_nyi("LKM (.ko) emission")
-        }
+        if arch == 2 || arch == 3 { lkm_arch_refuse(arch) }   // xtensa: refused up front; a backstop
         uint64 lkm_total = codegen_output_len()
         uint64 lkm_text_len = data_start
         uint64 lkm_data_len = lkm_total - data_start
@@ -12826,6 +12822,23 @@ fn main() {
             c1_r10_die(emit_mode, emit_set, target_arg_str)
         }
     }
+    // #497, #553, #552: xtensa has no object writer, no disassembler and no
+    // .ko. These used to fail late, by accident -- "undefined function
+    // 'static'" (a __xt_pcbase fixup with no token), an IR-op or NYI
+    // message -- and `krc check` said OK. After the pair, esp32, --targets=
+    // and R10 checks, so each of those keeps its own message.
+    if arch == 3 && emit_mode == 3 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead\n")
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 5 {
+        uint64 xa_m = "error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)\n"
+        write(2, xa_m, str_len(xa_m))
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 7 { lkm_arch_refuse(3) }
 
     // Derive output name from input if not specified with -o (#257: by
     // whether -o was typed, never by comparing the name with the default)

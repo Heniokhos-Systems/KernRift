@@ -1296,6 +1296,11 @@ fn xt_emit_pic_addr(uint64 dst, uint64 table_sel, uint64 payload) {
     uint32 fo = call_patch
     unsafe { *(fentry as uint32) = fo }
     uint64 fe4 = fentry + 4
+    // #497: the __xt_pcbase helper is registered only on the --freestanding
+    // lx60/esp32 path (xt_setup_pcbase_tok); token 0 here used to surface as
+    // "undefined function '<the file's first token>'". main.kr refuses the
+    // other xtensa emit modes up front, so this cannot fire.
+    if xt_pcbase_tok == 0 { xt_err("error: xtensa: internal: a PC-relative site outside --freestanding has no __xt_pcbase\n") }
     uint32 ct = xt_pcbase_tok
     unsafe { *(fe4 as uint32) = ct }
     fixup_count = fixup_count + 1
