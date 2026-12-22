@@ -84,6 +84,19 @@ register, an immediate store and text after the operand are located errors (all 
 asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp` (#143) and
 `mov [rbp], r` is allowed.
 
+**Windows: thirteen thread imports in the PE import table (FT-K1).** An x86_64 or ARM64 Windows
+executable binds ten more kernel32 imports through the IAT -- `CreateThread`, `ExitThread`,
+`SwitchToThread`, `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `ConvertThreadToFiber`, `CreateFiber`,
+`SwitchToFiber`, `DeleteFiber` -- and `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll`
+from a fourth DLL, `api-ms-win-core-synch-l1-2-0.dll`. `std/win32_threads.kr` declares the 13 as
+`_kr_w32_<Export>` (plain `extern fn CreateThread(...)` works too). The synch DLL is listed only
+when the image calls one of its three imports, with or without `--minimal-imports`: that API set
+needs Windows 8, so a program that calls none of them keeps loading on Windows 7. On `--legacy` a
+call in an arm folded away by a compile-time OS branch still counts, because the arm is emitted
+(#430). Every PE keeps its size; the `.idata` bytes and the ws2_32/bcrypt call displacements change
+(the IAT moved to +672 in the page) and nothing else does. The page now holds 71 of at most 72
+slots: the next import family needs a second `.idata` page.
+
 ### Fixed — standard library
 
 **`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
