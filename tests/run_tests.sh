@@ -46507,63 +46507,63 @@ rm -rf "$C1_D"
 # pointed into this block's scratch directory: an --emit=apk build without
 # --apk-key= creates a signing key there, never in the config of whoever runs
 # the suite. Fixtures: tests/fixtures/s2/.
-S2_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
-S2_FX="$DIR/fixtures/s2"
-mkdir -p "$S2_D/xdg" "$S2_D/home"
-# s2_cc ARGS...: one build into $S2_D/o (removed first): S2_RC, $S2_D/err.
-s2_cc() {
-    rm -rf "$S2_D/o"
-    XDG_CONFIG_HOME="$S2_D/xdg" HOME="$S2_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" -o "$S2_D/o" > /dev/null 2> "$S2_D/err"
-    S2_RC=$?
+SM_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
+SM_FX="$DIR/fixtures/s2"
+mkdir -p "$SM_D/xdg" "$SM_D/home"
+# sm_cc ARGS...: one build into $SM_D/o (removed first): SM_RC, $SM_D/err.
+sm_cc() {
+    rm -rf "$SM_D/o"
+    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" -o "$SM_D/o" > /dev/null 2> "$SM_D/err"
+    SM_RC=$?
 }
-# s2_chk ARGS...: `krc check ARGS`: S2_RC, $S2_D/err.
-s2_chk() {
-    XDG_CONFIG_HOME="$S2_D/xdg" HOME="$S2_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC check "$@" > /dev/null 2> "$S2_D/err"
-    S2_RC=$?
+# sm_chk ARGS...: `krc check ARGS`: SM_RC, $SM_D/err.
+sm_chk() {
+    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC check "$@" > /dev/null 2> "$SM_D/err"
+    SM_RC=$?
 }
-s2_args() { printf '%s ' "$@" | sed "s|$S2_FX/||g; s| \$||"; }
-# s2_ref WANT ARGS... -> "" when the build exits 1, writes no output, prints
+sm_args() { printf '%s ' "$@" | sed "s|$SM_FX/||g; s| \$||"; }
+# sm_ref WANT ARGS... -> "" when the build exits 1, writes no output, prints
 # no `tokens,` summary and its first stderr line is exactly WANT; else what
 # happened.
-s2_ref() {
+sm_ref() {
     local want=$1; shift
-    s2_cc "$@"
-    if [ $S2_RC = 1 ] && [ ! -e "$S2_D/o" ] && [ "$(head -1 "$S2_D/err")" = "$want" ] && ! grep -q 'tokens, ' "$S2_D/err"; then return; fi
-    printf ' [%s]: exit %s, %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$([ -e "$S2_D/o" ] && echo 'output written' || echo 'no output')" "$(head -1 "$S2_D/err" | cut -c1-160)"
+    sm_cc "$@"
+    if [ $SM_RC = 1 ] && [ ! -e "$SM_D/o" ] && [ "$(head -1 "$SM_D/err")" = "$want" ] && ! grep -q 'tokens, ' "$SM_D/err"; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$([ -e "$SM_D/o" ] && echo 'output written' || echo 'no output')" "$(head -1 "$SM_D/err" | cut -c1-160)"
 }
-# s2_chkref WANT ARGS... -> "" when `krc check ARGS` exits 1 with WANT first.
-s2_chkref() {
+# sm_chkref WANT ARGS... -> "" when `krc check ARGS` exits 1 with WANT first.
+sm_chkref() {
     local want=$1; shift
-    s2_chk "$@"
-    if [ $S2_RC = 1 ] && [ "$(head -1 "$S2_D/err")" = "$want" ]; then return; fi
-    printf ' [check %s]: exit %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$(head -1 "$S2_D/err" | cut -c1-160)"
+    sm_chk "$@"
+    if [ $SM_RC = 1 ] && [ "$(head -1 "$SM_D/err")" = "$want" ]; then return; fi
+    printf ' [check %s]: exit %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$(head -1 "$SM_D/err" | cut -c1-160)"
 }
-# s2_ok ARGS... -> "" when the build exits 0 and writes a non-empty output.
-s2_ok() {
-    s2_cc "$@"
-    if [ $S2_RC = 0 ] && [ -s "$S2_D/o" ]; then return; fi
-    printf ' [%s]: exit %s, %s, stderr: %s;' "$(s2_args "$@")" $S2_RC "$([ -s "$S2_D/o" ] && echo 'output written' || echo 'no output')" "$(grep -m1 'error' "$S2_D/err" | cut -c1-160)"
+# sm_ok ARGS... -> "" when the build exits 0 and writes a non-empty output.
+sm_ok() {
+    sm_cc "$@"
+    if [ $SM_RC = 0 ] && [ -s "$SM_D/o" ]; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$([ -s "$SM_D/o" ] && echo 'output written' || echo 'no output')" "$(grep -m1 'error' "$SM_D/err" | cut -c1-160)"
 }
-# s2_row ROW BAD PASS-TEXT
-s2_row() {
+# sm_row ROW BAD PASS-TEXT
+sm_row() {
     TOTAL=$((TOTAL + 1))
     if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
 }
-s2_pair() { printf 'error: --arch=%s --target=%s is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)' $1 $2; }
-S2_ESP="error: --target=esp32 requires --arch=xtensa --freestanding"
-S2_XTFAT="error: fat binaries (--targets) have no xtensa slice; use --arch=xtensa without --targets"
-S2_G_C="error: -g conflicts with -c: debug information for relocatable objects (ELF .o, Mach-O .o, COFF .obj) is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g"
+sm_pair() { printf 'error: --arch=%s --target=%s is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)' $1 $2; }
+SM_ESP="error: --target=esp32 requires --arch=xtensa --freestanding"
+SM_XTFAT="error: fat binaries (--targets) have no xtensa slice; use --arch=xtensa without --targets"
+SM_G_C="error: -g conflicts with -c: debug information for relocatable objects (ELF .o, Mach-O .o, COFF .obj) is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g"
 
 # android_exe_message_names_arch (#502, pin; fixed in a250d14e): an Android
 # executable exists for x86_64 and arm64 only, and the message names the arch
 # that was asked for; riscv32 has no Android pair at all.
-S2_BAD=""
-for S2_A in x86 arm32; do
-    S2_BAD="$S2_BAD$(s2_ref "error: --target=android: no executable for $S2_A; use --emit=apk or --emit=so, or --arch=x86_64 or arm64" --arch=$S2_A --target=android "$S2_FX/hello.kr")"
+SM_BAD=""
+for SM_A in x86 arm32; do
+    SM_BAD="$SM_BAD$(sm_ref "error: --target=android: no executable for $SM_A; use --emit=apk or --emit=so, or --arch=x86_64 or arm64" --arch=$SM_A --target=android "$SM_FX/hello.kr")"
 done
-S2_BAD="$S2_BAD$(s2_ref "$(s2_pair riscv32 android)" --arch=riscv32 --target=android "$S2_FX/hello.kr")"
-s2_row android_exe_message_names_arch "$S2_BAD" "x86 and arm32 named in the refusal; riscv32 gets the pair message"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 android)" --arch=riscv32 --target=android "$SM_FX/hello.kr")"
+sm_row android_exe_message_names_arch "$SM_BAD" "x86 and arm32 named in the refusal; riscv32 gets the pair message"
 
 # xtensa_obj_refused_up_front (#497): krc writes no xtensa object, and said so
 # only by accident -- `undefined function 'static'` (the file's first token,
@@ -46571,34 +46571,34 @@ s2_row android_exe_message_names_arch "$S2_BAD" "x86 and arm32 named in the refu
 # implemented`, or an unrelated IR-op message -- and `krc check` said OK. The
 # refusal comes after the pair check, the esp32 check, the --targets= refusal
 # and R10, so each of those keeps its own message.
-S2_XO=" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead"
-S2_BAD=""; S2_N=0
-for S2_F in st nost str; do
-    for S2_C in "-c" "--emit=obj" "--freestanding -c" "--legacy -c"; do
-        S2_FL=-c; case "$S2_C" in --emit=obj) S2_FL=--emit=obj ;; esac
-        S2_BAD="$S2_BAD$(s2_ref "error: $S2_FL$S2_XO" --arch=xtensa $S2_C "$S2_FX/$S2_F.kr")"
-        S2_BAD="$S2_BAD$(s2_chkref "error: $S2_FL$S2_XO" --arch=xtensa $S2_C "$S2_FX/$S2_F.kr")"
-        S2_N=$((S2_N + 2))
+SM_XO=" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead"
+SM_BAD=""; SM_N=0
+for SM_F in st nost str; do
+    for SM_C in "-c" "--emit=obj" "--freestanding -c" "--legacy -c"; do
+        SM_FL=-c; case "$SM_C" in --emit=obj) SM_FL=--emit=obj ;; esac
+        SM_BAD="$SM_BAD$(sm_ref "error: $SM_FL$SM_XO" --arch=xtensa $SM_C "$SM_FX/$SM_F.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "error: $SM_FL$SM_XO" --arch=xtensa $SM_C "$SM_FX/$SM_F.kr")"
+        SM_N=$((SM_N + 2))
     done
 done
-S2_BAD="$S2_BAD$(s2_ref "$S2_XTFAT" --arch=xtensa --targets=linux-x64 -c "$S2_FX/st.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$S2_ESP" --arch=xtensa --target=esp32 -c "$S2_FX/st.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$S2_G_C" --arch=xtensa -c -g "$S2_FX/st.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_pair xtensa windows)" --arch=xtensa --target=windows -c "$S2_FX/st.kr")"
-s2_row xtensa_obj_refused_up_front "$S2_BAD" "$S2_N builds and checks refused with the flag as typed; --targets=, esp32, -g and the pair keep their messages"
+SM_BAD="$SM_BAD$(sm_ref "$SM_XTFAT" --arch=xtensa --targets=linux-x64 -c "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$SM_ESP" --arch=xtensa --target=esp32 -c "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$SM_G_C" --arch=xtensa -c -g "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair xtensa windows)" --arch=xtensa --target=windows -c "$SM_FX/st.kr")"
+sm_row xtensa_obj_refused_up_front "$SM_BAD" "$SM_N builds and checks refused with the flag as typed; --targets=, esp32, -g and the pair keep their messages"
 
 # xtensa_asm_refused_up_front (#553): there is no xtensa disassembler, so no
 # listing; the same accidental messages as above, now one refusal.
-S2_XA="error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)"
-S2_BAD=""
-for S2_F in st nost; do
-    for S2_C in "" "--freestanding"; do
-        S2_BAD="$S2_BAD$(s2_ref "$S2_XA" --arch=xtensa $S2_C --emit=asm "$S2_FX/$S2_F.kr")"
-        S2_BAD="$S2_BAD$(s2_chkref "$S2_XA" --arch=xtensa $S2_C --emit=asm "$S2_FX/$S2_F.kr")"
+SM_XA="error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)"
+SM_BAD=""
+for SM_F in st nost; do
+    for SM_C in "" "--freestanding"; do
+        SM_BAD="$SM_BAD$(sm_ref "$SM_XA" --arch=xtensa $SM_C --emit=asm "$SM_FX/$SM_F.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "$SM_XA" --arch=xtensa $SM_C --emit=asm "$SM_FX/$SM_F.kr")"
     done
 done
-S2_BAD="$S2_BAD$(s2_ref "$S2_ESP" --arch=xtensa --freestanding --target=esp32 --emit=asm "$S2_FX/st.kr")"
-s2_row xtensa_asm_refused_up_front "$S2_BAD" "hosted and --freestanding, build and check; esp32 keeps its message"
+SM_BAD="$SM_BAD$(sm_ref "$SM_ESP" --arch=xtensa --freestanding --target=esp32 --emit=asm "$SM_FX/st.kr")"
+sm_row xtensa_asm_refused_up_front "$SM_BAD" "hosted and --freestanding, build and check; esp32 keeps its message"
 
 # lkm_arch_message (#552): a .ko is built for x86_64 only. The other arches are
 # still refused after code generation (codegen errors come first), now with a
@@ -46606,73 +46606,74 @@ s2_row xtensa_asm_refused_up_front "$S2_BAD" "hosted and --freestanding, build a
 # x86_64 only` (no error: prefix, arch not named), riscv32's NYI, and on xtensa
 # 'static' / an IR-op message -- xtensa is refused up front. The --targets=,
 # windows, macos and none LKM refusals still come first.
-s2_lkm() { printf 'error: --emit=lkm has no %s form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)' $1; }
-S2_BAD=""
-S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm64)" --arch=arm64 --emit=lkm "$S2_FX/lkm.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm64)" --arch=arm64 --legacy --emit=lkm "$S2_FX/lkm.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm arm32)" --arch=arm32 --emit=lkm "$S2_FX/lkm.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm x86)" --arch=x86 --emit=lkm "$S2_FX/lkm.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm riscv32)" --arch=riscv32 --emit=lkm "$S2_FX/lkm.kr")"
-for S2_F in st nost; do
-    S2_BAD="$S2_BAD$(s2_ref "$(s2_lkm xtensa)" --arch=xtensa --emit=lkm "$S2_FX/$S2_F.kr")"
-    S2_BAD="$S2_BAD$(s2_chkref "$(s2_lkm xtensa)" --arch=xtensa --emit=lkm "$S2_FX/$S2_F.kr")"
+sm_lkm() { printf 'error: --emit=lkm has no %s form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)' $1; }
+SM_BAD=""
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm64)" --arch=arm64 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm64)" --arch=arm64 --legacy --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm32)" --arch=arm32 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm x86)" --arch=x86 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm riscv32)" --arch=riscv32 --emit=lkm "$SM_FX/lkm.kr")"
+for SM_F in st nost; do
+    SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm xtensa)" --arch=xtensa --emit=lkm "$SM_FX/$SM_F.kr")"
+    SM_BAD="$SM_BAD$(sm_chkref "$(sm_lkm xtensa)" --arch=xtensa --emit=lkm "$SM_FX/$SM_F.kr")"
 done
-for S2_A in arm64 x86; do
-    S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --targets=: a loadable kernel module (.ko) is a single-target Linux/Android kernel module, not a fat binary; drop --targets= and build it with --arch=x86_64 --target=linux (or android)" --arch=$S2_A --targets=linux-x64 --emit=lkm "$S2_FX/lkm.kr")"
-    for S2_O in windows macos; do
-        S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --target=$S2_O: a loadable kernel module (.ko) is a Linux/Android kernel module, which $S2_O cannot load" --arch=$S2_A --target=$S2_O --emit=lkm "$S2_FX/lkm.kr")"
+for SM_A in arm64 x86; do
+    SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --targets=: a loadable kernel module (.ko) is a single-target Linux/Android kernel module, not a fat binary; drop --targets= and build it with --arch=x86_64 --target=linux (or android)" --arch=$SM_A --targets=linux-x64 --emit=lkm "$SM_FX/lkm.kr")"
+    for SM_O in windows macos; do
+        SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --target=$SM_O: a loadable kernel module (.ko) is a Linux/Android kernel module, which $SM_O cannot load" --arch=$SM_A --target=$SM_O --emit=lkm "$SM_FX/lkm.kr")"
     done
-    S2_BAD="$S2_BAD$(s2_ref "error: --emit=lkm conflicts with --target=none: a loadable kernel module has no kernel to load into" --arch=$S2_A --target=none --emit=lkm "$S2_FX/lkm.kr")"
+    SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --target=none: a loadable kernel module has no kernel to load into" --arch=$SM_A --target=none --emit=lkm "$SM_FX/lkm.kr")"
 done
-S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --emit=lkm "$S2_FX/lkm.kr")"
-[ -s "$S2_D/o" ] && [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' ')" != 7f454c46 ] && S2_BAD="$S2_BAD x86_64 .ko is not an ELF;"
-s2_row lkm_arch_message "$S2_BAD" "arm64 (IR, --legacy), arm32, x86, riscv32 after codegen and xtensa up front name the arch; the target refusals win; x86_64 builds a .ko"
+SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --emit=lkm "$SM_FX/lkm.kr")"
+[ -s "$SM_D/o" ] && [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' ')" != 7f454c46 ] && SM_BAD="$SM_BAD x86_64 .ko is not an ELF;"
+sm_row lkm_arch_message "$SM_BAD" "arm64 (IR, --legacy), arm32, x86, riscv32 after codegen and xtensa up front name the arch; the target refusals win; x86_64 builds a .ko"
 
 # so_apk_refused_for_unloadable_targets (#469): a single-arch .so (or the
 # APK's libmain.so) built with --target=windows or macos carried that OS's
 # code paths in an ELF that neither that OS nor Linux/Android can run (the
 # x86_64 windows one segfaulted under ctypes). Refused, build and check, and
 # no signing key is made. The pair check, R8 and R10 come first.
-s2_soconf() {
+sm_soconf() {
     if [ $1 = so ]; then printf 'error: --emit=so conflicts with --target=%s: an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=' $2
     else printf 'error: --emit=apk conflicts with --target=%s: an APK installs only on Android. Use --target=android, or drop --target=' $2; fi
 }
-rm -rf "$S2_D/xdg" "$S2_D/home"; mkdir -p "$S2_D/xdg" "$S2_D/home"
-S2_BAD=""; S2_N=0
-for S2_V in x86_64:windows arm64:windows x86:windows x86_64:macos arm64:macos; do
-    for S2_M in so apk; do
-        S2_BAD="$S2_BAD$(s2_ref "$(s2_soconf $S2_M ${S2_V#*:})" --arch=${S2_V%%:*} --target=${S2_V#*:} --emit=$S2_M "$S2_FX/lib.kr")"
-        S2_BAD="$S2_BAD$(s2_chkref "$(s2_soconf $S2_M ${S2_V#*:})" --arch=${S2_V%%:*} --target=${S2_V#*:} --emit=$S2_M "$S2_FX/lib.kr")"
-        S2_N=$((S2_N + 2))
+rm -rf "$SM_D/xdg" "$SM_D/home"; mkdir -p "$SM_D/xdg" "$SM_D/home"
+SM_BAD=""; SM_N=0
+for SM_V in x86_64:windows arm64:windows x86:windows x86_64:macos arm64:macos; do
+    for SM_M in so apk; do
+        SM_BAD="$SM_BAD$(sm_ref "$(sm_soconf $SM_M ${SM_V#*:})" --arch=${SM_V%%:*} --target=${SM_V#*:} --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "$(sm_soconf $SM_M ${SM_V#*:})" --arch=${SM_V%%:*} --target=${SM_V#*:} --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_N=$((SM_N + 2))
     done
 done
-[ -z "$(ls -A "$S2_D/xdg" "$S2_D/home")" ] || S2_BAD="$S2_BAD a refused build left files in the scratch config: $(cd "$S2_D" && find xdg home -type f | tr '\n' ' ');"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_pair x86 macos)" --arch=x86 --target=macos --emit=so "$S2_FX/lib.kr")"
-S2_BAD="$S2_BAD$(s2_ref "$(s2_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$S2_FX/lib.kr")"
-S2_BAD="$S2_BAD$(s2_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$S2_FX/lib.kr")"
-S2_BAD="$S2_BAD$(s2_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$S2_FX/lib.kr")"
-s2_row so_apk_refused_for_unloadable_targets "$S2_BAD" "$S2_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
+SM_X=$(cd "$SM_D" && find xdg home -mindepth 1 | tr '\n' ' ')
+[ -z "$SM_X" ] || SM_BAD="$SM_BAD a refused build left entries in the scratch config: $SM_X;"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair x86 macos)" --arch=x86 --target=macos --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(sm_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
+sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
 
 # so_apk_fat_and_none_still_build (#469, pin): a fat APK's slices are android
 # whatever --target= says (its lib/x86_64/libmain.so is the android build's,
 # byte for byte), and --target=none keeps building so and apk (plain.kr: no
 # println, which bare metal does not have).
-S2_BAD=""
+SM_BAD=""
 if ! command -v python3 > /dev/null 2>&1; then
     TOTAL=$((TOTAL + 1)); skip_row so_apk_fat_and_none_still_build "needs python3 (zipfile)"
 else
-    s2_somd5() { python3 -I -c 'import hashlib, sys, zipfile; print(hashlib.md5(zipfile.ZipFile(sys.argv[1]).read("lib/x86_64/libmain.so")).hexdigest())' "$1" 2> /dev/null; }
-    for S2_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
-        S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=android $S2_FAT --emit=apk "$S2_FX/lib.kr")"
-        S2_REF=$(s2_somd5 "$S2_D/o")
-        [ -n "$S2_REF" ] || S2_BAD="$S2_BAD [$S2_FAT android]: no lib/x86_64/libmain.so;"
-        for S2_O in windows macos; do
-            S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=$S2_O $S2_FAT --emit=apk "$S2_FX/lib.kr")"
-            [ "$(s2_somd5 "$S2_D/o")" = "$S2_REF" ] || S2_BAD="$S2_BAD [$S2_FAT $S2_O]: lib/x86_64/libmain.so differs from the android build's;"
+    sm_somd5() { python3 -I -c 'import hashlib, sys, zipfile; print(hashlib.md5(zipfile.ZipFile(sys.argv[1]).read("lib/x86_64/libmain.so")).hexdigest())' "$1" 2> /dev/null; }
+    for SM_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=android $SM_FAT --emit=apk "$SM_FX/lib.kr")"
+        SM_REF=$(sm_somd5 "$SM_D/o")
+        [ -n "$SM_REF" ] || SM_BAD="$SM_BAD [$SM_FAT android]: no lib/x86_64/libmain.so;"
+        for SM_O in windows macos; do
+            SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=$SM_O $SM_FAT --emit=apk "$SM_FX/lib.kr")"
+            [ "$(sm_somd5 "$SM_D/o")" = "$SM_REF" ] || SM_BAD="$SM_BAD [$SM_FAT $SM_O]: lib/x86_64/libmain.so differs from the android build's;"
         done
     done
-    for S2_M in so apk; do S2_BAD="$S2_BAD$(s2_ok --arch=x86_64 --target=none --emit=$S2_M "$S2_FX/plain.kr")"; done
-    s2_row so_apk_fat_and_none_still_build "$S2_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's; --target=none builds so and apk"
+    for SM_M in so apk; do SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=none --emit=$SM_M "$SM_FX/plain.kr")"; done
+    sm_row so_apk_fat_and_none_still_build "$SM_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's; --target=none builds so and apk"
 fi
 
 # so_apk_arch_message_names_flag (#469 N2): riscv32/xtensa have no .so writer.
@@ -46681,90 +46682,90 @@ fi
 # flag, at the command line. riscv32 with --target=none is a supported pair,
 # so it reaches this refusal. A fat APK ignores --arch=, so riscv32/xtensa
 # --apk-fat* keep building.
-S2_BAD=""
-for S2_A in riscv32 xtensa; do
-    for S2_M in so apk; do
-        S2_BAD="$S2_BAD$(s2_ref "error: --emit=$S2_M supports x86_64, arm64, arm32 and x86 only" --arch=$S2_A --emit=$S2_M "$S2_FX/lib.kr")"
-        S2_BAD="$S2_BAD$(s2_chkref "error: --emit=$S2_M supports x86_64, arm64, arm32 and x86 only" --arch=$S2_A --emit=$S2_M "$S2_FX/lib.kr")"
+SM_BAD=""
+for SM_A in riscv32 xtensa; do
+    for SM_M in so apk; do
+        SM_BAD="$SM_BAD$(sm_ref "error: --emit=$SM_M supports x86_64, arm64, arm32 and x86 only" --arch=$SM_A --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "error: --emit=$SM_M supports x86_64, arm64, arm32 and x86 only" --arch=$SM_A --emit=$SM_M "$SM_FX/lib.kr")"
     done
-    for S2_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
-        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_FAT --emit=apk "$S2_FX/lib.kr")"
+    for SM_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_FAT --emit=apk "$SM_FX/lib.kr")"
     done
 done
-S2_BAD="$S2_BAD$(s2_ref "error: --emit=so supports x86_64, arm64, arm32 and x86 only" --arch=riscv32 --target=none --emit=so "$S2_FX/lib.kr")"
-s2_row so_apk_arch_message_names_flag "$S2_BAD" "riscv32/xtensa so and apk refused by name, build and check; --apk-fat* still build"
+SM_BAD="$SM_BAD$(sm_ref "error: --emit=so supports x86_64, arm64, arm32 and x86 only" --arch=riscv32 --target=none --emit=so "$SM_FX/lib.kr")"
+sm_row so_apk_arch_message_names_flag "$SM_BAD" "riscv32/xtensa so and apk refused by name, build and check; --apk-fat* still build"
 
 # so_apk_linux_android_still_build (#469, pin): linux, android and no
 # --target= build so (an ELF ET_DYN) and apk (a zip with AndroidManifest.xml)
 # on every arch with a .so writer.
-S2_BAD=""; S2_N=0
-for S2_A in x86_64 arm64 arm32 x86; do
-    for S2_T in --target=linux --target=android ""; do
-        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_T --emit=so "$S2_FX/lib.kr")"
-        if [ -s "$S2_D/o" ] && [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' '):$(od -An -tx1 -j16 -N1 "$S2_D/o" | tr -d ' ')" != 7f454c46:03 ]; then
-            S2_BAD="$S2_BAD [$S2_A $S2_T so]: not an ELF ET_DYN;"
+SM_BAD=""; SM_N=0
+for SM_A in x86_64 arm64 arm32 x86; do
+    for SM_T in --target=linux --target=android ""; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_T --emit=so "$SM_FX/lib.kr")"
+        if [ -s "$SM_D/o" ] && [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' '):$(od -An -tx1 -j16 -N1 "$SM_D/o" | tr -d ' ')" != 7f454c46:03 ]; then
+            SM_BAD="$SM_BAD [$SM_A $SM_T so]: not an ELF ET_DYN;"
         fi
-        S2_BAD="$S2_BAD$(s2_ok --arch=$S2_A $S2_T --emit=apk "$S2_FX/lib.kr")"
-        if [ -s "$S2_D/o" ] && { [ "$(od -An -tx1 -N4 "$S2_D/o" | tr -d ' ')" != 504b0304 ] || ! grep -aq AndroidManifest.xml "$S2_D/o"; }; then
-            S2_BAD="$S2_BAD [$S2_A $S2_T apk]: not a zip holding AndroidManifest.xml;"
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_T --emit=apk "$SM_FX/lib.kr")"
+        if [ -s "$SM_D/o" ] && { [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' ')" != 504b0304 ] || ! grep -aq AndroidManifest.xml "$SM_D/o"; }; then
+            SM_BAD="$SM_BAD [$SM_A $SM_T apk]: not a zip holding AndroidManifest.xml;"
         fi
-        S2_N=$((S2_N + 2))
+        SM_N=$((SM_N + 2))
     done
 done
-s2_row so_apk_linux_android_still_build "$S2_BAD" "$S2_N builds: .so is ET_DYN, .apk holds AndroidManifest.xml"
+sm_row so_apk_linux_android_still_build "$SM_BAD" "$SM_N builds: .so is ET_DYN, .apk holds AndroidManifest.xml"
 # ..._ctypes: the x86_64 linux .so, loaded by ctypes, prints and returns 1.
 TOTAL=$((TOTAL + 1))
 if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || ! command -v python3 > /dev/null 2>&1; then
     skip_row so_apk_linux_android_still_build_ctypes "needs an x86_64 Linux host with python3"
 else
-    s2_cc --arch=x86_64 --target=linux --emit=so "$S2_FX/lib.kr"
-    S2_O=$(timeout -k 2 10 python3 -I -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).f())' "$S2_D/o" 2>&1); S2_RC=$?
-    if [ $S2_RC = 0 ] && [ "$S2_O" = "hi
+    sm_cc --arch=x86_64 --target=linux --emit=so "$SM_FX/lib.kr"
+    SM_O=$(timeout -k 2 10 python3 -I -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).f())' "$SM_D/o" 2>&1); SM_RC=$?
+    if [ $SM_RC = 0 ] && [ "$SM_O" = "hi
 1" ]; then PASS=$((PASS + 1)); echo "  so_apk_linux_android_still_build_ctypes: PASS (f() printed hi and returned 1)"
-    else FAIL=$((FAIL + 1)); echo "FAIL: so_apk_linux_android_still_build_ctypes (exit $S2_RC, output '$(printf '%s' "$S2_O" | tr '\n' '|' | cut -c1-120)', want 'hi|1')"; fi
+    else FAIL=$((FAIL + 1)); echo "FAIL: so_apk_linux_android_still_build_ctypes (exit $SM_RC, output '$(printf '%s' "$SM_O" | tr '\n' '|' | cut -c1-120)', want 'hi|1')"; fi
 fi
 
 # undefined_call_located_all_arches (#460): one reporter for every backend --
 # x86 and arm32 printed `error: x86: undefined function call` with no
 # location and no name. The did-you-mean needs a retained helper (dym.kr).
-S2_BAD=""
-S2_W1="$S2_FX/dym.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?"
-S2_W2="     4 |     uint32 y = helpr(x)"
-S2_W3="       |                ^~~~~"
-for S2_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "riscv32 --freestanding" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
-    read -r S2_A S2_F <<< "$S2_C"
-    S2_X=$(s2_ref "$S2_W1" --arch=$S2_A $S2_F "$S2_FX/dym.kr")
-    if [ -z "$S2_X" ] && { [ "$(sed -n 2p "$S2_D/err")" != "$S2_W2" ] || [ "$(sed -n 3p "$S2_D/err")" != "$S2_W3" ]; }; then
-        S2_X=" [$S2_C]: no caret span under the call;"
+SM_BAD=""
+SM_W1="$SM_FX/dym.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?"
+SM_W2="     4 |     uint32 y = helpr(x)"
+SM_W3="       |                ^~~~~"
+for SM_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "riscv32 --freestanding" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r SM_A SM_F <<< "$SM_C"
+    SM_X=$(sm_ref "$SM_W1" --arch=$SM_A $SM_F "$SM_FX/dym.kr")
+    if [ -z "$SM_X" ] && { [ "$(sed -n 2p "$SM_D/err")" != "$SM_W2" ] || [ "$(sed -n 3p "$SM_D/err")" != "$SM_W3" ]; }; then
+        SM_X=" [$SM_C]: no caret span under the call;"
     fi
-    S2_BAD="$S2_BAD$S2_X"
+    SM_BAD="$SM_BAD$SM_X"
 done
-s2_row undefined_call_located_all_arches "$S2_BAD" "10 configs: dym.kr:4:16 'helpr', did you mean 'helper', with the span"
+sm_row undefined_call_located_all_arches "$SM_BAD" "10 configs: dym.kr:4:16 'helpr', did you mean 'helper', with the span"
 
 # fn_addr_undefined_named_all_arches (#460): every fn_addr() reporter names
 # the function (x86/arm32 said `fn_addr target not found`, xtensa `fn_addr
 # references an undefined function`).
-S2_BAD=""
-for S2_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
-    read -r S2_A S2_F <<< "$S2_C"
-    S2_BAD="$S2_BAD$(s2_ref "error: fn_addr: undefined function 'nosuch'" --arch=$S2_A $S2_F "$S2_FX/fa.kr")"
+SM_BAD=""
+for SM_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r SM_A SM_F <<< "$SM_C"
+    SM_BAD="$SM_BAD$(sm_ref "error: fn_addr: undefined function 'nosuch'" --arch=$SM_A $SM_F "$SM_FX/fa.kr")"
 done
-s2_row fn_addr_undefined_named_all_arches "$S2_BAD" "9 configs: error: fn_addr: undefined function 'nosuch'"
+sm_row fn_addr_undefined_named_all_arches "$SM_BAD" "9 configs: error: fn_addr: undefined function 'nosuch'"
 
 # asm_listing_extern_call_32bit (#460, #554): --emit=asm of a call to a
 # declared extern. The 32-bit backends routed it as a relocation only for -c,
 # so the listing stopped at "undefined function" (x86/arm32 unlocated,
 # riscv32 located at the call). The listing now holds the bytes the -c object
 # holds for that call.
-S2_BAD=""; S2_X86OB=""
+SM_BAD=""; SM_X86OB=""
 if ! command -v python3 > /dev/null 2>&1; then
     TOTAL=$((TOTAL + 1)); skip_row asm_listing_extern_call_32bit "needs python3 (ELF reader)"
 else
-    # s2_callbytes OBJ BACK N: N bytes of .text, from BACK bytes before the
+    # sm_callbytes OBJ BACK N: N bytes of .text, from BACK bytes before the
     # first relocation of .rel.text / .rela.text (the call to the extern) of
     # the ELF32 object OBJ; hex, spaced.
-    s2_callbytes() {
-        python3 -I - "$1" "$2" "$3" <<'S2PYEOF'
+    sm_callbytes() {
+        python3 -I - "$1" "$2" "$3" <<'SMPYEOF'
 import struct, sys
 d = open(sys.argv[1], 'rb').read(); back = int(sys.argv[2]); n = int(sys.argv[3])
 shoff, = struct.unpack_from('<I', d, 0x20); shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2E)
@@ -46775,37 +46776,37 @@ text = [s for s in sh if name(s) == '.text'][0]
 rel = [s for s in sh if name(s) in ('.rel.text', '.rela.text')][0]
 off, = struct.unpack_from('<I', d, rel[4])
 print(' '.join('%02x' % b for b in d[text[4] + off - back:text[4] + off - back + n]))
-S2PYEOF
+SMPYEOF
     }
-    # s2_listbytes LISTING -> every byte of the listing, hex, spaced.
-    s2_listbytes() { sed 's/$/ /' "$1" | sed -n 's/^  [0-9a-f]\{6,8\}: \(\([0-9a-f][0-9a-f] \)*\).*/\1/p' | tr -s ' \n' '  ' | sed 's/ *$//'; }
+    # sm_listbytes LISTING -> every byte of the listing, hex, spaced.
+    sm_listbytes() { sed 's/$/ /' "$1" | sed -n 's/^  [0-9a-f]\{6,8\}: \(\([0-9a-f][0-9a-f] \)*\).*/\1/p' | tr -s ' \n' '  ' | sed 's/ *$//'; }
     # x86: the relocation is the rel32 after the e8 opcode, one byte back;
     # arm32: the bl word; riscv32: the auipc+jalr pair.
-    for S2_C in "x86 --target=linux|1|5" "arm32 |0|4" "riscv32 |0|8" "riscv32 --freestanding|0|8"; do
-        IFS='|' read -r S2_AF S2_BK S2_NB <<< "$S2_C"
-        read -r S2_A S2_F <<< "$S2_AF"
-        s2_cc --arch=$S2_A $S2_F -c "$S2_FX/ext.kr"
-        if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ]; then S2_BAD="$S2_BAD [$S2_AF -c]: exit $S2_RC;"; continue; fi
-        S2_OB=$(s2_callbytes "$S2_D/o" $S2_BK $S2_NB)
-        [ $S2_A = x86 ] && S2_X86OB=$S2_OB
-        s2_cc --arch=$S2_A $S2_F --emit=asm "$S2_FX/ext.kr"
-        if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ] || grep -q 'undefined function' "$S2_D/err"; then
-            S2_BAD="$S2_BAD [$S2_AF --emit=asm]: exit $S2_RC, $(grep -m1 error "$S2_D/err" | cut -c1-120);"; continue
+    for SM_C in "x86 --target=linux|1|5" "arm32 |0|4" "riscv32 |0|8" "riscv32 --freestanding|0|8"; do
+        IFS='|' read -r SM_AF SM_BK SM_NB <<< "$SM_C"
+        read -r SM_A SM_F <<< "$SM_AF"
+        sm_cc --arch=$SM_A $SM_F -c "$SM_FX/ext.kr"
+        if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ]; then SM_BAD="$SM_BAD [$SM_AF -c]: exit $SM_RC;"; continue; fi
+        SM_OB=$(sm_callbytes "$SM_D/o" $SM_BK $SM_NB)
+        [ $SM_A = x86 ] && SM_X86OB=$SM_OB
+        sm_cc --arch=$SM_A $SM_F --emit=asm "$SM_FX/ext.kr"
+        if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
+            SM_BAD="$SM_BAD [$SM_AF --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"; continue
         fi
-        case " $(s2_listbytes "$S2_D/o") " in *" $S2_OB "*) : ;; *) S2_BAD="$S2_BAD [$S2_AF]: the listing does not hold the -c call bytes '$S2_OB';" ;; esac
+        case " $(sm_listbytes "$SM_D/o") " in *" $SM_OB "*) : ;; *) SM_BAD="$SM_BAD [$SM_AF]: the listing does not hold the -c call bytes '$SM_OB';" ;; esac
     done
     # x86 windows: no -c there (#459); its listing holds the literal call and
     # the x86 linux -c bytes.
-    s2_cc --arch=x86 --target=windows --emit=asm "$S2_FX/ext.kr"
-    if [ $S2_RC != 0 ] || [ ! -s "$S2_D/o" ] || grep -q 'undefined function' "$S2_D/err"; then
-        S2_BAD="$S2_BAD [x86 --target=windows --emit=asm]: exit $S2_RC, $(grep -m1 error "$S2_D/err" | cut -c1-120);"
+    sm_cc --arch=x86 --target=windows --emit=asm "$SM_FX/ext.kr"
+    if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
+        SM_BAD="$SM_BAD [x86 --target=windows --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"
     else
-        [ "${S2_X86OB:-}" = "e8 fc ff ff ff" ] || S2_BAD="$S2_BAD [x86 linux -c]: call bytes '${S2_X86OB:-}', want 'e8 fc ff ff ff';"
-        case " $(s2_listbytes "$S2_D/o") " in *" e8 fc ff ff ff "*) : ;; *) S2_BAD="$S2_BAD [x86 --target=windows]: the listing does not hold 'e8 fc ff ff ff';" ;; esac
+        [ "${SM_X86OB:-}" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 linux -c]: call bytes '${SM_X86OB:-}', want 'e8 fc ff ff ff';"
+        case " $(sm_listbytes "$SM_D/o") " in *" e8 fc ff ff ff "*) : ;; *) SM_BAD="$SM_BAD [x86 --target=windows]: the listing does not hold 'e8 fc ff ff ff';" ;; esac
     fi
-    s2_row asm_listing_extern_call_32bit "$S2_BAD" "x86 linux/windows, arm32, riscv32 (hosted, --freestanding): the listing holds the -c call bytes"
+    sm_row asm_listing_extern_call_32bit "$SM_BAD" "x86 linux/windows, arm32, riscv32 (hosted, --freestanding): the listing holds the -c call bytes"
 fi
-rm -rf "$S2_D"
+rm -rf "$SM_D"
 
 # --- suite_tmp_nothing_outside_root (#250, #261) ------------------------------
 # The last scratch check of the run: nothing this run wrote is left OUTSIDE
