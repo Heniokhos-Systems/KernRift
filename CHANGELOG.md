@@ -63,6 +63,23 @@ against another one taken a moment later, so any other writer on `/tmp` could tu
 replays the helper's own `statvfs` and `quotactl` calls, checks the arithmetic with injected buffers,
 and keeps a live comparison only inside a quiet window.
 
+**The suite's image decoders stop on a malformed image (#548).** `macho_imports` and `mo_text` looped
+over the header's ncmds with nothing else bounding the walk, so a load command of size 0, commands past
+the end of the file or a 2^32−1 section count hung them (seen with krc-2.11.0 on the macho_extern
+rows). The same class was in `pe_section` (65535 sections), `pe_slot_name` (an import table with no
+null descriptor before EOF), `macho_errno_fixup.py`, `s2_objcheck.py`, the `s1_layout_py` check and
+`tests/apk/check_backup.py` (an XML or table chunk of size 0). Every count read from the file is now
+checked against the file: a malformed image is reported (`malformed`, `<bad-eof>`, `<bad-cap>`, a
+`PROBLEM:` line, `refused: …`), never walked. Three rows feed each decoder such images
+(`macho_helpers_bounded_on_malformed`, `pe_helpers_bounded_on_malformed`,
+`parser_py_helpers_bounded_on_malformed`); all of them hung before.
+
+**Exit statuses are not read through a filter (#547).** `tests/x86/run_x86_tests.sh` rows 14 and 17 took
+Wine's status from `$(wine … | tr -d '\r')`, which is Wine's only because the script sets `pipefail`. The
+rows never passed falsely: without `pipefail` they would always have failed. Wine now writes to a file and
+the status is read before `tr` runs. The four `tests/windows` scripts with the same shape get the same
+change, and `cross-platform.yml`'s dyld diagnostic no longer prints `head`'s status as the program's.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added
