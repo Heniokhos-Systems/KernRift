@@ -25,6 +25,49 @@ extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was trea
 undefined function call` (or `fn_addr target not found`), with no location and no name. It now gets the usual
 diagnostic at the `extern fn` line, as any other undefined extern does.
 
+**Inline-asm registers on `--arch=x86` and `--arch=arm32` (#503, #550, #551).** An unknown constraint register on
+either arch was refused with the x86_64 list (`(want rax rcx rdx rbx rbp rsi rdi r8-r15)`, on x86 even for `rax`). Each
+now lists its own names, `(want eax ecx edx ebx esi edi` on x86 and `(want r0-r12, r14 or fp/ip/lr` on arm32, with a
+hint: a 64-bit name or an r8-r15 sub-register does not exist on 32-bit x86, `ax`/`al` are 16/8-bit names, `xmm0` and
+arm32's `s0`/`d1`/`q2` are not integer registers. x86 `ebp` and arm32 `pc`/`r15` were accepted, and the program then
+crashed: x86 reads a function's locals through `ebp`, and writing `pc` is a jump. Both are refused at the register:
+`the frame pointer ('ebp') cannot be an inline-asm in()/out()/clobbers() register on x86: ...` and `the program
+counter ('pc') cannot be ... on arm32: writing it is a jump`.
+
+**xtensa objects, listings and kernel modules are refused up front (#497, #553).** `--arch=xtensa -c` (or
+`--emit=obj`) and `--emit=asm` failed by accident: `undefined function 'static'` (the file's first token, when the
+file had a static, a string or an `fn_addr`), `xtensa fixup resolution not yet implemented`, or an IR-op message; and
+`krc check` said OK. krc has no xtensa object writer and no xtensa disassembler, and now says so before compiling:
+`error: -c has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF)
+or --target=esp32 (esp-image) instead` and `error: --emit=asm has no xtensa form: krc has no xtensa disassembler.
+...`. The `--targets=`, `--target=esp32`, `-g` and target-pair refusals keep their own messages.
+
+**The `--emit=lkm` refusal names the arch (#552).** A kernel module is built for x86_64 only. arm64, arm32 and x86 were
+refused with `krc: --emit=lkm currently supports x86_64 only` (no `error:`, arch not named), riscv32 and xtensa with
+not-implemented messages. All now get `error: --emit=lkm has no <arch> form: a loadable kernel module (.ko) is built
+for x86_64 only. Use --arch=x86_64 --target=linux (or android)` (xtensa before compiling, the others after it, so a
+code error still comes first).
+
+**A single-arch `.so` or `.apk` for macOS or Windows is refused (#469).** `--emit=so` and `--emit=apk` with
+`--target=windows` or `--target=macos` built an ELF shared library with that OS's code paths in it, which neither that
+OS nor Linux/Android can run (the x86_64 one crashed when Linux loaded it). They are now refused, also by `krc check`:
+`error: --emit=so conflicts with --target=windows: an ELF shared library (.so) loads only on Linux or Android. ...`
+(for apk: `an APK installs only on Android`). `--target=none` and fat APKs (`--apk-fat*`, whose slices are Android
+whatever `--target=` says) build as before. On riscv32 and xtensa, which have no `.so` writer, the refusal now names
+the flag that was typed (`error: --emit=apk supports x86_64, arm64, arm32 and x86 only`; it said `--emit=so` for an
+APK) and comes before compiling, so `krc check` reports it too.
+
+**Undefined functions are located on every arch (#460, #554).** On x86 and arm32 a call to an undefined function gave
+`error: x86: undefined function call` (or `arm32:`), with no location and no name. It now gets the same diagnostic as
+every other backend: `file.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?` with the source line.
+`fn_addr("name")` of an undefined function names it on every arch (`error: fn_addr: undefined function 'name'`;
+x86/arm32 said `fn_addr target not found`, xtensa gave no name). `--emit=asm` of a call to a declared `extern fn` on
+x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows the call as the `-c` object holds it.
+
+**Line citations outside IR_REFERENCE.md are checked (#445).** `scripts/gen-ir-reference-citations.py` also
+fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
+wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
+
 ## v2.13.0 (2026-12-21)
 
 ### Added
