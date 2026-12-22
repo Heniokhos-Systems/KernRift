@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Options krc does not know are refused, and nothing is written (#533): check_options.py <krc> <scratch dir> [runner ...]
 A runner (qemu-aarch64, wine, ...) is put in front of krc, to check a krc built for another host."""
-import os, re, shutil, subprocess, sys
+import atexit, os, re, shutil, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+sys.dont_write_bytecode = True   # the import below writes no helpers/__pycache__ into the checkout
+import proc_group   # every start in its own process group; the Wine prefix stopped at exit (#532)
 
 krc, tmp, runner = os.path.abspath(sys.argv[1]), os.path.join(os.path.abspath(sys.argv[2]), "opttest"), sys.argv[3:]
+atexit.register(proc_group.stop_wine, runner[0] if runner else None)
 src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src/main.kr")
 fails = total = 0
 
@@ -21,8 +25,8 @@ def run(*args, argv0=None):
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(os.path.join(tmp, "b=1"))
     for n, text in SOURCES.items(): open(os.path.join(tmp, n), "w").write(text)
-    r = subprocess.run([*runner, krc, *args] if argv0 is None else [argv0, *args], executable=None if argv0 is None else krc,
-                       cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    r = proc_group.run_group([*runner, krc, *args] if argv0 is None else [argv0, *args], 300, executable=None if argv0 is None else krc,
+                             cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True)
     err = [l for l in r.stderr.decode(errors="replace").splitlines() if l.startswith("error: ")]
     files = {os.path.relpath(os.path.join(d, n), tmp) for d, _, names in os.walk(tmp) for n in names}
     return r.returncode, err[0] if err else "", sorted(files - set(SOURCES))

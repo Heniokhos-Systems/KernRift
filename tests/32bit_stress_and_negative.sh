@@ -13,6 +13,7 @@ QEMU_I386="$(qemu_bin i386 || true)"
 QEMU_ARM="$(qemu_bin arm || true)"
 QEMU_RV32="$(qemu_bin riscv32 || true)"
 TMP="$(mktemp -d "$(kr_test_root "$ROOT")/kr_32bit_neg_stress.XXXXXX")"
+export TMPDIR="$TMP"   # child mktemp / tempfile stay in the run's scratch dir (#534)
 trap 'rm -rf "$TMP"' EXIT
 
 PASS=0

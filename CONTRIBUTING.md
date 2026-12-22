@@ -30,7 +30,7 @@ the running step too:
    compiles itself to a stable fixed point).
 2. **Test suite** — run it as `make test`, never as bare `bash
    tests/run_tests.sh` (which defaults `KRC` to `build/krc3` with no `--arch`
-   and reports mass failures on a healthy tree). 5261 tests on this tree.
+   and reports mass failures on a healthy tree). 5271 tests on this tree.
    Its scratch files live in one private directory under `KR_TEST_TMP`
    (else `TMPDIR`, else `/tmp`), which must be absolute, outside the
    checkout and exec-capable; the suite first checks the free space there
@@ -40,6 +40,19 @@ the running step too:
    and stops
    if it is short (`KR_TEST_MIN_FREE_GIB` / `KR_TEST_MIN_FREE_INODES` lower
    the floor on a small host).
+   Wine rows never use `~/.wine`: each Wine group of the suite runs in a
+   private prefix, cloned from one template the run builds with `wineboot`
+   (`wine_prefix_new GROUP` at the group's top, outside any row `timeout`,
+   since the first call builds the template; `WINEPREFIX="$(wine_prefix_cur
+   GROUP)"` on every start; `wine_prefix_done GROUP` at its end, which stops
+   the prefix's wineserver and removes it). `tests/helpers/wine/wine` and
+   `wineserver` refuse (exit 126) an unset or relative `WINEPREFIX`,
+   `~/.wine` or anything under it, and any prefix outside
+   `KR_WINE_PREFIX_ROOT`, with no exemption: a caller that only needs
+   `--version` passes a prefix path that is never created. The helper turns
+   `winemenubuilder` off. The 32-bit scripts export `TMPDIR` into their own
+   scratch directory, and the two that start Wine stop their prefix before
+   removing it.
 3. **IR-vs-legacy differential** — `tests/diff_ir_legacy.sh` and
    `diff_ir_legacy_stdout.sh` compile+run each probe on all four backends
    (IR/legacy × x86_64/arm64; arm64 natively on an arm64 host, else under

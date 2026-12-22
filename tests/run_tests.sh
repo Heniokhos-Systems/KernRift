@@ -272,7 +272,21 @@ fi
 SUITE_TMP=$(mktemp -d "$KR_TEST_ROOT/krc_suite.XXXXXX") && [ -n "$SUITE_TMP" ] && [ -d "$SUITE_TMP" ] \
     || { echo "FATAL: mktemp -d failed under $KR_TEST_ROOT" >&2; SUMMARY_DONE=1; exit 2; }
 export TMPDIR="$SUITE_TMP" SUITE_TMP
-SUITE_EXIT_TRAP="rm -rf '$SUITE_TMP'; $SUITE_EXIT_TRAP"
+# wine_stop_all: the wineserver of every Wine prefix of the run stopped (-k, -w)
+# before the scratch dir goes, or rm -rf races its registry save and a program
+# left running in a prefix outlives the run (#534, #532): the clones listed in
+# $SUITE_TMP/wine/prefixes, and the template and any unfinished build of it.
+. "$DIR/helpers/wine/prefix.sh"
+wine_stop_all() {
+    local P
+    if [ -f "$SUITE_TMP/wine/prefixes" ]; then
+        while IFS= read -r P; do kr_wine_prefix_stop "$P"; done < "$SUITE_TMP/wine/prefixes"
+    fi
+    for P in "$SUITE_TMP"/wine/tmpl/build.* "$SUITE_TMP/wine/tmpl/ready"; do
+        [ ! -d "$P" ] || KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/tmpl" kr_wine_prefix_stop "$P"
+    done
+}
+SUITE_EXIT_TRAP="wine_stop_all; rm -rf '$SUITE_TMP'; $SUITE_EXIT_TRAP"
 trap "$SUITE_EXIT_TRAP" EXIT
 : > "$SUITE_TMP/run_start.stamp"
 echo "scratch root: $SUITE_TMP ($KRT_SRC: $KRT_GIBS GiB, $KRT_INODES inodes free; floor $KRT_GIB GiB / $KRT_INO inodes; $KRT_NOTE)"
@@ -307,6 +321,7 @@ fi
 SUITE_ABORT_HOOK=""
 suite_abort() {
     [ -z "$SUITE_ABORT_HOOK" ] || eval "$SUITE_ABORT_HOOK"
+    ! declare -F wine_stop_all > /dev/null || wine_stop_all
     local sa_i=0
     while :; do
         rm -rf "$SUITE_TMP" 2> /dev/null
@@ -375,6 +390,14 @@ if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$
     else export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"; fi
 fi
 wine_path() { echo "$KR_WINE_RUN"; }
+# Wine's state for this run, all under $SUITE_TMP/wine (#535): pfx/ is the root of
+# every prefix a row may use (KR_WINE_PREFIX_ROOT; the header's --version passes
+# pfx/.version, which is never created), and the helper logs each start to
+# starts (KR_WINE_START_LOG). Set, not defaulted: a nested run_tests.sh has its own.
+# Made here, before the header's start below, which is the first one logged.
+mkdir -p "$SUITE_TMP/wine/pfx" "$SUITE_TMP/wine/tmpl" "$SUITE_TMP/wine/home" "$SUITE_TMP/wine/cur"
+KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/pfx"; KR_WINE_START_LOG="$SUITE_TMP/wine/starts"
+export KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
 wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_WINE is wrong
     if [ -n "$KR_WINE_BAD" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($KR_WINE_BAD)"
     else skip_row "$1" "no wine; set KR_WINE=<path to wine>"; fi
@@ -392,12 +415,195 @@ if [ -z "$KR_WINE_BAD" ] && [ -n "$(wine_path)" ]; then
     if [ "$(realpath -- "$(wine_path)" 2> /dev/null)" = "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
         WINE_RUNNER_IS=native
     else
-        WINE_RUNNER_IS="wine ($(timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
+        WINE_RUNNER_IS="wine ($(WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
     fi
 fi
 echo "wine runner: $WINE_RUNNER_IS"
 T10_RUNNER=wine
 [ "$WINE_RUNNER_IS" = native ] && T10_RUNNER=native
+# Wine prefixes for the rows (#535). No row uses ~/.wine, nor a prefix of its
+# own made with a fresh wineboot: the first wine_prefix_new builds ONE template
+# prefix for the run (tmpl/ready: wineboot -i with an empty fake HOME and the
+# C.UTF-8 locale, its files then read-only), and every group clones it in
+# about 35 ms: the PE files hardlinked, everything else copied and writable.
+# All the state is on disk under $SUITE_TMP/wine, so the functions work inside
+# $(...) too:
+#   wine_prefix_new GROUP      clone pfx/GROUP.<n> (n: one more than the highest
+#                              in `prefixes`), record it in cur/GROUP, print it.
+#                              Refused while the group has a live clone. Call it
+#                              once at the group's top, OUTSIDE any row timeout:
+#                              the first call includes the template build.
+#   wine_prefix_cur GROUP      the group's live clone; nothing and status 1 when
+#                              there is none. Every Wine start reads it then:
+#                              WINEPREFIX="$(wine_prefix_cur GROUP)" (an empty
+#                              WINEPREFIX is refused by the helper, loudly).
+#   wine_prefix_done GROUP     log `done <clone>`, forget it, stop its wineserver
+#                              (-k, -w), remove it. Once, at the group's end.
+#   wine_prefix_rebuild GROUP  done, then new: a fresh clone.
+# A template file written in place would change every clone; the update guard
+# (Wine updated during the run) and the read-only files stop that, and row
+# wine_template_untouched checks it at the summary against tmpl/manifest.
+# With the native runner or no Wine they do nothing and return 1.
+WINE_TMPL_WAIT=330   # s a second caller waits for another's template build (not exported)
+WINE_PE=(-name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' -o -name '*.ax')
+WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf)   # searched after the ones beside the real Wine
+wine_inf_mtime() {   # the mtime of the real Wine's wine.inf; otherwise the paths searched, status 1
+    local d f l=()
+    d=$(dirname -- "${KR_WINE_REAL-}")
+    l=("$d/../share/wine/wine.inf" "$d/../share/wine/wine/wine.inf" "${WINE_INF_SYS[@]}")
+    for f in "${l[@]}"; do
+        [ -f "$f" ] && { stat -c %Y -- "$f"; return 0; }
+    done
+    echo "no wine.inf found (searched ${l[*]})"
+    return 1
+}
+wine_stamp_ok() {   # PFX: its .update-timestamp is wine.inf's mtime, or `disable`; otherwise why, status 1
+    local s m
+    [ -f "$1/.update-timestamp" ] || { echo "no .update-timestamp in $1"; return 1; }
+    s=$(head -n 1 "$1/.update-timestamp" | tr -d '\r\n')
+    [ "$s" = disable ] && return 0
+    m=$(wine_inf_mtime) || { echo "$m"; return 1; }
+    [ "$s" = "$m" ] || { echo "Wine was updated during this run (.update-timestamp $s, wine.inf $m); re-run the suite"; return 1; }
+}
+wine_links_ok() {   # PFX CALLER_HOME: every symlink stays in the prefix, or is a dosdevices/* entry that
+                    # leads under none of the caller's home, the passwd home and the fake home; else the
+                    # first bad one. (A link inside the prefix is fine wherever the prefix is: the scratch
+                    # root may itself be under a home, KR_TEST_TMP=~/.cache/...)
+    local pfx l t rel h homes=()
+    pfx=$(realpath -m -- "$1")
+    for h in "$2" "$(getent passwd "$(id -u)" 2> /dev/null | cut -d: -f6)" "$SUITE_TMP/wine/home"; do
+        h=$(realpath -m -- "${h:-/}")
+        if [ "$h" = / ]; then echo "note: a home is unset or / and was not checked" >&2; else homes+=("$h"); fi
+    done
+    while IFS= read -r -d '' l; do
+        t=$(realpath -m -- "$l"); rel=${l#"$pfx"/}
+        [ "${t#"$pfx"/}" = "$t" ] || continue
+        case $rel in dosdevices/*) ;; *) echo "symlink $rel -> $t leads out of the prefix"; return 1 ;; esac
+        for h in "${homes[@]}"; do
+            if [ "$t" = "$h" ] || [ "${t#"$h"/}" != "$t" ]; then echo "symlink $rel -> $t is under the home $h"; return 1; fi
+        done
+    done < <(find "$pfx" -type l -print0)
+}
+wine_tmpl_ro_effective() {   # FILE (made a-w): 0 when a-w stops this user writing it; 1 for root (#267) or CAP_DAC_OVERRIDE
+    [ ! -w "$1" ]
+}
+wine_manifest() {   # DIR: per file its path, inode, size, mtime and mode, sorted; then the sha256 of the PE files
+    ( cd "$1" && find . -type f -printf '%i %s %T@ %m %p\n' | LC_ALL=C sort -k5 \
+        && find . -type f \( "${WINE_PE[@]}" \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | sed 's/ .*/ pe-sha256/' )
+}
+wine_tmpl_fail() {   # BUILD-DIR REASON: stop and remove the build, record why, unlock
+    local T=$SUITE_TMP/wine/tmpl
+    [ -z "$1" ] || { KR_WINE_PREFIX_ROOT="$T" kr_wine_prefix_stop "$1"; rm -rf "$1"; }
+    printf '%s\n' "$2" > "$T/failed"
+    rmdir "$T/lock" 2> /dev/null
+    echo "Wine template: $2" >&2
+    return 1
+}
+wine_template_ready() {
+    local T=$SUITE_TMP/wine/tmpl B why f caller_home=${HOME-} i=0
+    [ "$WINE_RUNNER_IS" != native ] && [ -n "$(wine_path)" ] || return 1
+    [ -d "$T/ready" ] && return 0
+    [ -f "$T/failed" ] && { echo "Wine template: $(cat "$T/failed")" >&2; return 1; }
+    if ! mkdir "$T/lock" 2> /dev/null; then   # another caller builds it: wait for ready or failed, bounded
+        while [ ! -d "$T/ready" ] && [ ! -f "$T/failed" ]; do
+            if [ $i -ge $((WINE_TMPL_WAIT * 5)) ]; then
+                printf '%s\n' "template lock held for more than $WINE_TMPL_WAIT s" > "$T/failed"; break
+            fi
+            sleep 0.2; i=$((i + 1))
+        done
+        [ -d "$T/ready" ] && return 0
+        echo "Wine template: $(cat "$T/failed")" >&2; return 1
+    fi
+    if [ -d "$T/ready" ] || [ -f "$T/failed" ]; then rmdir "$T/lock"; wine_template_ready; return; fi
+    B=$(mktemp -d "$T/build.XXXXXX") || { wine_tmpl_fail "" "mktemp -d failed in $T"; return 1; }
+    why=$(env -u KR_WINE_START_LOG LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME="$SUITE_TMP/wine/home" KR_WINE_PREFIX_ROOT="$T" \
+          WINEPREFIX="$B" WINEDEBUG=-all timeout 300 "$(wine_path)" wineboot -i 2>&1) \
+        || { wine_tmpl_fail "$B" "wineboot -i failed (rc $?): $(printf '%s' "$why" | tail -n 2 | tr '\n' ' ' | cut -c1-200)"; return 1; }
+    KR_WINE_PREFIX_ROOT="$T" kr_wine_prefix_stop "$B"
+    for f in system.reg user.reg userdef.reg .update-timestamp; do
+        [ -f "$B/$f" ] || { wine_tmpl_fail "$B" "wineboot -i made no $f"; return 1; }
+    done
+    why=$(wine_stamp_ok "$B") || { wine_tmpl_fail "$B" "$why"; return 1; }
+    why=$(wine_links_ok "$B" "$caller_home") || { wine_tmpl_fail "$B" "$why"; return 1; }
+    find "$B" -type f -exec chmod a-w {} + || { wine_tmpl_fail "$B" "chmod a-w failed"; return 1; }
+    f=$(find "$B" -type f -print -quit)
+    if [ -n "$f" ] && ! wine_tmpl_ro_effective "$f"; then
+        echo "note: uid $(id -u) bypasses a-w (#267): only the update guard and row wine_template_untouched protect the Wine template" >&2
+    fi
+    wine_manifest "$B" > "$T/manifest" && mv "$B" "$T/ready" || { wine_tmpl_fail "$B" "manifest or rename failed"; return 1; }
+    rmdir "$T/lock"
+}
+wine_prefix_cur() {
+    local P
+    [ -f "$SUITE_TMP/wine/cur/$1" ] && P=$(cat "$SUITE_TMP/wine/cur/$1") && [ -n "$P" ] && [ -d "$P" ] || return 1
+    printf '%s\n' "$P"
+}
+wine_clone() {   # TEMPLATE NEW: the PE files hardlinked (cp -l), the rest copied (cp -a) and made writable
+    ( cd "$1" && find . -mindepth 1 -type d -printf '%p\0' | ( cd "$2" && xargs -0 -r mkdir -p ) ) \
+        && ( cd "$1" && find . -type f \( "${WINE_PE[@]}" \) -exec cp -l --parents -t "$2" {} + ) \
+        && ( cd "$1" && find . \( -type l -o -type f ! \( "${WINE_PE[@]}" \) \) -exec cp -a --parents -t "$2" {} + ) \
+        && find "$2" -type f -links 1 -exec chmod u+w {} +
+}
+wine_prefix_new() {
+    local g=$1 root n P tmp="" why
+    if P=$(wine_prefix_cur "$g"); then echo "wine_prefix_new $g: $P is still the group's prefix" >&2; return 1; fi
+    wine_template_ready || return 1
+    why=$(wine_stamp_ok "$SUITE_TMP/wine/tmpl/ready") || { echo "wine_prefix_new $g: $why" >&2; return 1; }
+    root=$(realpath -m -- "$SUITE_TMP/wine/pfx")
+    touch "$SUITE_TMP/wine/prefixes" || return 1
+    n=$(awk -v p="$root/$g." 'index($0, p) == 1 && substr($0, length(p) + 1) ~ /^[0-9]+$/ { k = substr($0, length(p) + 1) + 0; if (k > m) m = k }
+                              END { print m + 1 }' "$SUITE_TMP/wine/prefixes")
+    P=$root/$g.$n
+    mkdir "$P" || { echo "wine_prefix_new $g: cannot make $P" >&2; return 1; }
+    if wine_clone "$SUITE_TMP/wine/tmpl/ready" "$P" && printf '%s\n' "$P" >> "$SUITE_TMP/wine/prefixes" \
+        && tmp=$(mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX") && printf '%s\n' "$P" > "$tmp" \
+        && mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"; then
+        printf '%s\n' "$P"; return 0
+    fi
+    [ -z "$tmp" ] || rm -f "$tmp"
+    rm -rf "$P"
+    echo "wine_prefix_new $g: cloning the template into $P failed" >&2
+    return 1
+}
+wine_prefix_done() {
+    local P
+    P=$(wine_prefix_cur "$1") || return 0
+    printf 'done %s\n' "$P" >> "$SUITE_TMP/wine/starts"
+    rm -f "$SUITE_TMP/wine/cur/$1"
+    kr_wine_prefix_stop "$P"
+    rm -rf "$P"
+}
+wine_prefix_rebuild() { wine_prefix_done "$1"; wine_prefix_new "$1" > /dev/null; }
+wine_canary() {   # TEMPLATE MANIFEST: the template's files are those of the manifest, unchanged (file set,
+                  # inode, size, mtime, mode; sha256 of the PE files); otherwise the first differences
+    local d
+    d=$(diff "$2" <(wine_manifest "$1") 2>&1) && return 0
+    printf '%s\n' "$d" | grep '^[<>]' | head -n 4 | tr '\n' ' '
+    return 1
+}
+wine_starts_check() {   # STARTS PREFIXES ROOT RUNNER_IS RAN: row wine_starts_all_private's judgement, one line
+    # (PASS ... or FAIL: ...). STARTS holds start lines (a resolved prefix) and `done <prefix>`
+    # lines; every start must be a registered prefix under ROOT, or exactly ROOT/.version, and
+    # never come after its prefix's done; with Wine as the runner the header's ROOT/.version
+    # start is the one first line; RAN (1: a prefix was registered or the template built) with
+    # no start at all means the helper logged nothing.
+    local isw="" ran=$5
+    [[ $4 == "wine ("* ]] && isw=1
+    awk -v root="$3/" -v ver="$3/.version" -v isw="$isw" -v ran="$ran" -v reg_f="$2" '
+        BEGIN { while ((getline l < reg_f) > 0) reg[l] = 1 }
+        /^done / { p = substr($0, 6); if (!(p in done)) done[p] = FNR; next }
+        $0 == ver { nv++; if (FNR != 1) bad = bad sprintf("; the header'\''s --version start is line %d, not the first", FNR); next }
+        { if (index($0, root) != 1) { bad = bad sprintf("; line %d: %s is not under %s", FNR, $0, root); next }
+          if (!($0 in reg)) bad = bad sprintf("; line %d: %s is not a registered prefix", FNR, $0)
+          if ($0 in done) bad = bad sprintf("; start after done: %s (done at line %d, started at line %d)", $0, done[$0], FNR)
+          n++; if (!($0 in used)) { used[$0] = 1; m++ } }
+        END {
+            if (isw && nv != 1) bad = bad sprintf("; %d starts of the header'\''s --version prefix, want exactly one", nv)
+            if (ran && n == 0) bad = bad "; Wine ran (a prefix was made) but no start was logged"
+            if (bad != "") print "FAIL: " substr(bad, 3)
+            else printf "PASS (%d starts in %d prefixes, every one a private clone under %s and none after its done%s)\n", n, m, root, isw ? "; the header first" : ""
+        }' "$1"
+}
 
 run_test() {
     local name="$1"
@@ -6112,14 +6318,23 @@ for f in files:
     for n, l in enumerate(lines, 1):
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
-for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
-          'tests/helpers/cap_headroom.sh'):
+# The standalone scripts and the TMPDIR export each must carry: the 8
+# `make test-32bit` scripts make their scratch dir TMP under the root and
+# export it (#534), the others export the root itself.
+STANDALONE = [(f, 'export TMPDIR="$KRT_R"') for f in (
+    'tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
+    'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+    'tests/helpers/cap_headroom.sh')] + [(f, 'export TMPDIR="$TMP"') for f in (
+    'tests/arm32/run_arm32_tests.sh', 'tests/x86/run_x86_tests.sh',
+    'tests/riscv32/run_rv32f_structs_tests.sh', 'tests/32bit_stress_and_negative.sh',
+    'tests/32bit_differential_parity.sh', 'tests/32bit_licm.sh', 'tests/32bit_errno.sh',
+    'tests/32bit_inline.sh')]
+for f, want in STANDALONE:
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
-    if 'export TMPDIR="$KRT_R"' not in t:
-        bad.append('%s: does not export TMPDIR="$KRT_R" (its plain mktemp would land outside the root)' % f)
+    if not re.search(r'(?m)^' + re.escape(want) + r'\s*(#.*)?$', t):
+        bad.append('%s: does not export TMPDIR (%s; its plain mktemp would land outside the root)' % (f, want))
 for k, u in enumerate(used):
     if not u:
         bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
@@ -6131,7 +6346,7 @@ if len(bad) > 12:
 STR_PYEOF
 )
 if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" | grep -q '^BAD'; then
-    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh)"
+    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh and exports TMPDIR, the 8 32-bit scripts included)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
 fi
@@ -6265,72 +6480,260 @@ else
 fi
 
 # suite_tmp_headroom_reads_quota: tests/helpers/tmp_headroom.py sees a quota
-# that statvfs (and `df`) cannot, and does not invent an inode limit.
-# One-directional per directory: when its mount has a quota option
-# (usrquota/uquota/quota/grpquota/gquota) in /proc/self/mountinfo, the helper
-# must say source=quota and report bytes between min(statvfs, quota) decoded
-# INDEPENDENTLY here (own struct layout, user and group) just before and just
-# after it ran; without one, source=statvfs and bytes > 0. Checked on the
-# scratch root AND on the first quota-mounted directory of the host (the root
-# under ~/.cache has none, so the quota arithmetic would otherwise go unrun;
-# the PASS text says whether that leg ran). Inodes (#265): a filesystem that
-# reports f_files == 0 (btrfs, tmpfs nr_inodes=0, vfat, CIFS) has no inode
-# limit, and the helper must say inodes=- rather than 0 -- checked with a
-# statvfs that reports zeros, and on a real such mount when the host has one.
+# that statvfs (and `df`) cannot, reads it for the right directory and user,
+# and does not invent an inode limit. Robust against other writers on the
+# same filesystem (#536: the old bracket lo <= helper <= hi failed whenever
+# another process wrote and deleted a file while the helper ran). Legs:
+#  1. replay (exact, deterministic): the helper runs under a wrapper that
+#     records every os.statvfs call (path, result) and every quotactl_fd call
+#     (fstat dev/ino of the fd, type, id, return, errno, raw buffer). The row
+#     requires a non-empty statvfs record whose paths are all DIR, quota calls
+#     on DIR's dev/ino for geteuid()/getegid(), at least one successful
+#     USRQUOTA call on a quota mount -- only where the helper reads quotas at
+#     all (its own gate: Linux on x86_64/aarch64/arm64), else no call and a
+#     quota:not-read-on note -- and bytes=/inodes=/source= exactly equal to
+#     the row's OWN decoding (own struct layout, QIF_BLIMITS/QIF_ILIMITS
+#     honoured) of what the helper read. Run on the scratch root AND on the
+#     first quota-mounted directory of the host.
+#  2. injected (any host): the wrapper answers with made-up statvfs values and
+#     quota buffers (errno via ctypes.set_errno): hard<soft, soft<hard, valid
+#     without BLIMITS, EPERM, all-zero limits, group-only limit, statvfs
+#     smaller than the quota, cur > limit, and a riscv64 machine (os.uname
+#     with only .machine replaced); each must give exactly the expected line.
+#  3. live sanity: independent reads around the helper, up to 20 tries; a try
+#     is quiet when the two reads differ by <= 1 MiB. Judged only with >= 3
+#     quiet tries: PASS if any agrees (within 1 MiB), FAIL only if none does.
+#  Inodes (#265): a filesystem reporting f_files == 0 has no inode limit and
+#  the helper must say inodes=- (a mock, and a real such mount if any).
 TOTAL=$((TOTAL + 1))
-KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" <<'KHQ_PYEOF' 2>&1
-import ctypes, os, struct, subprocess, sys
-root, helper = sys.argv[1], sys.argv[2]
+KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" "$SUITE_TMP" <<'KHQ_PYEOF' 2>&1
+import ctypes, errno, json, os, struct, subprocess, sys, tempfile, time
+root, helper, scratch = sys.argv[1], sys.argv[2], sys.argv[3]
 mounts = []
 for line in open('/proc/self/mountinfo'):
     f = line.split()
     sep = f.index('-')
     mounts.append((f[4].replace('\\040', ' '), f[5] + ',' + (f[sep + 3] if len(f) > sep + 3 else '')))
 QOPT = ('usrquota', 'uquota', 'quota', 'grpquota', 'gquota')
+QIF_BLIMITS, QIF_ILIMITS = 1, 4
+DQ = struct.Struct('=QQQQQQQQI')          # struct if_dqblk, decoded here independently of the helper
 def mount_of(p):
     best, opts = '', ''
     for mp, o in mounts:
         if (p == mp or p.startswith(mp.rstrip('/') + '/')) and len(mp) >= len(best):
             best, opts = mp, o
     return best, any(x in opts.split(',') for x in QOPT)
-libc = ctypes.CDLL(None, use_errno=True)
+def platform_reads_quota(machine):       # tmp_headroom.py's own gate (l.90)
+    return sys.platform == 'linux' and machine in ('x86_64', 'aarch64', 'arm64')
+# The wrapper: runs the helper with os.statvfs and ctypes.CDLL(None) replaced by
+# recorders. Real mode forwards to the kernel and records what the helper asked
+# for and got; inject mode answers with made-up statvfs values and quota buffers.
+WRAP = r'''
+import ctypes, json, os, runpy, sys
+helper, d, rec_path, inj = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+rec = {'statvfs': [], 'quota': []}
+real_statvfs = os.statvfs
+class SV:
+    def __init__(self, v): self.__dict__.update(v)
+def statvfs(p):
+    if 'statvfs' in inj:
+        v = dict(inj['statvfs'])
+    else:
+        s = real_statvfs(p)
+        v = {k: getattr(s, k) for k in ('f_bavail', 'f_frsize', 'f_files', 'f_ffree', 'f_favail', 'f_blocks')}
+    rec['statvfs'].append({'path': p, 'v': v})
+    return SV(v)
+os.statvfs = statvfs
+if 'machine' in inj:
+    u = os.uname()
+    os.uname = lambda: os.uname_result((u.sysname, u.nodename, u.release, u.version, inj['machine']))
+real_cdll = ctypes.CDLL
+class Proxy:
+    def __init__(self, lib): self.lib = lib
+    def syscall(self, nr, fd, cmd, ident, buf):
+        st = os.fstat(fd)
+        qt = cmd.value & 0xff
+        e = {'nr': nr, 'dev': st.st_dev, 'ino': st.st_ino, 'type': qt, 'id': ident.value}
+        resp = inj.get('quota', {}).get(str(qt)) if 'quota' in inj else None
+        if 'quota' in inj:
+            if resp is None or 'errno' in resp:
+                err = resp['errno'] if resp else 3
+                ctypes.set_errno(err)
+                e.update(r=-1, errno=err, buf='')
+                rec['quota'].append(e)
+                return -1
+            raw = struct.pack('=QQQQQQQQI', *resp['buf'])
+            ctypes.memmove(buf, raw, len(raw))
+            ctypes.set_errno(0)
+            e.update(r=0, errno=0, buf=raw.hex())
+            rec['quota'].append(e)
+            return 0
+        r = self.lib.syscall(nr, fd, cmd, ident, buf)
+        err = ctypes.get_errno()
+        e.update(r=r, errno=err, buf=buf.raw[:72].hex())
+        rec['quota'].append(e)
+        return r
+import struct
+def cdll(name, *a, **k):
+    lib = real_cdll(name, *a, **k)
+    return Proxy(lib) if name is None else lib
+ctypes.CDLL = cdll
+sys.argv = [helper, d]
+try:
+    runpy.run_path(helper, run_name='__main__')
+finally:
+    json.dump(rec, open(rec_path, 'w'))
+'''
+def run_wrapped(d, inj):
+    fd, rp = tempfile.mkstemp(prefix="khq_rec.", dir=scratch)
+    os.close(fd)
+    try:
+        p = subprocess.run([sys.executable, '-I', '-c', WRAP, helper, d, rp, json.dumps(inj)], capture_output=True, text=True)
+        out = p.stdout.strip()
+        try:
+            rec = json.load(open(rp))
+        except ValueError:
+            rec = {'statvfs': [], 'quota': []}
+    finally:
+        os.unlink(rp)
+    kv = dict(x.split('=', 1) for x in out.split() if '=' in x)
+    return out, kv, rec, p.stderr.strip()
+def own_rule(rec):
+    # the row's own copy of the rule, applied to what the helper read
+    s = rec['statvfs'][0]['v']
+    by = s['f_bavail'] * s['f_frsize']
+    ino = s['f_favail'] if s['f_files'] else None
+    src = 'statvfs'
+    for q in rec['quota']:
+        if q['r'] != 0:
+            continue
+        bh, bs, cur, ih, isf, curi, _bt, _it, valid = DQ.unpack(bytes.fromhex(q['buf'])[:DQ.size])
+        lims = [x for x in (bh, bs) if x]
+        ilims = [x for x in (ih, isf) if x]
+        b = max(0, min(lims) * 1024 - cur) if (valid & QIF_BLIMITS) and lims else None
+        i = max(0, min(ilims) - curi) if (valid & QIF_ILIMITS) and ilims else None
+        if b is not None:
+            by, src = min(by, b), 'quota'
+        if i is not None:
+            ino, src = (i if ino is None else min(ino, i)), 'quota'
+    return by, ('-' if ino is None else str(ino)), src
+def replay(d):
+    """Leg 1: exact replay of the helper's own inputs, and proof it read the right thing."""
+    mp, has_q = mount_of(d)
+    out, kv, rec, err = run_wrapped(d, {})
+    bad = []
+    if not rec['statvfs']:
+        return ['%s: no statvfs record [%s] %s' % (d, out, err[:200])], out
+    for s in rec['statvfs']:
+        if s['path'] != d:
+            bad.append('%s: statvfs of %r, not of DIR' % (d, s['path']))
+    ds = os.stat(d)
+    if platform_reads_quota(os.uname().machine):
+        for q in rec['quota']:
+            if (q['dev'], q['ino']) != (ds.st_dev, ds.st_ino):
+                bad.append('%s: quota read on dev/ino %s/%s, not DIR\'s %s/%s' % (d, q['dev'], q['ino'], ds.st_dev, ds.st_ino))
+            want = os.geteuid() if q['type'] == 0 else os.getegid() if q['type'] == 1 else None
+            if q['id'] != want:
+                bad.append('%s: quota type %d asked for id %s, want %s' % (d, q['type'], q['id'], want))
+        if has_q and not any(q['type'] == 0 and q['r'] == 0 for q in rec['quota']):
+            bad.append('%s: quota mount but no successful USRQUOTA call' % d)
+    else:
+        if rec['quota']:
+            bad.append('%s: quota read on a platform the helper does not read quotas on' % d)
+        if 'quota:not-read-on-' not in kv.get('note', ''):
+            bad.append('%s: no quota:not-read-on note' % d)
+    by, ino, src = own_rule(rec)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != (str(by), ino, src):
+        bad.append('%s: helper said %s, its own inputs give bytes=%d inodes=%s source=%s' % (d, got, by, ino, src))
+    if has_q and src != 'quota' and any(q['r'] == 0 for q in rec['quota']):
+        pass  # a quota mount whose limits are all zero is legitimately statvfs
+    return bad, out
 def indep(d):
     s = os.statvfs(d)
     v = s.f_bavail * s.f_frsize
+    if not platform_reads_quota(os.uname().machine):
+        return v
+    libc = ctypes.CDLL(None, use_errno=True)
     for t, i in ((0, os.geteuid()), (1, os.getegid())):
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
         b = ctypes.create_string_buffer(80)
         r = libc.syscall(443, fd, ctypes.c_uint((0x800007 << 8) | t), ctypes.c_int(i), b)
         os.close(fd)
         if r == 0:
-            bh, bs, cur = struct.unpack_from('<QQQ', b.raw, 0)
+            bh, bs, cur, _ih, _is, _ci, _bt, _it, valid = DQ.unpack(b.raw[:DQ.size])
             lim = min([x for x in (bh, bs) if x] or [0])
-            if lim:
+            if lim and (valid & QIF_BLIMITS):
                 v = min(v, max(0, lim * 1024 - cur))
     return v
-def helper_kv(args):
-    out = subprocess.run([sys.executable, '-I'] + args, capture_output=True, text=True).stdout.strip()
-    return out, dict(x.split('=', 1) for x in out.split() if '=' in x)
-def leg(d):
-    mp, has_q = mount_of(d)
-    lo = indep(d)
-    out, kv = helper_kv([helper, d])
-    hi = indep(d)
-    by = int(kv.get('bytes', '-1'))
-    if has_q:
-        ok = kv.get('source') == 'quota' and min(lo, hi) <= by <= max(lo, hi)
-    else:
-        ok = kv.get('source') == 'statvfs' and by > 0
-    return ok, '%s (mount %s, quota option %s): [%s] independent %d..%d' % (d, mp, has_q, out, lo, hi)
+def live(d):
+    """Leg 3: sanity against an independent read, judged only with >= 3 quiet tries."""
+    MIB = 1 << 20
+    quiet = agree = 0
+    seen = []
+    for _ in range(20):
+        lo = indep(d)
+        p = subprocess.run([sys.executable, '-I', helper, d], capture_output=True, text=True)
+        hi = indep(d)
+        kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
+        by = int(kv.get('bytes', '-1'))
+        if abs(lo - hi) <= MIB:
+            quiet += 1
+            ok = min(lo, hi) - MIB <= by <= max(lo, hi) + MIB
+            agree += ok
+            seen.append('%d in %d..%d' % (by, lo, hi))
+            if agree and quiet >= 3:
+                break
+        time.sleep(0.1)
+    if quiet < 3:
+        return None, 'live leg not judged on %s (%d quiet tries of 20)' % (d, quiet)
+    if not agree:
+        return False, 'live: no quiet try agrees on %s: %s' % (d, '; '.join(seen[:4]))
+    return True, 'live %s: %d/%d quiet tries agree' % (d, agree, quiet)
+S0 = {'f_bavail': 1000000, 'f_frsize': 4096, 'f_files': 100, 'f_ffree': 60, 'f_favail': 50, 'f_blocks': 2000000}
+def buf(bh=0, bs=0, cur=0, ih=0, isf=0, curi=0, valid=QIF_BLIMITS | QIF_ILIMITS):
+    return {'buf': [bh, bs, cur, ih, isf, curi, 0, 0, valid]}
+ESRCH, EPERM = errno.ESRCH, errno.EPERM
+INJ = [   # name, injection, expected (bytes, inodes, source), note fragment
+    ('hard<soft', {'statvfs': S0, 'quota': {'0': buf(bh=1000, bs=2000, cur=100 * 1024), '1': {'errno': ESRCH}}}, ('921600', '50', 'quota'), 'usr:ok'),
+    ('soft<hard', {'statvfs': S0, 'quota': {'0': buf(bh=3000, bs=2000), '1': {'errno': ESRCH}}}, ('2048000', '50', 'quota'), None),
+    ('valid without BLIMITS', {'statvfs': S0, 'quota': {'0': buf(bh=1000, ih=10, curi=3, valid=QIF_ILIMITS), '1': {'errno': ESRCH}}}, ('4096000000', '7', 'quota'), None),
+    ('errno EPERM', {'statvfs': S0, 'quota': {'0': {'errno': EPERM}, '1': {'errno': ESRCH}}}, ('4096000000', '50', 'statvfs'), 'usr:EPERM,grp:ESRCH'),
+    ('all-zero limits', {'statvfs': S0, 'quota': {'0': buf(), '1': buf()}}, ('4096000000', '50', 'statvfs'), 'usr:nolimits'),
+    ('group-only limit', {'statvfs': S0, 'quota': {'0': {'errno': ESRCH}, '1': buf(bh=500)}}, ('512000', '50', 'quota'), 'grp:ok'),
+    ('statvfs smaller', {'statvfs': dict(S0, f_bavail=10), 'quota': {'0': buf(bh=1000), '1': {'errno': ESRCH}}}, ('40960', '50', 'quota'), None),
+    ('cur > lim', {'statvfs': S0, 'quota': {'0': buf(bh=10, cur=20480), '1': {'errno': ESRCH}}}, ('0', '50', 'quota'), None),
+    ('riscv64', {'statvfs': S0, 'quota': {}, 'machine': 'riscv64'}, ('4096000000', '50', 'statvfs'), 'quota:not-read-on-linux-riscv64'),
+]
 bad, notes = [], []
-ok, m = leg(root); notes.append('root ' + m); ok or bad.append(m)
+def dir_legs(d, tag):
+    b, out = replay(d)
+    bad.extend(b)
+    ok, m = live(d)
+    if ok is False:
+        bad.append(m)
+    notes.append('%s %s (mount %s, quota option %s): replay exact [%s]; %s' % (tag, d, mount_of(d)[0], mount_of(d)[1], out, m))
+dir_legs(root, 'root')
 qdir = next((mp for mp, o in mounts if any(x in o.split(',') for x in QOPT) and os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK)), None)
 if qdir and mount_of(root)[0] != qdir:
-    ok, m = leg(qdir); notes.append('QUOTA LEG RAN on ' + m); ok or bad.append(m)
+    dir_legs(qdir, 'QUOTA LEG RAN on')
 elif qdir:
     notes.append('QUOTA LEG RAN (the root itself is on quota mount %s)' % qdir)
 else:
     notes.append('quota leg not run: no quota-mounted directory on this host')
+ni = 0
+for name, inj, want, frag in INJ:
+    out, kv, rec, err = run_wrapped(root, inj)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != want:
+        bad.append('injected %s: helper said %s, want %s [%s] %s' % (name, got, want, out, err[-200:]))
+    elif frag and frag not in kv.get('note', ''):
+        bad.append('injected %s: note %r lacks %r' % (name, kv.get('note'), frag))
+    elif name == 'riscv64' and rec['quota']:
+        bad.append('injected riscv64: the helper read quotas anyway')
+    else:
+        ni += 1
+notes.append('%d/%d injected quota cases exact' % (ni, len(INJ)))
 mock = ("import os, runpy, sys\n"
         "real = os.statvfs\n"
         "class Z:\n"
@@ -6339,17 +6742,19 @@ mock = ("import os, runpy, sys\n"
         "os.statvfs = lambda p: Z(real(p))\n"
         "sys.argv = ['tmp_headroom.py', sys.argv[1]]\n"
         "runpy.run_path(%r, run_name='__main__')\n" % helper)
-out, kv = helper_kv(['-c', mock, root])
+p = subprocess.run([sys.executable, '-I', '-c', mock, root], capture_output=True, text=True)
+kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
 if kv.get('inodes') != '-':
-    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % out)
+    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % p.stdout.strip())
 else:
     notes.append('f_files=0 mock -> inodes=-')
 zero = next((mp for mp, o in mounts if os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK) and not mount_of(mp)[1]
              and (lambda s: s.f_files == 0 and s.f_blocks > 0)(os.statvfs(mp))), None)
 if zero:
-    out, kv = helper_kv([helper, zero])
+    p = subprocess.run([sys.executable, '-I', helper, zero], capture_output=True, text=True)
+    kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
     if kv.get('inodes') != '-':
-        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, out))
+        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, p.stdout.strip()))
     else:
         notes.append('real f_files=0 mount %s -> inodes=-' % zero)
 print(('BAD ' + ' || '.join(bad)) if bad else ('OK ' + '; '.join(notes)))
@@ -10580,14 +10985,16 @@ lcs_pe() {
     if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $3 "$LCS_FX/$2" -o $LCS_D/w/p.exe > $LCS_D/err 2>&1 || [ ! -f $LCS_D/w/p.exe ]; then
         lcs_bad $1 "build failed: $(grep -m1 error $LCS_D/err | cut -c1-160)"; return
     fi
-    rc=$( ( cd $LCS_D/w && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $LCS_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    rc=$( ( cd $LCS_D/w && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur LCS)" timeout -k 5 "$RUN_TEST_TIMEOUT" $LCS_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$rc" = 7 ]; then lcs_ok $1 "$2 ${3:-IR}: exits 7"; else lcs_bad $1 "$2 ${3:-IR}: want 7, got $rc"; fi
 }
+[ -z "$LCS_WINE" ] || wine_prefix_new LCS > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 lcs_pe asm_legacy_callee_saved_windows_x86_64_wine xw_r13.kr --legacy
 lcs_pe asm_legacy_rsi_rdi_windows_x86_64_wine xw_rsi.kr --legacy
 lcs_pe asm_ir_rsi_rdi_windows_x86_64_wine xw_rsi.kr ""
 lcs_pe asm_ir_rsi_rdi_both_windows_x86_64_wine xw.kr ""
 lcs_pe asm_ir_r13_windows_x86_64_wine xw_r13.kr ""
+wine_prefix_done LCS
 # lcs_codes FILE: "<n> <KIND> <REG>" per unwind code kind/register of an
 # image or object (llvm-readobj --unwind), sorted.
 lcs_codes() { llvm-readobj --unwind "$1" 2> /dev/null | grep -oE '(SAVE|PUSH)_NONVOL reg=(R13|R14|R15|RSI|RDI)' | sort | uniq -c | awk '{ print $1, $2, $3 }' | tr '\n' ' '; }
@@ -10686,6 +11093,7 @@ L1_D=$SUITE_TMP/l1rows; rm -rf $L1_D; mkdir -p $L1_D
 L1_FX="$DIR/fixtures/legacy_l1"
 L1_OR="$DIR/fixtures/obj_rows"
 L1_WINE=$(wine_path)
+[ -z "$L1_WINE" ] || wine_prefix_new L1 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 l1_ok() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
 l1_bad() { echo "FAIL: $1 ($2)"; FAIL=$((FAIL + 1)); }
 # l1_need ROW CFG...: 0 when every configuration CFG (below) can be built and
@@ -10745,7 +11153,7 @@ l1_exec() {
         x|xf) chmod +x $L1_D/bin; arch_runner x86_64; l1_status $ARCH_RUNNER $L1_D/bin ;;
         a|af) chmod +x $L1_D/bin; arch_runner arm64; l1_status $ARCH_RUNNER $L1_D/bin ;;
         r) chmod +x $L1_D/bin; l1_status $QEMU_RV32 -R 0x20000000 $L1_D/bin ;;
-        w) ( cd $L1_D && l1_status $L1_WINE ./bin.exe ) ;;
+        w) ( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./bin.exe ) ;;
     esac
 }
 # l1_row ROW WANT "SRC..." CFG...: every SRC in every CFG must exit WANT; a
@@ -10859,7 +11267,7 @@ l1_coff() {
     if [ -z "$L1_WINE" ]; then wine_na $row; return; fi
     if ! l1_win_tools; then skip_row $row "clang and lld-link needed (link the COFF object into a C caller)"; return; fi
     if ! l1_coff_link $kr $L1_D/c.exe "$@"; then l1_bad $row "$L1_WHY"; return; fi
-    got=$( cd $L1_D && l1_status $L1_WINE ./c.exe )
+    got=$( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./c.exe )
     if [ "$got" = "$want" ]; then l1_ok $row "$(basename $kr) COFF + C caller exits $got"; else l1_bad $row "$(basename $kr) COFF + C caller: want $want, got $got"; fi
 }
 
@@ -11529,7 +11937,7 @@ l1_abi() {   # l1_abi T PLATFORM(x86_64|arm64|windows)
             if [ -z "$L1_WINE" ]; then wine_na $row; continue; fi
             if ! l1_win_tools; then skip_row $row "clang and lld-link needed"; continue; fi
             if ! l1_coff_link "$L1_OR/abi_$T.kr" $L1_D/abi.exe -DMODE=$m -include "$L1_OR/abi_$T.h" "$L1_OR/abi_main_win.c"; then l1_bad $row "$L1_WHY"; continue; fi
-            got=$( cd $L1_D && l1_status $L1_WINE ./abi.exe )
+            got=$( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./abi.exe )
             if [ "$got" = 0 ]; then l1_ok $row "abi_$T MODE $m: exit 0"; else l1_bad $row "abi_$T MODE $m: want 0, got $got"; fi
         else
             l1_cobj $row $p 0 "$L1_OR/abi_$T.kr" -DMODE=$m -include "$L1_OR/abi_$T.h" "$L1_OR/abi_main_linux_$p.c"
@@ -11622,6 +12030,7 @@ for L1_S in ret_var:7 ret_ifelse:34 ret_self:36 ret_field:89 arg8:34 arg16:34 ar
     l1_trio legacy_struct_var_as_scalar_${L1_S%%:*} ${L1_S#*:} $L1_SV/${L1_S%%:*}.kr
 done
 l1_trio legacy_scalar_param_method 34 $L1_SV/scalar_param_method.kr
+wine_prefix_done L1
 rm -rf $L1_D
 
 # asm_naked_spill_warns_x86_64 (#222, a visible decision, not a fix): an
@@ -12083,11 +12492,12 @@ alr_pe_one() {
         return
     fi
     [ "$5" = 1 ] || return
-    rc=$( ( cd $ALR_T/w && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $ALR_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    rc=$( ( cd $ALR_T/w && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur ALR)" timeout -k 5 "$RUN_TEST_TIMEOUT" $ALR_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     [ "$rc" = 7 ] || printf ' %s %s: exit %s;' "$6" $2 "$rc"
     rm -f $ALR_T/w/p.exe
 }
 ALR_WINE=$(wine_path)
+[ -z "$ALR_WINE" ] || wine_prefix_new ALR > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 TOTAL=$((TOTAL + 1))
 if [ -z "$ALR_WINE" ]; then
     wine_na asm_live_across_windows_wine
@@ -12133,6 +12543,7 @@ else
         FAIL=$((FAIL + 1))
     fi
 fi
+wine_prefix_done ALR
 TOTAL=$((TOTAL + 1))
 ALR_BAD=""; ALR_N=0
 for ALR_S in out inw clob; do
@@ -12763,14 +13174,13 @@ f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively o
     if ! $KRC --arch=x86_64 --target=windows --emit=pe "$2" -o "$F1_D/a.exe" > "$F1_D/b.log" 2>&1; then
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (build: $(grep -m1 error "$F1_D/b.log"))"; rm -rf "$F1_D"; return
     fi
-    mkdir -p "$F1_D/pfx"
+    wine_prefix_new "F1_$1" > /dev/null   # one Wine prefix per row (#535), outside the row's timeout
     for F1_T in 1 2; do
-        (cd "$F1_D" && WINEPREFIX="$F1_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$F1_W" a.exe > "$F1_D/out" 2>/dev/null); F1_RC=$?
+        (cd "$F1_D" && WINEPREFIX="$(wine_prefix_cur "F1_$1")" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$F1_W" a.exe > "$F1_D/out" 2>/dev/null); F1_RC=$?
         # status 53 with no output = Wine's fresh-prefix kernel32 load race
         # (see t10_wine); one retry on a new prefix, anything else is final.
         if [ "$F1_RC" = "53" ] && [ ! -s "$F1_D/out" ] && [ "$F1_T" = "1" ]; then
-            WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$F1_D/pfx"; mkdir -p "$F1_D/pfx"; continue
+            wine_prefix_rebuild "F1_$1"; continue
         fi
         break
     done
@@ -12779,7 +13189,7 @@ f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively o
     else
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$F1_RC stdout '$(tr -d '\r' < "$F1_D/out" | tr '\n' ' ' | head -c 40)', want OK and 0)"
     fi
-    WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
+    wine_prefix_done "F1_$1"
     rm -rf "$F1_D"
 }
 for F1_N in atomic_value_reuse atomic_cas_spilled_ptr atomic_store_value_kept; do
@@ -13470,6 +13880,7 @@ TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_RAN=""; S2_SK=""
 S2_FF="-O1 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -static"
 S2_WINE=$(wine_path)
+[ -z "$S2_WINE" ] || wine_prefix_new S2 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 s2_have() { local t; for t in "$@"; do command -v $t > /dev/null 2>&1 || return 1; done; }
 s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per LEG; sets S2_WHY / S2_RAN / S2_SK
     local leg=$1 a=$2 fl=$3 lim=$4 k="$S2_F/s2_bssp.kr" exe="$S2_D/bl_$1" run="" r
@@ -13511,7 +13922,7 @@ s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per L
     if ! s2_have python3; then S2_SK="$S2_SK $leg(no python3 for the size pin)"; return; fi
     if ! r=$(python3 -I "$S2_H/s2_objcheck.py" "$S2_D/bl.o" --sizes=$D,$Z 2>&1); then S2_WHY="$S2_WHY [$leg: ${r##*$'\n'}]"; return; fi
     case $leg in
-        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && l1_status $S2_WINE ./bl.exe ) ;;
+        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && WINEPREFIX="$(wine_prefix_cur S2)" l1_status $S2_WINE ./bl.exe ) ;;
         macho_*) r=0 ;;
         *) r=$(l1_status $run "$exe") ;;
     esac
@@ -13678,10 +14089,11 @@ for s2_k in ir legacy; do
     if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=windows --emit=pe $s2_m "$S2_F/s2_routed_i32.kr" -o "$S2_D/rtw/p.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rtw/p.exe" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (build: $(grep -m1 error "$S2_D/err" | cut -c1-120))"; continue
     fi
-    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur S2)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$s2_r" = 7 ]; then PASS=$((PASS + 1)); echo "  $s2_n: PASS (connect's -1 through the IAT is negative: exit 7)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (exit $s2_r, want 7: 30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; fi
 done
+wine_prefix_done S2
 
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
@@ -18120,6 +18532,526 @@ NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
 if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
+# with a stand-in for Wine (helpers/wine_helper_check.sh --prefix): the helper
+# turns winemenubuilder off and keeps the caller's WINEDLLOVERRIDES; it logs
+# each start (the resolved WINEPREFIX) to KR_WINE_START_LOG, and does not start
+# Wine when that line cannot be written (126); a --version start in a prefix
+# that is never created leaves it uncreated; the wineserver helper never
+# writes the log; kr_wine_prefix_stop (helpers/wine/prefix.sh) stops with -k
+# then -w, and is a silent no-op with no prefix or no Wine.
+TOTAL=$((TOTAL + 1))
+WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
+WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --prefix "$WRH_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WRH_D"
+if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_refuses_home_prefix: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_refuses_home_prefix $WRH_WHY"; fi
+# kr_wine_prefix_stop returns only once the prefix's wineserver has gone, so
+# the rm -rf after it cannot race wineserver's registry save (#534): a stand-in
+# wineserver whose server lingers 0.5 s on -k must be dead when it returns.
+TOTAL=$((TOTAL + 1))
+WSW_D=$(mktemp -d "$SUITE_TMP/wsw.XXXXXX")
+WSW_WHY=$("$DIR/helpers/wine_helper_check.sh" --stop-waits "$WSW_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WSW_D"
+if [ -z "$WSW_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_prefix_stop_waits: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_stop_waits $WSW_WHY"; fi
+# wine_scripts_stop_before_rm (#534): a script under tests/ that starts Wine
+# (a code line runs helpers/wine/wine, or a variable set to it, with an
+# argument) stops its prefix's wineserver (kr_wine_prefix_stop) in its EXIT trap
+# before the trap's rm -rf, or the rm races wineserver's registry save and
+# leaves *.reg files behind; and it makes the prefix with `wineboot -i` through
+# the helper under `timeout 300` before its first timed Wine row, so no row's
+# own limit has to fit a wineboot. run_tests.sh is row wine_exit_stops_prefixes'.
+# The allow-list says why a script may differ, and each entry must still be found.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_scripts_stop_before_rm "no python3"
+else
+    WSR_O=$(python3 -B - "$DIR" <<'WSREOF' 2>&1
+import os, re, sys
+tests = sys.argv[1]
+ALLOW = {   # script: why it may keep its prefix, unstopped
+    'gates/diff_ir_legacy_stdout_win.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+    'gates/pe_unwind_fold_diff.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+}
+Q = '["\']'
+def code(line):
+    if re.match(r'\s*#', line):
+        return ''
+    return re.sub(r'\s+#\s.*$', '', line)
+found, bad = [], []
+for root, dirs, files in os.walk(tests):
+    for f in sorted(files):
+        p = os.path.join(root, f)
+        rel = os.path.relpath(p, tests)
+        if not f.endswith('.sh') or rel == 'run_tests.sh':
+            continue
+        lines = [code(l) for l in open(p, encoding='utf-8', errors='replace').read().split('\n')]
+        names = set()
+        for l in lines:
+            m = re.match(r'\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=' + Q + r'?[^"\'\s]*helpers/wine/wine' + Q + r'?(\s|$)', l)
+            if m:
+                names.add(m.group(2))
+        run = [r'helpers/wine/wine' + Q + r'?\s+[^\s|;&)]'] + [r'"\$\{?%s\}?"\s+[^\s|;&)]' % n for n in names]
+        starts = [i for i, l in enumerate(lines, 1) if any(re.search(r, l) for r in run)]
+        if not starts:
+            continue
+        found.append(rel)
+        if rel in ALLOW:
+            continue
+        why = []
+        traps = [l for l in lines if re.search(r'\btrap\b.*\bEXIT\b', l)]
+        if not any('kr_wine_prefix_stop' in t and 'rm -rf' in t and t.index('kr_wine_prefix_stop') < t.index('rm -rf')
+                   for t in traps):
+            why.append('its EXIT trap does not run kr_wine_prefix_stop before rm -rf')
+        if not any(re.search(r'^\s*\.\s+"[^"]*/helpers/wine/prefix\.sh"', l) for l in lines):
+            why.append('it does not source helpers/wine/prefix.sh')
+        boot = [i for i in starts if re.search(r'\btimeout 300\s+\S+\s+wineboot -i\b', lines[i - 1])]
+        rows = [i for i in starts if i not in boot]
+        if not boot or (rows and min(boot) > min(rows)):
+            why.append('no `timeout 300 <helper> wineboot -i` before its first Wine row (line %s)' % (min(rows) if rows else '?'))
+        if why:
+            bad.append('%s: %s' % (rel, '; '.join(why)))
+stale = sorted(set(ALLOW) - set(found))
+if stale:
+    bad.append('allow-list entries that start no Wine: %s' % ', '.join(stale))
+print('FAIL: ' + ' | '.join(bad) if bad else 'PASS (%d scripts start Wine: %s; allow-listed: %s)'
+      % (len(found), ', '.join(sorted(set(found) - set(ALLOW))) or 'none', ', '.join(sorted(ALLOW))))
+WSREOF
+)
+    case "$WSR_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_scripts_stop_before_rm: ${WSR_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_scripts_stop_before_rm ($(printf '%s' "${WSR_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
+# wine_runner_kills_group (#532): a Python runner leaves nothing of a Windows
+# program running. helpers/proc_group.run_group, through helpers/wine/wine with
+# a stand-in for Wine that starts a child (a sleep, detached from its pipes)
+# and then exits at once or outlives a 2 s limit: the child dies either way, by
+# argv and by executable=; after the timeout, and from stop_wine(), the
+# stand-in wineserver beside it gets -k then -w for exactly the run's prefix.
+# check_options.py, run through the stand-in, leaves no child and stops the
+# prefix once, at its end; check_windows.py, check_options.py and
+# check_backup.py start every program through run_group and stop the prefix
+# at exit; run without -B, their import of proc_group writes no
+# helpers/__pycache__ into the checkout.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runner_kills_group "no python3"
+else
+    WRK_D=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
+    WRK_O=$(python3 -B - "$DIR" "$WRK_D" <<'WRKEOF' 2>&1
+import os, re, shutil, subprocess, sys, time
+tests, d = sys.argv[1], sys.argv[2]
+helpers = os.path.join(tests, 'helpers')
+sys.path.insert(0, helpers)
+import proc_group
+helper = os.path.join(helpers, 'wine', 'wine')
+os.makedirs(os.path.join(d, 'bin'))
+os.makedirs(os.path.join(d, 'root'))
+stand, log, pids = os.path.join(d, 'bin', 'stand-in'), os.path.join(d, 'server.log'), os.path.join(d, 'pids')
+pfx = os.path.join(d, 'root', 'pfx')
+open(stand, 'w').write('#!/bin/bash\nsleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
+                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 10\n' % pids)
+open(os.path.join(d, 'bin', 'wineserver'), 'w').write('#!/bin/bash\necho "$* $WINEPREFIX" >> "%s"\n' % log)
+for f in ('stand-in', 'wineserver'):
+    os.chmod(os.path.join(d, 'bin', f), 0o755)
+for k in ('KR_WINE_START_LOG',):
+    os.environ.pop(k, None)
+os.environ.update(KR_WINE_REAL=stand, KR_WINE_PREFIX_ROOT=os.path.join(d, 'root'), WINEPREFIX=pfx)
+bad = []
+def alive(pid):
+    try:
+        return open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+def reset():
+    for f in (log, pids):
+        open(f, 'w').close()
+def read(f):
+    return open(f).read()
+def children(name):
+    got = [int(x) for x in read(pids).split()]
+    if not got:
+        bad.append('%s: the stand-in started no child' % name)
+    time.sleep(0.3)
+    for pid in got:
+        if alive(pid):
+            bad.append('%s: the child %d still runs' % (name, pid))
+            os.kill(pid, 9)
+STOP = '-k %s|-w %s|' % (pfx, pfx)
+for mode in ('exit', 'sleep'):
+    for how in ('argv', 'executable='):
+        name = '%s, %s' % (mode, how)
+        reset()
+        env = dict(os.environ, WRK_MODE=mode)
+        argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
+        timed = False
+        try:
+            r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+            if r.returncode != 0:
+                bad.append('%s: rc %d' % (name, r.returncode))
+        except subprocess.TimeoutExpired:
+            timed = True
+        if timed != (mode == 'sleep'):
+            bad.append('%s: timed out: %s' % (name, timed))
+        children(name)
+        got = read(log).replace('\n', '|')
+        if got != (STOP if mode == 'sleep' else ''):
+            bad.append('%s: the wineserver helper got %r, want %r' % (name, got, STOP if mode == 'sleep' else ''))
+reset()
+proc_group.stop_wine(helper)
+if read(log).replace('\n', '|') != STOP:
+    bad.append('stop_wine: the wineserver helper got %r, want %r' % (read(log), STOP))
+reset()
+proc_group.stop_wine('/bin/true')
+os.environ.pop('WINEPREFIX')
+proc_group.stop_wine(helper)
+if read(log):
+    bad.append('stop_wine for another runner, or with no WINEPREFIX: %r' % read(log))
+os.environ['WINEPREFIX'] = pfx
+# a runner through the stand-in: check_options.py with a ".exe" krc (its Wine mode)
+reset()
+r = subprocess.run([sys.executable, '-B', os.path.join(tests, 'check_options.py'), os.path.join(d, 'krc.exe'), d, helper],
+                   capture_output=True, text=True, timeout=120, env=dict(os.environ, WRK_MODE='exit'))
+if 'Traceback' in r.stderr:
+    bad.append('check_options.py: %s' % r.stderr.strip().split('\n')[-1][:120])
+children('check_options.py')
+if read(log).replace('\n', '|') != STOP:
+    bad.append('check_options.py: the wineserver helper got %r, want %r once, at its end' % (read(log), STOP))
+# the three runners: every start through run_group, the prefix stopped at exit
+for rel in ('apk/check_windows.py', 'check_options.py', 'apk/check_backup.py'):
+    src = open(os.path.join(tests, rel)).read()
+    why = []
+    if not re.search(r'^import proc_group', src, re.M):
+        why.append('does not import proc_group')
+    if not re.search(r'^atexit\.register\(proc_group\.stop_wine, ', src, re.M):
+        why.append('does not stop the prefix at exit')
+    if re.search(r'subprocess\.run\(\[\*\(?runner', src):
+        why.append('starts the runner with subprocess.run')
+    if not re.search(r'^def run\(.*\n(    .*\n)*?    r = proc_group\.run_group\(', src, re.M):
+        why.append('its run() does not use run_group')
+    # run without -B (the AL rows and test_so_apk.sh do), its import of proc_group
+    # must not write helpers/__pycache__ into the checkout: a copy of the runner and
+    # proc_group in the same layout, started with no arguments (it stops after the import)
+    s = os.path.join(d, 'pyc', rel.replace('/', '_'))
+    os.makedirs(os.path.join(s, 'tests', 'helpers')); os.makedirs(os.path.join(s, 'tests', 'apk'))
+    shutil.copy(os.path.join(tests, rel), os.path.join(s, 'tests', rel))
+    shutil.copy(os.path.join(helpers, 'proc_group.py'), os.path.join(s, 'tests', 'helpers'))
+    env = {k: v for k, v in os.environ.items() if k not in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX')}
+    r = subprocess.run([sys.executable, os.path.join(s, 'tests', rel)], capture_output=True, text=True, timeout=60, env=env)
+    if 'IndexError' not in r.stderr:
+        why.append('started with no arguments, it did not stop at sys.argv after the import: %r' % r.stderr.strip()[-120:])
+    if os.path.exists(os.path.join(s, 'tests', 'helpers', '__pycache__')):
+        why.append('imported without -B, proc_group writes helpers/__pycache__ into the checkout')
+    if why:
+        bad.append('%s: %s' % (rel, ', '.join(why)))
+print('FAIL: ' + '; '.join(bad) if bad else 'PASS (the child dies after a normal exit and after a timeout, by argv and '
+      'by executable=; -k then -w for the prefix after a timeout and from stop_wine; check_options.py through the '
+      'stand-in leaves nothing and stops once; the three runners use run_group and leave no helpers/__pycache__)')
+WRKEOF
+)
+    rm -rf "$WRK_D"
+    case "$WRK_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_runner_kills_group: ${WRK_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_runner_kills_group ($(printf '%s' "${WRK_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
+# wine_exit_stops_prefixes (#534, #532): the suite's EXIT trap and suite_abort
+# stop the wineserver of every registered Wine prefix (-k, then -w) while the
+# prefix still exists, before SUITE_TMP goes. wine_stop_all, the trap line and
+# suite_abort are taken from this file and run in a child shell whose
+# SUITE_TMP is a sandbox with two registered prefixes, through the wineserver
+# helper with a stand-in that logs each call and whether the prefix is there.
+TOTAL=$((TOTAL + 1))
+WES_D=$(mktemp -d "$SUITE_TMP/wes.XXXXXX"); WES_WHY=""
+mkdir -p "$WES_D/bin"
+printf '#!/bin/bash\nexit 0\n' > "$WES_D/bin/stand-in"
+printf '#!/bin/bash\necho "$1 ${WINEPREFIX##*/} $([ -d "$WINEPREFIX" ] && echo there || echo gone)" >> "%s/log"\n' "$WES_D" > "$WES_D/bin/wineserver"
+chmod +x "$WES_D/bin/stand-in" "$WES_D/bin/wineserver"
+WES_FN=$(sed -n '/^wine_stop_all() {/,/^}/p' "$DIR/run_tests.sh")
+WES_TRAP=$(grep '^SUITE_EXIT_TRAP="wine_stop_all; ' "$DIR/run_tests.sh")
+WES_AB=$(sed -n '/^suite_abort() {/,/^}/p' "$DIR/run_tests.sh")
+for WES_M in exit abort; do
+    WES_S="$WES_D/$WES_M/suite"; mkdir -p "$WES_S/wine/pfx/G.1" "$WES_S/wine/pfx/H.1"; : > "$WES_D/log"
+    printf '%s\n' "$WES_S/wine/pfx/G.1" "$WES_S/wine/pfx/H.1" > "$WES_S/wine/prefixes"
+    WES_END="SUMMARY_DONE=1; exit 0"; [ $WES_M = abort ] && WES_END="suite_abort 130"
+    env KR_WINE_REAL="$WES_D/bin/stand-in" KR_WINE_PREFIX_ROOT="$WES_S/wine/pfx" DIR="$WES_D/x/tests" SUITE_TMP="$WES_S" \
+        bash -c ". '$DIR/helpers/wine/prefix.sh'; $WES_FN
+$WES_AB
+SUITE_ABORT_HOOK=''; SUMMARY_DONE=0
+SUITE_EXIT_TRAP='[ \"\$SUMMARY_DONE\" = 1 ] || exit 1'
+$WES_TRAP
+trap \"\$SUITE_EXIT_TRAP\" EXIT
+$WES_END" > /dev/null 2>&1
+    WES_GOT=$(tr '\n' '|' < "$WES_D/log")
+    [ "$WES_GOT" = "-k G.1 there|-w G.1 there|-k H.1 there|-w H.1 there|" ] || WES_WHY="$WES_WHY [$WES_M: the wineserver helper got '$WES_GOT', want -k then -w for G.1 and H.1 while they exist]"
+    [ ! -e "$WES_S" ] || WES_WHY="$WES_WHY [$WES_M: SUITE_TMP is left]"
+done
+[ -n "$WES_FN" ] && [ -n "$WES_TRAP" ] && [ -n "$WES_AB" ] || WES_WHY="$WES_WHY [wine_stop_all, the EXIT trap line or suite_abort not found]"
+rm -rf "$WES_D"
+if [ -z "$WES_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_exit_stops_prefixes: PASS (the EXIT trap and suite_abort each stop both registered prefixes, -k then -w, before SUITE_TMP goes)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_exit_stops_prefixes$WES_WHY"; fi
+# wine_prefix_new_unit (#535): the prefix functions, taken from this file and
+# run in a sandbox suite with a stand-in Wine whose wineboot makes a small
+# prefix: one live clone per group; an unlisted leftover is an error, never
+# reused; the counter is anchored on the group's name; after done (or with
+# cur naming a removed clone) there is no current prefix and a start with it
+# is refused; a rebuild that fails early or partway leaves no cur, no partial
+# clone, and the next clone gets the same number; only PE files are
+# hardlinked, the rest is writable; the build runs under C.UTF-8 with the fake
+# HOME; a template file cannot be written in place (or the uid bypasses a-w:
+# not applicable, checked with a forced-writable file too); the canary sees an
+# added or removed file; a start after done is caught in the start log; a
+# dosdevices link into any of the three homes fails the build; a hung build
+# leaves nothing and later calls fail at once; .update-timestamp CRLF and
+# `disable` pass, a changed or missing wine.inf does not; a held lock is waited
+# for, a stale one fails after WINE_TMPL_WAIT; rebuilds count up, also inside
+# $(...); f1_pe_leg clones per row; wine_prefix_new writes cur only through a
+# mktemp file in cur/.
+TOTAL=$((TOTAL + 1))
+WPN_D=$(mktemp -d "$SUITE_TMP/wpn.XXXXXX")
+WPN_S=$(cat <<'WPNEOF'
+# wine_prefix_new_unit's sandbox: bash - TESTS SCRATCH. Prints PASS (...) or FAIL: ...
+DIR=$1; D=$2; RT="$DIR/run_tests.sh"; HW="$DIR/helpers/wine/wine"
+mkdir -p "$D"; D=$(cd "$D" && pwd -P)
+FNS=$(awk '/^WINE_TMPL_WAIT=/ { f = 1 } f { print } f && /^wine_starts_check\(\) \{/ { g = 1 } g && /^}$/ { exit }' "$RT")
+F1FN=$(sed -n '/^f1_pe_leg() {/,/^}/p' "$RT")
+NEWFN=$(sed -n '/^wine_prefix_new() {/,/^}/p' "$RT")
+[ -n "$FNS" ] && [ -n "$F1FN" ] && [ -n "$NEWFN" ] || { echo "FAIL: the functions were not found in run_tests.sh"; exit 0; }
+. "${HW%/wine}/prefix.sh"
+eval "$FNS"
+eval "$F1FN"
+WINE_TMPL_WAIT=2
+bad=""; legs=0; NA=""
+B() { bad="$bad; $*"; }
+# The stand-in Wine: wineboot makes a small prefix (a few PE files, the three
+# registry files, .update-timestamp as Wine writes it, dosdevices/c: and z:) and
+# records its environment; any other start is recorded with its WINEPREFIX.
+mkdir -p "$D/bin" "$D/share/wine" "$D/pbin" "$D/callerhome" "$D/passwdhome"
+: > "$D/share/wine/wine.inf"
+cat > "$D/bin/stand-in" <<'S'
+#!/bin/bash
+me=$(dirname "$0")/..
+if [ "$1" = wineboot ]; then
+    echo "LC_ALL=$LC_ALL LANG=$LANG HOME=$HOME" >> "$me/env.log"
+    m=$(cat "$me/mode" 2> /dev/null)
+    [ "$m" != hang ] || exec sleep 100
+    mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
+    for f in kernel32.dll ntdll.dll cmd.exe; do head -c 4096 /dev/urandom > "$WINEPREFIX/drive_c/windows/system32/$f"; done
+    printf '[mail]\r\n' > "$WINEPREFIX/drive_c/windows/win.ini"
+    for f in system.reg user.reg userdef.reg; do printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/$f"; done
+    case "$m" in disable) printf 'disable\r\n' ;; *) printf '%s\r\n' "$(stat -c %Y "$me/share/wine/wine.inf")" ;; esac > "$WINEPREFIX/.update-timestamp"
+    ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"; ln -s / "$WINEPREFIX/dosdevices/z:"
+    case "$m" in link:*) ln -s "${m#link:}" "$WINEPREFIX/dosdevices/d::" ;; esac
+    exit 0
+fi
+echo "$WINEPREFIX" >> "$me/ran"; echo OK
+S
+printf '#!/bin/bash\necho "$* $WINEPREFIX" >> "%s/server.log"\n' "$D" > "$D/bin/wineserver"
+printf '#!/bin/bash\necho "u:x:%s:%s::%s:/bin/sh"\n' "$(id -u)" "$(id -g)" "$D/passwdhome" > "$D/pbin/getent"
+chmod +x "$D/bin/stand-in" "$D/bin/wineserver" "$D/pbin/getent"
+export KR_WINE_REAL="$D/bin/stand-in" HOME="$D/callerhome" PATH="$D/pbin:$PATH"
+WINE_RUNNER_IS='wine (stand-in)'   # the sandbox's runner; the suite's header is its one "-quoted site (wine_fault_text_not_native_accepted)
+wine_path() { echo "$HW"; }
+GROUPS_USED=" "
+sbx() {   # a fresh sandbox suite: SUITE_TMP and the variables the suite exports
+    legs=$((legs + 1))
+    SUITE_TMP="$D/s$legs"; mkdir -p "$SUITE_TMP"/wine/{pfx,tmpl,home,cur}
+    export KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/pfx" KR_WINE_START_LOG="$SUITE_TMP/wine/starts"
+    ROOT=$(realpath -m "$SUITE_TMP/wine/pfx")
+    rm -f "$D/mode" "$D/env.log" "$D/ran"; touch -d '2026-01-02 03:04:05' "$D/share/wine/wine.inf"
+}
+cur_only() {   # LEG: cur/ holds regular files named after the groups used, nothing else
+    local f
+    for f in $(ls -A "$SUITE_TMP/wine/cur"); do
+        [ -f "$SUITE_TMP/wine/cur/$f" ] && [[ $GROUPS_USED == *" $f "* ]] || B "$1: cur/ holds '$f'"
+    done
+}
+use() { GROUPS_USED="$GROUPS_USED$* "; }
+use G F1_a F1_rowA F1_rowB
+
+# one live clone (M5); then done and new gives G.2
+sbx; P1=$(wine_prefix_new G); out=$(wine_prefix_new G 2>&1); rc=$?
+[ "$P1" = "$ROOT/G.1" ] || B "one live clone: the first clone is '$P1', want $ROOT/G.1"
+[ $rc = 1 ] && [ "$(cat "$SUITE_TMP/wine/cur/G")" = "$ROOT/G.1" ] || B "one live clone: a second new without done gave rc $rc, cur/G '$(cat "$SUITE_TMP/wine/cur/G")'"
+wine_prefix_done G; P2=$(wine_prefix_new G)
+[ "$P2" = "$ROOT/G.2" ] && [ ! -e "$P1" ] || B "one live clone: after done, new gave '$P2' (want G.2), G.1 exists: $([ -e "$P1" ] && echo yes)"
+cur_only "one live clone"
+# an unlisted leftover (M5b)
+sbx; mkdir "$ROOT/G.1"; : > "$ROOT/G.1/keep"; out=$(wine_prefix_new G 2>&1); rc=$?
+[ $rc = 1 ] && [ -e "$ROOT/G.1/keep" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] || B "leftover: rc $rc, leftover kept: $([ -e "$ROOT/G.1/keep" ] && echo yes), cur/G: $(cat "$SUITE_TMP/wine/cur/G" 2> /dev/null)"
+cur_only "leftover"
+# the counter is anchored (M5c)
+sbx; mkdir -p "$SUITE_TMP/wine/tmpl"; printf '%s\n' "$ROOT/F1_a_b.3" "$ROOT/F1_a.x" "$ROOT/F1_a.3.old" "$ROOT/F1_aX9" > "$SUITE_TMP/wine/prefixes"
+P=$(wine_prefix_new F1_a); [ "$P" = "$ROOT/F1_a.1" ] || B "anchored counter: F1_a gave '$P', want $ROOT/F1_a.1"
+cur_only "anchored counter"
+# cur after done (M19a): nothing, and a start with it is refused
+sbx; wine_prefix_new G > /dev/null; wine_prefix_done G; : > "$D/ran"
+P=$(wine_prefix_cur G); rc=$?
+out=$(WINEPREFIX="$(wine_prefix_cur G)" "$HW" x.exe 2>&1); src=$?
+[ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$P" ] && [ $rc = 1 ] && [ $src = 126 ] && [ ! -s "$D/ran" ] \
+    || B "cur after done: cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), wine_prefix_cur '$P' rc $rc, start rc $src, ran '$(head -1 "$D/ran")'"
+cur_only "cur after done"
+# cur names a directory that is gone (M19b)
+sbx; printf '%s\n' "$ROOT/G.9" > "$SUITE_TMP/wine/cur/G"; P=$(wine_prefix_cur G); rc=$?
+[ -z "$P" ] && [ $rc = 1 ] || B "cur names a missing directory: wine_prefix_cur printed '$P', rc $rc"
+rm -f "$SUITE_TMP/wine/cur/G"
+# a rebuild that fails early (the update guard, before mkdir)
+sbx; P1=$(wine_prefix_new G); touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"
+out=$(wine_prefix_rebuild G 2>&1); rc=$?; P=$(wine_prefix_cur G); prc=$?
+[ $rc = 1 ] && [ ! -e "$P1" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ $prc = 1 ] && [[ $out == *"Wine was updated during this run"* ]] \
+    || B "failed rebuild: rc $rc, old clone $([ -e "$P1" ] && echo kept), cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), '${out:0:100}'"
+cur_only "failed rebuild"
+# a clone that fails partway (M19c, M19f): a cp that fails on its second call
+sbx; wine_template_ready; mkdir -p "$D/cpbin"; : > "$D/cpn"
+printf '#!/bin/bash\necho >> "%s"\n[ "$(wc -l < "%s")" -lt 2 ] || exit 1\nexec %q "$@"\n' "$D/cpn" "$D/cpn" "$(command -v cp)" > "$D/cpbin/cp"; chmod +x "$D/cpbin/cp"
+out=$(PATH="$D/cpbin:$PATH" wine_prefix_new G 2>&1); rc=$?
+left=$(cd "$SUITE_TMP/wine/pfx" && ls -d G.* 2> /dev/null)
+[ $rc = 1 ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$left" ] && ! grep -q "/G\." "$SUITE_TMP/wine/prefixes" \
+    || B "mid-clone failure: rc $rc, cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), left '$left', prefixes '$(tr '\n' ' ' < "$SUITE_TMP/wine/prefixes")'"
+cur_only "mid-clone failure"
+P=$(wine_prefix_new G); [ "$P" = "$ROOT/G.1" ] || B "mid-clone failure: the next new gave '$P', want the same n ($ROOT/G.1)"
+# the clone: hardlinks only for PE files; the rest copied and writable (M13, M13b, M13c)
+while IFS= read -r f; do
+    case "$f" in *.dll|*.exe|*.drv|*.sys|*.ocx|*.cpl|*.acm|*.ax) ;; *) B "clone: $f is hardlinked to the template" ;; esac
+done < <(find "$P" -type f -links +1)
+for f in system.reg user.reg userdef.reg .update-timestamp drive_c/windows/win.ini; do
+    [ "$(stat -c %h "$P/$f")" = 1 ] && [ -w "$P/$f" ] || B "clone: $f has $(stat -c %h "$P/$f") links, writable: $([ -w "$P/$f" ] && echo yes || echo no)"
+done
+[ "$(stat -c %h "$P/drive_c/windows/system32/kernel32.dll")" -gt 1 ] || B "clone: kernel32.dll is not hardlinked"
+# the build's environment (M15c)
+[ "$(head -1 "$D/env.log")" = "LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME=$SUITE_TMP/wine/home" ] || B "build environment: '$(head -1 "$D/env.log")'"
+# in-place write (M13e), and its root branch with a forced-writable file (M13l)
+inplace() {   # PROBE TEMPLATE-FILE CLONE-FILE TEMPLATE MANIFEST: the in-place write leg's verdict; PROBE is
+              # the file wine_tmpl_ro_effective is asked about (the template file, or a forced-writable one)
+    case "$(stat -c %A "$2")" in *w*) echo "FAIL: the template file $2 is not read-only ($(stat -c %A "$2"))"; return 1 ;; esac
+    if ! wine_tmpl_ro_effective "$1"; then echo "not applicable: uid $(id -u) bypasses a-w; only the update guard and the canary protect the template"; return 0; fi
+    if ( printf x >> "$3" ) 2> /dev/null; then echo "FAIL: an in-place write to $3 succeeded"; return 1; fi
+    wine_canary "$4" "$5" > /dev/null || { echo "FAIL: the template changed"; return 1; }
+    echo "EACCES"
+}
+TF="$SUITE_TMP/wine/tmpl/ready/drive_c/windows/system32/kernel32.dll"
+v=$(inplace "$TF" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+case "$v" in EACCES) ;; "not applicable"*) NA=" (in-place write leg $v)" ;; *) B "in-place write: $v" ;; esac
+: > "$D/forced"; chmod u+w "$D/forced"
+v=$(inplace "$D/forced" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+case "$v" in "not applicable"*) ;; *) B "forced-writable template file: '$v', want the not-applicable text" ;; esac
+# the canary sees an added and a removed file (M13g)
+wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null || B "canary: the untouched template differs from its manifest"
+: > "$SUITE_TMP/wine/tmpl/ready/added.txt"
+wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: an added file is not seen"
+rm -f "$SUITE_TMP/wine/tmpl/ready/added.txt"; chmod u+w "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini"; mv "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini" "$D/win.ini"
+wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: a removed file is not seen"
+# use after done (M19d): a start through a path saved before done is caught in the start log
+sbx; P=$(wine_prefix_new G); WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1; wine_prefix_done G
+WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1
+v=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$ROOT" "$WINE_RUNNER_IS" 1)
+[[ $v == FAIL:*"start after done: $P"* ]] || B "use after done: the start log check says '${v:0:120}'"
+v=$(head -n 2 "$SUITE_TMP/wine/starts" | wine_starts_check /dev/stdin "$SUITE_TMP/wine/prefixes" "$ROOT" "wine (x)" 1)
+[[ $v == FAIL:*"--version prefix, want exactly one"* ]] || B "the start log check without the header's line says '${v:0:120}'"
+# the symlink rule, one leg per home (M15d, M15e, M15f); /dev/null passes
+for c in "fake home|$D/s@/wine/home/x" "caller's home|$D/callerhome/x" "passwd home|$D/passwdhome/x" "nowhere|/dev/null"; do
+    sbx; t=${c#*|}; t=${t//@/$legs}; echo "link:$t" > "$D/mode"
+    out=$(wine_template_ready 2>&1); rc=$?
+    if [ "${c%%|*}" = nowhere ]; then [ $rc = 0 ] || B "symlink to /dev/null: rc $rc '${out:0:120}'"
+    else [ $rc = 1 ] && grep -q "is under the home" "$SUITE_TMP/wine/tmpl/failed" && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] \
+        || B "symlink into the ${c%%|*}: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"; fi
+done
+# a build that hangs (M13f): killed by the limit (a timeout that turns 300 s into 2), nothing partial, and later calls fail at once
+sbx; echo hang > "$D/mode"; mkdir -p "$D/tbin"
+printf '#!/bin/bash\n[ "$1" != 300 ] || { shift; set -- 2 "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" > "$D/tbin/timeout"; chmod +x "$D/tbin/timeout"
+out=$(PATH="$D/tbin:$PATH" wine_template_ready 2>&1); rc=$?
+t0=$(date +%s%N); x=$(wine_prefix_new G 2>&1); rc2=$?; ms=$((($(date +%s%N) - t0) / 1000000))
+[ $rc = 1 ] && [ -f "$SUITE_TMP/wine/tmpl/failed" ] && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] && [ -z "$(ls -d "$SUITE_TMP"/wine/tmpl/build.* 2> /dev/null)" ] \
+    && [ $rc2 = 1 ] && [ $ms -lt 1000 ] || B "hung build: rc $rc, then rc $rc2 in $ms ms; tmpl/ holds $(ls -A "$SUITE_TMP/wine/tmpl" | tr '\n' ' ')"
+# .update-timestamp: CRLF passes (every leg above), disable passes, a changed wine.inf is refused, no wine.inf fails naming the paths
+sbx; echo disable > "$D/mode"; wine_prefix_new G > /dev/null || B ".update-timestamp 'disable': refused"
+sbx; wine_template_ready; touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"; out=$(wine_prefix_new G 2>&1)
+[ $? = 1 ] && [[ $out == *"Wine was updated during this run"* ]] || B "a changed wine.inf: new was not refused: '${out:0:100}'"
+sbx; mv "$D/share/wine/wine.inf" "$D/wine.inf.away"; WINE_INF_SYS=("$D/no/wine.inf" "$D/no/wine/wine.inf")
+out=$(wine_template_ready 2>&1); rc=$?; WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf); mv "$D/wine.inf.away" "$D/share/wine/wine.inf"
+[ $rc = 1 ] && grep -q "no wine.inf found (searched .*$D/no/wine.inf $D/no/wine/wine.inf)" "$SUITE_TMP/wine/tmpl/failed" \
+    || B "no wine.inf: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+# lock contention (M13i): a held lock is waited for, then ready is used; a lock never released fails after WINE_TMPL_WAIT
+sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; ( wine_template_ready ) & w=$!; sleep 0.5
+kill -0 $w 2> /dev/null || B "lock contention: the second caller did not wait"
+mkdir "$SUITE_TMP/wine/tmpl/ready"; wait $w; rc=$?
+[ $rc = 0 ] || B "lock contention: rc $rc once ready appeared"
+sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; out=$(timeout 10 bash -c "$(declare -f wine_template_ready wine_path); WINE_TMPL_WAIT=2; WINE_RUNNER_IS='$WINE_RUNNER_IS'; SUITE_TMP='$SUITE_TMP'; HW='$HW'; wine_template_ready" 2>&1); rc=$?
+[ $rc = 1 ] && grep -q "template lock held for more than 2 s" "$SUITE_TMP/wine/tmpl/failed" || B "a lock never released: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+# rebuild names (M13j) and a rebuild inside $(...) (M13k)
+sbx; wine_prefix_new G > /dev/null
+for n in 2 3 4; do wine_prefix_rebuild G; [ "$(wine_prefix_cur G)" = "$ROOT/G.$n" ] && [ ! -e "$ROOT/G.$((n - 1))" ] || B "rebuild $n: cur '$(wine_prefix_cur G)'"; done
+x=$(wine_prefix_rebuild G; wine_prefix_cur G)
+[ "$x" = "$ROOT/G.5" ] && [ "$(wine_prefix_cur G)" = "$x" ] && [ -d "$x" ] && [ ! -e "$ROOT/G.4" ] || B "rebuild inside \$(...): got '$x', then cur '$(wine_prefix_cur G)'"
+cur_only "rebuilds"
+# F1 names its clone after the row (M13m), through the suite's own f1_pe_leg
+sbx; printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n' > "$D/bin/krc"; chmod +x "$D/bin/krc"
+KRC="$D/bin/krc"; TOTAL=0 PASS=0 FAIL=0; : > "$D/ran"
+wine_na() { :; }
+f1_pe_leg rowA "$D/x.kr" > /dev/null; f1_pe_leg rowB "$D/x.kr" > /dev/null
+got=$(xargs -r -n1 basename < "$D/ran" | tr '\n' ' ')
+[ "$got" = "F1_rowA.1 F1_rowB.1 " ] && [ -z "$(ls -A "$ROOT")" ] || B "F1 naming: the stand-in ran in '$got' (want F1_rowA.1 F1_rowB.1), left: $(ls -A "$ROOT" | tr '\n' ' ')"
+cur_only "F1 naming"
+# structural (M19e): wine_prefix_new makes its cur temp file with mktemp in cur/ and moves it onto cur/<group>; nothing else writes under cur/
+grep -qF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' <<< "$NEWFN" || B "structural: no mktemp \"\$SUITE_TMP/wine/cur/.\$g.XXXXXX\" in wine_prefix_new"
+grep -qF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"' <<< "$NEWFN" || B "structural: no mv onto cur/\$g in wine_prefix_new"
+other=$(grep -F 'wine/cur/' <<< "$NEWFN" | grep -vF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' | grep -vF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"')
+[ -z "$other" ] || B "structural: wine_prefix_new also writes under cur/: $(tr -s ' ' <<< "$other" | tr '\n' '|')"
+if [ -n "$bad" ]; then echo "FAIL: ${bad#; }"
+else echo "PASS ($legs sandboxes: one live clone, leftover, anchored counter, cur after done / gone, failed and mid-clone rebuilds, PE-only hardlinks, C.UTF-8 + fake HOME build, in-place write, canary file set, use after done, three homes, hung build, .update-timestamp, lock, rebuild names and \$(...), F1 naming, cur temp name$NA)"; fi
+WPNEOF
+)
+WPN_O=$(bash -c "$WPN_S" wine_prefix_new_unit "$DIR" "$WPN_D/d" < /dev/null 2>&1)
+chmod -R u+w "$WPN_D" 2> /dev/null; rm -rf "$WPN_D"
+case "$WPN_O" in
+    PASS*) PASS=$((PASS + 1)); echo "  wine_prefix_new_unit: $(tail -1 <<< "$WPN_O")" ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_new_unit ($(printf '%s' "${WPN_O#FAIL: }" | tr '\n' '|' | cut -c1-700))" ;;
+esac
+# wine_group_stop_kills_orphans (#532), with real Wine: a Windows program's
+# child outlives a normal exit (`cmd /c start /b sleeper.exe` returns at once;
+# sleeper.exe busy-waits for 120 s), and wine_prefix_done ends it: afterwards
+# no process has the group's prefix in its environment. If one survives, the
+# row fails and then kills what it started itself (by PID: the processes whose
+# WINEPREFIX is this row's clone), so a failing run leaves nothing behind.
+TOTAL=$((TOTAL + 1))
+WGS_WINE=$(wine_path)
+if [ -z "$WGS_WINE" ]; then wine_na wine_group_stop_kills_orphans
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_group_stop_kills_orphans "the native runner starts no Wine"
+else
+    WGS_D=$(mktemp -d "$SUITE_TMP/wgs.XXXXXX"); WGS_WHY=""; WGS_SL=""
+    printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 120000000000 { }\n    exit(0)\n}\n' > "$WGS_D/sleeper.kr"
+    wgs_pids() {   # PREFIX: the PIDs of this user's processes whose environment has WINEPREFIX=PREFIX
+        local f p
+        for f in /proc/[0-9]*/environ; do
+            { tr '\0' '\n' < "$f"; } 2> /dev/null | grep -qxF "WINEPREFIX=$1" || continue
+            p=${f#/proc/}; echo "${p%/environ}"
+        done
+    }
+    if ! $KRC --arch=x86_64 --target=windows --emit=pe "$WGS_D/sleeper.kr" -o "$WGS_D/sleeper.exe" > "$WGS_D/b.log" 2>&1; then
+        WGS_WHY=" (build: $(grep -m1 error "$WGS_D/b.log" | cut -c1-100))"
+    elif ! WGS_P=$(wine_prefix_new WGS); then
+        WGS_WHY=" (no Wine prefix: wine_prefix_new failed)"
+    else
+        (cd "$WGS_D" && WINEPREFIX="$(wine_prefix_cur WGS)" WINEDEBUG=-all timeout 60 "$WGS_WINE" cmd /c start /b sleeper.exe < /dev/null > /dev/null 2>&1); WGS_RC=$?
+        for WGS_I in $(seq 50); do
+            for WGS_X in $(wgs_pids "$WGS_P"); do grep -qa 'sleeper\.exe' "/proc/$WGS_X/cmdline" 2> /dev/null && WGS_SL="$WGS_SL $WGS_X"; done
+            [ -n "$WGS_SL" ] && break; sleep 0.2
+        done
+        [ -n "$WGS_SL" ] || WGS_WHY=" (inconclusive: sleeper.exe was not running after cmd /c start /b, rc $WGS_RC)"
+        wine_prefix_done WGS
+        sleep 0.3
+        WGS_LEFT=$(wgs_pids "$WGS_P" | tr '\n' ' ')
+        if [ -n "$WGS_LEFT" ]; then
+            WGS_WHY="$WGS_WHY (processes of the prefix outlived wine_prefix_done:$(for WGS_X in $WGS_LEFT; do printf ' %s' "$(tr '\0' ' ' < "/proc/$WGS_X/cmdline" 2> /dev/null | cut -c1-50)"; done))"
+            if [ -d "$WGS_P" ]; then WINEPREFIX="$WGS_P" "$DIR/helpers/wine/wineserver" -k > /dev/null 2>&1; WINEPREFIX="$WGS_P" "$DIR/helpers/wine/wineserver" -w > /dev/null 2>&1; fi
+            kill -9 $(wgs_pids "$WGS_P") 2> /dev/null
+            rm -rf "$WGS_P"
+        fi
+    fi
+    rm -rf "$WGS_D"
+    if [ -z "$WGS_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_group_stop_kills_orphans: PASS (sleeper.exe, left running by cmd /c start /b, ended by wine_prefix_done; no process of the prefix left)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_group_stop_kills_orphans$WGS_WHY"; fi
+fi
 rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
@@ -19162,6 +20094,7 @@ rm -f "$PIS_SRC" "$PIS_BIN"
 # $KR_WINE / wine (exit 7 = all checks passed). Native Windows x86_64 and ARM64
 # execution is pinned in .github/workflows/ci.yml.
 PDL_WINE=$(wine_path)
+[ -z "$PDL_WINE" ] || wine_prefix_new PDL > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 PDL_EXE=$SUITE_TMP/krc_pe_dynload_$$.exe
 for pdl_mode in "ir:" "legacy:--legacy"; do
     pdl_tag="${pdl_mode%%:*}"
@@ -19174,7 +20107,7 @@ for pdl_mode in "ir:" "legacy:--legacy"; do
         FAIL=$((FAIL + 1))
         echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (compile failed)"
     else
-        WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
+        WINEPREFIX="$(wine_prefix_cur PDL)" WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
         if [ "$PDL_RC" = "7" ]; then
             PASS=$((PASS + 1))
             echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: PASS"
@@ -19184,6 +20117,7 @@ for pdl_mode in "ir:" "legacy:--legacy"; do
         fi
     fi
 done
+wine_prefix_done PDL
 TOTAL=$((TOTAL + 1))
 rm -f "$PDL_EXE"
 if $KRC --arch=arm64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1 && [ -s "$PDL_EXE" ]; then
@@ -19764,25 +20698,26 @@ rwi_refuses win_import_float_return_refused win_import_float_ret.kr \
 #     not that a strict loader would bind every name.
 TOTAL=$((TOTAL + 1))
 RWI_WINE="$(wine_path)"
+[ -z "$RWI_WINE" ] || wine_prefix_new RWI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 if [ -z "$RWI_WINE" ] || [ ! -x "$RWI_WINE" ]; then
     wine_na win_import_runs_under_wine
 else
     RWI_WHY=""
-    mkdir -p "$RWI_DIR/run" "$RWI_DIR/pfx"
+    mkdir -p "$RWI_DIR/run"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/win_iat_abi.kr" -o "$RWI_DIR/run/abi.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY abi:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/user_send.kr" -o "$RWI_DIR/run/us.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY user_send:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/os_prune.kr" -o "$RWI_DIR/run/osp.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY os_prune:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/win_import_prefix.kr" -o "$RWI_DIR/run/pfx.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY prefix:no-build"
     if [ -z "$RWI_WHY" ]; then
-        RWI_OUT=$(cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$RWI_WINE" abi.exe 2>/dev/null); RWI_RC=$?
+        RWI_OUT=$(cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$RWI_WINE" abi.exe 2>/dev/null); RWI_RC=$?
         [ "$RWI_RC" = "42" ] || RWI_WHY="$RWI_WHY abi:status-$RWI_RC"
         echo "$RWI_OUT" | grep -q '^routed-ok' || RWI_WHY="$RWI_WHY abi:no-stdout"
         [ "$(od -An -c "$RWI_DIR/run/kr_win_iat_abi.tmp" 2>/dev/null | tr -d ' \n')" = 'routed\n' ] || RWI_WHY="$RWI_WHY abi:file-wrong"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" us.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" us.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "6" ] || RWI_WHY="$RWI_WHY user_send:status-$RWI_RC"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" osp.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" osp.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "0" ] || RWI_WHY="$RWI_WHY os_prune:status-$RWI_RC"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" pfx.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" pfx.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "9" ] || RWI_WHY="$RWI_WHY prefix:status-$RWI_RC"
     fi
     if [ -z "$RWI_WHY" ]; then
@@ -19791,11 +20726,7 @@ else
         FAIL=$((FAIL + 1)); echo "  win_import_runs_under_wine: FAIL ($RWI_WHY )"
     fi
 fi
-# Wine's server keeps writing into the prefix after the last process exits;
-# wait for it (wineserver -w) so the scratch dir can be removed.
-if [ -n "$RWI_WINE" ] && [ -x "$(dirname "$RWI_WINE")/wineserver" ]; then
-    WINEPREFIX="$RWI_DIR/pfx" "$(dirname "$RWI_WINE")/wineserver" -w > /dev/null 2>&1
-fi
+wine_prefix_done RWI   # its wineserver stopped and waited for, the clone removed
 rm -rf "$RWI_DIR"
 
 # syscall_raw on Windows (win_syscall_raw_refused, codegen.kr). Windows has a
@@ -20263,6 +21194,7 @@ done
 # The minimal images RUN: WSAStartup succeeds and BCryptGenRandom fills 16 bytes (each exits 7) -- natively under
 # G-WIN, else Wine. The arm64 images run on CI's windows-11-arm (ci.yml).
 MI_WINE=$(wine_path)
+[ -z "$MI_WINE" ] || wine_prefix_new MI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
     set -- $MI_R
     for MI_M in "" --legacy; do
@@ -20273,7 +21205,7 @@ for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
         if ! krc_raw --arch=x86_64 --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
             FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
         fi
-        MI_RC=$( ( cd "$MI_DIR/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+        MI_RC=$( ( cd "$MI_DIR/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur MI)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
         if [ "$MI_RC" = 7 ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (exit 7)"
         else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (exit $MI_RC, want 7)"; fi
     done
@@ -20334,7 +21266,7 @@ for MI_M in "" --legacy; do
     if ! krc_raw --arch=x86_64 --target=windows --emit=pe $MI_M "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
         FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
     fi
-    MI_O=$( cd "$MI_DIR/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null 2> /dev/null; echo "rc=$?" )
+    MI_O=$( cd "$MI_DIR/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur MI)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null 2> /dev/null; echo "rc=$?" )
     MI_RC=${MI_O##*rc=}; MI_L=$(printf '%s\n' "$MI_O" | tr -d '\r' | grep -m1 '^cpus=')
     MI_WHY=""
     [ "$MI_RC" = 0 ] || MI_WHY="$MI_WHY exit $MI_RC (3 LPI, 4 Get, 5 Set, 6 Get again, 7 masks differ; else the image did not load)"
@@ -20377,6 +21309,7 @@ rm -f "$MI_DIR/o.exe"
 krc_raw --arch=x86 --emit=pe "$MI_DIR/x5.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 && [ -s "$MI_DIR/o.exe" ] || MI_WHY="$MI_WHY x5: std/win32.kr with nothing called does not build;"
 if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (3 calls and 1 fn_addr refused at the declaration; std/win32.kr imports)"
 else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
+wine_prefix_done MI
 rm -rf "$MI_DIR"
 
 # #255: the inliner's rotation matcher wrote a leftover debug line, "[rot] init1 not BinOp", to stderr for any
@@ -20579,31 +21512,32 @@ fi
 
 # A Windows krc gets its arguments in the ANSI code page; what goes into the APK is taken from the UTF-16 command line.
 AL_W=$(wine_path)
+[ -z "$AL_W" ] || wine_prefix_new AL > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 for AL_V in x86_64 x86; do
     TOTAL=$((TOTAL + 1)); AL_WHY=""
     if [ -z "$AL_W" ]; then wine_na "apk_windows_text_$AL_V"
     elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_windows_text_$AL_V" "needs python3"
     else
         krc_raw --arch=$AL_V --target=windows --emit=pe "$DIR/../src/main.kr" -o "$AL_DIR/krc.exe" > "$AL_DIR/err" 2>&1
-        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "apk_windows_text_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
     TOTAL=$((TOTAL + 1)); AL_WHY=""
     if [ -z "$AL_W" ]; then wine_na "unknown_option_refused_windows_$AL_V"
     elif ! command -v python3 > /dev/null 2>&1; then skip_row "unknown_option_refused_windows_$AL_V" "needs python3"
     else
-        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/check_options.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/check_options.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "unknown_option_refused_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
     TOTAL=$((TOTAL + 1)); AL_WHY=""
     if [ -z "$AL_W" ]; then wine_na "apk_backup_windows_$AL_V"
     elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_backup_windows_$AL_V" "needs python3"
     else
-        WINEPREFIX="$AL_DIR/pfx" WINEDEBUG=-all python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc.exe" "$AL_DIR" --like "$KRC_RAW_CC" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc.exe" "$AL_DIR" --like "$KRC_RAW_CC" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
         ap_row "apk_backup_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
     fi
 done
-[ -z "$AL_W" ] || [ ! -x "$(dirname "$AL_W")/wineserver" ] || WINEPREFIX="$AL_DIR/pfx" "$(dirname "$AL_W")/wineserver" -k > /dev/null 2>&1
+wine_prefix_done AL
 rm -rf "$AL_DIR"
 
 echo ""
@@ -38811,6 +39745,7 @@ else
 fi
 # Wine helpers (shared by the smoke run row and the Wine rows below).
 LOG_WINE="$(wine_path)"
+[ -z "$LOG_WINE" ] || wine_prefix_new LOG > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 # stderr is KEPT (log_errtail shows it in a FAIL). One retry of exactly "status
 # 53 with empty stdout" -- Wine's "could not load kernel32.dll, status
 # c0000135": a prefix whose initialisation did not complete (seen only inside
@@ -38819,12 +39754,11 @@ LOG_WINE="$(wine_path)"
 # it is recorded in $LOG_D/retried53 so the PASS text says so (log_note).
 log_wine() {
     local out rc
-    out=$(cd "$LOG_D" && WINEPREFIX="$LOG_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
+    out=$(cd "$LOG_D" && WINEPREFIX="$(wine_prefix_cur LOG)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
     if [ "$rc" = "53" ] && [ -z "$out" ]; then
         cp "$LOG_D/wine.err" "$LOG_D/wine.err.53" 2>/dev/null; touch "$LOG_D/retried53"
-        WINEPREFIX="$LOG_D/pfx" "$(dirname "$LOG_WINE")/wineserver" -k > /dev/null 2>&1
-        rm -rf "$LOG_D/pfx"; mkdir -p "$LOG_D/pfx"
-        out=$(cd "$LOG_D" && WINEPREFIX="$LOG_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
+        wine_prefix_rebuild LOG   # on disk: also seen by the callers' next $(log_wine ...)
+        out=$(cd "$LOG_D" && WINEPREFIX="$(wine_prefix_cur LOG)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
     fi
     printf '%s\n' "$out"
     return $rc
@@ -38953,7 +39887,6 @@ TOTAL=$((TOTAL + 1))
 if [ -z "$LOG_WINE" ] || [ ! -x "$LOG_WINE" ]; then
     wine_na smoke_pe_runs_under_wine
 else
-    mkdir -p "$LOG_D/pfx"
     LOG_WHY=""; LOG_N=0
     rm -f "$LOG_D/retried53"
     for LOG_F in "$DIR"/smoke/*.kr; do
@@ -38994,7 +39927,6 @@ if [ -z "$LOG_WINE" ] || [ ! -x "$LOG_WINE" ]; then
         wine_na "$LOG_R"
     done
 else
-    mkdir -p "$LOG_D/pfx"
     printf 'fn main() { println("hello-krbo")\n    exit(7) }\n' > "$LOG_D/h.kr"
     LOG_WHY=""
     "$LOG_KRC" "$LOG_D/h.kr" -o "$LOG_D/h.krbo" > /dev/null 2>&1 || LOG_WHY="$LOG_WHY no-krbo"
@@ -39045,10 +39977,8 @@ else
     else
         FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_clean_on_windows ($LOG_WHY ; wine stderr tail: $(log_errtail))"
     fi
-    if [ -x "$(dirname "$LOG_WINE")/wineserver" ]; then
-        WINEPREFIX="$LOG_D/pfx" "$(dirname "$LOG_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
+wine_prefix_done LOG
 rm -rf "$LOG_D"
 
 rm -rf "$G18L_D"
@@ -39530,6 +40460,7 @@ else
     ALI_OTHER=arm64; ALI_QEMU="$(qemu_bin aarch64)"
 fi
 ALI_WINE="$(wine_path)"
+[ -z "$ALI_WINE" ] || wine_prefix_new ALI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 ali_check() {   # <row> <rc> <stdout file>
     if [ "$2" = "0" ] && [ "$(tr -d '\r' < "$3")" = "OK" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
     else FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$2 -- the failing check's number -- stdout '$(tr -d '\r' < "$3" | head -c 40)')"; fi
@@ -39548,20 +40479,18 @@ TOTAL=$((TOTAL + 1))
 if [ -z "$ALI_WINE" ]; then
     wine_na alias_byte_addr_windows_wine
 elif "$DIR/../build/krc2" --arch=x86_64 --target=windows --emit=pe "$ALI_FX" -o "$ALI_D/a.exe" > "$ALI_D/b.log" 2>&1; then
-    mkdir -p "$ALI_D/pfx"
     for ALI_T in 1 2; do
-        (cd "$ALI_D" && WINEPREFIX="$ALI_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$ALI_WINE" a.exe > "$ALI_D/out" 2>/dev/null); ALI_RC=$?
+        (cd "$ALI_D" && WINEPREFIX="$(wine_prefix_cur ALI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$ALI_WINE" a.exe > "$ALI_D/out" 2>/dev/null); ALI_RC=$?
         # status 53 with no output = Wine's fresh-prefix kernel32 load race
         # (see t10_wine); one retry on a new prefix, anything else is final.
         if [ "$ALI_RC" = "53" ] && [ ! -s "$ALI_D/out" ] && [ "$ALI_T" = "1" ]; then
-            WINEPREFIX="$ALI_D/pfx" "$(dirname "$ALI_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$ALI_D/pfx"; mkdir -p "$ALI_D/pfx"; continue
+            wine_prefix_rebuild ALI; continue
         fi
         break
     done
     ali_check alias_byte_addr_windows_wine "$ALI_RC" "$ALI_D/out"
-    WINEPREFIX="$ALI_D/pfx" "$(dirname "$ALI_WINE")/wineserver" -k > /dev/null 2>&1
 else FAIL=$((FAIL + 1)); echo "FAIL: alias_byte_addr_windows_wine (build: $(grep -m1 error "$ALI_D/b.log"))"; fi
+wine_prefix_done ALI
 # --- Windows I/O builtins report failure and map std fds (#136 #138 #145 #162
 # #163 #165 #167 #168 #170 #171) ------------------------------------------------
 # On Windows, read/file_read, file_size, write and file_write return the count,
@@ -39579,6 +40508,7 @@ WFE_D=$(mktemp -d $SUITE_TMP/krwfe_XXXXXX)
 WFE_FX="$DIR/fixtures"
 WFE_KRC="$DIR/../build/krc2"
 WFE_WINE="$(wine_path)"
+[ -z "$WFE_WINE" ] || wine_prefix_new WFE > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 WFE_QEMU="$(qemu_bin aarch64)"
 WFE_SHAPE="$DIR/helpers/win_file_err_shape.py"
 # Lines the Windows rows do not compare (none: every probe is compared).
@@ -39612,16 +40542,14 @@ wfe_cmp() {
 # one retry on a rebuilt prefix; anything else is final.
 wfe_wine() {
     local t rc
-    mkdir -p "$WFE_D/pfx"
     for t in 1 2; do
         case "$2" in
-            none)   (cd "$WFE_D" && WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < /dev/null > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
-            file:*) (cd "$WFE_D" && WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < "${2#file:}" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
-            pipe:*) (cd "$WFE_D" && printf '%s' "${2#pipe:}" | WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            none)   (cd "$WFE_D" && WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < /dev/null > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            file:*) (cd "$WFE_D" && WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < "${2#file:}" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            pipe:*) (cd "$WFE_D" && printf '%s' "${2#pipe:}" | WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
         esac
         if [ "$rc" = "53" ] && [ ! -s "$WFE_D/wine.out" ] && [ "$t" = "1" ]; then
-            WINEPREFIX="$WFE_D/pfx" "$(dirname "$WFE_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$WFE_D/pfx"; mkdir -p "$WFE_D/pfx"; continue
+            wine_prefix_rebuild WFE; continue
         fi
         break
     done
@@ -39759,7 +40687,7 @@ else
         *) wfe_bad runner_missing_krbo_is_an_error "rc=$WFE_RC stderr '$(echo "$WFE_O" | head -c 80)'" ;;
     esac
 fi
-[ -n "$WFE_WINE" ] && WINEPREFIX="$WFE_D/pfx" "$(dirname "$WFE_WINE")/wineserver" -k > /dev/null 2>&1
+wine_prefix_done WFE
 rm -rf "$WFE_D"
 # A return type and a slice element type have no runtime width on hosted
 # targets (a `-> u8` return is not truncated; `[u8] d` and `[foo] d` index
@@ -39949,10 +40877,14 @@ rm -rf "$ALI_D"
 # argv_leafrun.kr runs the SAME tables on them under qemu-aarch64. The
 # expected files are hand-written (UCRT rules), shared by both arches.
 C7_D=$SUITE_TMP/krc_c7_$$
-mkdir -p "$C7_D/run" "$C7_D/pfx" "$C7_D/pfxja"
+mkdir -p "$C7_D/run"
 C7_FX="$DIR/fixtures"
 C7_KRC="$DIR/../build/krc2"
 C7_WINE="$(wine_path)"
+# Two Wine prefixes (#535), both clones of the run's template (built under
+# C.UTF-8): C7JA's rows run with the Japanese locale, which sets the ANSI code
+# page; their outputs are those of a fresh ja_JP prefix (measured).
+[ -z "$C7_WINE" ] || { wine_prefix_new C7 > /dev/null; wine_prefix_new C7JA > /dev/null; }
 C7_QEMU="$(qemu_bin aarch64)"
 c7_ok() { PASS=$((PASS + 1)); echo "  $1: PASS${2:+ ($2)}"; }
 c7_bad() { FAIL=$((FAIL + 1)); echo "  $1: FAIL ($2 )"; }
@@ -39971,16 +40903,16 @@ c7_skip() { skip_row "$1" "$2"; }
 #    and a launch failure the program causes (a wrong path, a line Windows
 #    refuses) repeats on all 3 tries and the row fails on the 124.
 # c7_wine <out> <err> <prog> <args...>: status of the last try. The prefix is
-# $C7_D/pfx, or $C7_D/pfxja under C7_JA=1 -- there with the Japanese locale,
+# group C7's, or group C7JA's under C7_JA=1 -- there with the Japanese locale,
 # so Wine's ANSI code page is 932 (Shift-JIS; checked from inside by
 # argv_cpinfo.exe before any row relies on it).
 c7_wine() {
     local o="$1" e="$2" t rc; shift 2
     for t in 1 2 3; do
         if [ "${C7_JA:-0}" = "1" ]; then
-            (cd "$C7_D/run" && LC_ALL=ja_JP.UTF-8 LANG=ja_JP.UTF-8 WINEPREFIX="$C7_D/pfxja" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
+            (cd "$C7_D/run" && LC_ALL=ja_JP.UTF-8 LANG=ja_JP.UTF-8 WINEPREFIX="$(wine_prefix_cur C7JA)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
         else
-            (cd "$C7_D/run" && WINEPREFIX="$C7_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
+            (cd "$C7_D/run" && WINEPREFIX="$(wine_prefix_cur C7)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
         fi
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         return $rc
@@ -40774,11 +41706,9 @@ else
     else
         c7_bad c7_exec_argv_roundtrip_cp932_wine "first difference$C7_ACPWHY: $(diff -a "$C7_D/wr932.out" "$C7_FX/argv_roundtrip_cp932.expected" | head -3 | cut -c1-80 | tr '\n' '|')"
     fi
-    if [ -x "$(dirname "$C7_WINE")/wineserver" ]; then
-        WINEPREFIX="$C7_D/pfx" "$(dirname "$C7_WINE")/wineserver" -w > /dev/null 2>&1
-        WINEPREFIX="$C7_D/pfxja" "$(dirname "$C7_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
+wine_prefix_done C7
+wine_prefix_done C7JA
 rm -rf "$C7_D"
 
 # --- Task 10: std/sys.kr, std/args.kr, std/win32.kr, Unix backend (spec C2, C3 unix, C5) --
@@ -40789,10 +41719,11 @@ rm -rf "$C7_D"
 # other one (arch_runner; a counted SKIP without it), Windows slices under
 # Wine for the C7 convergence (step 3b).
 T10_D=$SUITE_TMP/krc_t10_$$
-mkdir -p "$T10_D/pfx"
+mkdir -p "$T10_D"
 T10_FX="$DIR/fixtures"
 T10_KRC="$DIR/../build/krc2"
 T10_WINE="$(wine_path)"
+[ -z "$T10_WINE" ] || wine_prefix_new T10 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 # t10_pfx <arch>: the runner prefix for an <arch> binary (arch_runner), on
 # stdout -- empty when native. Callers check arch_runner first and skip the row
 # when it fails.
@@ -40842,12 +41773,11 @@ t10_wine() {
     local o="$1" e="$2" t rc r53=0; shift 2
     T10_RETRY53=0
     for t in 1 2 3; do
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
             r53=1; T10_RETRY53=1; cp "$e" "$e.53" 2>/dev/null
-            WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$T10_D/pfx"; mkdir -p "$T10_D/pfx"
+            wine_prefix_rebuild T10
             continue
         fi
         return $rc
@@ -41017,9 +41947,6 @@ else
     else
         t10_bad sys_args_legacy_sentinel_reads_as_no_arguments_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
     fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 # --- Task 11: the Windows backend of std/sys.kr (spec C3 Windows, C5 win32.kr) --
 # win32.kr owns every Win32 extern (`_kr_w32_<Export>`), the Winsock
@@ -41149,9 +42076,6 @@ else
         fi
     else
         t10_bad sys_send_epipe_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
-    fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 
@@ -43632,7 +44556,7 @@ peu_wine_fault() {
     fi
     t10_wine "$T10_D/win.out" "$T10_D/win.err" peu_w.exe; rc=$?
     got=$(tr -d '\r' < "$T10_D/win.out")
-    (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_w.exe > /dev/null 2> "$T10_D/peu_w.trace")
+    (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_w.exe > /dev/null 2> "$T10_D/peu_w.trace")
     ch=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_w.trace" "$T10_D/peu_w.lst" "$walk" 2>&1 | tail -1)
     ck=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_w.exe" --listing "$T10_D/peu_w.lst" 2>&1)
     if [ "$(grep -c ': PASS' <<< "$ck")" = 9 ]; then ck="checker C0-C6 + C3b + C4b PASS"
@@ -43697,7 +44621,10 @@ done
 #    exits 2 (input error) on a log whose runner header says wine, has none, or
 #    repeats the native header after a row, and not on a log with the native
 #    header; (d) run_tests.sh prints the runner header at exactly one site, in
-#    its preamble, and no other file under tests/ but native_judge.py spells it.
+#    its preamble, and no other file under tests/ but native_judge.py spells it;
+#    (e) the header's `wine --version` passes the never-created prefix
+#    WINEPREFIX="$SUITE_TMP/wine/pfx/.version", and with Wine as the runner the
+#    header names a version: it does not read `wine ()` (a refused start).
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_unwind_chain_formats "no python3"
 else
@@ -43763,9 +44690,9 @@ fi
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_fault_text_not_native_accepted "no python3"
 else
-    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" <<'WFNEOF' 2>&1
+    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" "$WINE_RUNNER_IS" <<'WFNEOF' 2>&1
 import os, re, shutil, subprocess, sys
-tests, d = sys.argv[1], sys.argv[2]
+tests, d, runner_is = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(d, exist_ok=True)
 sys.path.insert(0, os.path.join(tests, 'windows'))
 import native_judge
@@ -43828,9 +44755,16 @@ for root, dirs, files in os.walk(tests):
             others.append(os.path.relpath(p, tests))
 if others:
     bad.append('(d) also spelled in %s' % ', '.join(sorted(others)[:5]))
+vers = [i for i, l in enumerate(rt, 1) if re.match(r'^\s*WINE_RUNNER_IS="wine \(', l)]
+if len(vers) != 1 or 'WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version' not in rt[vers[0] - 1]:
+    bad.append('(e) the header\'s wine --version (lines %s) does not pass WINEPREFIX="$SUITE_TMP/wine/pfx/.version"' % vers)
+if runner_is == 'wine ()':
+    bad.append('(e) the runner header reads "wine ()": the header\'s wine --version gave nothing')
 shutil.rmtree(d)
 print('FAIL: ' + '; '.join(bad) if bad else 'PASS (4 Wine-mode failure texts rejected by the fault rule, the native '
-      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site)')
+      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site, '
+      'its --version in the never-created prefix pfx/.version%s)' % (
+          ', header %s' % runner_is if runner_is.startswith('wine (') else ''))
 WFNEOF
 )
     case "$WFN_O" in
@@ -44733,7 +45667,7 @@ else
         PEU_O=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_x.exe" --listing "$T10_D/peu_x.lst" --rules C1 2>&1)
         [[ "$PEU_O" == "C1: FAIL no exception directory"* ]] || PEU_WHY="$PEU_WHY $PEU_B:C1 '$PEU_O';"
         if [ -n "$T10_WINE" ]; then
-            (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_x.exe > /dev/null 2> "$T10_D/peu_x.trace")
+            (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_x.exe > /dev/null 2> "$T10_D/peu_x.trace")
             PEU_CH=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_x.trace" "$T10_D/peu_x.lst" "$PEU_WALK" 2>&1 | tail -1)
             # Wine 10 faults on in ntdll until a stack overflow and writes
             # ~4.8 GB of trace per table-less image (#339): gone at once, so a
@@ -44799,9 +45733,6 @@ else
     fi
     t12_wine std_together_windows_wine "$T10_FX/std_together.kr" "OK" 0
     t12_wine net_user_names_windows_wine "$T10_FX/net_user_names.kr" "OK" 0
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 
 # --- arsh Stage 1b: files and environment in std (profiles spec S1, S2, S6) ---
@@ -44873,11 +45804,11 @@ else
        && $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/sys_lasterr.kr" -o "$T10_D/sys_lasterr.exe" >> "$T10_D/w.log" 2>&1; then
         printf 'held' > "$T10_D/held.txt"
         : > "$T10_D/hold.out"
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" w32_hold.exe held.txt 0 5 > "$T10_D/hold.out" 2> "$T10_D/hold.err") &
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" w32_hold.exe held.txt 0 5 > "$T10_D/hold.out" 2> "$T10_D/hold.err") &
         S1B_HP=$!
         S1B_I=0
         while [ "$S1B_I" -lt 600 ] && ! tr -d '\r' < "$T10_D/hold.out" | grep -q '^held$'; do sleep 0.1; S1B_I=$((S1B_I + 1)); done
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" sys_lasterr.exe no-such-file.txt held.txt > "$T10_D/win.out" 2> "$T10_D/win.err"); T10_RC=$?
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" sys_lasterr.exe no-such-file.txt held.txt > "$T10_D/win.out" 2> "$T10_D/win.err"); T10_RC=$?
         kill "$S1B_HP" 2>/dev/null; wait "$S1B_HP" 2>/dev/null
         S1B_GOT=$(tr -d '\r' < "$T10_D/win.out")
         if [ "$T10_RC" = "0" ] && [ "$S1B_GOT" = $'missing 2\nheld 16' ]; then
@@ -44887,11 +45818,6 @@ else
         fi
     else
         t10_bad sys_last_errno_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
-    fi
-    # The block above started a wineserver in $T10_D/pfx AFTER the Task 12
-    # block waited its own out: wait for this one too, before rm -rf "$T10_D".
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 
@@ -45004,9 +45930,6 @@ else
     else
         t10_bad sys_connect_timeout_refused_is_an_error_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
         TOTAL=$((TOTAL + 1)); t10_bad sys_connect_timeout_black_hole_times_out_windows_wine "build failed"
-    fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 # --- sys_net_ifaces: the IPv4 interface list (arsh per-interface discovery) ---
@@ -45319,11 +46242,9 @@ else
     if [ -n "$NIF_M" ]; then t10_wine "$T10_D/win.out" "$T10_D/win.err" sys_ifaces.exe "$NIF_M"; tr -d '\r' < "$T10_D/win.out" > "$T10_D/nif-tr"; fi
     t10_wine "$T10_D/win.out" "$T10_D/win.err" sys_ifaces.exe 0; tr -d '\r' < "$T10_D/win.out" > "$T10_D/nif-z"
     nif_judge sys_net_ifaces_windows_wine_ "$T10_D/nif-full" "$NIF_RC" "$T10_D/nif-tr" "$T10_D/nif-z" "$NIF_M" windows
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 unset KR_S2_V KR_S2_VV
+wine_prefix_done T10
 rm -rf "$T10_D"
 
 # --- An uninitialised static's zero fill is .bss, not compiler memory -------
@@ -45932,6 +46853,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
     RWS_WINE=$(wine_path)
     if [ -z "$RWS_WINE" ]; then wine_na $1
     else
+        wine_prefix_new RWS > /dev/null   # the row's Wine prefix (#535), outside any timeout
         RWS_D=$(mktemp -d "$SUITE_TMP/krc_rws.XXXXXX")
         RWS_WHY=""
         cat "$DIR/../src/runner.kr" "$DIR/../src/bcj.kr" > "$RWS_D/runner.kr"
@@ -45961,7 +46883,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             # a trap that runs during the call would write into it.)
             rws_fg() {     # <output file> <args>: under Wine, 120 s; its status
                 local o="$1"; shift
-                ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
+                ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
                 RWS_FG=$!
                 wait "$RWS_FG"
                 local rc=$?
@@ -45976,7 +46898,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
                 while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
                 kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
             }
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
+            ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             SUITE_ABORT_HOOK=rws_abort
             if ! rws_wait kr-held; then
@@ -45991,7 +46913,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             wait "$RWS_BG"; RWS_H=$?; RWS_BG=""
             [ "$RWS_H" = "0" ] || RWS_WHY="$RWS_WHY [the lock holder exited ${RWS_H:-?}, want 0 (9: it could not take slot 0's lock; 8: no kr-held; 7: never released)]"
             rm -f "$RWS_D"/kr-run-*
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" kr.exe first.exe > /dev/null 2>&1 ) &
+            ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" kr.exe first.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             RWS_B=""
             if ! rws_wait kr-up; then
@@ -46011,6 +46933,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             FAIL=$((FAIL + 1)); echo "FAIL: $1$RWS_WHY"
         fi
         rm -rf "$RWS_D"
+        wine_prefix_done RWS
     fi
 }
 rws_row runner_windows_slots_are_claimed ""
@@ -46034,6 +46957,7 @@ TOTAL=$((TOTAL + 1))
 LSH_WINE=$(wine_path)
 if [ -z "$LSH_WINE" ]; then wine_na legacy_file_open_write_holds_the_file_wine
 else
+    wine_prefix_new LSH > /dev/null   # the row's Wine prefix (#535), outside any timeout
     LSH_D=$(mktemp -d "$SUITE_TMP/krc_lsh.XXXXXX")
     LSH_WHY=""
     printf 'fn main() {\n    uint64 h = file_open(".\\\\kr-share.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\kr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\kr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$LSH_D/hold.kr"
@@ -46046,7 +46970,7 @@ else
         # timeout (as rws_abort above does); a running probe is TERMed.
         LSH_FG=""; LSH_BG=""   # cleared when reaped, as in rws_row
         lsh_fg() {     # probe.exe under Wine, 120 s; its status
-            ( cd "$LSH_D" && WINEDEBUG=-all exec timeout -k 5 120 "$LSH_WINE" probe.exe > /dev/null 2>&1 ) &
+            ( cd "$LSH_D" && WINEPREFIX="$(wine_prefix_cur LSH)" WINEDEBUG=-all exec timeout -k 5 120 "$LSH_WINE" probe.exe > /dev/null 2>&1 ) &
             LSH_FG=$!
             wait "$LSH_FG"
             local rc=$?
@@ -46061,7 +46985,7 @@ else
             while [ $t -lt 20 ] && kill -0 $LSH_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
             kill -0 $LSH_BG 2> /dev/null && kill -TERM $LSH_BG 2> /dev/null
         }
-        ( cd "$LSH_D" && WINEDEBUG=-all exec timeout -k 5 360 "$LSH_WINE" hold.exe > /dev/null 2>&1 ) &
+        ( cd "$LSH_D" && WINEPREFIX="$(wine_prefix_cur LSH)" WINEDEBUG=-all exec timeout -k 5 360 "$LSH_WINE" hold.exe > /dev/null 2>&1 ) &
         LSH_BG=$!
         SUITE_ABORT_HOOK=lsh_abort
         LSH_T=0
@@ -46085,6 +47009,7 @@ else
         FAIL=$((FAIL + 1)); echo "FAIL: legacy_file_open_write_holds_the_file_wine$LSH_WHY"
     fi
     rm -rf "$LSH_D"
+    wine_prefix_done LSH
 fi
 
 # --- A character literal holds exactly one character or one escape -----------
@@ -46464,12 +47389,14 @@ C1_WINE=$(wine_path)
 if [ -z "$C1_WINE" ]; then
     wine_na c1_defaults_run_wine
 else
+    wine_prefix_new C1 > /dev/null   # the row's Wine prefix (#535), outside any timeout
     c1_fresh
     c1_cc --arch=x86_64 --target=windows "$DIR/fixtures/c1/p.kr" -o "$C1_D/w/p.exe" > /dev/null 2> "$C1_D/err"
     if [ "$C1_PY" = 1 ]; then C1_K=$(python3 -B "$DIR/helpers/container_kind.py" "$C1_D/w/p.exe"); else C1_K=pe-exe-x86_64; fi
-    C1_RC=$( ( cd "$C1_D/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $C1_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    C1_RC=$( ( cd "$C1_D/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur C1)" timeout -k 5 "$RUN_TEST_TIMEOUT" $C1_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$C1_K" = pe-exe-x86_64 ] && [ "$C1_RC" = 42 ]; then c1_ok c1_defaults_run_wine "--arch=x86_64 --target=windows: a PE, exits 42"
     else c1_bad c1_defaults_run_wine "--arch=x86_64 --target=windows: $C1_K, exit $C1_RC, want pe-exe-x86_64 and 42"; fi
+    wine_prefix_done C1
 fi
 TOTAL=$((TOTAL + 1))
 if ! arch_runner arm64; then
@@ -47013,6 +47940,71 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
+# --- Wine prefixes at the summary (#535) ---------------------------------------
+# wine_starts_all_private: every start of the run (the helper's start log)
+# was in a private clone under $SUITE_TMP/wine/pfx registered by
+# wine_prefix_new, or the header's never-created pfx/.version, and none came
+# after its prefix's wine_prefix_done; with Wine as the runner the header's
+# start is the one first line; Wine ran (a clone or the template exists) with
+# no start logged is a FAIL (a helper that logs nothing).
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_starts_all_private
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_starts_all_private "the native runner starts no Wine"
+else
+    WSP_RAN=""; { [ -s "$SUITE_TMP/wine/prefixes" ] || [ -d "$SUITE_TMP/wine/tmpl/ready" ]; } && WSP_RAN=1
+    touch "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes"
+    WSP_O=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$(realpath -m -- "$SUITE_TMP/wine/pfx")" "$WINE_RUNNER_IS" "$WSP_RAN")
+    [ ! -e "$SUITE_TMP/wine/pfx/.version" ] || WSP_O="FAIL: the header's --version created $SUITE_TMP/wine/pfx/.version; ${WSP_O#FAIL: }"
+    case "$WSP_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_starts_all_private: $WSP_O" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_starts_all_private (${WSP_O#FAIL: })" | cut -c1-700 ;;
+    esac
+fi
+# wine_rows_never_use_home: (1) a program run in a clone with HOME an empty
+# private directory exits with its code and leaves that HOME empty; (2) every
+# symlink of the clone and of the template stays in the prefix, or is a
+# dosdevices/* entry leading under none of the suite's HOME, the passwd home
+# and the template build's fake home; (3) the fake home is still empty
+# (winemenubuilder off: wineboot writes .config and .local there otherwise).
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_rows_never_use_home
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_rows_never_use_home "the native runner starts no Wine"
+else
+    WNH_D=$(mktemp -d "$SUITE_TMP/wnh.XXXXXX"); WNH_WHY=""; mkdir -p "$WNH_D/home"
+    printf 'fn main() { exit(7) }\n' > "$WNH_D/p.kr"
+    if ! $KRC --arch=x86_64 --target=windows --emit=pe "$WNH_D/p.kr" -o "$WNH_D/p.exe" > "$WNH_D/b.log" 2>&1; then
+        WNH_WHY=" [build: $(grep -m1 error "$WNH_D/b.log" | cut -c1-100)]"
+    elif ! WNH_P=$(wine_prefix_new WNH); then
+        WNH_WHY=" [no Wine prefix: wine_prefix_new failed]"
+    else
+        (cd "$WNH_D" && HOME="$WNH_D/home" WINEPREFIX="$(wine_prefix_cur WNH)" WINEDEBUG=-all timeout 120 "$(wine_path)" p.exe < /dev/null > /dev/null 2>&1); WNH_RC=$?
+        [ "$WNH_RC" = 7 ] || WNH_WHY="$WNH_WHY [the program exited $WNH_RC, want 7]"
+        [ -z "$(ls -A "$WNH_D/home")" ] || WNH_WHY="$WNH_WHY [the private HOME holds $(ls -A "$WNH_D/home" | tr '\n' ' ')]"
+        for WNH_X in "$WNH_P" "$SUITE_TMP/wine/tmpl/ready"; do
+            WNH_L=$(wine_links_ok "$WNH_X" "$HOME" 2> /dev/null) || WNH_WHY="$WNH_WHY [$WNH_L]"
+        done
+        wine_prefix_done WNH
+    fi
+    [ -z "$(ls -A "$SUITE_TMP/wine/home")" ] || WNH_WHY="$WNH_WHY [the template's fake home holds $(ls -A "$SUITE_TMP/wine/home" | tr '\n' ' ')]"
+    rm -rf "$WNH_D"
+    if [ -z "$WNH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_rows_never_use_home: PASS (a program in a clone exits 7 and leaves its HOME empty; clone and template symlinks: dosdevices/c: and z: only, none into a home; the fake home is empty)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_rows_never_use_home$WNH_WHY"; fi
+fi
+# wine_template_untouched: the template every clone hardlinks its PE files to
+# is as it was built (tmpl/manifest: the file set, each file's inode, size,
+# mtime and mode, and the sha256 of the PE files), so no row wrote a template
+# file in place through a clone.
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_template_untouched
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_template_untouched "the native runner starts no Wine"
+elif [ ! -d "$SUITE_TMP/wine/tmpl/ready" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: wine_template_untouched (no template was built: $(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null || echo 'no group called wine_prefix_new'))"
+elif WTU_O=$(wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest"); then
+    PASS=$((PASS + 1)); echo "  wine_template_untouched: PASS ($(($(wc -l < "$SUITE_TMP/wine/tmpl/manifest") - 1)) files and the PE files' sha256 as built)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: wine_template_untouched (the template changed: $WTU_O)"
+fi
+
 # The APK rows sign with the suite's own key (helpers/apk_test_key.sh): the key of whoever runs this was neither made
 # nor changed. Last, because any row may build an APK.
 TOTAL=$((TOTAL + 1))
@@ -47041,6 +48033,13 @@ else FAIL=$((FAIL + 1)); echo "  apk_user_key_untouched: FAIL ($AL_USER_KEY was 
 # full run -- a tool row whose probe variable was blanked mid-file, a new
 # precondition -- is a FAIL, so a full run cannot shed rows into SKIP.
 SKIP_ALLOW=''
+# A native run (KR_WINE is tests/windows/native_exec.sh) starts no Wine: the four rows
+# about Wine itself SKIP there, and native_judge.py accepts that SKIP only with this
+# reason (class wine-only, tests/windows/native_reclass.lst). Under Wine they never skip.
+[ "$WINE_RUNNER_IS" != native ] || SKIP_ALLOW="wine_group_stop_kills_orphans|the native runner starts no Wine
+wine_starts_all_private|the native runner starts no Wine
+wine_rows_never_use_home|the native runner starts no Wine
+wine_template_untouched|the native runner starts no Wine"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue

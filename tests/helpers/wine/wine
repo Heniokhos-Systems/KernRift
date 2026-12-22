@@ -17,8 +17,30 @@
 # changes when bwrap starts a program, and the kernel then drops the request. So
 # setpriv repeats it on the inside. Programs that the Windows program started
 # itself are not killed, and without util-linux's setpriv the program is not.
+#
+# WINEPREFIX must be set, absolute, not ~/.wine (nor the passwd home's) or under
+# it, and strictly under KR_WINE_PREFIX_ROOT when that is set; otherwise Wine is
+# not started (126). See kr_wine_prefix_check in real.sh; wineserver checks the same.
+#
+# winemenubuilder is off (it writes menu entries and file associations into the
+# caller's home); the caller's own WINEDLLOVERRIDES are kept.
+#
+#   KR_WINE_START_LOG=<file>   one line per start: the resolved WINEPREFIX,
+#                              appended before Wine starts. When the line cannot
+#                              be written, Wine is not started (status 126).
+#                              Only this helper logs; wineserver never does.
 . "$(dirname "$(realpath -- "$0")")/real.sh"
+kr_wine_prefix_check   # WINEPREFIX must be a private prefix of the run (real.sh), else 126
 unset DISPLAY WAYLAND_DISPLAY
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}winemenubuilder.exe=d"
+log_start() {
+    [ -n "${KR_WINE_START_LOG-}" ] || return 0
+    local line why
+    line=$(realpath -m -- "${WINEPREFIX-}" 2> /dev/null) || line=${WINEPREFIX-}
+    why=$( { printf '%s\n' "$line" >> "$KR_WINE_START_LOG"; } 2>&1 ) && return 0
+    echo "$me: not started: cannot write the start log $KR_WINE_START_LOG: ${why##*: }" >&2
+    exit 126
+}
 export XDG_RUNTIME_DIR=/nonexistent
 tie=(setpriv --pdeathsig KILL)
 "${tie[@]}" true > /dev/null 2>&1 || tie=()
@@ -27,8 +49,8 @@ no_gpu=(bash -c 'for d in /dev/dri /dev/kfd /dev/dxg /dev/nvidia*; do [ ! -e "$d
 # With a GPU here, bwrap gets more tries: it also fails when another program unmounts something while it goes through
 # the mounts.
 for try in 1 2 3 4 5; do
-    if why=$("${box[@]}" "${tie[@]}" "${no_gpu[@]}" 2>&1 < /dev/null); then exec "${box[@]}" "${tie[@]}" "$real" "$@"; fi
-    if "${no_gpu[@]}"; then exec "$real" "$@"; fi
+    if why=$("${box[@]}" "${tie[@]}" "${no_gpu[@]}" 2>&1 < /dev/null); then log_start; exec "${box[@]}" "${tie[@]}" "$real" "$@"; fi
+    if "${no_gpu[@]}"; then log_start; exec "$real" "$@"; fi
     sleep "0.$try"
 done
 echo "tests/helpers/wine/wine: not started: bwrap does not work here, and without it Wine could use the GPU (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*): $why" >&2
