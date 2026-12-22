@@ -1,0 +1,4 @@
+fn main() {
+    uint32 s = "hi"
+    exit(s & 1)
+}

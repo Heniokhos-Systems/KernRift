@@ -4946,7 +4946,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 5 {
             emit_elf32_so_header(3)
         } else {
-            write(2, "error: --emit=so supports x86_64, arm64, arm32 and x86 only\n", 60)
+            // refused at the command line (#469 N2); unreachable
+            uint64 so_m = "error: internal: --emit=so/--emit=apk reached the ELF .so writer for an architecture the command line refuses\n"
+            write(2, so_m, str_len(so_m))
             fatal_exit()
         }
         header_size = 1024
@@ -4967,7 +4969,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7807) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7796) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5127,7 +5129,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7807), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7796), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5463,7 +5465,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16130 / codegen_aarch64.kr:6895).
+                    // early-return, codegen.kr:16172 / codegen_aarch64.kr:6895).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -6366,11 +6368,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // violation"). String-literal refs stay intra-.text and need no
         // relocation; static-var refs cross .text→.data and DO — see
         // emit_elf_lkm's static-fixup relocation pass.
-        if arch == 2 {
-            riscv32_nyi("LKM (.ko) emission")
-        } else if arch == 3 {
-            xtensa_nyi("LKM (.ko) emission")
-        }
+        if arch == 2 || arch == 3 { lkm_arch_refuse(arch) }   // xtensa: refused up front; a backstop
         uint64 lkm_total = codegen_output_len()
         uint64 lkm_text_len = data_start
         uint64 lkm_data_len = lkm_total - data_start
@@ -12825,6 +12823,49 @@ fn main() {
         if cli_is_fat != 0 || emit_mode != 0 || (arch != 0 && arch != 1) {
             c1_r10_die(emit_mode, emit_set, target_arg_str)
         }
+    }
+    // #497, #553, #552: xtensa has no object writer, no disassembler and no
+    // .ko. These used to fail late, by accident -- "undefined function
+    // 'static'" (a __xt_pcbase fixup with no token), an IR-op or NYI
+    // message -- and `krc check` said OK. After the pair, esp32, --targets=
+    // and R10 checks, so each of those keeps its own message.
+    if arch == 3 && emit_mode == 3 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead\n")
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 5 {
+        uint64 xa_m = "error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)\n"
+        write(2, xa_m, str_len(xa_m))
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 7 { lkm_arch_refuse(3) }
+    // #469: a single-arch .so (or an APK's libmain.so) built for macos or
+    // windows carried that OS's code paths in an ELF that neither that OS nor
+    // Linux/Android loads (the x86_64 windows one segfaulted under ctypes).
+    // --target=none keeps building; a fat APK's slices are android whatever
+    // --target= says, so it is exempt.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && (target_os == 1 || target_os == 2) {
+        if emit_mode == 12 {
+            c1_w("error: --emit=so conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=\n")
+        } else {
+            c1_w("error: --emit=apk conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an APK installs only on Android. Use --target=android, or drop --target=\n")
+        }
+        fatal_exit()
+    }
+    // #469 N2: only these four arches have a .so writer. This used to be
+    // found in compile(), after codegen, naming --emit=so for an APK too, and
+    // krc check let it through. A fat APK ignores --arch=.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && arch != 0 && arch != 1 && arch != 4 && arch != 5 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" supports x86_64, arm64, arm32 and x86 only\n")
+        fatal_exit()
     }
 
     // Derive output name from input if not specified with -o (#257: by

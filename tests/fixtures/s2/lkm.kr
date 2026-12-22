@@ -1,0 +1,8 @@
+@module_init
+fn init() -> u64 {
+    return 0
+}
+@module_exit
+fn fini() {
+    return
+}

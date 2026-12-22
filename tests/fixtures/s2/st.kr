@@ -1,0 +1,6 @@
+static uint32 counter = 0
+fn bump() { counter = counter + 1 }
+fn main() {
+    bump()
+    exit(counter)
+}

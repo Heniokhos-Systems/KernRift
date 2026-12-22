@@ -27,8 +27,22 @@ example diagnostic such as `m.kr:1:1: expected '('`), one followed by `at
 <commit>`, which names a line as it was in that commit, and a path with a
 directory in front (std/net.kr:153).
 
+Citations OF SOURCE LINES OUTSIDE IR_REFERENCE.md rot the same way, so they are
+fingerprinted too (scope 4), with the shape checks below but not the two
+meaning checks, which would misfire on free prose:
+  - in every other *.md at the top and under docs/, a citation spelled with its
+    `src/` prefix, with its range end and bare follow-on numbers, as in
+    IR_REFERENCE.md (a bare name without `src/` is not read there: release
+    notes in CHANGELOG.md describe their own release);
+  - in tests/run_tests.sh, comment lines only (first non-blank character #),
+    read as the src/ comments are, with the same three skips, and one more: a
+    match followed at once by `:<digits>` is a compiler diagnostic
+    (`name.<ext>:<line>:<column>`), not a citation. Code lines are not read:
+    the citation rows plant deliberately wrong citations in printf data.
+
 A fingerprint only says a line has not changed since it was recorded, not that
-it was the right line. Two checks look at what the citation SAYS:
+it was the right line. Two checks look at what the citation SAYS (scopes 1 and
+3):
   - "the comment at `src/x:N`" must point at a line that IS a comment (starts
     with //), not code that merely ends in one;
   - when the text between the previous citation and this one names something
@@ -276,6 +290,36 @@ def meaning(where, rel, lines, n, end, seg):
             problems.append(f"{where}: {rel}:{n}" + (f"-{end}" if end != n else "")
                             + f" is cited for {', '.join(fns)} but is not in it and does not mention it")
 
+def src_cites(where_file, ln, line, skip_diag, do_meaning):
+    """The src/ citations of one comment line: SRC with its range end and
+    SRC_MORE follow-ons; a backquoted span and `at <commit>` skipped, and with
+    skip_diag a match followed by `:<digits>` (a diagnostic) too."""
+    prev = 0
+    for m in SRC.finditer(line):
+        if line.count("`", 0, m.start()) % 2 == 1 or SRC_HIST.match(line, m.end()):
+            continue
+        if skip_diag and re.match(r':\d', line[m.end():]):
+            continue
+        f, n = m.group(1), int(m.group(2))
+        rel, where, seg = "src/" + f, f"{where_file}:{ln}", line[prev:m.start()]
+        end, pos = n, m.end()
+        t = re.match(r'\s*(?:-|–)\s*(\d+)', line[pos:])
+        if t:
+            end = int(t.group(1))
+            pos += t.end()
+        lines = record(where, rel, n, "start", n)
+        if end != n:
+            record(where, rel, end, "end", n)
+        while True:
+            c = SRC_MORE.match(line, pos)
+            if not c:
+                break
+            record(where, rel, int(c.group(1)), "more", int(c.group(1)))
+            pos = c.end()
+        prev = pos
+        if lines is not None and do_meaning:
+            meaning(where, rel, lines, n, end, seg)
+
 # 1. docs/IR_REFERENCE.md -> src/*.<ext>, with the two meaning checks.
 cites = citations(open(doc, encoding="utf-8").read(), MAIN)
 for i, (f, n, kind, ln, start, seg) in enumerate(cites):
@@ -301,29 +345,22 @@ for src in prose_files():
     if not (src.startswith("src/") and src.endswith("." + EXT)):
         continue
     for ln, line in enumerate(lines_of(src), 1):
-        prev = 0
-        for m in SRC.finditer(line):
-            if line.count("`", 0, m.start()) % 2 == 1 or SRC_HIST.match(line, m.end()):
-                continue
-            f, n = m.group(1), int(m.group(2))
-            rel, where, seg = "src/" + f, f"{src}:{ln}", line[prev:m.start()]
-            end, pos = n, m.end()
-            t = re.match(r'\s*(?:-|–)\s*(\d+)', line[pos:])
-            if t:
-                end = int(t.group(1))
-                pos += t.end()
-            lines = record(where, rel, n, "start", n)
-            if end != n:
-                record(where, rel, end, "end", n)
-            while True:
-                c = SRC_MORE.match(line, pos)
-                if not c:
-                    break
-                record(where, rel, int(c.group(1)), "more", int(c.group(1)))
-                pos = c.end()
-            prev = pos
-            if lines is not None:
-                meaning(where, rel, lines, n, end, seg)
+        src_cites(src, ln, line, False, True)
+
+# 4. src/*.<ext> cited outside IR_REFERENCE.md: the other *.md files at the top
+# and under docs/ (src/ prefix required), and tests/run_tests.sh comment lines.
+# Shape checks only.
+for src in prose_files():
+    if not src.endswith(".md") or src == "docs/IR_REFERENCE.md":
+        continue
+    if "/" in src and not src.startswith("docs/"):
+        continue
+    for f, n, kind, ln, start, seg in citations("\n".join(lines_of(src)), MAIN):
+        record(f"{os.path.basename(src)}:{ln}", "src/" + f, n, kind, start)
+if in_tree("tests/run_tests.sh"):
+    for ln, line in enumerate(lines_of("tests/run_tests.sh"), 1):
+        if line.lstrip().startswith("#"):
+            src_cites("run_tests.sh", ln, line, True, False)
 
 body = "\n".join(f"{rel}:{n} {h}" for (rel, n), h in sorted(rows.items(), key=lambda t: (t[0][0], t[0][1])))
 header = ("# Generated by scripts/gen-ir-reference-citations.py -- do not hand-edit.\n"
