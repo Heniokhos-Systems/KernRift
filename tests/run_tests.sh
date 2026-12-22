@@ -46754,13 +46754,19 @@ SM_X=$(cd "$SM_D" && find xdg home -mindepth 1 | tr '\n' ' ')
 SM_BAD="$SM_BAD$(sm_ref "$(sm_pair x86 macos)" --arch=x86 --target=macos --emit=so "$SM_FX/lib.kr")"
 SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$SM_FX/lib.kr")"
 SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$SM_FX/lib.kr")"
+# R8 before #469: a command line both refuse gets R8's message.
+SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --target=windows: --targets= builds a fat binary and every name in its list already chooses the OS (linux-x64, macos-arm64, win-x64, ...), so --target=windows would be ignored. Name the slices you want in --targets=, or drop --targets= for a single-target binary" --targets=linux-x64 --target=windows --emit=so "$SM_FX/lib.kr")"
 SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
 sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
 
 # so_apk_fat_and_none_still_build (#469, pin): a fat APK's slices are android
 # whatever --target= says (its lib/x86_64/libmain.so is the android build's,
 # byte for byte), and --target=none keeps building so and apk (plain.kr: no
-# println, which bare metal does not have).
+# println, which bare metal does not have). The none legs need no python3, so
+# they run on every host; only the libmain.so comparison is skipped without it.
+SM_BAD=""
+for SM_M in so apk; do SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=none --emit=$SM_M "$SM_FX/plain.kr")"; done
+sm_row so_apk_none_still_builds "$SM_BAD" "--target=none builds so and apk"
 SM_BAD=""
 if ! command -v python3 > /dev/null 2>&1; then
     TOTAL=$((TOTAL + 1)); skip_row so_apk_fat_and_none_still_build "needs python3 (zipfile)"
@@ -46775,8 +46781,7 @@ else
             [ "$(sm_somd5 "$SM_D/o")" = "$SM_REF" ] || SM_BAD="$SM_BAD [$SM_FAT $SM_O]: lib/x86_64/libmain.so differs from the android build's;"
         done
     done
-    for SM_M in so apk; do SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=none --emit=$SM_M "$SM_FX/plain.kr")"; done
-    sm_row so_apk_fat_and_none_still_build "$SM_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's; --target=none builds so and apk"
+    sm_row so_apk_fat_and_none_still_build "$SM_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's"
 fi
 
 # so_apk_arch_message_names_flag (#469 N2): riscv32/xtensa have no .so writer.
