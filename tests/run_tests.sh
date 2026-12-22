@@ -21699,6 +21699,92 @@ if [ "$MX_A" -ge 1 ] && [ "$MX_B" -ge 1 ] && [ "$MX_C" = 0 ]; then PASS=$((PASS 
 else FAIL=$((FAIL + 1)); echo "  macho_binds_externs_single_predicate: FAIL (uses codegen.kr $MX_A, main.kr $MX_B (want >= 1 each); open-coded tests left: $MX_C)"; fi
 rm -rf "$MX_DIR"
 
+# #548: the image decoders above (macho_imports / mo_text, pe_section / pe_slot_name / mi_dlls / mi_names,
+# s1_layout_py) and the Python ones (macho_errno_fixup.py, s2_objcheck.py, apk/check_backup.py) loop over counts
+# read from the file. On a malformed image each must stop and say so, not walk 2^32 load commands or an
+# unterminated import table (krc-2.11.0's macho_extern rows hung there). The images are written here; each shell
+# helper runs as `timeout bash -c` on exported functions, in a subshell, so nothing stays exported.
+bp_le() { local v=$2 i; for ((i = 0; i < $1; i++)); do printf "\\$(printf %03o $(( (v >> (8 * i)) & 255 )))"; done; }
+bp_z() { head -c "$1" /dev/zero; }
+BP_D=$SUITE_TMP/krc_bp_$$; rm -rf "$BP_D"; mkdir -p "$BP_D"
+bp_mo() { bp_le 4 $((0xfeedfacf)); bp_le 4 $((0x0100000c)); bp_le 4 0; bp_le 4 2; bp_le 4 "$1"; bp_le 4 "$2"; bp_z 8; }   # NCMDS SIZEOFCMDS
+{ bp_mo $((0xffffffff)) 8; bp_le 4 $((0x19)); bp_le 4 0; bp_z 64; } > "$BP_D/mo_zero"        # cmdsize 0
+{ bp_mo $((0x10000000)) 72; bp_le 4 $((0x19)); bp_le 4 72; } > "$BP_D/mo_trunc"              # commands past EOF
+{ bp_mo 1 72; bp_le 4 $((0x19)); bp_le 4 72; printf '__TEXT'; bp_z 50; bp_le 4 $((0xffffffff)); bp_le 4 0; } > "$BP_D/mo_bigns"   # nsects 2^32-1
+{ printf '\177ELF\2\1\1'; bp_z 57; } > "$BP_D/elf"; : > "$BP_D/empty"
+bp_pe() {   # NSEC IDATA_SIZE -> a PE32+ header, 0x200 bytes: DataDirectory[1] = .idata at RVA 0x1000, file offset 0x200
+    printf 'MZ'; bp_z 58; bp_le 4 64; printf 'PE\0\0'; bp_le 2 $((0x8664)); bp_le 2 "$1"; bp_z 12; bp_le 2 240; bp_le 2 0
+    bp_le 2 $((0x20b)); bp_z 118; bp_le 4 $((0x1000)); bp_le 4 "$2"; bp_z 112
+    printf '.idata\0\0'; bp_le 4 "$2"; bp_le 4 $((0x1000)); bp_le 4 "$2"; bp_le 4 $((0x200)); bp_z 160
+}
+bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8; bp_le 4 $((0x1000)); bp_le 4 $((0x1000)); done; }   # N nonzero descriptors
+{ bp_pe $((0xffff)) 0; bp_z 3584; } > "$BP_D/pe_nsec"                                          # 65535 sections claimed
+{ bp_pe 1 512; bp_desc 25; printf 'AAAAAAAAAAAA'; } > "$BP_D/pe_unterm"                        # 25 descriptors, no null one
+{ bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
+{ bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
+  for ((BP_I = 0; BP_I < 300; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 1440; } > "$BP_D/pe_thunks"   # one DLL, 300 thunks, then the null descriptor
+bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines"
+    local s=$1 o; shift
+    o=$( export -f mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py 2> /dev/null
+         timeout -k 2 "$s" bash -c '"$0" "$@"' "$@" 2> "$BP_D/err" )
+    echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')"
+}
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+for BP_F in mo_zero mo_trunc mo_bigns elf empty; do
+    BP_G=$(bp_run 10 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
+    BP_G=$(bp_run 10 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
+done
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (5 images: malformed / no __text, no hang)"
+else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<bad-cap>|0" "mi_dlls pe_unterm|0|<bad-cap>|0" \
+            "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
+            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
+    set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
+    BP_G=$(bp_run 15 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
+done
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap)"
+else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row parser_py_helpers_bounded_on_malformed "no python3"
+else
+    python3 -I - "$BP_D" <<'PY'
+import struct, sys
+NS = "http://schemas.android.com/apk/res/android"
+def pool(strs):
+    offs, data, at = [], b"", 0
+    for s in strs:
+        e = struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\0\0"; offs.append(at); data += e; at += len(e)
+    start = 28 + 4 * len(strs); size = start + at; pad = (-size) % 4
+    return struct.pack("<HHIIIIII", 1, 28, size + pad, len(strs), 0, 0, start, 0) + struct.pack("<%dI" % len(strs), *offs) + data + b"\0" * pad
+body = pool(["android", NS]) + struct.pack("<HHIIIII", 0x100, 16, 0, 0, 0xFFFFFFFF, 0, 1)          # a namespace chunk of size 0
+open(sys.argv[1] + "/cb_xml", "wb").write(struct.pack("<HHI", 3, 8, 8 + len(body)) + body)
+types, keys = pool(["xml"]), pool(["k"])
+spec = struct.pack("<HHIBBHI", 0x202, 16, 16, 1, 0, 0, 0)
+typ = struct.pack("<HHIBBHI", 0x201, 84, 0, 1, 0, 0, 0) + struct.pack("<II", 84, 64) + bytes(60)      # a type chunk of size 0
+body = types + keys + spec + typ
+pkg = struct.pack("<HHII", 0x200, 288, 288 + len(body), 0x7F) + "p".encode("utf-16-le").ljust(256, b"\0") + struct.pack("<IIIII", 288, 1, 288 + len(types), 1, 0)
+pkg = pkg.ljust(288, b"\0") + body; files = pool(["f"])
+open(sys.argv[1] + "/cb_table", "wb").write(struct.pack("<HHII", 2, 12, 12 + len(files) + len(pkg), 1) + files + pkg)
+PY
+    for BP_F in mo_zero mo_trunc mo_bigns; do
+        BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects
+        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1); BP_RC=$?
+        { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
+        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1); BP_RC=$?
+        { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
+        BP_G=$(bp_run 20 s1_layout_py "$BP_D/$BP_F"); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
+    done
+    for BP_C in "xml cb_xml|refused: xml chunk size" "table cb_table|refused: type chunk"; do
+        set -- ${BP_C%%|*}
+        BP_O=$(timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1); BP_RC=$?
+        [ $BP_RC = 1 ] && [ "$BP_O" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [check_backup $1: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 '${BP_C#*|}']"
+    done
+    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 3 images, check_backup xml / table)"
+    else FAIL=$((FAIL + 1)); echo "  parser_py_helpers_bounded_on_malformed: FAIL (124 = hung:$BP_WHY)"; fi
+fi
+rm -rf "$BP_D"
+
 TOTAL=$((TOTAL + 1))
 cat > $SUITE_TMP/krc_extref_$$.kr <<'KREOF'
 extern fn missing_thing(uint64 x) -> uint64
