@@ -18536,6 +18536,62 @@ NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
 if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# wine_box_probe_unit (#585): wine_box_probe says whether helpers/wine/wine
+# starts programs on this host (empty) or refuses every start, because bwrap
+# does not work and the host has a GPU device (the helper's own message,
+# status 1). The rows that need the helper to start a program SKIP on its
+# word, so it must not say "refused" for anything else. Legs: the host as it
+# is, against bwrap and the device nodes; with a bwrap that always fails, in a
+# /dev of bwrap's own with /dev/dri (refused) and without it (empty), where
+# bwrap works; stand-in helpers: the bwrap refusal with 126 is a refusal, a
+# 126 for another reason or the same text with another status is not; and
+# the probe writes nothing to KR_WINE_START_LOG.
+TOTAL=$((TOTAL + 1))
+WBP_D=$(mktemp -d "$SUITE_TMP/wbp.XXXXXX"); WBP_WHY=""
+if ! declare -f wine_box_probe > /dev/null; then WBP_WHY=" [wine_box_probe is not defined]"
+else
+    wbp() {   # [DIR]: the probe's output and status, as "<status>|<first line>"
+        local o r
+        o=$(DIR=${1:-$DIR} wine_box_probe 2>&1); r=$?
+        printf '%s|%s' $r "$(head -1 <<< "$o")"
+    }
+    WBP_GPU=$(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null | tr '\n' ' ')
+    WBP_BOX=""; bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent true > /dev/null 2>&1 && WBP_BOX=1
+    # the host as it is, with the start log set: nothing is logged
+    : > "$WBP_D/starts"; WBP_G=$(KR_WINE_START_LOG="$WBP_D/starts" wbp)
+    if [ -z "$WBP_BOX" ] && [ -n "$WBP_GPU" ]; then
+        [[ $WBP_G == "1|"*"not started: bwrap does not work here"* ]] || WBP_WHY="$WBP_WHY [host: no bwrap, devices $WBP_GPU: '$WBP_G', want 1 and the refusal]"
+    else
+        [ "$WBP_G" = "0|" ] || WBP_WHY="$WBP_WHY [host: bwrap ${WBP_BOX:+works}${WBP_BOX:-does not work}, devices '${WBP_GPU}': '$WBP_G', want 0 and nothing]"
+    fi
+    [ ! -s "$WBP_D/starts" ] || WBP_WHY="$WBP_WHY [the probe wrote the start log: $(head -1 "$WBP_D/starts")]"
+    # a bwrap that always fails, in a /dev of bwrap's own: with /dev/dri refused, without it the helper starts
+    mkdir -p "$WBP_D/nobox"; printf '#!/bin/bash\nexit 1\n' > "$WBP_D/nobox/bwrap"; chmod +x "$WBP_D/nobox/bwrap"
+    WBP_FN="$(declare -f wine_box_probe wbp); DIR='$DIR'; SUITE_TMP='$SUITE_TMP'; PATH='$WBP_D/nobox':\$PATH; wbp"
+    if [ -n "$WBP_BOX" ]; then
+        WBP_G=$(bwrap --bind / / --dev /dev --dir /dev/dri bash -c "$WBP_FN" 2>&1)
+        [[ $WBP_G == "1|"*"not started: bwrap does not work here"* ]] || WBP_WHY="$WBP_WHY [failing bwrap, /dev/dri: '$WBP_G', want 1 and the refusal]"
+        WBP_G=$(bwrap --bind / / --dev /dev bash -c "$WBP_FN" 2>&1)
+        [ "$WBP_G" = "0|" ] || WBP_WHY="$WBP_WHY [failing bwrap, no device: '$WBP_G', want 0 and nothing]"
+    else
+        WBP_G=$(bash -c "$WBP_FN" 2>&1); WBP_W="0|"; [ -z "$WBP_GPU" ] || WBP_W="1|*not started: bwrap does not work here*"
+        [[ $WBP_G == $WBP_W ]] || WBP_WHY="$WBP_WHY [failing bwrap, the host's devices '$WBP_GPU': '$WBP_G', want '$WBP_W']"
+    fi
+    # stand-in helpers: only the bwrap refusal with status 126 counts
+    for WBP_C in "126|bwrap does not work here, and without it Wine could use the GPU|1" \
+                 "126|WINEPREFIX is unset or empty|0" "1|bwrap does not work here, and without it Wine could use the GPU|0" "0||0"; do
+        IFS='|' read -r WBP_RC WBP_T WBP_W <<< "$WBP_C"
+        mkdir -p "$WBP_D/t/helpers/wine"
+        printf '#!/bin/bash\n[ -z "%s" ] || echo "tests/helpers/wine/wine: not started: %s" >&2\nexit %s\n' "$WBP_T" "$WBP_T" "$WBP_RC" > "$WBP_D/t/helpers/wine/wine"
+        chmod +x "$WBP_D/t/helpers/wine/wine"
+        WBP_G=$(wbp "$WBP_D/t")
+        [ "${WBP_G%%|*}" = "$WBP_W" ] || WBP_WHY="$WBP_WHY [a helper that exits $WBP_RC saying '${WBP_T:-nothing}': '$WBP_G', want status $WBP_W]"
+    done
+fi
+rm -rf "$WBP_D"
+if [ -z "$WBP_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_box_probe_unit: PASS (the host, a failing bwrap with and without a GPU device, 4 stand-in helpers; nothing logged)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_box_probe_unit$WBP_WHY"; fi
+# wine_box_probe_unit end
 # The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
 # with a stand-in for Wine (helpers/wine_helper_check.sh --prefix): the helper
 # turns winemenubuilder off and keeps the caller's WINEDLLOVERRIDES; it logs
