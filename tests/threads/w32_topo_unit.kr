@@ -5,13 +5,23 @@
 // online set), the EfficiencyClass classification, mask <-> GROUP_AFFINITY
 // (_kr_thr_win_to_group / _from_group), PROCESSOR_NUMBER -> CPU and the
 // GetLastError map. The fixture: core A (class 1, group 0, bits 0-1), core B
-// (class 0, group 0, bits 2-3), a cache record (Relationship 2, skipped), core C
+// (class 0, group 0, bits 2-3), a 24-byte cache record (Relationship 2), core C
 // (class 0, group 1, bit 5) -> CPUs 0-4, PERF 0-1, EFF 2-4; then a record with
-// Size 0 (the walk stops there).
+// Size 0 (the walk stops there). Then one fixture per guard of the walk, each
+// failing without it (rows threads_w32_walk_mutant_*): a 48-byte cache record
+// whose bytes at +30 / +32 look like a group (the Relationship filter, 24), a
+// core record whose GroupCount is larger than its Size holds (the group bound,
+// 25), a record running past len (the end stop, 26), and 17 records of 64 CPUs
+// each (the 1024-CPU cap: n = 1024, 27, and the words after the 1024 entries of
+// loc and the 16 of the online set untouched, 28).
 // Exit 42 = pass; other values name the failing check.
 import "../../std/thread.kr"
 
 static u8[512] buf
+static u8[1024] wb
+static u64[1032] bigloc
+static u64[24] bigon
+static u64[1032] bigvals
 static u64[1024] loc
 static u64[16] on
 static u64[1024] vals
@@ -38,6 +48,69 @@ fn core(u64 off, u64 cls, u64 group, u64 mask) -> u64 {
     return 48
 }
 
+// any SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record at wb + off, one group
+fn rec(u64 off, u64 rel, u64 size, u64 cls, u64 gc, u64 group, u64 mask) {
+    store32(wb + off, rel)
+    store32(wb + off + 4, size)
+    store8(wb + off + 9, cls)
+    store16(wb + off + 30, gc)
+    store64(wb + off + 32, mask)
+    store16(wb + off + 40, group)
+}
+
+// the four guards of _kr_thr_win_map, one fixture each
+fn walk_guards() {
+    // Relationship filter: a 48-byte cache record that would pass every other
+    // test (GroupCount 1, mask 0xF0) between two cores of one CPU each
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 1, 0, 0x1)
+    rec(48, 2, 48, 0, 1, 0, 0xF0)
+    rec(96, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 144, loc, on, vals), 2, 24)
+    // group bound: GroupCount 2 in a 48-byte record; the "second group" would
+    // be the next record's header (Mask = its Size << 32: one more CPU)
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 2, 0, 0x1)
+    rec(48, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 96, loc, on, vals), 2, 25)
+    // end stop: the second record's Size (48) runs 8 bytes past len, its mask
+    // (at +32) inside it
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 1, 0, 0x1)
+    rec(48, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 88, loc, on, vals), 1, 26)
+    // the cap: 17 x 64 CPUs in 17 groups -> 1024 mapped, nothing written past
+    memset(wb, 0, 1024)
+    u64 i = 0
+    while i < 17 {
+        rec(i * 48, 0, 48, 0, 1, i, 0xFFFFFFFFFFFFFFFF)
+        i = i + 1
+    }
+    i = 1024
+    while i < 1032 {
+        store64(bigloc + i * 8, 0x5A5A5A5A5A5A5A5A)
+        store64(bigvals + i * 8, 0x5A5A5A5A5A5A5A5A)
+        i = i + 1
+    }
+    i = 16
+    while i < 24 {
+        store64(bigon + i * 8, 0x5A5A5A5A5A5A5A5A)
+        i = i + 1
+    }
+    eq(_kr_thr_win_map(wb, 17 * 48, bigloc, bigon, bigvals), 1024, 27)
+    i = 1024
+    while i < 1032 {
+        eq(load64(bigloc + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        eq(load64(bigvals + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        i = i + 1
+    }
+    i = 16
+    while i < 24 {
+        eq(load64(bigon + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        i = i + 1
+    }
+}
+
 fn one(u64 c) {
     memset(m, 0, 128)
     store64(m + (c / 64) * 8, 1 << (c % 64))
@@ -48,7 +121,7 @@ fn main() {
     u64 o = 0
     o = o + core(o, 1, 0, 0x3)
     o = o + core(o, 0, 0, 0xC)
-    store32(buf + o, 2)                 // a cache record: skipped
+    store32(buf + o, 2)                 // a 24-byte cache record
     store32(buf + o + 4, 24)
     o = o + 24
     o = o + core(o, 0, 1, 0x20)
@@ -102,6 +175,7 @@ fn main() {
     eq(_kr_thr_win_cpu_of(1, 5, n, loc), 4, 50)
     eq(_kr_thr_win_cpu_of(0, 2, n, loc), 2, 51)
     eq(_kr_thr_win_cpu_of(1, 0, n, loc), 0xFFFFFFFFFFFFFFFF, 52)
+    walk_guards()
     // GetLastError -> THR_E*
     eq(_kr_thr_win_errno(87), THR_EINVAL, 60)
     eq(_kr_thr_win_errno(5), THR_EPERM, 61)
