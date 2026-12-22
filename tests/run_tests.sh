@@ -46761,48 +46761,70 @@ SM_BAD=""; SM_X86OB=""
 if ! command -v python3 > /dev/null 2>&1; then
     TOTAL=$((TOTAL + 1)); skip_row asm_listing_extern_call_32bit "needs python3 (ELF reader)"
 else
-    # sm_callbytes OBJ BACK N: N bytes of .text, from BACK bytes before the
-    # first relocation of .rel.text / .rela.text (the call to the extern) of
-    # the ELF32 object OBJ; hex, spaced.
-    sm_callbytes() {
-        python3 -I - "$1" "$2" "$3" <<'SMPYEOF'
-import struct, sys
-d = open(sys.argv[1], 'rb').read(); back = int(sys.argv[2]); n = int(sys.argv[3])
-shoff, = struct.unpack_from('<I', d, 0x20); shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2E)
-sh = [struct.unpack_from('<IIIIIIIIII', d, shoff + i * shentsize) for i in range(shnum)]
-strs = sh[shstrndx][4]
-name = lambda s: d[strs + s[0]:d.index(b'\0', strs + s[0])].decode()
-text = [s for s in sh if name(s) == '.text'][0]
-rel = [s for s in sh if name(s) in ('.rel.text', '.rela.text')][0]
-off, = struct.unpack_from('<I', d, rel[4])
-print(' '.join('%02x' % b for b in d[text[4] + off - back:text[4] + off - back + n]))
+    # sm_call obj OBJ ARCH -> "OFF BYTES": the call to the extern in the ELF32
+    # object OBJ (its first .rel.text/.rela.text entry; x86: the e8 one byte
+    # before the rel32), at its .text offset, hex, spaced.
+    # sm_call list LISTING ARCH OFF -> the bytes the --emit=asm listing shows
+    # for the instruction(s) at OFF: x86 lists the opcode byte and decodes the
+    # rel32 (`e8  call rel32 0x<rel32>`), arm32/riscv32 list each 32-bit word.
+    # OFF `x86-unresolved` finds x86's `call rel32 0xfffffffc` line.
+    sm_call() {
+        python3 -I - "$@" <<'SMPYEOF'
+import re, struct, sys
+mode, path, arch = sys.argv[1:4]
+le = lambda w: ' '.join('%02x' % b for b in struct.pack('<I', w))
+if mode == 'obj':
+    d = open(path, 'rb').read()
+    shoff, = struct.unpack_from('<I', d, 0x20); shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2E)
+    sh = [struct.unpack_from('<IIIIIIIIII', d, shoff + i * shentsize) for i in range(shnum)]
+    strs = sh[shstrndx][4]
+    name = lambda s: d[strs + s[0]:d.index(b'\0', strs + s[0])].decode()
+    text = [s for s in sh if name(s) == '.text'][0]
+    rel = [s for s in sh if name(s) in ('.rel.text', '.rela.text')][0]
+    off, = struct.unpack_from('<I', d, rel[4])
+    back, n = {'x86': (1, 5), 'arm32': (0, 4), 'riscv32': (0, 8)}[arch]
+    print('%d %s' % (off - back, ' '.join('%02x' % b for b in d[text[4] + off - back:text[4] + off - back + n])))
+    sys.exit(0)
+lines = {}
+for l in open(path):
+    m = re.match(r'  ([0-9a-f]{6,8}): ([0-9a-f]+)  (.*)$', l.rstrip('\n'))
+    if m: lines[int(m.group(1), 16)] = (m.group(2), m.group(3))
+want = sys.argv[4]
+if arch == 'x86':
+    if want == 'x86-unresolved':
+        hits = [o for o, (h, s) in lines.items() if h == 'e8' and s == 'call rel32 0xfffffffc']
+        if not hits: sys.exit(0)
+        want = str(hits[0])
+    h, s = lines.get(int(want), ('', ''))
+    m = re.match(r'call rel32 0x([0-9a-f]{8})$', s)
+    if h == 'e8' and m: print('e8 ' + le(int(m.group(1), 16)))
+else:
+    o = int(want); ws = [lines.get(o, ('', ''))[0]] + ([lines.get(o + 4, ('', ''))[0]] if arch == 'riscv32' else [])
+    if all(len(w) == 8 for w in ws): print(' '.join(le(int(w, 16)) for w in ws))
 SMPYEOF
     }
-    # sm_listbytes LISTING -> every byte of the listing, hex, spaced.
-    sm_listbytes() { sed 's/$/ /' "$1" | sed -n 's/^  [0-9a-f]\{6,8\}: \(\([0-9a-f][0-9a-f] \)*\).*/\1/p' | tr -s ' \n' '  ' | sed 's/ *$//'; }
-    # x86: the relocation is the rel32 after the e8 opcode, one byte back;
-    # arm32: the bl word; riscv32: the auipc+jalr pair.
-    for SM_C in "x86 --target=linux|1|5" "arm32 |0|4" "riscv32 |0|8" "riscv32 --freestanding|0|8"; do
-        IFS='|' read -r SM_AF SM_BK SM_NB <<< "$SM_C"
+    for SM_AF in "x86 --target=linux" "arm32" "riscv32" "riscv32 --freestanding"; do
         read -r SM_A SM_F <<< "$SM_AF"
         sm_cc --arch=$SM_A $SM_F -c "$SM_FX/ext.kr"
         if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ]; then SM_BAD="$SM_BAD [$SM_AF -c]: exit $SM_RC;"; continue; fi
-        SM_OB=$(sm_callbytes "$SM_D/o" $SM_BK $SM_NB)
+        read -r SM_OFF SM_OB <<< "$(sm_call obj "$SM_D/o" $SM_A)"
         [ $SM_A = x86 ] && SM_X86OB=$SM_OB
         sm_cc --arch=$SM_A $SM_F --emit=asm "$SM_FX/ext.kr"
         if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
             SM_BAD="$SM_BAD [$SM_AF --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"; continue
         fi
-        case " $(sm_listbytes "$SM_D/o") " in *" $SM_OB "*) : ;; *) SM_BAD="$SM_BAD [$SM_AF]: the listing does not hold the -c call bytes '$SM_OB';" ;; esac
+        SM_LB=$(sm_call list "$SM_D/o" $SM_A "$SM_OFF")
+        [ -n "$SM_OB" ] && [ "$SM_LB" = "$SM_OB" ] || SM_BAD="$SM_BAD [$SM_AF]: the listing shows '$SM_LB' at offset $SM_OFF, the -c object '$SM_OB';"
     done
-    # x86 windows: no -c there (#459); its listing holds the literal call and
-    # the x86 linux -c bytes.
+    # x86 windows: no -c there (#459); its listing's unresolved call is the
+    # literal e8 fc ff ff ff, the same bytes as the x86 linux object's.
     sm_cc --arch=x86 --target=windows --emit=asm "$SM_FX/ext.kr"
     if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
         SM_BAD="$SM_BAD [x86 --target=windows --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"
     else
-        [ "${SM_X86OB:-}" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 linux -c]: call bytes '${SM_X86OB:-}', want 'e8 fc ff ff ff';"
-        case " $(sm_listbytes "$SM_D/o") " in *" e8 fc ff ff ff "*) : ;; *) SM_BAD="$SM_BAD [x86 --target=windows]: the listing does not hold 'e8 fc ff ff ff';" ;; esac
+        SM_LB=$(sm_call list "$SM_D/o" x86 x86-unresolved)
+        [ "$SM_LB" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 --target=windows]: no 'e8 fc ff ff ff' call in the listing ('$SM_LB');"
+        [ "$SM_X86OB" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 linux -c]: call bytes '$SM_X86OB', want 'e8 fc ff ff ff';"
     fi
     sm_row asm_listing_extern_call_32bit "$SM_BAD" "x86 linux/windows, arm32, riscv32 (hosted, --freestanding): the listing holds the -c call bytes"
 fi
