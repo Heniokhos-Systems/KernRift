@@ -1,0 +1,43 @@
+// FT-K1 (P2-K), row win32_thread_create_join_wine: CreateThread / ExitThread / WaitForSingleObject / CloseHandle
+// called directly. The thread sleeps 500 ms, writes 0x1122334455667788 to a static word and ends with ExitThread;
+// main waits for it, closes the handle, then reads the word and prints `rc=<16 hex digits>`, exit 0.
+// The thread's start routine is a KR function entered by Windows: it ignores its argument (so the Win64
+// argument register does not matter) and never returns (#160).
+// The mutant leg of the row moves the marked read above the wait: the thread is still asleep -> rc=0.
+import "../../std/win32.kr"
+extern fn WaitForSingleObject(u64 h, u64 ms) -> u64
+extern fn CloseHandle(u64 h) -> u64
+
+static u64[2] rcw
+static u8[24] hexb
+
+fn pk_worker(u64 arg) -> u64 {
+    _kr_w32_Sleep(500)
+    store64(rcw, 0x1122334455667788)
+    _kr_w32_ExitThread(0)
+    return 0
+}
+
+fn put_hex(u64 v) {
+    u64 i = 0
+    while i < 16 {
+        u64 d = (v >> (60 - i * 4)) & 15
+        if d < 10 { store8(hexb + i, 48 + d) } else { store8(hexb + i, 87 + d) }
+        i = i + 1
+    }
+    store8(hexb + 16, 0)
+    print_str(hexb)
+}
+
+fn main() {
+    u64 v = 0
+    u64 h = _kr_w32_CreateThread(0, 0, fn_addr("pk_worker"), 0, 0, 0)
+    if h == 0 { exit(2) }
+    if (WaitForSingleObject(h, 0xFFFFFFFF) & 0xFFFFFFFF) != 0 { exit(3) }
+    if (CloseHandle(h) & 0xFFFFFFFF) == 0 { exit(4) }
+    v = load64(rcw)   // @@pk-read
+    print_str("rc=")
+    put_hex(v)
+    println_str("")
+    exit(0)
+}

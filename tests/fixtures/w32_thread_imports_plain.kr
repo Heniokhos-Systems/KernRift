@@ -1,0 +1,37 @@
+// FT-K1 (P2-K): w32_thread_imports.kr with the program's own UNPREFIXED declarations (a user's
+// `extern fn CreateThread` resolves to the table name directly, no std import).
+extern fn CreateThread(u64 sa, u64 stack, u64 start, u64 param, u64 flags, u64 tidp) -> u64
+extern fn ExitThread(u64 code) -> u64
+extern fn SwitchToThread() -> u64
+extern fn TlsAlloc() -> u64
+extern fn TlsGetValue(u64 idx) -> u64
+extern fn TlsSetValue(u64 idx, u64 v) -> u64
+extern fn ConvertThreadToFiber(u64 param) -> u64
+extern fn CreateFiber(u64 stack, u64 start, u64 param) -> u64
+extern fn SwitchToFiber(u64 fiber) -> u64
+extern fn DeleteFiber(u64 fiber) -> u64
+extern fn WaitOnAddress(u64 addr, u64 cmp, u64 size, u64 ms) -> u64
+extern fn WakeByAddressSingle(u64 addr) -> u64
+extern fn WakeByAddressAll(u64 addr) -> u64
+
+static u64 g = 0
+
+fn main() {
+    if g == 99 {
+        CreateThread(0, 0, 0, 0, 0, 0)
+        ExitThread(0)
+        SwitchToThread()
+        TlsAlloc()
+        TlsGetValue(0)
+        TlsSetValue(0, 0)
+        ConvertThreadToFiber(0)
+        CreateFiber(0, 0, 0)
+        SwitchToFiber(0)
+        DeleteFiber(0)
+        WaitOnAddress(0, 0, 4, 0)
+        WakeByAddressSingle(0)
+        WakeByAddressAll(0)
+    }
+    println_str("hello")
+    exit(0)
+}

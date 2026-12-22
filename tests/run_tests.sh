@@ -18831,8 +18831,9 @@ echo "--- PE import table: kernel32 + ws2_32 + bcrypt (fixed slots) ---"
 # it checks, and a bug in that arithmetic could cancel a bug in the
 # compiler's. A second literal golden checks the arm64 bytes as emitted.
 # What keeps the two from drifting apart when one is regenerated: everything
-# from the hint/name table on (offset 992 = golden line 63 onward) holds no
-# RVA, so it must be byte-identical between them -- checked below.
+# from the hint/name table on (offset 1240, FT-K1; not on a 16-byte golden line,
+# so the check compares byte tokens 1241..4096) holds no RVA, so it must be
+# byte-identical between them -- checked below.
 # Regenerate (only for a DELIBERATE table change, after checking it with
 # `llvm-objdump -p`): build the fixture as below, then
 #   od -An -v -tx1 -j <PointerToRawData> -N 4096 out.exe > tests/golden/pe_imports_<arch>.idata.hex
@@ -18893,24 +18894,27 @@ pei_check() {
     fi
     rm -f "$PEI_OUT"
 }
-#                                                  .idata  SizeOf  FirstThunks (IAT region +536, then +0/+256/+440:
-#                                                  kernel32 slot 0, ws2_32 32, bcrypt 55 -- kr-w32-affinity-imports)
+#                                                  .idata  SizeOf  FirstThunks (IAT region +672, then +0/+336/+520:
+#                                                  kernel32 slot 0, ws2_32 42, bcrypt 65 -- FT-K1; the synch DLL's
+#                                                  descriptor is absent: the fixture calls none of its imports)
 # x86_64 SizeOfImage includes the .pdata and .xdata pages after .idata (#143:
 # the x86_64 backends write unwind tables, split per the phase-2 review's M1);
 # .idata itself is unchanged.
 pei_check pe_imports_three_dlls x86_64 "$DIR/golden/pe_imports_x86_64.idata.hex" \
-    8192  20480  8728  8984  9168     # 0x2000 0x5000  0x2218 0x2318 0x23D0
+    8192  20480  8864  9200  9384     # 0x2000 0x5000  0x22A0 0x23F0 0x24A8
 # arm64 SizeOfImage likewise includes the .pdata and .xdata pages (#143 A9b);
 # .idata is unchanged (the 0x400 arm64 headers move file offsets only).
 pei_check pe_imports_three_dlls_arm64 arm64 "$DIR/golden/pe_imports_arm64.idata.hex" \
-    12288 24576  12824 13080 13264    # 0x3000 0x6000  0x3218 0x3318 0x33D0
+    12288 24576  12960 13296 13480    # 0x3000 0x6000  0x32A0 0x33F0 0x34A8
 # The RVA-free tail (hint/name table + DLL names) must match across the two
 # goldens, so regenerating one cannot quietly leave the other describing a
 # different table. Counted: it is the cross-arch half of the pin.
 TOTAL=$((TOTAL + 1))
 if [ -s "$DIR/golden/pe_imports_x86_64.idata.hex" ] && [ -s "$DIR/golden/pe_imports_arm64.idata.hex" ] \
-   && [ "$(sed -n '63,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "194" ] \
-   && sed -n '63,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '63,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
+   && [ "$(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_x86_64.idata.hex" | grep -c .)" = "4096" ] \
+   && [ "$(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_arm64.idata.hex" | grep -c .)" = "4096" ] \
+   && tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_x86_64.idata.hex" | grep . | sed -n '1241,4096p' \
+      | cmp -s - <(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_arm64.idata.hex" | grep . | sed -n '1241,4096p'); then
     PASS=$((PASS + 1))
     echo "  pe_imports_goldens_agree: PASS"
 else
@@ -18957,21 +18961,21 @@ static u64[2] pis_guard        // pis_guard + 8 is used as a table whose slot -1
 
 fn pis_lookup() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 36 { exit(2) }
-    if pe_import_slot("recv", 4) != 37 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 55 { exit(4) }
+    if pe_import_slot("send", 4) != 46 { exit(2) }
+    if pe_import_slot("recv", 4) != 47 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 65 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 36 { exit(6) }
+    if pe_import_slot("sendto", 4) != 46 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 45 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 48 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 36 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 55 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 55 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 58 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 46 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 65 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -18986,16 +18990,16 @@ fn pis_lookup() {
     if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
     if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
     if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
-    if pe_import_slot("sendto", 6) != 49 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 50 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 51 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 52 { exit(30) }
+    if pe_import_slot("sendto", 6) != 59 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 60 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 61 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 62 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 53 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 53 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 63 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 63 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
     // kr-w32-affinity-imports: the six kernel32 appends and their _kr_w32_ forms
     if pe_import_slot("GetCurrentThread", 16) != 25 { exit(42) }
@@ -19010,13 +19014,35 @@ fn pis_lookup() {
     if pe_import_slot("_kr_w32_GetThreadGroupAffinity", 30) != 28 { exit(51) }
     if pe_import_slot("_kr_w32_GetCurrentProcessorNumberEx", 35) != 29 { exit(52) }
     if pe_import_slot("_kr_w32_GetActiveProcessorCount", 31) != 30 { exit(53) }
-    if pe_import_slot("WSAStartup", 10) != 32 { exit(54) }
-    // the named DLL runs: kernel32 0..30 (terminator 31), ws2_32 32..53 (54), bcrypt 55 (56)
-    if IAT_KERNEL32_FIRST != 0 || IAT_KERNEL32_TERM != 31 { exit(55) }
-    if IAT_WS2_32_FIRST != 32 || IAT_WS2_32_TERM != 54 { exit(56) }
-    if IAT_BCRYPT_FIRST != 55 || IAT_BCRYPT_TERM != 56 { exit(57) }
-    if IAT_SLOT_COUNT != 57 { exit(58) }
-    if pe_import_name_at_slot(31) != 0 || pe_import_name_at_slot(54) != 0 || pe_import_name_at_slot(56) != 0 { exit(59) }
+    if pe_import_slot("WSAStartup", 10) != 42 { exit(54) }
+    // FT-K1 (P2-K): the ten kernel32 appends and the synch DLL's three, direct and _kr_w32_, and near misses
+    if pe_import_slot("CreateThread", 12) != 31 { exit(64) }
+    if pe_import_slot("ExitThread", 10) != 32 { exit(65) }
+    if pe_import_slot("SwitchToThread", 14) != 33 { exit(66) }
+    if pe_import_slot("TlsAlloc", 8) != 34 { exit(67) }
+    if pe_import_slot("TlsGetValue", 11) != 35 { exit(68) }
+    if pe_import_slot("TlsSetValue", 11) != 36 { exit(69) }
+    if pe_import_slot("ConvertThreadToFiber", 20) != 37 { exit(70) }
+    if pe_import_slot("CreateFiber", 11) != 38 { exit(71) }
+    if pe_import_slot("SwitchToFiber", 13) != 39 { exit(72) }
+    if pe_import_slot("DeleteFiber", 11) != 40 { exit(73) }
+    if pe_import_slot("WaitOnAddress", 13) != 67 { exit(74) }
+    if pe_import_slot("WakeByAddressSingle", 19) != 68 { exit(75) }
+    if pe_import_slot("WakeByAddressAll", 16) != 69 { exit(76) }
+    if pe_import_slot("_kr_w32_CreateThread", 20) != 31 { exit(77) }
+    if pe_import_slot("_kr_w32_DeleteFiber", 19) != 40 { exit(78) }
+    if pe_import_slot("_kr_w32_WaitOnAddress", 21) != 67 { exit(79) }
+    if pe_import_slot("_kr_w32_WakeByAddressAll", 24) != 69 { exit(80) }
+    if pe_import_slot("WaitOnAddres", 12) != 0xFFFFFFFF { exit(81) }
+    if pe_import_slot("CreateThreadX", 13) != 0xFFFFFFFF { exit(82) }
+    if pe_import_slot("_kr_w32_WakeByAddressAl", 23) != 0xFFFFFFFF { exit(83) }
+    // the named DLL runs: kernel32 0..40 (terminator 41), ws2_32 42..63 (64), bcrypt 65 (66), synch 67..69 (70)
+    if IAT_KERNEL32_FIRST != 0 || IAT_KERNEL32_TERM != 41 { exit(55) }
+    if IAT_WS2_32_FIRST != 42 || IAT_WS2_32_TERM != 64 { exit(56) }
+    if IAT_BCRYPT_FIRST != 65 || IAT_BCRYPT_TERM != 66 { exit(57) }
+    if IAT_SLOT_COUNT != 71 { exit(58) }
+    if pe_import_name_at_slot(41) != 0 || pe_import_name_at_slot(64) != 0 || pe_import_name_at_slot(66) != 0 || pe_import_name_at_slot(70) != 0 { exit(59) }
+    if IAT_SYNCH_FIRST != 67 || IAT_SYNCH_TERM != 70 { exit(84) }
     // the 40-byte hint/name entry: a name of at most 37 bytes fits (a TEST table, not the real one) ...
     if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk") == 0 { exit(60) }
     if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl") != 0 { exit(61) }
@@ -19082,11 +19108,48 @@ fn pis_selfcheck() {
     exit(0)
 }
 
+// FT-K1 (P2-K): the self-check over FOUR runs (kernel32, ws2_32, bcrypt, synch) -- the real table and a test
+// layout: A 0..1 (terminator 2), B 3..4 (5), C 6 (7), D 8..9 (10), 11 slots.
+fn pis_four() {
+    if IAT_SYNCH_FIRST != 67 || IAT_SYNCH_TERM != 70 { exit(100) }
+    if pe_idata_layout_real() != 0 { exit(101) }
+    pis_set(pis_names, 11)
+    store64(pis_names + 2 * 8, 0)
+    store64(pis_names + 5 * 8, 0)
+    store64(pis_names + 7 * 8, 0)
+    store64(pis_names + 10 * 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 2)
+    store64(pis_first + 8, 3)
+    store64(pis_term + 8, 5)
+    store64(pis_first + 16, 6)
+    store64(pis_term + 16, 7)
+    store64(pis_first + 24, 8)
+    store64(pis_term + 24, 10)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 0 { exit(102) }
+    // a gap before the fourth run: it starts at 9, so slot 8 belongs to no run
+    store64(pis_first + 24, 9)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 1 { exit(103) }
+    store64(pis_first + 24, 8)
+    // the fourth run's terminator has a name
+    store64(pis_names + 10 * 8, "x")
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 2 { exit(104) }
+    store64(pis_names + 10 * 8, 0)
+    // an unnamed slot inside the fourth run
+    store64(pis_names + 8 * 8, 0)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 4 { exit(105) }
+    store64(pis_names + 8 * 8, "x")
+    // three runs declared over a four-run table: the last terminator is not count - 1
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 3) != 1 { exit(106) }
+    exit(0)
+}
+
 fn main() {
     if cli_argc < 2 { exit(90) }
     u64 a = load64(cli_argv + 8)
     if load8(a) == 108 { pis_lookup() }
     if load8(a) == 115 { pis_selfcheck() }
+    if load8(a) == 102 { pis_four() }
     exit(91)
 }
 KREOF
@@ -19119,6 +19182,19 @@ else
     "$PIS_BIN" selfcheck > /dev/null 2>&1; PIS_RC=$?
     if [ "$PIS_RC" = "0" ]; then PASS=$((PASS + 1)); echo "  pe_idata_self_check_refuses: PASS"
     else FAIL=$((FAIL + 1)); echo "  pe_idata_self_check_refuses: FAIL (check #$PIS_RC failed)"; fi
+fi
+# FT-K1 (P2-K): the self-check over the four runs (kernel32, ws2_32, bcrypt, the api-set synch DLL): the real table
+# passes and has IAT_SYNCH_FIRST 67 / IAT_SYNCH_TERM 70, and a four-run test layout is refused with a gap before the
+# fourth run (1), a named fourth terminator (2), an unnamed slot inside the fourth run (4), and three runs declared
+# over four (1). The extracted program's `four` mode.
+TOTAL=$((TOTAL + 1))
+if [ ! -x "$PIS_BIN" ]; then
+    FAIL=$((FAIL + 1))
+    echo "  win32_idata_layout_four_runs: FAIL (the extracted @@pe-known-imports block did not build)"
+else
+    "$PIS_BIN" four > /dev/null 2>&1; PIS_RC=$?
+    if [ "$PIS_RC" = "0" ]; then PASS=$((PASS + 1)); echo "  win32_idata_layout_four_runs: PASS (real table: 4 runs, synch 67..69 + 70; a gap, a named terminator, a hole and 3-of-4 runs refused)"
+    else FAIL=$((FAIL + 1)); echo "  win32_idata_layout_four_runs: FAIL (check #$PIS_RC failed)"; fi
 fi
 rm -f "$PIS_SRC" "$PIS_BIN"
 
@@ -20168,7 +20244,7 @@ fi
 rm -rf "$WSR_DIR"
 
 # #424: --minimal-imports keeps an optional DLL's import descriptor exactly when the image uses one of its IAT
-# slots (format_pe.kr pe_note_iat_slot: ws2_32 = IAT_WS2_32_FIRST..TERM-1 = 32..53, bcrypt = 55), on BOTH arches. The arm64
+# slots (format_pe.kr pe_note_iat_slot: ws2_32 = IAT_WS2_32_FIRST..TERM-1 = 42..63, bcrypt = 65), on BOTH arches. The arm64
 # fixup recorder (codegen_aarch64.kr) never recorded a slot, so an arm64 image dropped ws2_32 / bcrypt while calling through their
 # (then unbound) slots. mi_dlls decodes the image's import descriptors (data directory 1, 20-byte entries up to
 # the null one, each Name) with od only, so the rows run on every host.
@@ -44750,10 +44826,15 @@ grep -qx 'import "win32.kr"' "$DIR/../std/thread.kr" && TH_BAD="$TH_BAD std/thre
 grep -qx 'import "win32_threads.kr"' "$DIR/../std/win32.kr" || TH_BAD="$TH_BAD std/win32.kr does not import win32_threads.kr;"
 TH_N=$(grep -cvE '^[[:space:]]*(//.*)?$|^extern fn _kr_w32_[A-Za-z0-9]+\(.*\) -> u64$' "$DIR/../std/win32_threads.kr")
 [ "$TH_N" = 0 ] || TH_BAD="$TH_BAD std/win32_threads.kr has $TH_N lines that are neither a comment nor an extern fn _kr_w32_ declaration;"
-for TH_F in GetLastError GetCurrentThread GetLogicalProcessorInformationEx SetThreadGroupAffinity GetThreadGroupAffinity GetCurrentProcessorNumberEx GetActiveProcessorCount; do
+# The externs are read from the file itself, so a declaration added there is
+# checked without editing this row (FT-K1 added 13 to the original 7).
+TH_FS=$(sed -nE 's/^extern fn _kr_w32_([A-Za-z0-9]+)\(.*/\1/p' "$DIR/../std/win32_threads.kr")
+TH_FN=$(printf '%s\n' $TH_FS | grep -c .)
+[ "$TH_FN" -ge 1 ] || TH_BAD="$TH_BAD std/win32_threads.kr declares no extern fn _kr_w32_;"
+for TH_F in $TH_FS; do
     [ "$(cat "$DIR"/../std/*.kr | grep -c "^extern fn _kr_w32_$TH_F(")" = 1 ] || TH_BAD="$TH_BAD _kr_w32_$TH_F is not declared exactly once in std/;"
 done
-if [ -z "$TH_BAD" ]; then th_pass $TH_R "std/thread.kr imports std/win32_threads.kr (declarations only, each of its 7 externs declared once in std/), not std/win32.kr; win32.kr imports it"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "std/thread.kr imports std/win32_threads.kr (declarations only, each of its $TH_FN externs declared once in std/), not std/win32.kr; win32.kr imports it"
 else th_fail $TH_R "$TH_BAD"; fi
 # A program importing std/win32.kr AND std/thread.kr, defining a _kr_w32_ name
 # of its own: builds for Linux (runs: 42) and for Windows x86_64 / ARM64. One
@@ -44901,6 +44982,368 @@ else
 fi
 
 rm -rf $TH_D
+
+# --- FT-K1 (P2-K): the Windows thread imports and the api-set synch descriptor ---
+# format_pe.kr's table gains ten kernel32 imports (CreateThread, ExitThread, SwitchToThread, TlsAlloc, TlsGetValue,
+# TlsSetValue, ConvertThreadToFiber, CreateFiber, SwitchToFiber, DeleteFiber: slots 31..40) and a fourth DLL,
+# api-ms-win-core-synch-l1-2-0.dll (WaitOnAddress, WakeByAddressSingle, WakeByAddressAll: slots 67..69), whose
+# import DESCRIPTOR is written only when the image calls one of its three imports -- Windows 8+ only, so a program
+# that never parks must not depend on it. std/win32_threads.kr declares the 13 as _kr_w32_<Export>.
+# tests/helpers/pe_outside_idata_diff.py reads an image's import descriptors (--imports) and its import references
+# (--refs: x86_64 rip-relative operands through llvm-objdump, arm64 adrp+ldr pairs from the bytes, each resolved to
+# DLL!name through the image's own descriptors -- an arm64 offset that misses its slot shows as `?`).
+PK_D=$SUITE_TMP/krc_pk_$$; rm -rf "$PK_D"; mkdir -p "$PK_D"
+PK_H="$DIR/helpers/pe_outside_idata_diff.py"
+PK_K32="CreateThread ExitThread SwitchToThread TlsAlloc TlsGetValue TlsSetValue ConvertThreadToFiber CreateFiber SwitchToFiber DeleteFiber"
+PK_SY="WaitOnAddress WakeByAddressSingle WakeByAddressAll"
+PK_SYD=api-ms-win-core-synch-l1-2-0.dll
+PK_NEED=$(peu_missing python3 llvm-objdump)
+pk_dlls() { python3 -I "$PK_H" --imports "$1" 2> /dev/null | cut -d: -f1 | tr '\n' ' ' | sed 's/ $//'; }
+pk_names() { python3 -I "$PK_H" --imports "$1" 2> /dev/null | awk -v d="$2:" '$1 == d { $1 = ""; sub(/^ /, ""); print }'; }
+pk_refs() { python3 -I "$PK_H" --refs "$1" 2> /dev/null; }
+# pk_build <out> <arch> <fixture> [flags]: a Windows PE of tests/fixtures/<fixture>.kr with the compiler under test
+pk_build() { local o="$1" a="$2" f="$3"; shift 3; rm -f "$o"; krc_raw --arch="$a" --target=windows --emit=pe "$@" "$DIR/fixtures/$f.kr" -o "$o" > "$PK_D/err" 2>&1 && [ -s "$o" ]; }
+pk_berr() { grep -m1 error "$PK_D/err" | cut -c1-140; }
+# pk_imports_why <image>: empty when the image imports all 13 by name and references each, with no unresolved reference
+pk_imports_why() {
+    local f="$1" w="" k s r n
+    k=" $(pk_names "$f" kernel32.dll) "; s=$(pk_names "$f" "$PK_SYD"); r=$(pk_refs "$f")
+    for n in $PK_K32; do case "$k" in *" $n "*) ;; *) w="$w kernel32.dll lacks $n;" ;; esac; done
+    [ "$s" = "$PK_SY" ] || w="$w $PK_SYD imports '$s', want '$PK_SY';"
+    for n in $PK_K32 $PK_SY; do printf '%s\n' "$r" | grep -q "!$n\$" || w="$w no reference to $n;"; done
+    printf '%s\n' "$r" | grep -q ' ?' && w="$w an import reference resolves to no slot ($(printf '%s\n' "$r" | grep -m1 ' ?'));"
+    printf '%s' "$w"
+}
+for PK_A in x86_64 arm64; do
+    for PK_M in ir legacy; do
+        PK_N=win32_thread_imports_bound_${PK_A}_$PK_M; TOTAL=$((TOTAL + 1))
+        if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+        PK_W=""
+        for PK_F in w32_thread_imports w32_thread_imports_plain; do
+            if ! pk_build "$PK_D/o.exe" $PK_A $PK_F $( [ $PK_M = legacy ] && echo --legacy ); then PK_W="$PK_W $PK_F does not build: $(pk_berr);"; continue; fi
+            PK_X=$(pk_imports_why "$PK_D/o.exe"); [ -z "$PK_X" ] || PK_W="$PK_W $PK_F:$PK_X"
+        done
+        if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (the 13 imported by name -- 10 from kernel32.dll, 3 from $PK_SYD -- and each referenced, _kr_w32_ and unprefixed spellings)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+    done
+done
+# Both Windows slices of a fat build carry them.
+PK_N=win32_thread_imports_bound_fat; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+else
+    PK_W=""; rm -f "$PK_D/o.krbo" "$PK_D/x.exe" "$PK_D/a.exe"
+    if ! krc_raw --targets=win-x64,win-arm64 "$DIR/fixtures/w32_thread_imports.kr" -o "$PK_D/o.krbo" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/o.krbo" ] \
+       || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 3 "$PK_D/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 4 "$PK_D/a.exe"; then
+        PK_W="build / slices: $(pk_berr)"
+    else
+        PK_X=$(pk_imports_why "$PK_D/x.exe"); [ -z "$PK_X" ] || PK_W="$PK_W win-x64:$PK_X"
+        PK_X=$(pk_imports_why "$PK_D/a.exe"); [ -z "$PK_X" ] || PK_W="$PK_W win-arm64:$PK_X"
+    fi
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (win-x64 and win-arm64 slices: the 13 imported and referenced)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+fi
+# The synch descriptor is there exactly when the image calls one of its imports, with or without --minimal-imports.
+# On --legacy a call in the OTHER Windows arch's arm is still emitted and routed through the IAT (#430), so it counts:
+# the descriptor is present with that reference (K-Q1). On every image, a reference to a synch import implies the
+# descriptor (else the call would jump through an unbound slot). pk_synch_why <compiler> <arch> -> empty when sound.
+pk_synch_why() {
+    local cc="$1" a="$2" w="" leg f fl want d r dead
+    dead=w32_synch_dead_x64; [ "$a" = arm64 ] && dead=w32_synch_dead_a64
+    for leg in "hello|pe_imports||kernel32.dll ws2_32.dll bcrypt.dll|0" \
+               "caller|w32_synch_caller||kernel32.dll ws2_32.dll bcrypt.dll $PK_SYD|1" \
+               "caller-minimal|w32_synch_caller|--minimal-imports|kernel32.dll $PK_SYD|1" \
+               "dead-arm-ir|$dead||kernel32.dll ws2_32.dll bcrypt.dll|0" \
+               "dead-arm-legacy|$dead|--legacy|kernel32.dll ws2_32.dll bcrypt.dll $PK_SYD|1"; do
+        IFS='|' read -r leg f fl want r <<< "$leg"
+        rm -f "$PK_D/s.exe"
+        if ! "$cc" --arch="$a" --target=windows --emit=pe $fl "$DIR/fixtures/$f.kr" -o "$PK_D/s.exe" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/s.exe" ]; then w="$w $leg: does not build ($(pk_berr));"; continue; fi
+        d=$(pk_dlls "$PK_D/s.exe"); n=$(pk_refs "$PK_D/s.exe" | grep -c "$PK_SYD!")
+        [ "$d" = "$want" ] || w="$w $leg: DLLs '$d', want '$want';"
+        if [ "$r" = 1 ]; then [ "$n" -ge 1 ] || w="$w $leg: no reference to a synch import;"
+        else [ "$n" = 0 ] || w="$w $leg: $n references to synch imports;"; fi
+        if [ "$n" -ge 1 ]; then case " $d " in *" $PK_SYD "*) ;; *) w="$w $leg: $n synch references but no $PK_SYD descriptor (an unbound slot);" ;; esac; fi
+    done
+    printf '%s' "$w"
+}
+for PK_A in x86_64 arm64; do
+    PK_N=win32_synch_descriptor_only_when_used_$PK_A; TOTAL=$((TOTAL + 1))
+    if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+    PK_W=$(pk_synch_why "$KRC_RAW_CC" $PK_A)
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (hello: no synch DLL; a WaitOnAddress caller: present, also --minimal-imports; the other arch's arm: not listed on IR, listed with its reference on --legacy; every synch reference has the descriptor)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+done
+# The flag is per image: a --minimal-imports IR fat build where only the x86_64 arm calls WaitOnAddress.
+PK_N=win32_synch_descriptor_only_when_used_fat; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+else
+    rm -f "$PK_D/o.krbo" "$PK_D/x.exe" "$PK_D/a.exe"
+    if ! krc_raw --targets=win-x64,win-arm64 --minimal-imports "$DIR/fixtures/w32_synch_fat.kr" -o "$PK_D/o.krbo" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/o.krbo" ] \
+       || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 3 "$PK_D/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 4 "$PK_D/a.exe"; then
+        FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (build / slices: $(pk_berr))"
+    else
+        PK_O=$(python3 -I "$DIR/helpers/krbo_slices.py" "$PK_D/o.krbo" "$PK_D/sl" 2> /dev/null | awk '{print $1}' | tr '\n' ' ')
+        PK_GX=$(pk_dlls "$PK_D/x.exe"); PK_GA=$(pk_dlls "$PK_D/a.exe")
+        if [ "$PK_GX" = "kernel32.dll $PK_SYD" ] && [ "$PK_GA" = "kernel32.dll" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (slice order ${PK_O% }; win-x64 '$PK_GX', win-arm64 '$PK_GA')"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (slice order ${PK_O% }; win-x64 '$PK_GX' want 'kernel32.dll $PK_SYD'; win-arm64 '$PK_GA' want 'kernel32.dll')"; fi
+    fi
+fi
+# Compiler mutants: pk_mut_krc <name> <old> <new> builds $PK_D/krc_<name> from the Makefile's SRCS (concatenated as
+# compiler_builds_itself_every_target_and_mode does) with <old> replaced EXACTLY ONCE by <new> (\n escapes allowed).
+# Returns 1 when <old> is not there exactly once (the row FAILs: the mutant never ran), 2 when it does not build,
+# 3 when python3 (which makes the replacement) is missing or fails. pk_mut_bad <row> <name> <rc> reports 1-3.
+PK_SRCS=$(awk '/^SRCS[ \t]*=/ { f = 1; sub(/^SRCS[ \t]*=/, "") } f { c = ($0 ~ /\\$/); sub(/\\$/, ""); print; if (!c) exit }' "$DIR/../Makefile")
+pk_mut_krc() {
+    local n="$1"
+    ( cd "$DIR/.." && cat $PK_SRCS ) | grep -v '^import "' > "$PK_D/m_$n.kr"
+    command -v python3 > /dev/null 2>&1 || return 3
+    python3 -I - "$PK_D/m_$n.kr" "$2" "$3" <<'PKPY'
+import sys
+p = sys.argv[1]
+o = sys.argv[2].replace('\\n', '\n')
+w = sys.argv[3].replace('\\n', '\n')
+s = open(p).read()
+if s.count(o) != 1:
+    sys.exit(1)
+open(p, 'w').write(s.replace(o, w))
+PKPY
+    case $? in 0) ;; 1) return 1 ;; *) return 3 ;; esac
+    rm -f "$PK_D/krc_$n"
+    ( ulimit -v 4000000; timeout -k 5 120 "$KRC_RAW_CC" --arch=$RUN_ARCH "$PK_D/m_$n.kr" -o "$PK_D/krc_$n" ) > "$PK_D/m_$n.log" 2>&1 && [ -s "$PK_D/krc_$n" ] || return 2
+    chmod +x "$PK_D/krc_$n"; rm -f "$PK_D/m_$n.kr"
+}
+pk_mut_bad() {
+    FAIL=$((FAIL + 1))
+    case $3 in
+        1) echo "  $1: FAIL (the mutation site is not in the compiler sources exactly once -- the mutant never ran)" ;;
+        2) echo "  $1: FAIL (the mutant compiler does not build: $(grep -m1 error "$PK_D/m_$2.log" | cut -c1-120))" ;;
+        *) echo "  $1: FAIL (python3 could not make the mutation (rc $3) -- the mutant never ran)" ;;
+    esac
+}
+# The flag mutants: set at every reset (hello gains the DLL) / never set (a caller lacks it). pk_synch_why must
+# catch each.
+for PK_V in "always|    pe_used_synch = 0\n}|    pe_used_synch = 1\n}|hello gains the synch DLL" \
+            "never|    if slot >= IAT_SYNCH_FIRST && slot < IAT_SYNCH_TERM { pe_used_synch = 1 }\n||a caller lacks the synch DLL"; do
+    IFS='|' read -r PK_K PK_O PK_W2 PK_T <<< "$PK_V"
+    PK_N=win32_synch_flag_mutant_${PK_K}_red; TOTAL=$((TOTAL + 1))
+    if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+    pk_mut_krc flag_$PK_K "$PK_O" "$PK_W2"; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" flag_$PK_K $PK_RC
+    else
+        PK_W=$(pk_synch_why "$PK_D/krc_flag_$PK_K" x86_64)
+        if [ -n "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (with the flag $PK_K set the check FAILs:$(printf '%s' "$PK_W" | cut -c1-140))"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (with the flag $PK_K set, $PK_T, yet win32_synch_descriptor_only_when_used's check passes)"; fi
+    fi
+    rm -f "$PK_D/krc_flag_$PK_K" "$PK_D/m_flag_$PK_K.kr"
+done
+# The layout self-check stops the compiler, by name, on a broken table: a named terminator, the synch run's FIRST
+# off by one, a hole in the synch run. These need python3 only (no llvm-objdump).
+PK_LAYMSG="error: internal: PE .idata: the import table's DLL runs do not tile it (pe_idata_layout_ok)"
+for PK_V in 'named_term|    if slot == 69 { return "WakeByAddressAll" }\n|    if slot == 69 { return "WakeByAddressAll" }\n    if slot == 70 { return "KrMutantTerm" }\n' \
+            'synch_first|static uint64 IAT_SYNCH_FIRST = 67\n|static uint64 IAT_SYNCH_FIRST = 68\n' \
+            'hole|    if slot == 67 { return "WaitOnAddress" }\n|'; do
+    IFS='|' read -r PK_K PK_O PK_W2 <<< "$PK_V"
+    PK_N=win32_idata_layout_mutant_${PK_K}_red; TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "$PK_N" "needs python3 (the mutation is made with it)"; continue; fi
+    pk_mut_krc lay_$PK_K "$PK_O" "$PK_W2"; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" lay_$PK_K $PK_RC
+    else
+        rm -f "$PK_D/l.exe"
+        "$PK_D/krc_lay_$PK_K" --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_imports.kr" -o "$PK_D/l.exe" > "$PK_D/l.out" 2> "$PK_D/l.err"; PK_RC=$?
+        if [ $PK_RC != 0 ] && grep -qxF "$PK_LAYMSG" "$PK_D/l.err" && [ ! -s "$PK_D/l.exe" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (rc $PK_RC, '$PK_LAYMSG', no image)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (rc $PK_RC, image $( [ -s "$PK_D/l.exe" ] && echo written || echo absent ), stderr '$(head -c 160 "$PK_D/l.err" | tr '\n' ' ')')"; fi
+    fi
+    rm -f "$PK_D/krc_lay_$PK_K" "$PK_D/m_lay_$PK_K.kr" "$PK_D/l.exe"
+done
+# The arm64 IAT-slot alignment guard (FT-K1 review K2). resolve_a64_win_iat_fixups scales the ldr/str offset by 8
+# (imm12 = page_off >> 3), so a slot that is not 8-aligned would load the wrong qword; it refuses one, naming the
+# slot. Mutant: the .idata layout's rounding and its own emit-time check both removed (the IAT back at 668). An
+# arm64 build (IR and --legacy) must stop with the resolver's message and write no image; x86_64 (a disp32, not
+# scaled) is unaffected, so the guard is the resolver's, not the layout's.
+PK_N=win32_iat_misaligned_mutant_red; TOTAL=$((TOTAL + 1))
+PK_IATMSG='^error: internal: PE \.idata: IAT slot [0-9]+ is not 8-byte aligned, and an arm64 ldr/str offset is scaled by 8 \(resolve_a64_win_iat_fixups\)$'
+if ! command -v python3 > /dev/null 2>&1; then skip_row "$PK_N" "needs python3 (the mutation is made with it)"
+else
+    pk_mut_krc iat '    uint64 ilt_off = (5 * 20 + 7) / 8 * 8               // 104\n    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8        // 672\n    // Documentation of the invariant; the guard that fires on any cause is in\n    // resolve_a64_win_iat_fixups (codegen_aarch64.kr), where the offset is scaled.\n    if (iat_off & 7) != 0 { pe_idata_fail("the IAT is not 8-byte aligned (arm64 ldr offsets are scaled by 8)") }\n' \
+        '    uint64 ilt_off = 5 * 20\n    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8\n'; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" iat $PK_RC
+    else
+        PK_W=""; PK_MSG=""
+        for PK_M in ir legacy; do
+            rm -f "$PK_D/i.exe"
+            "$PK_D/krc_iat" --arch=arm64 --target=windows --emit=pe $( [ $PK_M = legacy ] && echo --legacy ) "$DIR/fixtures/pe_imports.kr" -o "$PK_D/i.exe" > /dev/null 2> "$PK_D/i.err"; PK_RC=$?
+            { [ $PK_RC != 0 ] && grep -qE "$PK_IATMSG" "$PK_D/i.err" && [ ! -s "$PK_D/i.exe" ]; } \
+                || PK_W="$PK_W arm64 $PK_M: rc $PK_RC, image $( [ -s "$PK_D/i.exe" ] && echo written || echo none ), stderr '$(head -c 140 "$PK_D/i.err" | tr '\n' ' ')';"
+            [ -n "$PK_MSG" ] || PK_MSG=$(grep -m1 -E "$PK_IATMSG" "$PK_D/i.err")
+        done
+        rm -f "$PK_D/i.exe"
+        "$PK_D/krc_iat" --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_imports.kr" -o "$PK_D/i.exe" > /dev/null 2> "$PK_D/i.err" && [ -s "$PK_D/i.exe" ] \
+            || PK_W="$PK_W x86_64 did not build with the misaligned IAT: '$(head -c 140 "$PK_D/i.err" | tr '\n' ' ')';"
+        if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (IAT at 668: arm64 IR and --legacy stop with '$PK_MSG', no image; x86_64 builds)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+    fi
+    rm -f "$PK_D/krc_iat" "$PK_D/m_iat.kr" "$PK_D/i.exe"
+fi
+# pe_outside_idata_diff.py is gate G-PE's checker (the suite has one compiler, so the BASE/BRANCH comparison is a
+# gate): an image against itself is SAME; a byte flipped at the entry point, an import renamed (WriteFile ->
+# WriteFilf) and one hint/name entry grown by a byte (the rest of the page shifted) each DIFFER.
+PK_N=pe_outside_idata_diff_selftest; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+elif ! pk_build "$PK_D/d0.exe" x86_64 pe_imports; then FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (pe_imports.kr does not build: $(pk_berr))"
+else
+    PK_W=""
+    python3 -I "$PK_H" "$PK_D/d0.exe" "$PK_D/d0.exe" > "$PK_D/d.out" 2>&1 || PK_W="$PK_W an image against itself: $(head -c 120 "$PK_D/d.out");"
+    python3 -I - "$PK_D/d0.exe" "$PK_D" <<'PKPY' || PK_W="$PK_W the doctored copies could not be made;"
+import struct, sys
+src, d = sys.argv[1], sys.argv[2]
+b = bytearray(open(src, 'rb').read())
+lfa = struct.unpack_from('<I', b, 60)[0]
+opt = lfa + 24
+nsec = struct.unpack_from('<H', b, lfa + 6)[0]
+optsz = struct.unpack_from('<H', b, lfa + 20)[0]
+secs = [struct.unpack_from('<8sIIII', b, opt + optsz + 40 * i) for i in range(nsec)]
+def off(r):
+    for n, vs, va, raw, ptr in secs:
+        if va <= r < va + max(vs, raw):
+            return r - va + ptr
+ep = off(struct.unpack_from('<I', b, opt + 16)[0])
+x = bytearray(b); x[ep] ^= 0xFF; open(d + '/d1.exe', 'wb').write(x)
+idata = [s for s in secs if s[0].rstrip(b'\0') == b'.idata'][0]
+lo, hi = idata[4], idata[4] + idata[3]
+k = b.index(b'\0\0WriteFile\0', lo, hi)
+g = bytearray(b); g[k:hi] = b'\0' + b[k:hi - 1]; open(d + '/d3.exe', 'wb').write(g)
+PKPY
+    python3 -I "$DIR/helpers/pe_patch_import_name.py" "$PK_D/d0.exe" "$PK_D/d2.exe" WriteFile WriteFilf || PK_W="$PK_W the rename could not be made;"
+    for PK_K in "d1|a byte flipped at the entry point" "d2|WriteFile renamed WriteFilf" "d3|a hint/name entry grown by a byte"; do
+        if python3 -I "$PK_H" "$PK_D/d0.exe" "$PK_D/${PK_K%%|*}.exe" > "$PK_D/d.out" 2>&1; then PK_W="$PK_W ${PK_K#*|}: reported SAME;"
+        elif ! grep -q '^DIFFER: ' "$PK_D/d.out"; then PK_W="$PK_W ${PK_K#*|}: no DIFFER line ($(head -c 100 "$PK_D/d.out"));"; fi
+    done
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (SAME against itself; DIFFER on a flipped code byte, a renamed import and a shifted hint entry)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+fi
+# The imports RUN (x86_64; natively under G-WIN, else Wine). Every Wine leg runs with WINEDEBUG=warn+module and
+# th_wine_bound fails it on a "No implementation" line in the program's stderr: Wine stubs an import no DLL exports
+# and still loads the program, so "it ran" alone proves nothing. Natively the loader refuses a missing import.
+# pk_wine <timeout s> <out> <err> <program in $T10_D>: as t10_wine (the same prefix, winedbg off, the ShellExecuteEx
+# and status-53 retries), bounded by <timeout>; natively NATIVE_TIMEOUT=<timeout>, so native_exec.sh kills the remote
+# process and reports 124 (the local timeout is then only a backstop).
+th_wine_bound() { ! grep -aq 'No implementation' "$1"; }
+pk_wine() {
+    local t="$1" o="$2" e="$3" lt="$1" try rc r53=0; shift 3
+    [ "$WINE_RUNNER_IS" = native ] && lt=$((t + 30))
+    for try in 1 2 3; do
+        (cd "$T10_D" && NATIVE_TIMEOUT="$t" WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout -k 5 "$lt" "$T10_WINE" "$@" < /dev/null > "$o" 2> "$e"); rc=$?
+        [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
+        if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
+            r53=1; WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -k > /dev/null 2>&1
+            rm -rf "$T10_D/pfx"; mkdir -p "$T10_D/pfx"; continue
+        fi
+        return $rc
+    done
+    return $rc
+}
+# pk_variant <fixture> <out.kr> <old> <new>: a copy of tests/fixtures/<fixture>.kr with <old> replaced by <new>
+# (\n escapes allowed; fails when <old> is absent) and its std import made absolute
+pk_variant() {
+    python3 -I - "$DIR/fixtures/$1.kr" "$2" "$DIR/../std/win32.kr" "$3" "$4" <<'PKPY'
+import sys
+src, dst, std, old, new = sys.argv[1:6]
+s = open(src).read().replace('"../../std/win32.kr"', '"%s"' % std)
+old = old.replace('\\n', '\n'); new = new.replace('\\n', '\n')
+if s.count(old) < 1:
+    sys.exit(1)
+open(dst, 'w').write(s.replace(old, new))
+PKPY
+}
+# pk_wine_row <row> <fixture-or-path.kr> <timeout> <want stdout line> <text>
+pk_wine_row() {
+    local row="$1" f="$2" t="$3" want="$4" text="$5" src rc got
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    src="$DIR/fixtures/$f.kr"; case "$f" in /*) src="$f" ;; esac
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$src" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1 || [ ! -s "$T10_D/pk.exe" ]; then t10_bad "$row" "build: $(pk_berr)"; return; fi
+    pk_wine "$t" "$T10_D/win.out" "$T10_D/win.err" pk.exe; rc=$?
+    got=$(tr -d '\r' < "$T10_D/win.out")
+    if [ "$rc" = 0 ] && printf '%s\n' "$got" | grep -qxF "$want" && th_wine_bound "$T10_D/win.err"; then t10_ok "$row" "$text"
+    else t10_bad "$row" "rc=$rc$([ "$rc" = 124 ] && printf ' (timed out after %s s)' "$t"), got '$(printf '%s' "$got" | tr '\n' ' ' | head -c 80)', want '$want'$(th_wine_bound "$T10_D/win.err" || printf '; an import was stubbed: %s' "$(grep -a -m1 'No implementation' "$T10_D/win.err" | cut -c1-120)")"; fi
+    rm -f "$T10_D/pk.exe"
+}
+pk_wine_row win32_thread_create_join_wine w32_create_join 60 "rc=1122334455667788" \
+    "CreateThread; the thread sleeps 500 ms, writes 0x1122334455667788 and ExitThreads; WaitForSingleObject + CloseHandle; rc=1122334455667788; no stub import"
+# Its mutant: the read moved above the wait sees the still-sleeping thread's 0 (a 500 ms margin, so a descheduled main cannot reach the read late), so the value check catches it.
+PK_N=win32_thread_create_join_mutant_red_wine; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+elif ! pk_variant w32_create_join "$PK_D/cj_mut.kr" '    v = load64(rcw)   // @@pk-read\n' '' \
+     || ! python3 -I -c 'import sys; p=sys.argv[1]; s=open(p).read(); a="    if (WaitForSingleObject(h, 0xFFFFFFFF) & 0xFFFFFFFF) != 0 { exit(3) }\n"; assert s.count(a)==1; open(p,"w").write(s.replace(a, "    v = load64(rcw)\n"+a))' "$PK_D/cj_mut.kr"; then
+    t10_bad "$PK_N" "the mutant source could not be made (the marked read or the wait is not in tests/fixtures/w32_create_join.kr)"
+else
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$PK_D/cj_mut.kr" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1; then t10_bad "$PK_N" "build: $(pk_berr)"
+    else
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" pk.exe; PK_RC=$?
+        PK_G=$(tr -d '\r' < "$T10_D/win.out")
+        if [ "$PK_RC" = 0 ] && printf '%s\n' "$PK_G" | grep -qx 'rc=0000000000000000'; then t10_ok "$PK_N" "read before the wait: rc=0000000000000000, which win32_thread_create_join_wine's check rejects"
+        else t10_bad "$PK_N" "rc=$PK_RC, got '$(printf '%s' "$PK_G" | tr '\n' ' ' | head -c 80)', want rc=0000000000000000 (the thread is still asleep)"; fi
+    fi
+    rm -f "$T10_D/pk.exe"
+fi
+pk_wine_row win32_waitonaddress_pingpong_wine w32_pingpong 60 "handoffs=10000" \
+    "10000 hand-offs between main and a CreateThread worker through WaitOnAddress (size 4) / WakeByAddressSingle; no stub import"
+# Its mutant: without the wakes both sides sleep forever; bounded at 20 s it must not finish.
+PK_N=win32_waitonaddress_pingpong_mutant_red_wine; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+elif ! pk_variant w32_pingpong "$PK_D/pp_mut.kr" '        _kr_w32_WakeByAddressSingle(turn)   // @@pk-wake\n' ''; then
+    t10_bad "$PK_N" "the mutant source could not be made (no marked wake in tests/fixtures/w32_pingpong.kr)"
+else
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$PK_D/pp_mut.kr" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1; then t10_bad "$PK_N" "build: $(pk_berr)"
+    else
+        pk_wine 20 "$T10_D/win.out" "$T10_D/win.err" pk.exe; PK_RC=$?
+        if [ "$PK_RC" != 0 ] && ! tr -d '\r' < "$T10_D/win.out" | grep -qx 'handoffs=10000'; then t10_ok "$PK_N" "without the wakes it does not finish within 20 s (rc $PK_RC)"
+        else t10_bad "$PK_N" "without the wakes it still finished (rc $PK_RC): the hand-off does not depend on WakeByAddressSingle"; fi
+    fi
+    rm -f "$T10_D/pk.exe"
+fi
+pk_wine_row win32_fiber_switch_wine w32_fiber 60 "fiber=f1f2f3" \
+    "ConvertThreadToFiber, CreateFiber, 3 x SwitchToFiber there and back, DeleteFiber: fiber=f1f2f3; no stub import"
+# th_wine_bound itself sees a stub. pe_patch_import_name.py renames GetCurrentThread to GetCurrentThreadX after the
+# build. Silent leg: the call is never reached, so under Wine the program loads, prints hello and exits 0 -- and only
+# th_wine_bound's grep FAILs it. Called leg: Wine aborts the reached call (rc 1, "unimplemented function").
+# Natively the loader refuses both images: STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139), whose low byte native_exec
+# reports as 57; NATIVE_TIMEOUT=20, and 124 FAILs naming a possible loader hard-error popup.
+PK_N=th_wine_bound_catches_stub; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+else
+    PK_W=""
+    for PK_F in w32_stub_hello w32_stub_called; do
+        krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/$PK_F.kr" -o "$T10_D/$PK_F.exe" > "$PK_D/err" 2>&1 || PK_W="$PK_W $PK_F does not build: $(pk_berr);"
+    done
+    if [ -z "$PK_W" ]; then
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_hello.exe; PK_RC=$?
+        { [ "$PK_RC" = 0 ] && tr -d '\r' < "$T10_D/win.out" | grep -qx hello && th_wine_bound "$T10_D/win.err"; } || PK_W="$PK_W unpatched: rc=$PK_RC or no hello or a stub line;"
+        for PK_F in w32_stub_hello w32_stub_called; do
+            python3 -I "$DIR/helpers/pe_patch_import_name.py" "$T10_D/$PK_F.exe" "$T10_D/${PK_F}_p.exe" GetCurrentThread GetCurrentThreadX || PK_W="$PK_W the patch of $PK_F failed;"
+        done
+    fi
+    if [ -z "$PK_W" ] && [ "$WINE_RUNNER_IS" = native ]; then
+        for PK_F in w32_stub_hello w32_stub_called; do
+            pk_wine 20 "$T10_D/win.out" "$T10_D/win.err" ${PK_F}_p.exe; PK_RC=$?
+            if [ "$PK_RC" = 124 ]; then PK_W="$PK_W ${PK_F}_p: timed out after 20 s (the loader may have raised a hard-error popup instead of failing the start);"
+            elif [ "$PK_RC" != 57 ] || tr -d '\r' < "$T10_D/win.out" | grep -qx hello; then PK_W="$PK_W ${PK_F}_p: rc=$PK_RC, want 57 (STATUS_ENTRYPOINT_NOT_FOUND) and no hello;"; fi
+        done
+        PK_T="natively both patched images are refused at load (status 57, no hello); the unpatched one runs"
+    elif [ -z "$PK_W" ]; then
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_hello_p.exe; PK_RC=$?
+        { [ "$PK_RC" = 0 ] && tr -d '\r' < "$T10_D/win.out" | grep -qx hello; } || PK_W="$PK_W silent leg: rc=$PK_RC, want 0 with hello (Wine loads a stubbed import);"
+        th_wine_bound "$T10_D/win.err" && PK_W="$PK_W silent leg: th_wine_bound did not see the stub;"
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_called_p.exe; PK_RC=$?
+        { [ "$PK_RC" = 1 ] && grep -aq 'unimplemented function kernel32.dll.GetCurrentThreadX' "$T10_D/win.err"; } || PK_W="$PK_W called leg: rc=$PK_RC, want 1 with 'unimplemented function kernel32.dll.GetCurrentThreadX';"
+        PK_T="silent leg: rc 0 and hello, caught only by th_wine_bound; called leg: rc 1, unimplemented function; the unpatched one passes"
+    fi
+    if [ -z "$PK_W" ]; then t10_ok "$PK_N" "$PK_T"; else t10_bad "$PK_N" "$PK_W"; fi
+    rm -f "$T10_D"/w32_stub_*.exe
+fi
+rm -rf "$PK_D"
 
 # --- #440: exit() ends the process (exit_group) ----------------------------
 # On Linux/Android, exit(), a return from main and a --debug trap must end the

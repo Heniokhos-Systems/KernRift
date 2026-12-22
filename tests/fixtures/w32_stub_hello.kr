@@ -1,0 +1,13 @@
+// FT-K1 (P2-K), row th_wine_bound_catches_stub, silent leg: the call to GetCurrentThread is never reached
+// (a static that is 0 at run time). With the import renamed after the build (GetCurrentThreadX) Wine still
+// loads the program, which prints `hello` and exits 0; only WINEDEBUG=warn+module's "No implementation"
+// line shows the stub.
+import "../../std/win32.kr"
+
+static u64 g = 0
+
+fn main() {
+    if g == 99 { _kr_w32_GetCurrentThread() }
+    println_str("hello")
+    exit(0)
+}

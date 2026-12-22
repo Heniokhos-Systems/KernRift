@@ -1,0 +1,9 @@
+// FT-K1 (P2-K), K-Q1: WaitOnAddress only in the arm of the OTHER Windows arch (get_arch_id() == 4), built for
+// x86_64 (id 3). IR drops the arm: no synch descriptor, no reference into its slots. --legacy still emits the arm
+// (#430) and routes its call through the IAT: the descriptor is present, with that reference.
+import "../../std/win32.kr"
+
+fn main() {
+    if get_arch_id() == 4 { _kr_w32_WaitOnAddress(0, 0, 4, 0) }
+    exit(7)
+}

@@ -1,0 +1,41 @@
+// FT-K1 (P2-K), row win32_waitonaddress_pingpong_wine: main and one CreateThread worker hand a turn word back and
+// forth 10000 times through WaitOnAddress (size 4, INFINITE) and WakeByAddressSingle. Prints `handoffs=10000`,
+// exit 0. The mutant leg removes the two marked wakes: both sides then sleep forever (the row bounds it).
+import "../../std/win32.kr"
+extern fn WaitForSingleObject(u64 h, u64 ms) -> u64
+extern fn CloseHandle(u64 h) -> u64
+
+static u64[2] turn      // low 32 bits: 0 = main's turn, 1 = the worker's
+static u64[2] zero
+static u64[2] one
+
+fn pk_pong(u64 arg) -> u64 {
+    u64 i = 0
+    while i < 10000 {
+        while (atomic_load(turn) & 0xFFFFFFFF) != 1 { _kr_w32_WaitOnAddress(turn, zero, 4, 0xFFFFFFFF) }
+        atomic_store(turn, 0)
+        _kr_w32_WakeByAddressSingle(turn)   // @@pk-wake
+        i = i + 1
+    }
+    _kr_w32_ExitThread(0)
+    return 0
+}
+
+fn main() {
+    store64(one, 1)
+    u64 h = _kr_w32_CreateThread(0, 0, fn_addr("pk_pong"), 0, 0, 0)
+    if h == 0 { exit(2) }
+    u64 n = 0
+    while n < 10000 {
+        while (atomic_load(turn) & 0xFFFFFFFF) != 0 { _kr_w32_WaitOnAddress(turn, one, 4, 0xFFFFFFFF) }
+        n = n + 1
+        atomic_store(turn, 1)
+        _kr_w32_WakeByAddressSingle(turn)   // @@pk-wake
+    }
+    if (WaitForSingleObject(h, 0xFFFFFFFF) & 0xFFFFFFFF) != 0 { exit(3) }
+    CloseHandle(h)
+    print_str("handoffs=")
+    print(n)
+    println_str("")
+    exit(0)
+}

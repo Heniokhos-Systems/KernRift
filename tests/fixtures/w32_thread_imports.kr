@@ -1,0 +1,28 @@
+// FT-K1 (P2-K): a direct caller of the 13 Windows thread imports, each through its std/win32_threads.kr
+// `_kr_w32_` declaration. The calls sit behind a static that is 0 at run time (a literal condition would be
+// folded away and leave no import), so nothing runs; the program prints `hello` and exits 0. Rows
+// win32_thread_imports_bound_* read the names back from the image's import descriptors and find a reference
+// to each one's IAT slot.
+import "../../std/win32.kr"
+
+static u64 g = 0
+
+fn main() {
+    if g == 99 {
+        _kr_w32_CreateThread(0, 0, 0, 0, 0, 0)
+        _kr_w32_ExitThread(0)
+        _kr_w32_SwitchToThread()
+        _kr_w32_TlsAlloc()
+        _kr_w32_TlsGetValue(0)
+        _kr_w32_TlsSetValue(0, 0)
+        _kr_w32_ConvertThreadToFiber(0)
+        _kr_w32_CreateFiber(0, 0, 0)
+        _kr_w32_SwitchToFiber(0)
+        _kr_w32_DeleteFiber(0)
+        _kr_w32_WaitOnAddress(0, 0, 4, 0)
+        _kr_w32_WakeByAddressSingle(0)
+        _kr_w32_WakeByAddressAll(0)
+    }
+    println_str("hello")
+    exit(0)
+}

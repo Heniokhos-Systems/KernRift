@@ -1,0 +1,43 @@
+// FT-K1 (P2-K), row win32_fiber_switch_wine: ConvertThreadToFiber / CreateFiber / SwitchToFiber / DeleteFiber
+// called directly. The fiber logs one step per resume and switches back to main; it never returns (#160).
+// Main resumes it 3 times, deletes it and prints `fiber=f1f2f3`, exit 0.
+import "../../std/win32.kr"
+
+static u64[4] fb        // +0 main's fiber, +8 the fiber, +16 steps taken
+static u8[16] logb
+static u8[16] outb
+
+fn pk_fib(u64 p) -> u64 {
+    while 1 == 1 {
+        u64 s = load64(fb + 16) + 1
+        store64(fb + 16, s)
+        store8(logb + s - 1, 48 + s)
+        _kr_w32_SwitchToFiber(load64(fb))
+    }
+    return 0
+}
+
+fn main() {
+    u64 m = _kr_w32_ConvertThreadToFiber(0)
+    if m == 0 { exit(2) }
+    store64(fb, m)
+    u64 f = _kr_w32_CreateFiber(0, fn_addr("pk_fib"), 0)
+    if f == 0 { exit(3) }
+    store64(fb + 8, f)
+    u64 i = 0
+    while i < 3 {
+        _kr_w32_SwitchToFiber(f)
+        i = i + 1
+    }
+    _kr_w32_DeleteFiber(f)
+    print_str("fiber=")
+    u64 k = 0
+    while k < load64(fb + 16) {
+        store8(outb + k * 2, 102)
+        store8(outb + k * 2 + 1, load8(logb + k))
+        k = k + 1
+    }
+    store8(outb + k * 2, 0)
+    println_str(outb)
+    exit(0)
+}

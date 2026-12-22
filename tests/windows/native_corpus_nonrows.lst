@@ -32,9 +32,12 @@ c7_skip
 c7_wine
 log_wine
 peu_wine_fault
+pk_wine
+pk_wine_row
 s1b_wine
 t10_wine
 t12_wine
+th_wine_bound
 wine_na
 wine_path
 
@@ -43,6 +46,7 @@ cg_win_is_builtin
 decl_is_routed_win_import
 ir_a64_win_op_sp_neutral
 ir_x86_win_op_sp_neutral
+resolve_a64_win_iat_fixups
 is_routed_win_import
 routed_win_import_by_name
 win_syscall_raw_refused
