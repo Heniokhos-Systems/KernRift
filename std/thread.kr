@@ -1647,41 +1647,56 @@ fn _kr_thr_win_free(u64 p) {
     if get_target_os() == 2 { dealloc(p) }
 }
 
-// The two-call pattern: length 0 -> FALSE, ERROR_INSUFFICIENT_BUFFER (122) and
-// the size the records need; allocate that (rounded up to 8) plus 8 KiB for the
-// classification's 1024 values, call again (again if the records grew in
-// between: up to 4 sizes), map, classify, free. Any other outcome is a failure:
-// the online set stays empty (see _kr_thr_win_ok). A nonzero
-// _kr_thr_test_sysfs_root (TEST-ONLY) makes it a failure without the call.
+// The two-call read of GetLogicalProcessorInformationEx (pure: the calls are
+// passed in by fn_addr so the unit can drive it with fakes). glpi(buf, lenp)
+// -> the BOOL, masked; lasterr() -> the error code; al(n) -> a block or 0;
+// fr(p) frees one. The first call offers length 0 and must fail with
+// ERROR_INSUFFICIENT_BUFFER (122) and the size the records need; then at most
+// three sized calls follow, each into a fresh block of that size (rounded up to
+// 8) plus 8 KiB for the classification's 1024 values -- the records may grow
+// between two calls. A block is allocated only when a call follows it. Returns
+// the block that holds the records (their length at lenp, the block's record
+// capacity at capp), or 0 -- any other error, a size of 0, a failed
+// allocation, or still too small after the third sized call -- with nothing
+// left allocated.
+fn _kr_thr_win_read(u64 glpi, u64 lasterr, u64 al, u64 fr, u64 lenp, u64 capp) -> u64 {
+    store64(lenp, 0)
+    store64(capp, 0)
+    u64 buf = 0
+    u64 sized = 0
+    while 1 {
+        if call_ptr(glpi, buf, lenp) != 0 { return buf }
+        u64 e = call_ptr(lasterr)
+        u64 need = load64(lenp) & 0xFFFFFFFF
+        if buf != 0 { call_ptr(fr, buf) }
+        buf = 0
+        if e != 122 || need == 0 || sized == 3 { return 0 }
+        u64 cap = (need + 7) / 8 * 8
+        buf = call_ptr(al, cap + 8192)
+        if buf == 0 { return 0 }
+        store64(capp, cap)
+        store64(lenp, need)
+        sized = sized + 1
+    }
+    return 0
+}
+
+// The topology call: the two-call read (_kr_thr_win_read), then map and
+// classify the records and free their block. Any failure leaves the online set
+// empty (see _kr_thr_win_ok). A nonzero _kr_thr_test_sysfs_root (TEST-ONLY)
+// makes it a failure without the call.
 fn _kr_thr_topo_win() {
     memset(_kr_thr_topo_online, 0, 128)
     if _kr_thr_test_sysfs_root != 0 { return }
     u64[1] len
-    store64(len, 0)
-    u64 buf = 0
-    u64 cap = 0
-    u64 got = 0
-    u64 tries = 0
-    while tries < 4 {
-        if _kr_thr_win_glpi(buf, len) != 0 {
-            got = 1
-            break
-        }
-        u64 need = load64(len) & 0xFFFFFFFF
-        if _kr_thr_win_lasterr() != 122 || need == 0 { break }
-        _kr_thr_win_free(buf)
-        cap = (need + 7) / 8 * 8
-        buf = _kr_thr_win_alloc(cap + 8192)
-        if buf == 0 { return }
-        store64(len, need)
-        tries = tries + 1
-    }
-    if got != 0 && buf != 0 {
-        u64 l = load64(len) & 0xFFFFFFFF
-        if l > cap { l = cap }
-        if _kr_thr_win_map(buf, l, _kr_thr_topo_vals, _kr_thr_topo_online, buf + cap) != 0 {
-            _kr_thr_classify_levels(_kr_thr_topo_type, _kr_thr_topo_online, buf + cap)
-        }
+    u64[1] cap
+    u64 buf = _kr_thr_win_read(fn_addr("_kr_thr_win_glpi"), fn_addr("_kr_thr_win_lasterr"), fn_addr("_kr_thr_win_alloc"), fn_addr("_kr_thr_win_free"), len, cap)
+    if buf == 0 { return }
+    u64 c = load64(cap)
+    u64 l = load64(len) & 0xFFFFFFFF
+    if l > c { l = c }
+    if _kr_thr_win_map(buf, l, _kr_thr_topo_vals, _kr_thr_topo_online, buf + c) != 0 {
+        _kr_thr_classify_levels(_kr_thr_topo_type, _kr_thr_topo_online, buf + c)
     }
     _kr_thr_win_free(buf)
 }
