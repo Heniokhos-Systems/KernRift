@@ -3537,6 +3537,30 @@ else
     if [ -z "$SA_WHY" ]; then PASS=$((PASS + 1)); echo "  std_arch_table_matches_docs: PASS (x86_64 $(sa_n x86_64), arm64 $(sa_n arm64), arm32 $(sa_n arm32), x86 $(sa_n x86), riscv32 $(sa_n riscv32) modules)"
     else FAIL=$((FAIL + 1)); echo "  std_arch_table_matches_docs: FAIL ($SA_WHY)"; fi
 fi
+# 7. #544: std/heap_bump.kr's heap_bump_init ends in dmb() (SMP-safe bump,
+#    #335), so the 32-bit backends must lower IR_DMB (arm32 `dmb ish`, x86
+#    `mfence`, riscv32 `fence rw,rw`) or heap_bump does not compile there, as it
+#    did on main before the threads branch. tests/fixtures/heap_bump_hosted32.kr
+#    is built for each (IR, and --legacy, which these IR-only backends accept)
+#    and run under qemu-user (no ulimit -v: it breaks qemu's guest mapping):
+#    exit 42. The arm32 / x86 / riscv32 rows of the arch table above count
+#    heap_bump among the modules that compile.
+for HB_V in "arm32|arm" "x86|i386" "riscv32|riscv32"; do
+    IFS='|' read -r HB_A HB_Q <<< "$HB_V"; HB_R=heap_bump_hosted_runs_$HB_A; TOTAL=$((TOTAL + 1))
+    HB_Q=$(qemu_bin $HB_Q) || { skip_row $HB_R "no qemu-${HB_V#*|}"; continue; }
+    HB_W=""
+    for HB_M in "" --legacy; do
+        HB_O="$SUITE_TMP/hb32_${HB_A}_$$"; rm -f "$HB_O"
+        HB_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$HB_A $HB_M "$DIR/fixtures/heap_bump_hosted32.kr" -o "$HB_O" 2>&1)
+        if [ ! -s "$HB_O" ]; then HB_W="$HB_W ${HB_M:-IR}: does not build ($(printf '%s\n' "$HB_E" | grep -m1 -i error | cut -c1-100));"; continue; fi
+        chmod +x "$HB_O"
+        timeout -k 2 30 "$HB_Q" "$HB_O" < /dev/null > /dev/null 2>&1; HB_RC=$?
+        [ "$HB_RC" = 42 ] || HB_W="$HB_W ${HB_M:-IR}: exit $HB_RC, want 42;"
+        rm -f "$HB_O"
+    done
+    if [ -z "$HB_W" ]; then PASS=$((PASS + 1)); echo "  $HB_R: PASS (IR and --legacy build; under $(basename "$HB_Q"): 3 allocations, 16-byte steps, counters agree, exit 42)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $HB_R ($HB_W)"; fi
+done
 
 # f16 is refused on riscv32, as on every 32-bit architecture.
 TOTAL=$((TOTAL + 1))

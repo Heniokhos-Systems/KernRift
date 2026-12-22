@@ -1,0 +1,24 @@
+// #544: std/heap_bump.kr builds and runs on the 32-bit hosted targets (arm32,
+// x86, riscv32 under qemu-user). Its heap_bump_init ends in dmb() (#335), which
+// these backends must lower (arm32 dmb ish, x86 mfence, riscv32 fence rw,rw).
+// Three allocations from a 16-aligned region: 16-byte steps, a zero request
+// takes a full 16, the counters agree. Exit 42 = pass; other values name the
+// failing check.
+import "../../std/heap_bump.kr"
+
+static u8[4096] region
+
+fn main() {
+    u64 base = (region + 15) & 0xFFFFFFFFFFFFFFF0
+    heap_bump_init(base, 1024)
+    u64 a = alloc(1)
+    u64 b = alloc(17)
+    u64 c = alloc(0)
+    if a != base { exit(1) }
+    if b != base + 16 { exit(2) }
+    if c != base + 48 { exit(3) }
+    if heap_bump_used() != 64 { exit(4) }
+    if heap_bump_remaining() != 1024 - 64 { exit(5) }
+    dmb()
+    exit(42)
+}
