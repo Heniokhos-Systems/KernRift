@@ -5143,7 +5143,7 @@ fn asm_name_is_fp(uint64 name_tok, uint64 arch) -> uint64 {
     uint64 c1 = asm_name_byte(ts, 1)
     uint64 d1 = 0
     if c1 >= 48 && c1 <= 57 { d1 = 1 }
-    if arch == 0 {
+    if arch == 0 || arch == 5 {
         if tlen >= 3 && (c0 == 120 || c0 == 121 || c0 == 122) && c1 == 109 && asm_name_byte(ts, 2) == 109 { return 1 }   // xmm ymm zmm
         if c0 == 115 && c1 == 116 { return 1 }     // st, st0..
         if c0 == 109 && c1 == 109 { return 1 }     // mm0..
@@ -5153,6 +5153,11 @@ fn asm_name_is_fp(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 1 {
         if d1 == 0 { return 0 }
         if c0 == 118 || c0 == 100 || c0 == 113 || c0 == 115 || c0 == 104 || c0 == 98 { return 1 }   // v d q s h b
+        return 0
+    }
+    if arch == 4 {
+        if d1 == 0 { return 0 }
+        if c0 == 115 || c0 == 100 || c0 == 113 { return 1 }   // s0-s31 d0-d31 q0-q15 (VFP/NEON)
         return 0
     }
     // riscv32 f0-f31, ft*, fs*, fa*; xtensa f0-f15
@@ -5195,6 +5200,10 @@ fn asm_reg_fatal(uint64 tok, uint64 pre, uint64 post) {
 fn asm_reg_unknown(uint64 tok, uint64 arch) {
     uint64 pre = "unknown inline-asm constraint register "
     uint64 want = " (want rax rcx rdx rbx rbp rsi rdi r8-r15"
+    if arch == 0 {
+        pre = "unknown inline-asm constraint register "
+        want = " (want rax rcx rdx rbx rbp rsi rdi r8-r15"
+    }
     if arch == 1 {
         pre = "unknown arm64 inline-asm constraint register "
         want = " (want x0-x30"
@@ -5207,6 +5216,17 @@ fn asm_reg_unknown(uint64 tok, uint64 arch) {
         pre = "unknown xtensa inline-asm constraint register "
         want = " (want a0 or a2-a15"
     }
+    // #503: arm32 and x86 used to fall through to the x86_64 list above
+    // (on x86 even 'rax' was refused with a list that held rax). ebp and
+    // pc/r15 are refused by asm_check_constraints before this (#550/#551).
+    if arch == 4 {
+        pre = "unknown arm32 inline-asm constraint register "
+        want = " (want r0-r12, r14 or fp/ip/lr"
+    }
+    if arch == 5 {
+        pre = "unknown x86 inline-asm constraint register "
+        want = " (want eax ecx edx ebx esi edi"
+    }
     uint64 hint = ")"
     if tok_matches(tok, "memory", 6) != 0 || tok_matches(tok, "cc", 2) != 0 {
         hint = "; drop it: an asm block is already ordered with the memory accesses around it, and flags are never live across one)"
@@ -5214,6 +5234,17 @@ fn asm_reg_unknown(uint64 tok, uint64 arch) {
         hint = "; only integer registers can be constraints)"
     } else if arch == 0 {
         if asm_x86_subreg(tok) != 0 { hint = "; there are no 32-, 16- or 8-bit names)" }
+    } else if arch == 5 {
+        // A 64-bit name, or a sub-register of r8-r15 (r8d, r10w, r8b), before
+        // the 16/8-bit test: asm_x86_subreg also matches r8d.
+        uint64 r0 = asm_name_byte(tok_text_start(tok), 0)
+        uint64 r1 = 0
+        if tok_text_len(tok) >= 2 { r1 = asm_name_byte(tok_text_start(tok), 1) }
+        if x86_reg_try(tok) != 0xFFFF || (r0 == 114 && r1 >= 48 && r1 <= 57) {
+            hint = "; --arch=x86 is 32-bit: rax-r15 and their sub-registers (r8d, r8w, r8b) do not exist)"
+        } else if asm_x86_subreg(tok) != 0 {
+            hint = "; there are no 16- or 8-bit names)"
+        }
     } else if arch == 1 {
         uint64 c0 = asm_name_byte(tok_text_start(tok), 0)
         if tok_matches(tok, "lr", 2) != 0 {
@@ -5254,6 +5285,16 @@ fn asm_check_constraints(uint64 node, uint64 arch) {
         }
         if (code != 0xFFFF && code == asm_sp_code(arch)) || (arch == 1 && (tok_matches(wrt, "sp", 2) != 0 || tok_matches(wrt, "wsp", 3) != 0)) {
             asm_reg_fatal(wrt, "the stack pointer (", ") cannot be an inline-asm in()/out()/clobbers() register")
+        }
+        // #550: x86 addresses every local through ebp, so a block that writes
+        // it breaks each later local read (x86_64 addresses them off rsp, so
+        // rbp stays a register there).
+        if arch == 5 && code == 5 {
+            asm_reg_fatal(wrt, "the frame pointer (", ") cannot be an inline-asm in()/out()/clobbers() register on x86: the compiler reads this function's locals through it")
+        }
+        // #551: writing pc (r15) is a jump.
+        if arch == 4 && code == 15 {
+            asm_reg_fatal(wrt, "the program counter (", ") cannot be an inline-asm in()/out()/clobbers() register on arm32: writing it is a jump")
         }
         if code == 0xFFFF { asm_reg_unknown(wrt, arch) }
         uint32 nx = ast_next(wc)
