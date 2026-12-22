@@ -65,9 +65,9 @@ the folded arms (x86_64 `hybrid_all.kr`: nine jumps, 45 bytes, and two moves, 9)
 +54 / +48 bytes, `topo.kr` +33 / +32, `affinity.kr` +26 / +20, `spawn_on.kr` +10 (x86_64),
 `noprov.kr` +5 / +4, `pool_hello.kr` and `stress_mutex.kr` byte-identical; the `--target=none`
 `bare_all.kr` image +56 / +48 bytes of file; the Android and macOS images of `hybrid_all.kr` keep
-their sizes. The Windows images carry the Windows code: `hybrid_all.kr` +6144 bytes (x86_64) and
-+5120 (arm64). `std/win32.kr` imports `std/win32_threads.kr`, so its names are declared there as
-before. IR only, x86_64 and arm64.
+their sizes. The Windows images carry the Windows code: `hybrid_all.kr` +6656 bytes (x86_64) and
++5120 (arm64), the #556 gate included. `std/win32.kr` imports `std/win32_threads.kr`, so its
+names are declared there as before. IR only, x86_64 and arm64.
 
 **`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
 leaf module, so every module of the threads library shares one body.
@@ -85,6 +85,20 @@ asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp
 `mov [rbp], r` is allowed.
 
 ### Fixed — standard library
+
+**`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
+or the CPU count did not build for `--arch=x86 --target=windows` (i386 PE32): the Windows arms
+called `_kr_w32_` functions, and the PE32 writer routes none ("extern fn '_kr_w32_GetLastError' is
+never defined"). Every Windows arm now also tests `get_arch_id() != 15`, so i386 Windows takes the
+no-provider row: `thr_spawn` returns 0 and the pool runs its jobs inline, `thr_cpu_count()` is 1,
+the core type is UNKNOWN, the affinity calls return `THR_ENOSYS` and `thr_current_cpu()` all ones;
+`thr_exit` ends the process there. Rows build and run a check program and `pool_hello.kr` under
+Wine, and check that every Windows arm of thread.kr, fiber.kr and sync.kr carries the test. The
+gate adds 192 / 152 bytes of `.text` to the Windows x64 / arm64 images of `hybrid_all.kr` (file
++512 / +0) and leaves every Linux, Android, macOS, bare-metal and 32-bit image byte-identical,
+except that a program calling `thr_exit` loses one dropped Windows arm: its Linux x86_64, arm64
+and x86 files are 8 bytes smaller, and its Linux arm32, Android and macOS files keep their size
+with different bytes. `thr_exit` on i386 Linux still returns (#559).
 
 **`dmb()` on arm32, x86 and riscv32 (#544).** The 32-bit backends had no lowering for it, so once
 `heap_bump_init` ended in a `dmb()` (#335, below) `std/heap_bump.kr` no longer compiled for arm32,
