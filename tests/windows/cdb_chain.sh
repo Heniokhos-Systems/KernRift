@@ -42,8 +42,9 @@ CMDS='g; .lastevent; k 30; q'
 # --bp: run to the image's entry first, so a breakpoint in a system DLL only
 # hits once the image's own code calls it (not during loader/CRT start-up)
 [ -n "$BP" ] && CMDS="bp \$exentry; g; bp $BP; g; .lastevent; k 30; q"
-OUT=$(rps "\$c=Join-Path (Get-AppxPackage *WinDbg*).InstallLocation 'amd64\\cdb.exe'; Set-Location '$RD'; & \$c -lines -c '$CMDS' '$RD\\$NAME' 2>&1; exit 0" | tr -d '\r')
-TRC=$?
+OUT=$(rps "\$c=Join-Path (Get-AppxPackage *WinDbg*).InstallLocation 'amd64\\cdb.exe'; Set-Location '$RD'; & \$c -lines -c '$CMDS' '$RD\\$NAME' 2>&1; exit 0")
+TRC=$?   # the transport's status, not tr's (#547): no pipeline before it
+OUT=$(tr -d '\r' <<< "$OUT")
 cleanup
 [ "$TRC" = 0 ] || { echo "cdb_chain.sh: remote cdb run failed ($TRC)" >&2; exit 2; }
 TF="${CDB_TRANSCRIPT:-$(mktemp)}"

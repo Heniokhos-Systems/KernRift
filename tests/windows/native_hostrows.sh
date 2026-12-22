@@ -50,8 +50,9 @@ for f in sys_bcast sys_ifaces; do
 done
 rps "New-Item -ItemType Directory -Force '$RD' | Out-Null; exit 0" > /dev/null || { rm -rf "$L"; echo "native_hostrows.sh: remote mkdir failed" >&2; exit 2; }
 scp -q "${NATIVE_SSH_OPTS[@]}" "$L/sys_bcast.exe" "$L/sys_ifaces.exe" "$NATIVE_HOST:$RDF/" < /dev/null || { cleanup; exit 2; }
-OUT=$(rps "Set-Location '$RD'; \$b=& '$RD\\sys_bcast.exe' all; 'BC_RC=' + \$LASTEXITCODE; \$b | ForEach-Object { 'BC=' + \$_ }; \$f=& '$RD\\sys_ifaces.exe'; 'IF_RC=' + \$LASTEXITCODE; \$f | ForEach-Object { 'IF=' + \$_ }; Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { 'NA=' + \$_.IPAddress + '/' + \$_.PrefixLength + ' ' + (Get-NetIPInterface -InterfaceIndex \$_.InterfaceIndex -AddressFamily IPv4).ConnectionState + ' ' + \$_.AddressState }; exit 0" | tr -d '\r')
-TRC=$?
+OUT=$(rps "Set-Location '$RD'; \$b=& '$RD\\sys_bcast.exe' all; 'BC_RC=' + \$LASTEXITCODE; \$b | ForEach-Object { 'BC=' + \$_ }; \$f=& '$RD\\sys_ifaces.exe'; 'IF_RC=' + \$LASTEXITCODE; \$f | ForEach-Object { 'IF=' + \$_ }; Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { 'NA=' + \$_.IPAddress + '/' + \$_.PrefixLength + ' ' + (Get-NetIPInterface -InterfaceIndex \$_.InterfaceIndex -AddressFamily IPv4).ConnectionState + ' ' + \$_.AddressState }; exit 0")
+TRC=$?   # the transport's status, not tr's (#547): no pipeline before it
+OUT=$(tr -d '\r' <<< "$OUT")
 cleanup
 [ "$TRC" = 0 ] || { echo "native_hostrows.sh: remote run failed ($TRC)" >&2; exit 2; }
 bad=0

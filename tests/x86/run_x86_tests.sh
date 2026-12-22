@@ -713,8 +713,11 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/14_pe32_fileio.kr" -o "$TMP/14_pe32_fileio.
         fail "14_pe32_fileio ($WINE_INIT)"
     elif command -v wine >/dev/null 2>&1; then
         set +e
-        OUT14="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" 2>/dev/null | tr -d '\r')"
+        # The status is Wine's, read with no pipeline in between (#547): a `| tr` would make it tr's
+        # unless pipefail happened to be on.
+        ( cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/14_pe32_fileio.exe" ) > "$TMP/14.out" 2>/dev/null
         RC14=$?
+        OUT14="$(tr -d '\r' < "$TMP/14.out")"
         set -e
         if [ "$RC14" -eq 42 ] && [ "$OUT14" = "PE32-IO-OK" ]; then
             ok "14_pe32_fileio (Win32 PE32 live under wine: VirtualAlloc + CreateFileA/ReadFile/WriteFile/GetFileSize, rc=42)"
@@ -863,8 +866,9 @@ if "$KRC" --arch=x86 --emit=pe "$TMP/17_pe32_cli.kr" -o "$TMP/17_pe32_cli.exe" >
         fail "17_pe32_cli ($WINE_INIT)"
     elif command -v wine >/dev/null 2>&1; then
         set +e
-        OUT17="$(cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega 2>/dev/null | tr -d '\r')"
-        RC17=$?
+        ( cd "$TMP" && WINEDEBUG=-all WINEPREFIX="$TMP/wpfx" timeout 20 "$WINE_RUN" "$TMP/17_pe32_cli.exe" alpha "hello world" omega ) > "$TMP/17.out" 2>/dev/null
+        RC17=$?   # Wine's status, no pipeline (#547)
+        OUT17="$(tr -d '\r' < "$TMP/17.out")"
         set -e
         if [ "$RC17" -eq 42 ] && [ "$OUT17" = "hello world" ]; then
             ok "17_pe32_cli (Win32 PE32 GetCommandLineA + quoted args live under wine, rc=42)"
