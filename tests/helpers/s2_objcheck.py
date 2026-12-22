@@ -151,9 +151,11 @@ def macho(b):
         cmd, sz = u('<II', b, p) if p + 8 <= len(b) else (0, 0)
         if sz < 8 or p + sz > len(b):                       # #548: refuse on the spot (nothing later is meaningful)
             print('PROBLEM: Mach-O load command %d at %#x: cmdsize %d (file %d bytes)' % (i, p, sz, len(b))); sys.exit(1)
+        if cmd == 0x19 and sz < 72:                        # before any segment field is read
+            print('PROBLEM: Mach-O load command %d at %#x: LC_SEGMENT_64 cmdsize %d < 72' % (i, p, sz)); sys.exit(1)
         if cmd == 0x19:
             vmaddr, vmsize, fileoff, filesize = u('<QQQQ', b, p + 24); nsects = u('<I', b, p + 64)[0]
-            if sz < 72 or nsects > (sz - 72) // 80:
+            if nsects > (sz - 72) // 80:
                 print('PROBLEM: Mach-O load command %d at %#x: nsects %d in cmdsize %d' % (i, p, nsects, sz)); sys.exit(1)
             seg_secs = []
             for k in range(nsects):

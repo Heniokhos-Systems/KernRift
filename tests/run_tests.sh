@@ -20351,8 +20351,8 @@ pe_rva_off() {   # <file> <rva> -> file offset
 }
 pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
     # #548: the descriptor list must end (a null descriptor) inside the file, else <bad-eof>; a krc image imports
-    # from at most 3 DLLs and has 57 IAT slots (format_pe.kr), so more than 16 descriptors or 256 thunks in one
-    # is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
+    # from at most 3 DLLs and has 57 IAT slots in all (format_pe.kr), so more than 16 descriptors or 64 thunks in
+    # one (mi_names' ILT walk stops at 64 too) is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
     local f="$1" d k oft ft j e o size
     size=$(pe_fsize "$f")
     for ((k = 0; ; k++)); do
@@ -20362,7 +20362,7 @@ pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
         oft=$(pe_u "$f" "$d" 4); ft=$(pe_u "$f" $((d + 16)) 4)
         [ "$oft" = "0" ] && [ "$ft" = "0" ] && break
         for ((j = 0; ; j++)); do
-            [ $j -lt 256 ] || { echo "<bad-cap>"; return; }
+            [ $j -lt 64 ] || { echo "<bad-cap>"; return; }
             e=$(pe_u "$f" "$(pe_rva_off "$f" $((ft + j * 8)))" 8)
             { [ -z "$e" ] || [ "$e" = "0" ]; } && break
             [ $((ft + j * 8)) = "$3" ] || continue
