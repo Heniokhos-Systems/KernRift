@@ -2,10 +2,17 @@
 # Without this, `krc --emit=apk` would use -- or make -- the key of the person running the tests, and on a CI machine it
 # would refuse. The key is fixed, so the APKs are the same on every run. It protects nothing.
 kr_apk_test_key() {
+    kr_apk_test_key_put "$1" || return 1
+    export XDG_CONFIG_HOME="$1"
+}
+
+# kr_apk_test_key_put DIR: the same key at DIR/kernrift/apk-signing.key, and nothing exported: for builds that
+# name their own XDG_CONFIG_HOME on the command line (the S2 block of run_tests.sh). With CI set, krc refuses to
+# make a key, so such a config needs this one.
+kr_apk_test_key_put() {
     mkdir -p "$1/kernrift" || return 1
     printf '%s\n' 00000000000000000000000000000000000000000000000000000000deadbeef > "$1/kernrift/apk-signing.key"
     chmod 600 "$1/kernrift/apk-signing.key"
-    export XDG_CONFIG_HOME="$1"
 }
 
 # kr_apk_verify APK: apksigner's verdict on the signature, and APK_SIG for the

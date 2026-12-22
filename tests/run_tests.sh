@@ -47689,9 +47689,11 @@ rm -rf "$C1_D"
 
 # --- S2: messages and loud refusals (#502 #497 #469 #460 #552 #553 #554) -------
 # Every build here runs with XDG_CONFIG_HOME and HOME on its own command line,
-# pointed into this block's scratch directory: an --emit=apk build without
-# --apk-key= creates a signing key there, never in the config of whoever runs
-# the suite. Fixtures: tests/fixtures/s2/.
+# pointed into this block's scratch directory, never the config of whoever runs
+# the suite. The refusal rows check that no key is made there; from
+# s2_apk_rows_sign_under_ci on, the suite's test key sits there
+# (kr_apk_test_key_put), because with CI set krc makes no key (#584).
+# Fixtures: tests/fixtures/s2/.
 SM_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
 SM_FX="$DIR/fixtures/s2"
 mkdir -p "$SM_D/xdg" "$SM_D/home"
@@ -47843,6 +47845,7 @@ SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --ta
 SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
 sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
 
+kr_apk_test_key_put "$SM_D/xdg"
 # s2_apk_rows_sign_under_ci (#584): with CI set (GitHub sets CI=true) krc makes no signing key, because a build
 # server would get a new identity on every run. This block's builds run with their own empty HOME and
 # XDG_CONFIG_HOME, so the rows below that build an APK passed only where CI was unset. One leg with CI=1: it
