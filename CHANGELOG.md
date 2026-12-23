@@ -133,6 +133,30 @@ the status is read before `tr` runs. Of the four `tests/windows` scripts with th
 same change and `native_perf.sh` reads `${PIPESTATUS[0]}`. `cross-platform.yml`'s dyld diagnostic no longer
 prints `head`'s status as the program's.
 
+**The S2 rows that build an APK pass with `CI` set (#584).** GitHub sets `CI=true`, and then krc makes no APK
+signing key (a build server would get a new identity on every run). The S2 block runs every build with its own
+empty `HOME` and `XDG_CONFIG_HOME`, so `so_apk_none_still_builds`, `so_apk_fat_and_none_still_build`,
+`so_apk_arch_message_names_flag` and `so_apk_linux_android_still_build` failed in CI and passed only where `CI` was
+unset (there krc made a new random key on every run). The block now puts the suite's fixed test key in its own config
+(`kr_apk_test_key_put` in `tests/helpers/apk_test_key.sh`) after the refusal row, which still checks that no key is
+made. New row `s2_apk_rows_sign_under_ci` builds with `CI=1` and checks the APK is signed with that key. No other row
+depends on `CI`: the compiler reads it in that one place, and every other APK build runs with the suite's key or
+passes `--apk-key=`.
+
+**The Wine helper rows SKIP where the helper starts no program (#585).** `tests/helpers/wine/wine` starts Wine only
+in bwrap's `/dev`, which has no GPU device, or, where bwrap does not work, on a host with no GPU device. Otherwise it
+refuses every start (126), and that is right. The Linux ARM64 runner has no working bwrap and has a GPU device node,
+so `wine_helper_refuses_home_prefix`, `wine_runner_kills_group` and `wine_prefix_new_unit` failed there. The suite now
+asks the helper once (`wine_box_probe`: `true` as Wine, a prefix that is never created, nothing logged) and prints a
+`wine sandbox:` header line. Only the helper's own bwrap refusal counts; any other result lets the rows run and fail.
+Each of the three rows is split: the legs where the helper starts a program SKIP where it can start none
+(`wine_helper_starts_and_logs`, `wine_runner_kills_group`, `wine_prefix_new_unit`), and are allowed skips on a full
+run only then; the legs that start nothing run on every host (`wine_helper_refuses_home_prefix`: the prefix
+refusals, the wineserver helper and `kr_wine_prefix_stop`; `wine_runners_use_run_group`: `stop_wine` and the three
+runners' sources; `wine_prefix_state_unit`: a cur naming a removed clone, the template lock, the structural checks).
+New row `wine_box_probe_unit` checks the probe: on the host as it is, with a bwrap that always fails in a `/dev` with
+and without `/dev/dri`, and against stand-in helpers that refuse for another reason or with another status.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added
