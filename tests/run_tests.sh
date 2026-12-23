@@ -441,7 +441,7 @@ wine_box_probe() {
 WINE_BOX_WHY=$(wine_box_probe)
 # One header line, so every log (the CI jobs' too) says which case this host is.
 if [ -n "$WINE_BOX_WHY" ]; then
-    echo "wine sandbox: none, and the helper starts no program here; the rows that need it SKIP (${WINE_BOX_WHY#*not started: })"
+    echo "wine sandbox: none, and the helper starts no program here; the rows that need it report through skip_row (${WINE_BOX_WHY#*not started: })"
 elif bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent true > /dev/null 2>&1; then
     echo "wine sandbox: bwrap (a /dev with no GPU device)"
 else
@@ -18621,7 +18621,7 @@ else
 fi
 rm -rf "$WBP_D"
 if [ -z "$WBP_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_box_probe_unit: PASS (the host, a failing bwrap with and without a GPU device, 4 stand-in helpers; nothing logged)"
-else FAIL=$((FAIL + 1)); echo "FAIL: wine_box_probe_unit$WBP_WHY"; fi
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_box_probe_unit${WBP_WHY:+ }${WBP_WHY# }"; fi
 # wine_box_probe_unit end
 # The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
 # with a stand-in for Wine (helpers/wine_helper_check.sh). Row
