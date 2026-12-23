@@ -1,0 +1,9 @@
+// FT-K1 (P2-K): WaitOnAddress only in the Windows x86_64 arm (get_arch_id() == 3). A --minimal-imports IR fat
+// build of win-x64 + win-arm64: the win-x64 slice has the synch descriptor, the win-arm64 slice must not
+// inherit it (pe_reset_import_use resets the flag per image).
+import "../../std/win32.kr"
+
+fn main() {
+    if get_arch_id() == 3 { _kr_w32_WaitOnAddress(0, 0, 4, 0) }
+    exit(7)
+}

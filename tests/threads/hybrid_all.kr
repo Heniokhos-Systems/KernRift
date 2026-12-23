@@ -1,0 +1,23 @@
+// FT-L1 #439 step 5 row threads_hybrid_fallback_builds: a program that calls the
+// whole #439 API (core types, affinity, thr_spawn_on), built as the default fat
+// binary, for --target=macos (no provider there: the arms reach the
+// _kr_thr_np_* fallbacks) and for --target=windows (provider W, FT-L2). It must
+// build; the suite does not run it.
+import "../../std/thread.kr"
+
+static u64[16] m
+static u64 sink = 0
+
+fn f(u64 a) -> u64 { return a + 1 }
+
+fn main() {
+    sink = thr_hybrid() + thr_core_type(0) + thr_core_count(THR_CORE_PERF) + thr_core_count(THR_CORE_ALL)
+    sink = sink + thr_core_mask(THR_CORE_EFF, m, 128) + thr_core_type_here()
+    sink = sink + thr_set_affinity(0, m, 128) + thr_get_affinity(0, m, 128) + thr_current_cpu()
+    u64 h = thr_spawn_on(fn_addr("f"), 1, 0, 0, m, 128)
+    if h != 0 {
+        sink = sink + thr_affinity_status(h)
+        sink = sink + thr_join(h)
+    }
+    exit(sink & 1)
+}

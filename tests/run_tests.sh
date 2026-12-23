@@ -272,7 +272,21 @@ fi
 SUITE_TMP=$(mktemp -d "$KR_TEST_ROOT/krc_suite.XXXXXX") && [ -n "$SUITE_TMP" ] && [ -d "$SUITE_TMP" ] \
     || { echo "FATAL: mktemp -d failed under $KR_TEST_ROOT" >&2; SUMMARY_DONE=1; exit 2; }
 export TMPDIR="$SUITE_TMP" SUITE_TMP
-SUITE_EXIT_TRAP="rm -rf '$SUITE_TMP'; $SUITE_EXIT_TRAP"
+# wine_stop_all: the wineserver of every Wine prefix of the run stopped (-k, -w)
+# before the scratch dir goes, or rm -rf races its registry save and a program
+# left running in a prefix outlives the run (#534, #532): the clones listed in
+# $SUITE_TMP/wine/prefixes, and the template and any unfinished build of it.
+. "$DIR/helpers/wine/prefix.sh"
+wine_stop_all() {
+    local P
+    if [ -f "$SUITE_TMP/wine/prefixes" ]; then
+        while IFS= read -r P; do kr_wine_prefix_stop "$P"; done < "$SUITE_TMP/wine/prefixes"
+    fi
+    for P in "$SUITE_TMP"/wine/tmpl/build.* "$SUITE_TMP/wine/tmpl/ready"; do
+        [ ! -d "$P" ] || KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/tmpl" kr_wine_prefix_stop "$P"
+    done
+}
+SUITE_EXIT_TRAP="wine_stop_all; rm -rf '$SUITE_TMP'; $SUITE_EXIT_TRAP"
 trap "$SUITE_EXIT_TRAP" EXIT
 : > "$SUITE_TMP/run_start.stamp"
 echo "scratch root: $SUITE_TMP ($KRT_SRC: $KRT_GIBS GiB, $KRT_INODES inodes free; floor $KRT_GIB GiB / $KRT_INO inodes; $KRT_NOTE)"
@@ -307,6 +321,7 @@ fi
 SUITE_ABORT_HOOK=""
 suite_abort() {
     [ -z "$SUITE_ABORT_HOOK" ] || eval "$SUITE_ABORT_HOOK"
+    ! declare -F wine_stop_all > /dev/null || wine_stop_all
     local sa_i=0
     while :; do
         rm -rf "$SUITE_TMP" 2> /dev/null
@@ -361,12 +376,28 @@ rb_timed_out() {
 # a missing wine is a SKIP through skip_row (wine_na), so a REQUIRE_FULL_RUN=1 run fails
 # and names wine. KR_WINE set but empty or not an executable
 # file is a misconfiguration: wine_path yields nothing and wine_na FAILS, so a mistyped
-# path cannot turn the Windows-run rows into a green SKIP.
+# path cannot turn the Windows-run rows into a green SKIP. A real Wine is never started
+# directly but through helpers/wine/wine: no display and no GPU.
 KR_WINE_BAD=""
 if [ "${KR_WINE+set}" = set ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
     KR_WINE_BAD="KR_WINE='${KR_WINE}' is not an executable regular file"
 fi
-wine_path() { [ -n "$KR_WINE_BAD" ] && return 0; echo "${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; }
+KR_WINE_RUN=""
+if [ -z "$KR_WINE_BAD" ]; then KR_WINE_RUN="${KR_WINE:-$(command -v wine 2>/dev/null || true)}"; fi   # WINE-START-OK
+if [ -n "$KR_WINE_RUN" ] && [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" != "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
+    if [ "$(realpath -- "$KR_WINE_RUN" 2> /dev/null)" = "$(realpath -- "$DIR/helpers/wine/wine")" ]; then
+        KR_WINE_BAD="KR_WINE, or the first wine in PATH, is tests/helpers/wine/wine itself; it must be a real Wine"; KR_WINE_RUN=""
+    else export KR_WINE_REAL="$KR_WINE_RUN"; KR_WINE_RUN="$DIR/helpers/wine/wine"; fi
+fi
+wine_path() { echo "$KR_WINE_RUN"; }
+# Wine's state for this run, all under $SUITE_TMP/wine (#535): pfx/ is the root of
+# every prefix a row may use (KR_WINE_PREFIX_ROOT; the header's --version passes
+# pfx/.version, which is never created), and the helper logs each start to
+# starts (KR_WINE_START_LOG). Set, not defaulted: a nested run_tests.sh has its own.
+# Made here, before the header's start below, which is the first one logged.
+mkdir -p "$SUITE_TMP/wine/pfx" "$SUITE_TMP/wine/tmpl" "$SUITE_TMP/wine/home" "$SUITE_TMP/wine/cur"
+KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/pfx"; KR_WINE_START_LOG="$SUITE_TMP/wine/starts"
+export KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
 wine_na() {   # <row>: no usable wine -- SKIP if none was asked for, FAIL if KR_WINE is wrong
     if [ -n "$KR_WINE_BAD" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($KR_WINE_BAD)"
     else skip_row "$1" "no wine; set KR_WINE=<path to wine>"; fi
@@ -384,12 +415,226 @@ if [ -z "$KR_WINE_BAD" ] && [ -n "$(wine_path)" ]; then
     if [ "$(realpath -- "$(wine_path)" 2> /dev/null)" = "$(realpath -- "$DIR/windows/native_exec.sh" 2> /dev/null)" ]; then
         WINE_RUNNER_IS=native
     else
-        WINE_RUNNER_IS="wine ($(timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
+        WINE_RUNNER_IS="wine ($(WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version 2> /dev/null | head -1))"
     fi
 fi
 echo "wine runner: $WINE_RUNNER_IS"
+# wine_box_probe: empty (status 0) when helpers/wine/wine starts programs on
+# this host: in bwrap's /dev, which has no GPU device, or, where bwrap does not
+# work, as they are on a host with no GPU device. Otherwise the helper refuses
+# every start (126), and that is right: the first line of its refusal, status 1.
+# It asks the helper itself, with true as Wine and a prefix that is never
+# created, and logs nothing to the start log. Anything other than that refusal
+# is empty, so a row that SKIPs on the probe's word cannot hide another fault:
+# it runs and fails. Rows whose legs need the helper to start a program SKIP
+# when this is set (#585: the Linux ARM64 runner has no working bwrap and a
+# GPU device node); their legs that need no start are rows of their own.
+wine_box_probe() {
+    local out rc
+    out=$(env -u KR_WINE_START_LOG KR_WINE_REAL="$(type -P true)" KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/boxprobe" \
+          WINEPREFIX="$SUITE_TMP/wine/boxprobe/pfx" timeout 60 "$DIR/helpers/wine/wine" < /dev/null 2>&1); rc=$?
+    if [ "$rc" = 126 ] && [[ $out == *"not started: bwrap does not work here"* ]]; then
+        printf '%s\n' "$out" | grep -m1 'not started: bwrap does not work here'; return 1
+    fi
+    return 0
+}
+WINE_BOX_WHY=$(wine_box_probe)
+# One header line, so every log (the CI jobs' too) says which case this host is.
+if [ -n "$WINE_BOX_WHY" ]; then
+    echo "wine sandbox: none, and the helper starts no program here; the rows that need it report through skip_row (${WINE_BOX_WHY#*not started: })"
+elif bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent true > /dev/null 2>&1; then
+    echo "wine sandbox: bwrap (a /dev with no GPU device)"
+else
+    echo "wine sandbox: none needed: bwrap does not work, and there is no GPU device (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*)"
+fi
+wine_box_skip() {   # ROW: SKIP the row because the helper starts no program here (WINE_BOX_WHY set)
+    skip_row "$1" "the Wine helper starts no program on this host, rightly: bwrap does not work and there is a GPU device ($(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null | tr '\n' ' ' | sed 's/ $//'))"
+}
 T10_RUNNER=wine
 [ "$WINE_RUNNER_IS" = native ] && T10_RUNNER=native
+# Wine prefixes for the rows (#535). No row uses ~/.wine, nor a prefix of its
+# own made with a fresh wineboot: the first wine_prefix_new builds ONE template
+# prefix for the run (tmpl/ready: wineboot -i with an empty fake HOME and the
+# C.UTF-8 locale, its files then read-only), and every group clones it in
+# about 35 ms: the PE files hardlinked, everything else copied and writable.
+# All the state is on disk under $SUITE_TMP/wine, so the functions work inside
+# $(...) too:
+#   wine_prefix_new GROUP      clone pfx/GROUP.<n> (n: one more than the highest
+#                              in `prefixes`), record it in cur/GROUP, print it.
+#                              Refused while the group has a live clone. Call it
+#                              once at the group's top, OUTSIDE any row timeout:
+#                              the first call includes the template build.
+#   wine_prefix_cur GROUP      the group's live clone; nothing and status 1 when
+#                              there is none. Every Wine start reads it then:
+#                              WINEPREFIX="$(wine_prefix_cur GROUP)" (an empty
+#                              WINEPREFIX is refused by the helper, loudly).
+#   wine_prefix_done GROUP     log `done <clone>`, forget it, stop its wineserver
+#                              (-k, -w), remove it. Once, at the group's end.
+#   wine_prefix_rebuild GROUP  done, then new: a fresh clone.
+# A template file written in place would change every clone; the update guard
+# (Wine updated during the run) and the read-only files stop that, and row
+# wine_template_untouched checks it at the summary against tmpl/manifest.
+# With the native runner or no Wine they do nothing and return 1.
+WINE_TMPL_WAIT=330   # s a second caller waits for another's template build (not exported)
+WINE_PE=(-name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' -o -name '*.ocx' -o -name '*.cpl' -o -name '*.acm' -o -name '*.ax')
+WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf)   # searched after the ones beside the real Wine
+wine_inf_mtime() {   # the mtime of the real Wine's wine.inf; otherwise the paths searched, status 1
+    local d f l=()
+    d=$(dirname -- "${KR_WINE_REAL-}")
+    l=("$d/../share/wine/wine.inf" "$d/../share/wine/wine/wine.inf" "${WINE_INF_SYS[@]}")
+    for f in "${l[@]}"; do
+        [ -f "$f" ] && { stat -c %Y -- "$f"; return 0; }
+    done
+    echo "no wine.inf found (searched ${l[*]})"
+    return 1
+}
+wine_stamp_ok() {   # PFX: its .update-timestamp is wine.inf's mtime, or `disable`; otherwise why, status 1
+    local s m
+    [ -f "$1/.update-timestamp" ] || { echo "no .update-timestamp in $1"; return 1; }
+    s=$(head -n 1 "$1/.update-timestamp" | tr -d '\r\n')
+    [ "$s" = disable ] && return 0
+    m=$(wine_inf_mtime) || { echo "$m"; return 1; }
+    [ "$s" = "$m" ] || { echo "Wine was updated during this run (.update-timestamp $s, wine.inf $m); re-run the suite"; return 1; }
+}
+wine_links_ok() {   # PFX CALLER_HOME: every symlink stays in the prefix, or is a dosdevices/* entry that
+                    # leads under none of the caller's home, the passwd home and the fake home; else the
+                    # first bad one. (A link inside the prefix is fine wherever the prefix is: the scratch
+                    # root may itself be under a home, KR_TEST_TMP=~/.cache/...)
+    local pfx l t rel h homes=()
+    pfx=$(realpath -m -- "$1")
+    for h in "$2" "$(getent passwd "$(id -u)" 2> /dev/null | cut -d: -f6)" "$SUITE_TMP/wine/home"; do
+        h=$(realpath -m -- "${h:-/}")
+        if [ "$h" = / ]; then echo "note: a home is unset or / and was not checked" >&2; else homes+=("$h"); fi
+    done
+    while IFS= read -r -d '' l; do
+        t=$(realpath -m -- "$l"); rel=${l#"$pfx"/}
+        [ "${t#"$pfx"/}" = "$t" ] || continue
+        case $rel in dosdevices/*) ;; *) echo "symlink $rel -> $t leads out of the prefix"; return 1 ;; esac
+        for h in "${homes[@]}"; do
+            if [ "$t" = "$h" ] || [ "${t#"$h"/}" != "$t" ]; then echo "symlink $rel -> $t is under the home $h"; return 1; fi
+        done
+    done < <(find "$pfx" -type l -print0)
+}
+wine_tmpl_ro_effective() {   # FILE (made a-w): 0 when a-w stops this user writing it; 1 for root (#267) or CAP_DAC_OVERRIDE
+    [ ! -w "$1" ]
+}
+wine_manifest() {   # DIR: per file its path, inode, size, mtime and mode, sorted; then the sha256 of the PE files
+    ( cd "$1" && find . -type f -printf '%i %s %T@ %m %p\n' | LC_ALL=C sort -k5 \
+        && find . -type f \( "${WINE_PE[@]}" \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | sed 's/ .*/ pe-sha256/' )
+}
+wine_tmpl_fail() {   # BUILD-DIR REASON: stop and remove the build, record why, unlock
+    local T=$SUITE_TMP/wine/tmpl
+    [ -z "$1" ] || { KR_WINE_PREFIX_ROOT="$T" kr_wine_prefix_stop "$1"; rm -rf "$1"; }
+    printf '%s\n' "$2" > "$T/failed"
+    rmdir "$T/lock" 2> /dev/null
+    echo "Wine template: $2" >&2
+    return 1
+}
+wine_template_ready() {
+    local T=$SUITE_TMP/wine/tmpl B why f caller_home=${HOME-} i=0
+    [ "$WINE_RUNNER_IS" != native ] && [ -n "$(wine_path)" ] || return 1
+    [ -d "$T/ready" ] && return 0
+    [ -f "$T/failed" ] && { echo "Wine template: $(cat "$T/failed")" >&2; return 1; }
+    if ! mkdir "$T/lock" 2> /dev/null; then   # another caller builds it: wait for ready or failed, bounded
+        while [ ! -d "$T/ready" ] && [ ! -f "$T/failed" ]; do
+            if [ $i -ge $((WINE_TMPL_WAIT * 5)) ]; then
+                printf '%s\n' "template lock held for more than $WINE_TMPL_WAIT s" > "$T/failed"; break
+            fi
+            sleep 0.2; i=$((i + 1))
+        done
+        [ -d "$T/ready" ] && return 0
+        echo "Wine template: $(cat "$T/failed")" >&2; return 1
+    fi
+    if [ -d "$T/ready" ] || [ -f "$T/failed" ]; then rmdir "$T/lock"; wine_template_ready; return; fi
+    B=$(mktemp -d "$T/build.XXXXXX") || { wine_tmpl_fail "" "mktemp -d failed in $T"; return 1; }
+    why=$(env -u KR_WINE_START_LOG LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME="$SUITE_TMP/wine/home" KR_WINE_PREFIX_ROOT="$T" \
+          WINEPREFIX="$B" WINEDEBUG=-all timeout 300 "$(wine_path)" wineboot -i 2>&1) \
+        || { wine_tmpl_fail "$B" "wineboot -i failed (rc $?): $(printf '%s' "$why" | tail -n 2 | tr '\n' ' ' | cut -c1-200)"; return 1; }
+    KR_WINE_PREFIX_ROOT="$T" kr_wine_prefix_stop "$B"
+    for f in system.reg user.reg userdef.reg .update-timestamp; do
+        [ -f "$B/$f" ] || { wine_tmpl_fail "$B" "wineboot -i made no $f"; return 1; }
+    done
+    why=$(wine_stamp_ok "$B") || { wine_tmpl_fail "$B" "$why"; return 1; }
+    why=$(wine_links_ok "$B" "$caller_home") || { wine_tmpl_fail "$B" "$why"; return 1; }
+    find "$B" -type f -exec chmod a-w {} + || { wine_tmpl_fail "$B" "chmod a-w failed"; return 1; }
+    f=$(find "$B" -type f -print -quit)
+    if [ -n "$f" ] && ! wine_tmpl_ro_effective "$f"; then
+        echo "note: uid $(id -u) bypasses a-w (#267): only the update guard and row wine_template_untouched protect the Wine template" >&2
+    fi
+    wine_manifest "$B" > "$T/manifest" && mv "$B" "$T/ready" || { wine_tmpl_fail "$B" "manifest or rename failed"; return 1; }
+    rmdir "$T/lock"
+}
+wine_prefix_cur() {
+    local P
+    [ -f "$SUITE_TMP/wine/cur/$1" ] && P=$(cat "$SUITE_TMP/wine/cur/$1") && [ -n "$P" ] && [ -d "$P" ] || return 1
+    printf '%s\n' "$P"
+}
+wine_clone() {   # TEMPLATE NEW: the PE files hardlinked (cp -l), the rest copied (cp -a) and made writable
+    ( cd "$1" && find . -mindepth 1 -type d -printf '%p\0' | ( cd "$2" && xargs -0 -r mkdir -p ) ) \
+        && ( cd "$1" && find . -type f \( "${WINE_PE[@]}" \) -exec cp -l --parents -t "$2" {} + ) \
+        && ( cd "$1" && find . \( -type l -o -type f ! \( "${WINE_PE[@]}" \) \) -exec cp -a --parents -t "$2" {} + ) \
+        && find "$2" -type f -links 1 -exec chmod u+w {} +
+}
+wine_prefix_new() {
+    local g=$1 root n P tmp="" why
+    if P=$(wine_prefix_cur "$g"); then echo "wine_prefix_new $g: $P is still the group's prefix" >&2; return 1; fi
+    wine_template_ready || return 1
+    why=$(wine_stamp_ok "$SUITE_TMP/wine/tmpl/ready") || { echo "wine_prefix_new $g: $why" >&2; return 1; }
+    root=$(realpath -m -- "$SUITE_TMP/wine/pfx")
+    touch "$SUITE_TMP/wine/prefixes" || return 1
+    n=$(awk -v p="$root/$g." 'index($0, p) == 1 && substr($0, length(p) + 1) ~ /^[0-9]+$/ { k = substr($0, length(p) + 1) + 0; if (k > m) m = k }
+                              END { print m + 1 }' "$SUITE_TMP/wine/prefixes")
+    P=$root/$g.$n
+    mkdir "$P" || { echo "wine_prefix_new $g: cannot make $P" >&2; return 1; }
+    if wine_clone "$SUITE_TMP/wine/tmpl/ready" "$P" && printf '%s\n' "$P" >> "$SUITE_TMP/wine/prefixes" \
+        && tmp=$(mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX") && printf '%s\n' "$P" > "$tmp" \
+        && mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"; then
+        printf '%s\n' "$P"; return 0
+    fi
+    [ -z "$tmp" ] || rm -f "$tmp"
+    rm -rf "$P"
+    echo "wine_prefix_new $g: cloning the template into $P failed" >&2
+    return 1
+}
+wine_prefix_done() {
+    local P
+    P=$(wine_prefix_cur "$1") || return 0
+    printf 'done %s\n' "$P" >> "$SUITE_TMP/wine/starts"
+    rm -f "$SUITE_TMP/wine/cur/$1"
+    kr_wine_prefix_stop "$P"
+    rm -rf "$P"
+}
+wine_prefix_rebuild() { wine_prefix_done "$1"; wine_prefix_new "$1" > /dev/null; }
+wine_canary() {   # TEMPLATE MANIFEST: the template's files are those of the manifest, unchanged (file set,
+                  # inode, size, mtime, mode; sha256 of the PE files); otherwise the first differences
+    local d
+    d=$(diff "$2" <(wine_manifest "$1") 2>&1) && return 0
+    printf '%s\n' "$d" | grep '^[<>]' | head -n 4 | tr '\n' ' '
+    return 1
+}
+wine_starts_check() {   # STARTS PREFIXES ROOT RUNNER_IS RAN: row wine_starts_all_private's judgement, one line
+    # (PASS ... or FAIL: ...). STARTS holds start lines (a resolved prefix) and `done <prefix>`
+    # lines; every start must be a registered prefix under ROOT, or exactly ROOT/.version, and
+    # never come after its prefix's done; with Wine as the runner the header's ROOT/.version
+    # start is the one first line; RAN (1: a prefix was registered or the template built) with
+    # no start at all means the helper logged nothing.
+    local isw="" ran=$5
+    [[ $4 == "wine ("* ]] && isw=1
+    awk -v root="$3/" -v ver="$3/.version" -v isw="$isw" -v ran="$ran" -v reg_f="$2" '
+        BEGIN { while ((getline l < reg_f) > 0) reg[l] = 1 }
+        /^done / { p = substr($0, 6); if (!(p in done)) done[p] = FNR; next }
+        $0 == ver { nv++; if (FNR != 1) bad = bad sprintf("; the header'\''s --version start is line %d, not the first", FNR); next }
+        { if (index($0, root) != 1) { bad = bad sprintf("; line %d: %s is not under %s", FNR, $0, root); next }
+          if (!($0 in reg)) bad = bad sprintf("; line %d: %s is not a registered prefix", FNR, $0)
+          if ($0 in done) bad = bad sprintf("; start after done: %s (done at line %d, started at line %d)", $0, done[$0], FNR)
+          n++; if (!($0 in used)) { used[$0] = 1; m++ } }
+        END {
+            if (isw && nv != 1) bad = bad sprintf("; %d starts of the header'\''s --version prefix, want exactly one", nv)
+            if (ran && n == 0) bad = bad "; Wine ran (a prefix was made) but no start was logged"
+            if (bad != "") print "FAIL: " substr(bad, 3)
+            else printf "PASS (%d starts in %d prefixes, every one a private clone under %s and none after its done%s)\n", n, m, root, isw ? "; the header first" : ""
+        }' "$1"
+}
 
 run_test() {
     local name="$1"
@@ -3495,45 +3740,79 @@ README_UNIQ=$(printf '%s\n' "$README_COUNTS" | sort -u | tr '\n' ' ' | sed 's/ *
 # reported PASS across every run while claiming to check exactly that.
 README_UNIQ_N=$(printf '%s\n' "$README_COUNTS" | sort -u | grep -c '^[0-9][0-9]*$')
 
-# 6. std/ DOES NOT COMPILE FOR riscv32, and that is a DELIBERATE SCOPE BOUNDARY,
-#    NOT A GAP. The stdlib is written for 64-bit hosts; riscv32 exists as
-#    scaffolding for the Xtensa/ESP32 backend. Every std module is rejected at
-#    its first u64. DO NOT "FIX" THIS by widening riscv32 or by rewriting std/ in
-#    uint32 -- if the scope decision is ever actually reversed, change the docs
-#    and this row together, deliberately.
-#
-#    Assert the ERROR TEXT, not just a non-zero exit: a missing file, a bad flag
-#    or any unrelated failure also exits non-zero and would keep this row green
-#    while proving nothing. Compile-only, so --arch=riscv32 is pinned safely.
+# 6. Which std/ modules compile for which architecture is measured by scripts/std-arch-table.py; README.md and
+#    docs/STDLIB.md carry its table, and this row compares each with a fresh run, so neither the counts nor the
+#    lists can drift. The script itself fails unless every module compiles for x86_64 and every module without
+#    x86_64 inline assembly for arm64.
+TOTAL=$((TOTAL + 1)); SA_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row std_arch_table_matches_docs "needs python3"
+else
+    SA_T=$(python3 -I "$DIR/../scripts/std-arch-table.py" "$KRC_RAW_CC" --markdown 2> "$SUITE_TMP/sa_err_$$"); SA_RC=$?
+    [ $SA_RC = 0 ] || SA_WHY=" [the script: rc $SA_RC: $(tail -1 "$SUITE_TMP/sa_err_$$" | cut -c1-200)]"
+    [ "$(printf '%s\n' "$SA_T" | grep -cE '^\| `(x86_64|arm64|arm32|x86|riscv32)` \|')" = 5 ] || SA_WHY="$SA_WHY [not one line for each of the 5 architectures]"
+    for SA_F in README.md docs/STDLIB.md; do
+        while IFS= read -r SA_L; do
+            [ -z "$SA_L" ] || grep -qxF -- "$SA_L" "$DIR/../$SA_F" || SA_WHY="$SA_WHY [$SA_F does not have the line: $SA_L]"
+        done <<< "$SA_T"
+    done
+    # the three figures that README's prose repeats
+    sa_n() { printf '%s\n' "$SA_T" | sed -n "s/^| \`$1\` | \([0-9]*\) of .*/\1/p"; }
+    SA_P="Of the $(ls "$DIR"/../std/*.kr | wc -l) \`std/\` modules, $(sa_n arm32) compile for \`arm32\`, $(sa_n x86) for \`x86\` and $(sa_n riscv32) for \`riscv32\`"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    SA_P="| $(sa_n x86_64) / $(sa_n arm64) of $(sa_n x86_64) | $(sa_n arm32) of $(sa_n x86_64) | $(sa_n x86) of $(sa_n x86_64) | $(sa_n riscv32) of $(sa_n x86_64) |"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    SA_P="$(for SA_L in arm32 x86 riscv32; do sa_n $SA_L; done | sort -n | sed -n '1p;$p' | paste -sd' ' | sed 's/ / to /') of the $(sa_n x86_64) \`std/\` modules compile for"
+    grep -qF -- "$SA_P" "$DIR/../README.md" || SA_WHY="$SA_WHY [README.md does not say: $SA_P]"
+    # README's module list says of a module where it does not compile
+    SA_L=$(printf '%s\n' "$SA_T" | grep -E '^\| `(arm32|x86|riscv32)` \|' | while IFS='|' read -r _ SA_A _ _ SA_M _; do
+        for SA_F in $SA_M; do SA_F=${SA_F//[\`,]/}; [ "$SA_F" = — ] || echo "$SA_F ${SA_A//[\` ]/}"; done; done | sort)
+    SA_P=$(sed -n 's,^| `std/\([a-z0-9_]*\)\.kr` |.*Does not compile for \([^.|]*\)\..*,\1 \2,p' "$DIR/../README.md" | tr -d '`,' | sed 's/ and / /;s/ or / /' | while read -r SA_F SA_M; do
+        for SA_A in $SA_M; do echo "$SA_F $SA_A"; done; done | sort)
+    [ -n "$SA_P" ] && [ -z "$(comm -13 <(echo "$SA_L") <(echo "$SA_P"))" ] || SA_WHY="$SA_WHY [README.md's module list says 'Does not compile for' where it does: $(comm -13 <(echo "$SA_L") <(echo "$SA_P") | paste -sd,)]"
+    [ -z "$(comm -23 <(echo "$SA_L" | grep -F "$(echo "$SA_P" | cut -d' ' -f1 | sort -u | sed 's/$/ /')") <(echo "$SA_P"))" ] || SA_WHY="$SA_WHY [README.md's module list leaves an architecture out of a 'Does not compile for']"
+    rm -f "$SUITE_TMP/sa_err_$$"
+    if [ -z "$SA_WHY" ]; then PASS=$((PASS + 1)); echo "  std_arch_table_matches_docs: PASS (x86_64 $(sa_n x86_64), arm64 $(sa_n arm64), arm32 $(sa_n arm32), x86 $(sa_n x86), riscv32 $(sa_n riscv32) modules)"
+    else FAIL=$((FAIL + 1)); echo "  std_arch_table_matches_docs: FAIL ($SA_WHY)"; fi
+fi
+# 7. #544: std/heap_bump.kr's heap_bump_init ends in dmb() (SMP-safe bump,
+#    #335), so the 32-bit backends must lower IR_DMB (arm32 `dmb ish`, x86
+#    `mfence`, riscv32 `fence rw,rw`) or heap_bump does not compile there, as it
+#    did on main before the threads branch. tests/fixtures/heap_bump_hosted32.kr
+#    is built for each (IR, and --legacy, which these IR-only backends accept)
+#    and run under qemu-user (no ulimit -v: it breaks qemu's guest mapping):
+#    exit 42. The arm32 / x86 / riscv32 rows of the arch table above count
+#    heap_bump among the modules that compile.
+for HB_V in "arm32|arm" "x86|i386" "riscv32|riscv32"; do
+    IFS='|' read -r HB_A HB_Q <<< "$HB_V"; HB_R=heap_bump_hosted_runs_$HB_A; TOTAL=$((TOTAL + 1))
+    HB_Q=$(qemu_bin $HB_Q) || { skip_row $HB_R "no qemu-${HB_V#*|}"; continue; }
+    HB_W=""
+    for HB_M in "" --legacy; do
+        HB_O="$SUITE_TMP/hb32_${HB_A}_$$"; rm -f "$HB_O"
+        HB_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$HB_A $HB_M "$DIR/fixtures/heap_bump_hosted32.kr" -o "$HB_O" 2>&1)
+        if [ ! -s "$HB_O" ]; then HB_W="$HB_W ${HB_M:-IR}: does not build ($(printf '%s\n' "$HB_E" | grep -m1 -i error | cut -c1-100));"; continue; fi
+        chmod +x "$HB_O"
+        timeout -k 2 30 "$HB_Q" "$HB_O" < /dev/null > /dev/null 2>&1; HB_RC=$?
+        [ "$HB_RC" = 42 ] || HB_W="$HB_W ${HB_M:-IR}: exit $HB_RC, want 42;"
+        rm -f "$HB_O"
+    done
+    if [ -z "$HB_W" ]; then PASS=$((PASS + 1)); echo "  $HB_R: PASS (IR and --legacy build; under $(basename "$HB_Q"): 3 allocations, 16-byte steps, counters agree, exit 42)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $HB_R ($HB_W)"; fi
+done
+
+# f16 is refused on riscv32, as on every 32-bit architecture.
 TOTAL=$((TOTAL + 1))
 RV_OK=1
-RV_SEEN=0
-RV_BAD=0
-for _std in "$DIR"/../std/*.kr; do
-    RV_SEEN=$((RV_SEEN + 1))
-    rv_out=$($KRC --arch=riscv32 "$_std" -o $SUITE_TMP/krc_rv_$$ 2>&1)
-    rm -f $SUITE_TMP/krc_rv_$$
-    if ! printf '%s' "$rv_out" | grep -q 'error: 64-bit integers not supported on riscv32; use uint32'; then
-        RV_OK=0
-        RV_BAD=$((RV_BAD + 1))
-        [ "$RV_BAD" -le 3 ] && echo "  $(basename "$_std"): not rejected at a u64 -- got: $(printf '%s' "$rv_out" | head -1)"
-    fi
-done
-# Guard the loop against doing nothing: an empty glob would leave RV_OK=1.
-# 56 since android.kr joined std/ (55 before; sys.kr, win32.kr and args.kr
-# joined after the GPU bring-up modules at f54921f..5f1cb95); every one
-# is still rejected at its first u64.
-if [ "$RV_SEEN" != "56" ]; then
+printf 'fn main() -> u32 { f16 x = 1.5f; return 0 }\n' > "$SUITE_TMP/krc_rv_f16_$$.kr"
+rv_f16_out=$($KRC --arch=riscv32 -o "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr" 2>&1)
+rm -f "$SUITE_TMP/krc_rv_$$" "$SUITE_TMP/krc_rv_f16_$$.kr"
+if ! printf '%s' "$rv_f16_out" | grep -q 'f16 not supported on riscv32'; then
     RV_OK=0
-    echo "  swept $RV_SEEN std modules, expected 56 -- the glob found the wrong set"
 fi
 if [ "$RV_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  std_rejected_on_riscv32: PASS (all $RV_SEEN modules rejected at their first u64)"
+    PASS=$((PASS + 1)); echo "  f16_rejected_on_riscv32: PASS"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: std_rejected_on_riscv32 ($RV_BAD of $RV_SEEN modules not rejected as expected)"
-    echo "  std/ on riscv32 is a deliberate 64-bit-host scope decision, not a missing feature."
-    echo "  If it was reversed on purpose, update README.md and docs/ and change this row too."
+    echo "FAIL: f16_rejected_on_riscv32 ($(printf '%s' "$rv_f16_out" | head -1 | cut -c1-160))"
 fi
 
 rm -f "$DIR/../ceval_idx_$$.kr" "$DIR/../ceval_ptr_$$.kr" "$DIR/../ceval_plain_$$.kr"
@@ -6094,14 +6373,23 @@ for f in files:
     for n, l in enumerate(lines, 1):
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
-for f in ('tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
-          'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
-          'tests/helpers/cap_headroom.sh'):
+# The standalone scripts and the TMPDIR export each must carry: the 8
+# `make test-32bit` scripts make their scratch dir TMP under the root and
+# export it (#534), the others export the root itself.
+STANDALONE = [(f, 'export TMPDIR="$KRT_R"') for f in (
+    'tests/diff/run.sh', 'tests/diff_ir_legacy.sh', 'tests/diff_ir_legacy_stdout.sh',
+    'tests/smoke/run.sh', 'tests/fuzz/run.sh', 'tests/target_none/prove_no_syscalls.sh',
+    'tests/helpers/cap_headroom.sh')] + [(f, 'export TMPDIR="$TMP"') for f in (
+    'tests/arm32/run_arm32_tests.sh', 'tests/x86/run_x86_tests.sh',
+    'tests/riscv32/run_rv32f_structs_tests.sh', 'tests/32bit_stress_and_negative.sh',
+    'tests/32bit_differential_parity.sh', 'tests/32bit_licm.sh', 'tests/32bit_errno.sh',
+    'tests/32bit_inline.sh')]
+for f, want in STANDALONE:
     t = open(f).read()
     if 'helpers/test_tmp.sh"' not in t:
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
-    if 'export TMPDIR="$KRT_R"' not in t:
-        bad.append('%s: does not export TMPDIR="$KRT_R" (its plain mktemp would land outside the root)' % f)
+    if not re.search(r'(?m)^' + re.escape(want) + r'\s*(#.*)?$', t):
+        bad.append('%s: does not export TMPDIR (%s; its plain mktemp would land outside the root)' % (f, want))
 for k, u in enumerate(used):
     if not u:
         bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
@@ -6113,7 +6401,7 @@ if len(bad) > 12:
 STR_PYEOF
 )
 if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" | grep -q '^BAD'; then
-    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh)"
+    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh and exports TMPDIR, the 8 32-bit scripts included)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
 fi
@@ -6247,72 +6535,260 @@ else
 fi
 
 # suite_tmp_headroom_reads_quota: tests/helpers/tmp_headroom.py sees a quota
-# that statvfs (and `df`) cannot, and does not invent an inode limit.
-# One-directional per directory: when its mount has a quota option
-# (usrquota/uquota/quota/grpquota/gquota) in /proc/self/mountinfo, the helper
-# must say source=quota and report bytes between min(statvfs, quota) decoded
-# INDEPENDENTLY here (own struct layout, user and group) just before and just
-# after it ran; without one, source=statvfs and bytes > 0. Checked on the
-# scratch root AND on the first quota-mounted directory of the host (the root
-# under ~/.cache has none, so the quota arithmetic would otherwise go unrun;
-# the PASS text says whether that leg ran). Inodes (#265): a filesystem that
-# reports f_files == 0 (btrfs, tmpfs nr_inodes=0, vfat, CIFS) has no inode
-# limit, and the helper must say inodes=- rather than 0 -- checked with a
-# statvfs that reports zeros, and on a real such mount when the host has one.
+# that statvfs (and `df`) cannot, reads it for the right directory and user,
+# and does not invent an inode limit. Robust against other writers on the
+# same filesystem (#536: the old bracket lo <= helper <= hi failed whenever
+# another process wrote and deleted a file while the helper ran). Legs:
+#  1. replay (exact, deterministic): the helper runs under a wrapper that
+#     records every os.statvfs call (path, result) and every quotactl_fd call
+#     (fstat dev/ino of the fd, type, id, return, errno, raw buffer). The row
+#     requires a non-empty statvfs record whose paths are all DIR, quota calls
+#     on DIR's dev/ino for geteuid()/getegid(), at least one successful
+#     USRQUOTA call on a quota mount -- only where the helper reads quotas at
+#     all (its own gate: Linux on x86_64/aarch64/arm64), else no call and a
+#     quota:not-read-on note -- and bytes=/inodes=/source= exactly equal to
+#     the row's OWN decoding (own struct layout, QIF_BLIMITS/QIF_ILIMITS
+#     honoured) of what the helper read. Run on the scratch root AND on the
+#     first quota-mounted directory of the host.
+#  2. injected (any host): the wrapper answers with made-up statvfs values and
+#     quota buffers (errno via ctypes.set_errno): hard<soft, soft<hard, valid
+#     without BLIMITS, EPERM, all-zero limits, group-only limit, statvfs
+#     smaller than the quota, cur > limit, and a riscv64 machine (os.uname
+#     with only .machine replaced); each must give exactly the expected line.
+#  3. live sanity: independent reads around the helper, up to 20 tries; a try
+#     is quiet when the two reads differ by <= 1 MiB. Judged only with >= 3
+#     quiet tries: PASS if any agrees (within 1 MiB), FAIL only if none does.
+#  Inodes (#265): a filesystem reporting f_files == 0 has no inode limit and
+#  the helper must say inodes=- (a mock, and a real such mount if any).
 TOTAL=$((TOTAL + 1))
-KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" <<'KHQ_PYEOF' 2>&1
-import ctypes, os, struct, subprocess, sys
-root, helper = sys.argv[1], sys.argv[2]
+KHQ_OUT=$(python3 -I - "$KR_TEST_ROOT" "$DIR/helpers/tmp_headroom.py" "$SUITE_TMP" <<'KHQ_PYEOF' 2>&1
+import ctypes, errno, json, os, struct, subprocess, sys, tempfile, time
+root, helper, scratch = sys.argv[1], sys.argv[2], sys.argv[3]
 mounts = []
 for line in open('/proc/self/mountinfo'):
     f = line.split()
     sep = f.index('-')
     mounts.append((f[4].replace('\\040', ' '), f[5] + ',' + (f[sep + 3] if len(f) > sep + 3 else '')))
 QOPT = ('usrquota', 'uquota', 'quota', 'grpquota', 'gquota')
+QIF_BLIMITS, QIF_ILIMITS = 1, 4
+DQ = struct.Struct('=QQQQQQQQI')          # struct if_dqblk, decoded here independently of the helper
 def mount_of(p):
     best, opts = '', ''
     for mp, o in mounts:
         if (p == mp or p.startswith(mp.rstrip('/') + '/')) and len(mp) >= len(best):
             best, opts = mp, o
     return best, any(x in opts.split(',') for x in QOPT)
-libc = ctypes.CDLL(None, use_errno=True)
+def platform_reads_quota(machine):       # tmp_headroom.py's own gate (l.90)
+    return sys.platform == 'linux' and machine in ('x86_64', 'aarch64', 'arm64')
+# The wrapper: runs the helper with os.statvfs and ctypes.CDLL(None) replaced by
+# recorders. Real mode forwards to the kernel and records what the helper asked
+# for and got; inject mode answers with made-up statvfs values and quota buffers.
+WRAP = r'''
+import ctypes, json, os, runpy, sys
+helper, d, rec_path, inj = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+rec = {'statvfs': [], 'quota': []}
+real_statvfs = os.statvfs
+class SV:
+    def __init__(self, v): self.__dict__.update(v)
+def statvfs(p):
+    if 'statvfs' in inj:
+        v = dict(inj['statvfs'])
+    else:
+        s = real_statvfs(p)
+        v = {k: getattr(s, k) for k in ('f_bavail', 'f_frsize', 'f_files', 'f_ffree', 'f_favail', 'f_blocks')}
+    rec['statvfs'].append({'path': p, 'v': v})
+    return SV(v)
+os.statvfs = statvfs
+if 'machine' in inj:
+    u = os.uname()
+    os.uname = lambda: os.uname_result((u.sysname, u.nodename, u.release, u.version, inj['machine']))
+real_cdll = ctypes.CDLL
+class Proxy:
+    def __init__(self, lib): self.lib = lib
+    def syscall(self, nr, fd, cmd, ident, buf):
+        st = os.fstat(fd)
+        qt = cmd.value & 0xff
+        e = {'nr': nr, 'dev': st.st_dev, 'ino': st.st_ino, 'type': qt, 'id': ident.value}
+        resp = inj.get('quota', {}).get(str(qt)) if 'quota' in inj else None
+        if 'quota' in inj:
+            if resp is None or 'errno' in resp:
+                err = resp['errno'] if resp else 3
+                ctypes.set_errno(err)
+                e.update(r=-1, errno=err, buf='')
+                rec['quota'].append(e)
+                return -1
+            raw = struct.pack('=QQQQQQQQI', *resp['buf'])
+            ctypes.memmove(buf, raw, len(raw))
+            ctypes.set_errno(0)
+            e.update(r=0, errno=0, buf=raw.hex())
+            rec['quota'].append(e)
+            return 0
+        r = self.lib.syscall(nr, fd, cmd, ident, buf)
+        err = ctypes.get_errno()
+        e.update(r=r, errno=err, buf=buf.raw[:72].hex())
+        rec['quota'].append(e)
+        return r
+import struct
+def cdll(name, *a, **k):
+    lib = real_cdll(name, *a, **k)
+    return Proxy(lib) if name is None else lib
+ctypes.CDLL = cdll
+sys.argv = [helper, d]
+try:
+    runpy.run_path(helper, run_name='__main__')
+finally:
+    json.dump(rec, open(rec_path, 'w'))
+'''
+def run_wrapped(d, inj):
+    fd, rp = tempfile.mkstemp(prefix="khq_rec.", dir=scratch)
+    os.close(fd)
+    try:
+        p = subprocess.run([sys.executable, '-I', '-c', WRAP, helper, d, rp, json.dumps(inj)], capture_output=True, text=True)
+        out = p.stdout.strip()
+        try:
+            rec = json.load(open(rp))
+        except ValueError:
+            rec = {'statvfs': [], 'quota': []}
+    finally:
+        os.unlink(rp)
+    kv = dict(x.split('=', 1) for x in out.split() if '=' in x)
+    return out, kv, rec, p.stderr.strip()
+def own_rule(rec):
+    # the row's own copy of the rule, applied to what the helper read
+    s = rec['statvfs'][0]['v']
+    by = s['f_bavail'] * s['f_frsize']
+    ino = s['f_favail'] if s['f_files'] else None
+    src = 'statvfs'
+    for q in rec['quota']:
+        if q['r'] != 0:
+            continue
+        bh, bs, cur, ih, isf, curi, _bt, _it, valid = DQ.unpack(bytes.fromhex(q['buf'])[:DQ.size])
+        lims = [x for x in (bh, bs) if x]
+        ilims = [x for x in (ih, isf) if x]
+        b = max(0, min(lims) * 1024 - cur) if (valid & QIF_BLIMITS) and lims else None
+        i = max(0, min(ilims) - curi) if (valid & QIF_ILIMITS) and ilims else None
+        if b is not None:
+            by, src = min(by, b), 'quota'
+        if i is not None:
+            ino, src = (i if ino is None else min(ino, i)), 'quota'
+    return by, ('-' if ino is None else str(ino)), src
+def replay(d):
+    """Leg 1: exact replay of the helper's own inputs, and proof it read the right thing."""
+    mp, has_q = mount_of(d)
+    out, kv, rec, err = run_wrapped(d, {})
+    bad = []
+    if not rec['statvfs']:
+        return ['%s: no statvfs record [%s] %s' % (d, out, err[:200])], out
+    for s in rec['statvfs']:
+        if s['path'] != d:
+            bad.append('%s: statvfs of %r, not of DIR' % (d, s['path']))
+    ds = os.stat(d)
+    if platform_reads_quota(os.uname().machine):
+        for q in rec['quota']:
+            if (q['dev'], q['ino']) != (ds.st_dev, ds.st_ino):
+                bad.append('%s: quota read on dev/ino %s/%s, not DIR\'s %s/%s' % (d, q['dev'], q['ino'], ds.st_dev, ds.st_ino))
+            want = os.geteuid() if q['type'] == 0 else os.getegid() if q['type'] == 1 else None
+            if q['id'] != want:
+                bad.append('%s: quota type %d asked for id %s, want %s' % (d, q['type'], q['id'], want))
+        if has_q and not any(q['type'] == 0 and q['r'] == 0 for q in rec['quota']):
+            bad.append('%s: quota mount but no successful USRQUOTA call' % d)
+    else:
+        if rec['quota']:
+            bad.append('%s: quota read on a platform the helper does not read quotas on' % d)
+        if 'quota:not-read-on-' not in kv.get('note', ''):
+            bad.append('%s: no quota:not-read-on note' % d)
+    by, ino, src = own_rule(rec)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != (str(by), ino, src):
+        bad.append('%s: helper said %s, its own inputs give bytes=%d inodes=%s source=%s' % (d, got, by, ino, src))
+    if has_q and src != 'quota' and any(q['r'] == 0 for q in rec['quota']):
+        pass  # a quota mount whose limits are all zero is legitimately statvfs
+    return bad, out
 def indep(d):
     s = os.statvfs(d)
     v = s.f_bavail * s.f_frsize
+    if not platform_reads_quota(os.uname().machine):
+        return v
+    libc = ctypes.CDLL(None, use_errno=True)
     for t, i in ((0, os.geteuid()), (1, os.getegid())):
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
         b = ctypes.create_string_buffer(80)
         r = libc.syscall(443, fd, ctypes.c_uint((0x800007 << 8) | t), ctypes.c_int(i), b)
         os.close(fd)
         if r == 0:
-            bh, bs, cur = struct.unpack_from('<QQQ', b.raw, 0)
+            bh, bs, cur, _ih, _is, _ci, _bt, _it, valid = DQ.unpack(b.raw[:DQ.size])
             lim = min([x for x in (bh, bs) if x] or [0])
-            if lim:
+            if lim and (valid & QIF_BLIMITS):
                 v = min(v, max(0, lim * 1024 - cur))
     return v
-def helper_kv(args):
-    out = subprocess.run([sys.executable, '-I'] + args, capture_output=True, text=True).stdout.strip()
-    return out, dict(x.split('=', 1) for x in out.split() if '=' in x)
-def leg(d):
-    mp, has_q = mount_of(d)
-    lo = indep(d)
-    out, kv = helper_kv([helper, d])
-    hi = indep(d)
-    by = int(kv.get('bytes', '-1'))
-    if has_q:
-        ok = kv.get('source') == 'quota' and min(lo, hi) <= by <= max(lo, hi)
-    else:
-        ok = kv.get('source') == 'statvfs' and by > 0
-    return ok, '%s (mount %s, quota option %s): [%s] independent %d..%d' % (d, mp, has_q, out, lo, hi)
+def live(d):
+    """Leg 3: sanity against an independent read, judged only with >= 3 quiet tries."""
+    MIB = 1 << 20
+    quiet = agree = 0
+    seen = []
+    for _ in range(20):
+        lo = indep(d)
+        p = subprocess.run([sys.executable, '-I', helper, d], capture_output=True, text=True)
+        hi = indep(d)
+        kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
+        by = int(kv.get('bytes', '-1'))
+        if abs(lo - hi) <= MIB:
+            quiet += 1
+            ok = min(lo, hi) - MIB <= by <= max(lo, hi) + MIB
+            agree += ok
+            seen.append('%d in %d..%d' % (by, lo, hi))
+            if agree and quiet >= 3:
+                break
+        time.sleep(0.1)
+    if quiet < 3:
+        return None, 'live leg not judged on %s (%d quiet tries of 20)' % (d, quiet)
+    if not agree:
+        return False, 'live: no quiet try agrees on %s: %s' % (d, '; '.join(seen[:4]))
+    return True, 'live %s: %d/%d quiet tries agree' % (d, agree, quiet)
+S0 = {'f_bavail': 1000000, 'f_frsize': 4096, 'f_files': 100, 'f_ffree': 60, 'f_favail': 50, 'f_blocks': 2000000}
+def buf(bh=0, bs=0, cur=0, ih=0, isf=0, curi=0, valid=QIF_BLIMITS | QIF_ILIMITS):
+    return {'buf': [bh, bs, cur, ih, isf, curi, 0, 0, valid]}
+ESRCH, EPERM = errno.ESRCH, errno.EPERM
+INJ = [   # name, injection, expected (bytes, inodes, source), note fragment
+    ('hard<soft', {'statvfs': S0, 'quota': {'0': buf(bh=1000, bs=2000, cur=100 * 1024), '1': {'errno': ESRCH}}}, ('921600', '50', 'quota'), 'usr:ok'),
+    ('soft<hard', {'statvfs': S0, 'quota': {'0': buf(bh=3000, bs=2000), '1': {'errno': ESRCH}}}, ('2048000', '50', 'quota'), None),
+    ('valid without BLIMITS', {'statvfs': S0, 'quota': {'0': buf(bh=1000, ih=10, curi=3, valid=QIF_ILIMITS), '1': {'errno': ESRCH}}}, ('4096000000', '7', 'quota'), None),
+    ('errno EPERM', {'statvfs': S0, 'quota': {'0': {'errno': EPERM}, '1': {'errno': ESRCH}}}, ('4096000000', '50', 'statvfs'), 'usr:EPERM,grp:ESRCH'),
+    ('all-zero limits', {'statvfs': S0, 'quota': {'0': buf(), '1': buf()}}, ('4096000000', '50', 'statvfs'), 'usr:nolimits'),
+    ('group-only limit', {'statvfs': S0, 'quota': {'0': {'errno': ESRCH}, '1': buf(bh=500)}}, ('512000', '50', 'quota'), 'grp:ok'),
+    ('statvfs smaller', {'statvfs': dict(S0, f_bavail=10), 'quota': {'0': buf(bh=1000), '1': {'errno': ESRCH}}}, ('40960', '50', 'quota'), None),
+    ('cur > lim', {'statvfs': S0, 'quota': {'0': buf(bh=10, cur=20480), '1': {'errno': ESRCH}}}, ('0', '50', 'quota'), None),
+    ('riscv64', {'statvfs': S0, 'quota': {}, 'machine': 'riscv64'}, ('4096000000', '50', 'statvfs'), 'quota:not-read-on-linux-riscv64'),
+]
 bad, notes = [], []
-ok, m = leg(root); notes.append('root ' + m); ok or bad.append(m)
+def dir_legs(d, tag):
+    b, out = replay(d)
+    bad.extend(b)
+    ok, m = live(d)
+    if ok is False:
+        bad.append(m)
+    notes.append('%s %s (mount %s, quota option %s): replay exact [%s]; %s' % (tag, d, mount_of(d)[0], mount_of(d)[1], out, m))
+dir_legs(root, 'root')
 qdir = next((mp for mp, o in mounts if any(x in o.split(',') for x in QOPT) and os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK)), None)
 if qdir and mount_of(root)[0] != qdir:
-    ok, m = leg(qdir); notes.append('QUOTA LEG RAN on ' + m); ok or bad.append(m)
+    dir_legs(qdir, 'QUOTA LEG RAN on')
 elif qdir:
     notes.append('QUOTA LEG RAN (the root itself is on quota mount %s)' % qdir)
 else:
     notes.append('quota leg not run: no quota-mounted directory on this host')
+ni = 0
+for name, inj, want, frag in INJ:
+    out, kv, rec, err = run_wrapped(root, inj)
+    got = (kv.get('bytes'), kv.get('inodes'), kv.get('source'))
+    if got != want:
+        bad.append('injected %s: helper said %s, want %s [%s] %s' % (name, got, want, out, err[-200:]))
+    elif frag and frag not in kv.get('note', ''):
+        bad.append('injected %s: note %r lacks %r' % (name, kv.get('note'), frag))
+    elif name == 'riscv64' and rec['quota']:
+        bad.append('injected riscv64: the helper read quotas anyway')
+    else:
+        ni += 1
+notes.append('%d/%d injected quota cases exact' % (ni, len(INJ)))
 mock = ("import os, runpy, sys\n"
         "real = os.statvfs\n"
         "class Z:\n"
@@ -6321,17 +6797,19 @@ mock = ("import os, runpy, sys\n"
         "os.statvfs = lambda p: Z(real(p))\n"
         "sys.argv = ['tmp_headroom.py', sys.argv[1]]\n"
         "runpy.run_path(%r, run_name='__main__')\n" % helper)
-out, kv = helper_kv(['-c', mock, root])
+p = subprocess.run([sys.executable, '-I', '-c', mock, root], capture_output=True, text=True)
+kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
 if kv.get('inodes') != '-':
-    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % out)
+    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % p.stdout.strip())
 else:
     notes.append('f_files=0 mock -> inodes=-')
 zero = next((mp for mp, o in mounts if os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK) and not mount_of(mp)[1]
              and (lambda s: s.f_files == 0 and s.f_blocks > 0)(os.statvfs(mp))), None)
 if zero:
-    out, kv = helper_kv([helper, zero])
+    p = subprocess.run([sys.executable, '-I', helper, zero], capture_output=True, text=True)
+    kv = dict(x.split('=', 1) for x in p.stdout.split() if '=' in x)
     if kv.get('inodes') != '-':
-        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, out))
+        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, p.stdout.strip()))
     else:
         notes.append('real f_files=0 mount %s -> inodes=-' % zero)
 print(('BAD ' + ' || '.join(bad)) if bad else ('OK ' + '; '.join(notes)))
@@ -7048,6 +7526,8 @@ rm -f $SUITE_TMP/krc_sib_$$.kr $SUITE_TMP/krc_sib_$$.s
 # for the ModR/M opcodes the listing knows. Each case is followed by a nop:
 # the case must be one raw line holding exactly its bytes, and the nop must
 # start the next line. Parent compiler: every case splits. Listing text only.
+# (A case the listing has since learned to decode -- 4D 89 44 24 08, mov
+# [r12+0x08], r8, FT-K10 -- may carry its mnemonic after the bytes.)
 RAWL_SEQS="4D_89_44_24_08 48_C7_04_24_01_00_00_00 49_81_44_24_08_01_00_00_00 4A_83_2C_95_CB_CD_58_2D_77 41_8B_84_24_00_01_00_00 4C_01_04_24"
 {
     echo 'fn main() {'
@@ -7062,7 +7542,7 @@ if $KRC --arch=x86_64 --emit=asm $SUITE_TMP/krc_rawl_$$.kr -o $SUITE_TMP/krc_raw
     RAWL_BAD=""
     for RAWL_S in $RAWL_SEQS; do
         RAWL_B=$(echo "$RAWL_S" | tr 'A-F_' 'a-f ')
-        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B ?$" $SUITE_TMP/krc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
+        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B( ?$|  [a-z])" $SUITE_TMP/krc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
             RAWL_BAD="$RAWL_BAD $RAWL_S"
         fi
     done
@@ -7917,6 +8397,8 @@ for OR2_K in $OR2_CASES; do
             or_runner $OR2_ARCH "$OR2_ROW" || continue
             OR2_UD="0x0F 0x0B"
             OR2_W=u64
+            # the raw thread-only exit (60 / 93), NOT exit_group, on purpose: strict seccomp allows read, write,
+            # exit and sigreturn only, so exit_group would be killed (137) like the clock_gettime it tests (#440)
             OR2_TIME='syscall_raw(157, 22, 1, 0, 0, 0, 0)\n    time_ns()\n    syscall_raw(60, 50, 0, 0, 0, 0, 0)'
             OR2_WANT_A=$OR2_WANT
             case $OR2_ARCH in
@@ -8999,30 +9481,23 @@ done
 # IR, --O0 and --legacy (green before and after, except raw_f64_to_u64 on
 # x86_64/arm64, whose IR and --O0 configs gave 0 before the fix: the value
 # went to the hidden local of #203). raw_f64_to_u64 wants 9
-# (the raw f64 bits, as --legacy stores them); riscv32 has no float types,
-# so its raw_f64_to_u64 row pins the refusal instead (want the
-# no-hardware-FPU error on every config, no output).
+# (the raw f64 bits, as --legacy stores them). riscv32 has RV32D f64 now, so
+# its raw_f64_to_u64 row runs a variant with w = 0.1 (0x3FB99999_9999999A):
+# the u32 static must hold the LOW word 0x9999999A (exit 42). 42.0 is useless
+# here -- its low word is 0, the same value a dropped store would leave.
 for SDD_A in x86_64 arm64 riscv32; do
     for SDD_K in local param undeclared shadow_local write_form compound_store raw_f64_to_u64; do
         sdd_write $SDD_K $SDD_A
         SDD_ROW="static_deref_dest_guard_$SDD_K $SDD_A"
         if [ $SDD_K = raw_f64_to_u64 ] && [ $SDD_A = riscv32 ]; then
-            TOTAL=$((TOTAL + 1))
-            SDD_BAD=""
-            for SDD_F in "" --O0 --legacy; do
-                rm -f $SDD_T/bin
-                if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 $SDD_F $SDD_T/c.kr -o $SDD_T/bin > $SDD_T/ce 2>&1 || [ -f $SDD_T/bin ] \
-                   || ! grep -qF "c.kr:2:31: error: float (f16/f32/f64) not supported on riscv32 (no hardware FPU)" $SDD_T/ce; then
-                    SDD_BAD="$SDD_BAD ${SDD_F:-IR}: $(head -1 $SDD_T/ce | cut -c1-120);"
-                fi
-            done
-            if [ -z "$SDD_BAD" ]; then
-                PASS=$((PASS + 1))
-                echo "  $SDD_ROW: PASS (riscv32 has no float types: refused at 2:31 on IR, --O0, --legacy)"
-            else
-                echo "FAIL: $SDD_ROW (want the riscv32 no-FPU refusal at 2:31, no output:$SDD_BAD)"
-                FAIL=$((FAIL + 1))
+            sed -e 's/f64 w = 42\.0/f64 w = 0.1/' -e 's/if gs == 42 { exit(42) }/if gs == 0x9999999A { exit(42) }/' \
+                $SDD_T/c.kr > $SDD_T/c2.kr && mv $SDD_T/c2.kr $SDD_T/c.kr
+            if ! grep -q 'f64 w = 0.1' $SDD_T/c.kr || ! grep -q '0x9999999A' $SDD_T/c.kr; then
+                TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
+                echo "FAIL: $SDD_ROW (fixture rewrite to w = 0.1 / 0x9999999A did not apply)"
+                continue
             fi
+            sdd_rt_row "$SDD_ROW" riscv32 42 $SDD_T/c.kr IR --O0 --legacy
             continue
         fi
         SDD_W=42
@@ -9241,7 +9716,7 @@ rm -rf "$SDD_T"
 # backend, `out(r -> s)` after `*(p as T) -> s` in the same function used to
 # write the hidden local of #203; it is now the same error.
 # (arm64 --emit=lkm is not an output format -- the build stops with
-# "--emit=lkm currently supports x86_64 only" after code generation -- so
+# "error: --emit=lkm has no arm64 form: ..." after code generation -- so
 # its configs below check which of the two errors comes first.)
 #
 # sdd_ref ARCH CONFIG SRC WANT -> "" when building SRC for ARCH with CONFIG
@@ -9278,7 +9753,7 @@ sdd_lkm() {
 }
 SDD_T=$(mktemp -d)
 SDD_NF="error: inline-asm constraint variable not found: 'gs' (asm in()/out() operands must be local variables)"
-SDD_LKM_X86="krc: --emit=lkm currently supports x86_64 only"
+SDD_LKM_X86="error: --emit=lkm has no arm64 form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)"
 # asm_out_static_rejected <arch>: out(reg -> gs), gs a static.
 printf 'static u64 gs = 0\nfn getgs() -> u64 { return gs }\nfn setit() { asm { "0x48 0xC7 0xC0 0x2A 0x00 0x00 0x00" } out(rax -> gs) }\nfn main() {\n    setit()\n    exit(getgs())\n}\n' > $SDD_T/ox.kr
 printf 'static u64 gs = 0\nfn getgs() -> u64 { return gs }\nfn setit() { asm { "mov x0, #42" } out(x0 -> gs) }\nfn main() {\n    setit()\n    exit(getgs())\n}\n' > $SDD_T/oa.kr
@@ -10567,14 +11042,16 @@ lcs_pe() {
     if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $3 "$LCS_FX/$2" -o $LCS_D/w/p.exe > $LCS_D/err 2>&1 || [ ! -f $LCS_D/w/p.exe ]; then
         lcs_bad $1 "build failed: $(grep -m1 error $LCS_D/err | cut -c1-160)"; return
     fi
-    rc=$( ( cd $LCS_D/w && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $LCS_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    rc=$( ( cd $LCS_D/w && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur LCS)" timeout -k 5 "$RUN_TEST_TIMEOUT" $LCS_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$rc" = 7 ]; then lcs_ok $1 "$2 ${3:-IR}: exits 7"; else lcs_bad $1 "$2 ${3:-IR}: want 7, got $rc"; fi
 }
+[ -z "$LCS_WINE" ] || wine_prefix_new LCS > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 lcs_pe asm_legacy_callee_saved_windows_x86_64_wine xw_r13.kr --legacy
 lcs_pe asm_legacy_rsi_rdi_windows_x86_64_wine xw_rsi.kr --legacy
 lcs_pe asm_ir_rsi_rdi_windows_x86_64_wine xw_rsi.kr ""
 lcs_pe asm_ir_rsi_rdi_both_windows_x86_64_wine xw.kr ""
 lcs_pe asm_ir_r13_windows_x86_64_wine xw_r13.kr ""
+wine_prefix_done LCS
 # lcs_codes FILE: "<n> <KIND> <REG>" per unwind code kind/register of an
 # image or object (llvm-readobj --unwind), sorted.
 lcs_codes() { llvm-readobj --unwind "$1" 2> /dev/null | grep -oE '(SAVE|PUSH)_NONVOL reg=(R13|R14|R15|RSI|RDI)' | sort | uniq -c | awk '{ print $1, $2, $3 }' | tr '\n' ' '; }
@@ -10673,6 +11150,7 @@ L1_D=$SUITE_TMP/l1rows; rm -rf $L1_D; mkdir -p $L1_D
 L1_FX="$DIR/fixtures/legacy_l1"
 L1_OR="$DIR/fixtures/obj_rows"
 L1_WINE=$(wine_path)
+[ -z "$L1_WINE" ] || wine_prefix_new L1 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 l1_ok() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
 l1_bad() { echo "FAIL: $1 ($2)"; FAIL=$((FAIL + 1)); }
 # l1_need ROW CFG...: 0 when every configuration CFG (below) can be built and
@@ -10732,7 +11210,7 @@ l1_exec() {
         x|xf) chmod +x $L1_D/bin; arch_runner x86_64; l1_status $ARCH_RUNNER $L1_D/bin ;;
         a|af) chmod +x $L1_D/bin; arch_runner arm64; l1_status $ARCH_RUNNER $L1_D/bin ;;
         r) chmod +x $L1_D/bin; l1_status $QEMU_RV32 -R 0x20000000 $L1_D/bin ;;
-        w) ( cd $L1_D && l1_status $L1_WINE ./bin.exe ) ;;
+        w) ( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./bin.exe ) ;;
     esac
 }
 # l1_row ROW WANT "SRC..." CFG...: every SRC in every CFG must exit WANT; a
@@ -10846,7 +11324,7 @@ l1_coff() {
     if [ -z "$L1_WINE" ]; then wine_na $row; return; fi
     if ! l1_win_tools; then skip_row $row "clang and lld-link needed (link the COFF object into a C caller)"; return; fi
     if ! l1_coff_link $kr $L1_D/c.exe "$@"; then l1_bad $row "$L1_WHY"; return; fi
-    got=$( cd $L1_D && l1_status $L1_WINE ./c.exe )
+    got=$( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./c.exe )
     if [ "$got" = "$want" ]; then l1_ok $row "$(basename $kr) COFF + C caller exits $got"; else l1_bad $row "$(basename $kr) COFF + C caller: want $want, got $got"; fi
 }
 
@@ -11516,7 +11994,7 @@ l1_abi() {   # l1_abi T PLATFORM(x86_64|arm64|windows)
             if [ -z "$L1_WINE" ]; then wine_na $row; continue; fi
             if ! l1_win_tools; then skip_row $row "clang and lld-link needed"; continue; fi
             if ! l1_coff_link "$L1_OR/abi_$T.kr" $L1_D/abi.exe -DMODE=$m -include "$L1_OR/abi_$T.h" "$L1_OR/abi_main_win.c"; then l1_bad $row "$L1_WHY"; continue; fi
-            got=$( cd $L1_D && l1_status $L1_WINE ./abi.exe )
+            got=$( cd $L1_D && WINEPREFIX="$(wine_prefix_cur L1)" l1_status $L1_WINE ./abi.exe )
             if [ "$got" = 0 ]; then l1_ok $row "abi_$T MODE $m: exit 0"; else l1_bad $row "abi_$T MODE $m: want 0, got $got"; fi
         else
             l1_cobj $row $p 0 "$L1_OR/abi_$T.kr" -DMODE=$m -include "$L1_OR/abi_$T.h" "$L1_OR/abi_main_linux_$p.c"
@@ -11558,7 +12036,7 @@ l1_cobj sysv_struct_ret_guard_20_x86_64 x86_64 0 "$L1_OR/abi_S20.kr" "$L1_OR/gua
 # the Win64 1/2/4/8 by-value rule (40 at base too).
 l1_trio legacy_struct_odd_sizes 40 $L1_RT/struct_odd_sizes.kr
 
-# #307 (refusals; the full riscv32 ILP32 lowering is v2.11.2): a routed
+# #307 (refusals; the riscv32 ILP32 lowering landed in v2.12.0): a routed
 # Windows import (kernel32/ws2_32/bcrypt through the import table) declared
 # with a struct parameter or return type is refused, like a float one;
 # exit 1, located, no output file. Red: built.
@@ -11575,19 +12053,16 @@ for L1_S in x86_64: x86_64:--legacy arm64: arm64:--legacy; do
         l1_bad $L1_N "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
-# riscv32 objects: an extern fn or an @export fn taking or returning a struct
-# by value is refused (the IR's struct convention is not ILP32 yet). Red:
-# built (and miscompiled).
-for L1_S in extern:rv32_extern_struct:5:17:"extern fn 'c_arg' takes or returns a struct by value; riscv32 objects do not follow the" export:rv32_export_struct:6:20:"fn 'mk' is @export and takes or returns a struct by value; riscv32 objects do not"; do
-    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}; L1_P=${L1_F#*:}; L1_F=${L1_F%%:*}; L1_M=${L1_P#*:*:}; L1_P=${L1_P%:"$L1_M"}
+# #307 closed: riscv32 objects now lower extern/@export struct-by-value params
+# and returns using the ILP32 C ABI (<=8B in a0/a1, >8B by-ref / hidden sret).
+for L1_S in extern:rv32_extern_struct export:rv32_export_struct; do
+    L1_N=${L1_S%%:*}; L1_F=${L1_S#*:}
     TOTAL=$((TOTAL + 1))
     rm -f $L1_D/rv.o
-    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 || [ -f $L1_D/rv.o ]; then
-        l1_bad refuse_rv32_obj_${L1_N}_struct "built (want the riscv32 object struct refusal)"
-    elif grep -qF "$L1_F.kr:$L1_P: error: $L1_M" $L1_D/err && grep -q 'Pass a pointer to the struct instead.' $L1_D/err; then
-        l1_ok refuse_rv32_obj_${L1_N}_struct "refused at $L1_P"
+    if timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=riscv32 -c "$L1_FX/refuse/$L1_F.kr" -o $L1_D/rv.o > $L1_D/err 2>&1 && [ -f $L1_D/rv.o ]; then
+        l1_ok rv32_obj_${L1_N}_struct_ilp32 "builds (ILP32 C ABI #307)"
     else
-        l1_bad refuse_rv32_obj_${L1_N}_struct "not the refusal: $(head -1 $L1_D/err | cut -c1-160)"
+        l1_bad rv32_obj_${L1_N}_struct_ilp32 "not built: $(head -1 $L1_D/err | cut -c1-160)"
     fi
 done
 # Control: a non-@export function with a struct parameter still builds.
@@ -11612,6 +12087,7 @@ for L1_S in ret_var:7 ret_ifelse:34 ret_self:36 ret_field:89 arg8:34 arg16:34 ar
     l1_trio legacy_struct_var_as_scalar_${L1_S%%:*} ${L1_S#*:} $L1_SV/${L1_S%%:*}.kr
 done
 l1_trio legacy_scalar_param_method 34 $L1_SV/scalar_param_method.kr
+wine_prefix_done L1
 rm -rf $L1_D
 
 # asm_naked_spill_warns_x86_64 (#222, a visible decision, not a fix): an
@@ -11692,11 +12168,15 @@ alr_unk() {
         arm64)   pre="unknown arm64 inline-asm constraint register"; want="x0-x30" ;;
         riscv32) pre="unknown riscv32 inline-asm constraint register"; want="x0-x31 or zero/ra/gp/tp/t0-t6/s0-s11/a0-a7/fp" ;;
         xtensa)  pre="unknown xtensa inline-asm constraint register"; want="a0 or a2-a15" ;;
+        x86)     pre="unknown x86 inline-asm constraint register"; want="eax ecx edx ebx esi edi" ;;
+        arm32)   pre="unknown arm32 inline-asm constraint register"; want="r0-r12, r14 or fp/ip/lr" ;;
     esac
     case $1:$2 in
         *:memory|*:cc) hint="; drop it: an asm block is already ordered with the memory accesses around it, and flags are never live across one)" ;;
-        x86_64:xmm0|arm64:v8|arm64:d8|riscv32:fa0|xtensa:f0) hint="; only integer registers can be constraints)" ;;
+        x86_64:xmm0|arm64:v8|arm64:d8|riscv32:fa0|xtensa:f0|x86:xmm0|arm32:s0|arm32:d1|arm32:q2) hint="; only integer registers can be constraints)" ;;
         x86_64:eax) hint="; there are no 32-, 16- or 8-bit names)" ;;
+        x86:rax|x86:r8|x86:r8d|x86:r10w) hint="; --arch=x86 is 32-bit: rax-r15 and their sub-registers (r8d, r8w, r8b) do not exist)" ;;
+        x86:ax|x86:al|x86:sil) hint="; there are no 16- or 8-bit names)" ;;
         arm64:w19) hint="; there are no 32-bit (w) names)" ;;
         arm64:lr) hint="; the link register is x30)" ;;
     esac
@@ -11705,15 +12185,20 @@ alr_unk() {
 alr_spmsg() {
     if [ $1:$2 = xtensa:sp ]; then
         printf 'the xtensa stack pointer is a1, and the stack pointer cannot be an inline-asm in()/out()/clobbers() register'
+    elif [ $1 = x86 ] && [ $2 = ebp ]; then
+        printf "the frame pointer ('%s') cannot be an inline-asm in()/out()/clobbers() register on x86: the compiler reads this function's locals through it" $2
+    elif [ $1 = arm32 ] && { [ $2 = pc ] || [ $2 = r15 ]; }; then
+        printf "the program counter ('%s') cannot be an inline-asm in()/out()/clobbers() register on arm32: writing it is a jump" $2
     else
         printf "the stack pointer ('%s') cannot be an inline-asm in()/out()/clobbers() register" $2
     fi
 }
 # alr_diag_row ROW ARCH KIND CLAUSES NAMES CONFIGS: every NAME in every CLAUSE
-# under every CONFIG is refused with its located message (KIND unk|sp).
+# under every CONFIG is refused with its located message (KIND unk|sp; sp
+# also covers the x86 frame pointer and the arm32 program counter, #550/#551).
 alr_diag_row() {
     local row=$1 a=$2 kind=$3 cl nm cf bad="" w=uint64 msg col n=0
-    [ $a = riscv32 ] || [ $a = xtensa ] && w=uint32
+    case $a in riscv32|xtensa|x86|arm32) w=uint32 ;; esac
     TOTAL=$((TOTAL + 1))
     for cl in $4; do
         col=$(alr_col $cl)
@@ -11743,8 +12228,12 @@ ALR_CF_x86_64="IR --legacy -c --emit=lkm"
 ALR_CF_arm64="IR --legacy -c --emit=lkm"
 ALR_CF_riscv32="IR"
 ALR_CF_xtensa="--freestanding"
+# x86 and arm32 are IR-only: --legacy is a no-op there, run as one.
+ALR_CF_x86="--target=linux --target=windows --legacy"
+ALR_CF_arm32="IR --legacy"
 ALR_FP_x86_64="xmm0"; ALR_FP_arm64="v8 d8"; ALR_FP_riscv32="fa0"; ALR_FP_xtensa="f0"
 ALR_SP_x86_64="rsp"; ALR_SP_arm64="sp wsp"; ALR_SP_riscv32="sp x2"; ALR_SP_xtensa="a1 sp"
+ALR_SP_x86="esp"; ALR_SP_arm32="sp r13"
 # asm_constraint_bad_name_<arch>_<clause>: eax, memory, cc, xmm0, w19, lr,
 # foo and the arch's own FP/SIMD names. Red on 2.11.0 and main: every
 # clobbers() case built (exit 0); in()/out() were refused unlocated with no
@@ -11756,13 +12245,34 @@ for ALR_A in x86_64 arm64 riscv32 xtensa; do
         alr_diag_row "asm_constraint_bad_name_${ALR_A}_$ALR_CL" $ALR_A unk $ALR_CL "eax memory cc xmm0 w19 lr foo $ALR_FP" "$ALR_CF"
     done
 done
+# asm_constraint_bad_name_<x86|arm32>_<clause> (#503): each arch's own list
+# and hints, never the x86_64 list. x86: a 64-bit name or a sub-register of
+# one (rax, r8, r8d, r10w) gets the 32-bit hint, before the 16/8-bit one (ax,
+# al, sil); arm32: VFP/NEON names (s0, d1, q2) get the integer-only hint. Red
+# on 2.13.0: both arches printed "(want rax rcx rdx rbx rbp rsi rdi r8-r15)",
+# on x86 also for 'rax'.
+ALR_BN_x86="foo rax r8 r8d r10w ax al sil xmm0 memory cc"
+ALR_BN_arm32="foo eax x0 s0 d1 q2 memory cc"
+for ALR_A in x86 arm32; do
+    eval "ALR_CF=\$ALR_CF_$ALR_A; ALR_BN=\$ALR_BN_$ALR_A"
+    for ALR_CL in in out clobbers; do
+        alr_diag_row "asm_constraint_bad_name_${ALR_A}_$ALR_CL" $ALR_A unk $ALR_CL "$ALR_BN" "$ALR_CF"
+    done
+done
 # asm_constraint_sp_refused_<arch> (#218): the stack pointer by every name,
 # in every clause. Red: built (exit 0) on x86_64/riscv32/xtensa; arm64's
-# `sp` was an unknown name, unlocated.
-for ALR_A in x86_64 arm64 riscv32 xtensa; do
+# `sp` was an unknown name, unlocated. x86 esp and arm32 sp/r13 (pins).
+for ALR_A in x86_64 arm64 riscv32 xtensa x86 arm32; do
     eval "ALR_CF=\$ALR_CF_$ALR_A; ALR_SP=\$ALR_SP_$ALR_A"
     alr_diag_row asm_constraint_sp_refused_$ALR_A $ALR_A sp "in out clobbers" "$ALR_SP" "$ALR_CF"
 done
+# asm_constraint_fp_refused_x86 (#550): ebp holds the frame on x86, and the
+# compiler reads locals through it; writing it in an asm block corrupted every
+# later local read (p/ebp.kr shape: SIGSEGV). Red on 2.13.0: built.
+alr_diag_row asm_constraint_fp_refused_x86 x86 sp "in out clobbers" "ebp" "--target=linux --target=windows"
+# asm_constraint_pc_refused_arm32 (#551): writing pc is a jump (in(x -> pc)
+# crashed under qemu-arm). Quoted as typed, pc or r15. Red on 2.13.0: built.
+alr_diag_row asm_constraint_pc_refused_arm32 arm32 sp "in out clobbers" "pc r15" "IR --legacy"
 # asm_xtensa_x86_names_refused (#215): x86_64 names on xtensa. Red: built.
 alr_diag_row asm_xtensa_x86_names_refused xtensa unk "in out clobbers" "rax rcx r12 r15" "--freestanding"
 
@@ -11773,10 +12283,23 @@ ALR_OK_x86_64="rax rcx rdx rbx rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
 ALR_OK_arm64="$(seq -s ' ' -f 'x%g' 0 30)"
 ALR_OK_riscv32="zero ra gp tp t0 t1 t2 fp s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6 x0 x1 x3 x4 x5 x8 x10 x17 x18 x27 x28 x31"
 ALR_OK_xtensa="a0 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15"
-for ALR_A in x86_64 arm64 riscv32 xtensa; do
+ALR_OK_x86="eax ecx edx ebx esi edi"
+ALR_OK_arm32="r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r14 fp ip lr"
+# x86 and arm32 (#503, #550, #551) also RUN a function whose local is read
+# after an asm block that writes the register (the shape that crashed with
+# ebp and pc): 5 + 37 = exit 42, x86 natively, arm32 under qemu-arm.
+ALR_RUN_x86="ebx esi edi"; ALR_RUN_arm32="r4 r7 r12 fp ip lr"
+ALR_NOP_x86='0x90'; ALR_NOP_arm32='0xE1A00000'
+for ALR_A in x86_64 arm64 riscv32 xtensa x86 arm32; do
     eval "ALR_OK=\$ALR_OK_$ALR_A; ALR_CF=\$ALR_CF_$ALR_A"
     [ $ALR_A = arm64 ] && ALR_CF="IR --legacy -c"
-    ALR_W=uint64; [ $ALR_A = riscv32 ] || [ $ALR_A = xtensa ] && ALR_W=uint32
+    ALR_W=uint64; case $ALR_A in riscv32|xtensa|x86|arm32) ALR_W=uint32 ;; esac
+    ALR_RQ=""
+    if [ $ALR_A = arm32 ]; then
+        ALR_RQ=arm; ALR_RQ=$(qemu_bin $ALR_RQ) || { TOTAL=$((TOTAL + 1)); skip_row asm_constraint_good_names_still_build_arm32 "no qemu-arm for the run legs"; continue; }
+    elif [ $ALR_A = x86 ] && { [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; }; then
+        TOTAL=$((TOTAL + 1)); skip_row asm_constraint_good_names_still_build_x86 "the run legs need an x86_64 Linux host"; continue
+    fi
     { printf 'fn main() {\n    %s v = 1\n    %s o = 0\n' $ALR_W $ALR_W
       for ALR_G in $ALR_OK; do printf '    asm { "nop" } in(v -> %s)\n    asm { "nop" } out(%s -> o)\n    asm { "nop" } clobbers(%s)\n' $ALR_G $ALR_G $ALR_G; done
       printf '    exit(0)\n}\n'; } > $ALR_T/g.kr
@@ -11792,9 +12315,23 @@ for ALR_A in x86_64 arm64 riscv32 xtensa; do
         fi
     done
     rm -f $ALR_T/out
+    ALR_RUNS=""
+    case $ALR_A in x86|arm32) eval "ALR_RUNS=\$ALR_RUN_$ALR_A; ALR_NOP=\$ALR_NOP_$ALR_A" ;; esac
+    for ALR_G in $ALR_RUNS; do
+        printf 'fn f(uint32 a) -> uint32 {\n    uint32 x = 5\n    uint32 y = 0\n    uint32 keep = a + 30\n    asm { "%s" } in(x -> %s) out(%s -> y)\n    return keep + y\n}\nfn main() {\n    exit(f(7))\n}\n' "$ALR_NOP" $ALR_G $ALR_G > $ALR_T/r.kr
+        rm -f $ALR_T/out
+        ALR_F=""; [ $ALR_A = x86 ] && ALR_F=--target=linux
+        if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$ALR_A $ALR_F $ALR_T/r.kr -o $ALR_T/out > $ALR_T/err 2>&1 || [ ! -f $ALR_T/out ]; then
+            ALR_BAD="$ALR_BAD run $ALR_G: $(grep -m1 'error:' $ALR_T/err | cut -c1-140);"; continue
+        fi
+        chmod +x $ALR_T/out
+        timeout -k 2 10 $ALR_RQ $ALR_T/out > /dev/null 2>&1; ALR_RC=$?
+        [ $ALR_RC = 42 ] || ALR_BAD="$ALR_BAD run $ALR_G: exit $ALR_RC, want 42;"
+    done
+    rm -f $ALR_T/out
     if [ -z "$ALR_BAD" ]; then
         PASS=$((PASS + 1))
-        echo "  asm_constraint_good_names_still_build_$ALR_A: PASS ($(echo $ALR_OK | wc -w) names x in/out/clobbers build on $ALR_CF)"
+        echo "  asm_constraint_good_names_still_build_$ALR_A: PASS ($(echo $ALR_OK | wc -w) names x in/out/clobbers build on $ALR_CF${ALR_RUNS:+; $ALR_RUNS read a live local after the block: exit 42})"
     else
         echo "FAIL: asm_constraint_good_names_still_build_$ALR_A (want every name to build:$ALR_BAD)"
         FAIL=$((FAIL + 1))
@@ -12012,11 +12549,12 @@ alr_pe_one() {
         return
     fi
     [ "$5" = 1 ] || return
-    rc=$( ( cd $ALR_T/w && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $ALR_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    rc=$( ( cd $ALR_T/w && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur ALR)" timeout -k 5 "$RUN_TEST_TIMEOUT" $ALR_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     [ "$rc" = 7 ] || printf ' %s %s: exit %s;' "$6" $2 "$rc"
     rm -f $ALR_T/w/p.exe
 }
 ALR_WINE=$(wine_path)
+[ -z "$ALR_WINE" ] || wine_prefix_new ALR > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 TOTAL=$((TOTAL + 1))
 if [ -z "$ALR_WINE" ]; then
     wine_na asm_live_across_windows_wine
@@ -12062,6 +12600,7 @@ else
         FAIL=$((FAIL + 1))
     fi
 fi
+wine_prefix_done ALR
 TOTAL=$((TOTAL + 1))
 ALR_BAD=""; ALR_N=0
 for ALR_S in out inw clob; do
@@ -12541,7 +13080,7 @@ sb_prog() {
     # sb_prog BODY -- BODY uses @S (my slot), @L (the other's) and z / zp
     SB_BODY_A=$(printf '%s' "$1" | sed -e 's/@S/xa + i * 8/g' -e 's/@L/ya + i * 8/g')
     SB_BODY_B=$(printf '%s' "$1" | sed -e 's/@S/ya + i * 8/g' -e 's/@L/xa + i * 8/g')
-    printf 'fn main() {\n    u64 n = %s\n    u64 one = 1\n    u64 zero = 0\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 zp = ca + 512\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(60, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        u64 a = load64(ra + i * 8)\n        u64 b = load64(rb + i * 8)\n        if a == 0 && b == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' "$SB_N" "$SB_BODY_B" "$SB_BODY_A"
+    printf 'fn main() {\n    u64 n = %s\n    u64 one = 1\n    u64 zero = 0\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 zp = ca + 512\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(231, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        u64 a = load64(ra + i * 8)\n        u64 b = load64(rb + i * 8)\n        if a == 0 && b == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' "$SB_N" "$SB_BODY_B" "$SB_BODY_A"
 }
 sb_body() {
     SB_P='            unsafe { *(@S as u64) = one }'
@@ -12646,8 +13185,8 @@ for VR_K in cse poll; do
             printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while vload64(m + 128) == 0 { }\n        u64 k = 0\n        while k < 1000000 { k = k + 1 }\n        vstore64(m, 7)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    vstore64(m + 128, 1)\n    u64 go = 1\n    while go == 1 {\n%s\n        if v == 7 { go = 0 }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    exit(3)\n}\n' "$VR_R" > "$VX_T/v.kr"
         fi
         for VR_A in x86_64 arm64; do
-            if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/60/; s/@WAIT/61/'
-            else VR_SC='s/@MMAP/222/; s/@FORK/220, 17/; s/@EXIT/93/; s/@WAIT/260/'; fi
+            if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/231/; s/@WAIT/61/'
+            else VR_SC='s/@MMAP/222/; s/@FORK/220, 17/; s/@EXIT/94/; s/@WAIT/260/'; fi
             sed "$VR_SC" "$VX_T/v.kr" > "$VX_T/u.kr"
             vx_rows_on $VR_A "volatile_read_vs_concurrent_writer $VR_K $VR_F" 3
         done
@@ -12692,14 +13231,13 @@ f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively o
     if ! $KRC --arch=x86_64 --target=windows --emit=pe "$2" -o "$F1_D/a.exe" > "$F1_D/b.log" 2>&1; then
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (build: $(grep -m1 error "$F1_D/b.log"))"; rm -rf "$F1_D"; return
     fi
-    mkdir -p "$F1_D/pfx"
+    wine_prefix_new "F1_$1" > /dev/null   # one Wine prefix per row (#535), outside the row's timeout
     for F1_T in 1 2; do
-        (cd "$F1_D" && WINEPREFIX="$F1_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$F1_W" a.exe > "$F1_D/out" 2>/dev/null); F1_RC=$?
+        (cd "$F1_D" && WINEPREFIX="$(wine_prefix_cur "F1_$1")" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$F1_W" a.exe > "$F1_D/out" 2>/dev/null); F1_RC=$?
         # status 53 with no output = Wine's fresh-prefix kernel32 load race
         # (see t10_wine); one retry on a new prefix, anything else is final.
         if [ "$F1_RC" = "53" ] && [ ! -s "$F1_D/out" ] && [ "$F1_T" = "1" ]; then
-            WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$F1_D/pfx"; mkdir -p "$F1_D/pfx"; continue
+            wine_prefix_rebuild "F1_$1"; continue
         fi
         break
     done
@@ -12708,7 +13246,7 @@ f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively o
     else
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$F1_RC stdout '$(tr -d '\r' < "$F1_D/out" | tr '\n' ' ' | head -c 40)', want OK and 0)"
     fi
-    WINEPREFIX="$F1_D/pfx" "$(dirname "$F1_W")/wineserver" -k > /dev/null 2>&1
+    wine_prefix_done "F1_$1"
     rm -rf "$F1_D"
 }
 for F1_N in atomic_value_reuse atomic_cas_spilled_ptr atomic_store_value_kept; do
@@ -13153,7 +13691,11 @@ if d[:2] == b'MZ':
 elif d[:4] == b'\xcf\xfa\xed\xfe':
     o = 32
     for i in range(struct.unpack_from('<I', d, 16)[0]):
-        cmd, sz = struct.unpack_from('<II', d, o)
+        cmd, sz = struct.unpack_from('<II', d, o) if o + 8 <= len(d) else (0, 0)
+        if sz < 8 or o + sz > len(d):        # #548: the same load-command checks as macho_errno_fixup / s2_objcheck
+            print('Mach-O load command %d at %#x: cmdsize %d' % (i, o, sz)); sys.exit()
+        if cmd == 0x19 and (sz < 72 or struct.unpack_from('<I', d, o + 64)[0] > (sz - 72) // 80):
+            print('Mach-O load command %d at %#x: nsects %d in cmdsize %d' % (i, o, struct.unpack_from('<I', d, o + 64)[0] if sz >= 68 else -1, sz)); sys.exit()
         if cmd == 0x19:
             fileoff, filesize = struct.unpack_from('<QQ', d, o + 40)
             regions.append((fileoff, filesize, bool(struct.unpack_from('<i', d, o + 60)[0] & 2)))
@@ -13399,6 +13941,7 @@ TOTAL=$((TOTAL + 1))
 S2_WHY=""; S2_RAN=""; S2_SK=""
 S2_FF="-O1 -ffreestanding -fno-stack-protector -fno-builtin -nostdlib -static"
 S2_WINE=$(wine_path)
+[ -z "$S2_WINE" ] || wine_prefix_new S2 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 s2_have() { local t; for t in "$@"; do command -v $t > /dev/null 2>&1 || return 1; done; }
 s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per LEG; sets S2_WHY / S2_RAN / S2_SK
     local leg=$1 a=$2 fl=$3 lim=$4 k="$S2_F/s2_bssp.kr" exe="$S2_D/bl_$1" run="" r
@@ -13440,7 +13983,7 @@ s2_bss_leg() {   # LEG ARCH KRFLAGS LIMIT: build the object, then link/run per L
     if ! s2_have python3; then S2_SK="$S2_SK $leg(no python3 for the size pin)"; return; fi
     if ! r=$(python3 -I "$S2_H/s2_objcheck.py" "$S2_D/bl.o" --sizes=$D,$Z 2>&1); then S2_WHY="$S2_WHY [$leg: ${r##*$'\n'}]"; return; fi
     case $leg in
-        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && l1_status $S2_WINE ./bl.exe ) ;;
+        coff_x86_64) cp "$exe" "$S2_D/bl.exe"; r=$( cd "$S2_D" && WINEPREFIX="$(wine_prefix_cur S2)" l1_status $S2_WINE ./bl.exe ) ;;
         macho_*) r=0 ;;
         *) r=$(l1_status $run "$exe") ;;
     esac
@@ -13607,10 +14150,11 @@ for s2_k in ir legacy; do
     if ! timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86_64 --target=windows --emit=pe $s2_m "$S2_F/s2_routed_i32.kr" -o "$S2_D/rtw/p.exe" > "$S2_D/err" 2>&1 || [ ! -f "$S2_D/rtw/p.exe" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (build: $(grep -m1 error "$S2_D/err" | cut -c1-120))"; continue
     fi
-    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    s2_r=$( ( cd "$S2_D/rtw" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur S2)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$S2_RTW" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$s2_r" = 7 ]; then PASS=$((PASS + 1)); echo "  $s2_n: PASS (connect's -1 through the IAT is negative: exit 7)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $s2_n (exit $s2_r, want 7: 30 connect not -1, 31 '< 0' false, 32 '>> 4' not -1)"; fi
 done
+wine_prefix_done S2
 
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_every_form $s2_a" every_form $s2_a; done
 for s2_a in riscv32 xtensa; do s2_sf "sign_flow_narrow_loads $s2_a" narrow_loads $s2_a; done
@@ -14150,7 +14694,7 @@ IR_FILE = "ir.kr"
 # reads has moved.
 WANT_SE = {30, 31, 40, 41, 42, 43, 50, 51, 52, 70, 71, 72, 73, 74, 75, 76, 78, 80, 81, 82, 83, 85, 87,
           88, 90, 91, 92, 93, 94, 95, 96, 109, 110, 111, 112, 113, 114, 115, 119,
-          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148}
+          124, 125, 126, 127, 128, 129, 130, 131, 146, 147, 148, 150, 151, 152, 153, 154}
 WANT_EX = {30, 40, 41, 42, 43, 51, 70, 71, 73, 75, 80, 81, 82, 83, 88, 119, 131, 147}
 # The plain memory reads (#199): IR_LOAD 30, IR_STRLEN 73, IR_STR_EQ 75,
 # IR_MEMCMP 88 and IR_LOAD_BIS 147. Neither CSE-pure nor LICM-hoistable.
@@ -15212,8 +15756,8 @@ fi
 #
 # Both halves of that have changed since. The passes are reachable, and
 # the analysis_ctx_fires, analysis_eff_fires and lock-check rows run them.
-# The three messages are now diag_emit_str calls (src/analysis.kr:149,
-# :210 and :410), which take a pointer and no length, so a wrong length
+# The three messages are now diag_emit_str calls
+# (src/analysis.kr:149, :210, :410), which take a pointer and no length, so a wrong length
 # can no longer be written. The row below keeps it that way.
 #
 TOTAL=$((TOTAL + 1))
@@ -15778,9 +16322,8 @@ rm -f "$DIR/../a1c_tmp_$$.kr" $SUITE_TMP/a1cw_$$.krbo $SUITE_TMP/a1cn_$$.krbo
 # `/usr/share/kernrift//tmp/std/x.kr` because import_process re-resolves an
 # already-absolute path. Only the real batch is reported, deliberately.
 #
-# The exact set is NOT asserted: Linux has 5 search paths, macOS 4 (its $HOME
-# entry is silently absent because import_read_home reads /proc/self/environ)
-# and Windows 2.
+# The exact set is NOT asserted: Linux and macOS have 5 search paths (the last
+# one under $HOME) and Windows 2.
 TOTAL=$((TOTAL + 1))
 printf 'import "std/definitely_no_such_module.kr"\nfn main(){ exit(0) }\n' > "$DIR/../a2_tmp_$$.kr"
 a2_out=$($KRC "$DIR/../a2_tmp_$$.kr" -o /dev/null 2>&1)
@@ -17946,7 +18489,7 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
         return acc   # SKIP-TRIPWIRE-OWN-LINE
     }   # SKIP-TRIPWIRE-OWN-LINE
     function skipword(t) { t = tolower(t); return t ~ /(^|[^a-z_])skip(ped|ping|s)?([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE
-    function legword(t)  { t = tolower(t); return t ~ /(^|[^a-z_])(missing|absent|not installed|not found|unavailable|did not run|not run|no (qemu|wine|python3?|gcc|objdump|readelf|xxd|emulator|runner|device))([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE
+    function legword(t)  { t = tolower(t); return t ~ /(^|[^a-z_])(missing|absent|not installed|not found|unavailable|did not run|not run|no (qemu|wine|python3?|gcc|objdump|readelf|xxd|emulator|runner|device))([^a-z_]|$)/ }   # SKIP-TRIPWIRE-OWN-LINE WINE-START-OK
     function passinc(l)  { if (!code(l)) return 0; l = substr(l, 1, length(skel(l))) " "; return (l ~ /(^|[^A-Za-z0-9_$])PASS[ \t]*[-+*\/%]?=([^=]|$)/) || (l ~ /(\+\+|--)[ \t]*PASS[^A-Za-z0-9_]/) || (l ~ /(^|[^A-Za-z0-9_$])PASS[ \t]*(\+\+|--)/) || (l ~ /printf[ \t]+-v[ \t]*"?PASS[^A-Za-z0-9_]/) || (l ~ /(^|[^A-Za-z0-9_])(let|read|declare|typeset|local|export|readonly)[ \t]([^|;&]*[^A-Za-z0-9_$])?PASS[^A-Za-z0-9_]/) }   # SKIP-TRIPWIRE-OWN-LINE
     function redir(sk,   r) {   # SKIP-TRIPWIRE-OWN-LINE
         while (match(sk, /(^|[^0-9&<>])>>?[ \t]*/)) {   # SKIP-TRIPWIRE-OWN-LINE
@@ -18019,6 +18562,670 @@ SKP_AWK='   # SKIP-TRIPWIRE-OWN-LINE
     { prev = cur; pt = t; pft = (ft != "" && fpos > 0 && skel(substr(cur, fpos)) !~ /(^|[;&| \t])(fi|done|esac|else|elif)([; \t]|$)|;;/) ? ft : "" }   # SKIP-TRIPWIRE-OWN-LINE
     END { if (inhd) print "heredoc " hddelim " never ends"; if (infn) print "function " FN " never ends" }   # SKIP-TRIPWIRE-OWN-LINE
 '   # SKIP-TRIPWIRE-OWN-LINE
+# A script with pipefail must not pipe into `grep -q`: the writer can die of
+# SIGPIPE and the check then fails on a correct output (tests/helpers/
+# pipe_has.sh). helpers/pipefail_grep_q.awk scans every shell script in git and
+# the workflows, and says what it does not see; first two files with the
+# spellings it must report (marked REPORT) and those it must leave alone.
+TOTAL=$((TOTAL + 1))
+PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F=("$DIR/fixtures/pipefail_grep_q.txt" "$DIR/fixtures/pipefail_grep_q_shebang.txt")
+PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "${PGQ_F[@]}")
+PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "${PGQ_F[@]}") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
+PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk "${PGQ_A[@]}" <<< "$PGQ_LIST" 2>&1)
+if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"
+elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
+    PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS ($(wc -l <<< "$PGQ_LIST") files)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (use pipe_has; fixture, < reported and > not reported by mistake: ${PGQ_FIX:-ok}; scripts: $(tr '\n' ' ' <<< "$PGQ_HITS"))"
+fi
+# helpers/wine/wine is the only way a test starts Wine: never with a display or
+# a GPU device in /dev. helpers/wine_helper_check.sh tries it with a stand-in for
+# Wine; then no other script may look Wine up or start it (helpers/wine_start.awk
+# says what that does not see).
+TOTAL=$((TOTAL + 1))
+NDG_D=$(mktemp -d "$SUITE_TMP/ndg.XXXXXX")
+NDG_WHY=$("$DIR/helpers/wine_helper_check.sh" "$NDG_D" "${KR_WINE_REAL-}" 2>&1 | tr '\n' ' '); NDG_WHY=${NDG_WHY:+ $NDG_WHY}
+NDG_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/wine_start.awk"); NDG_F="$DIR/fixtures/wine_start.txt"
+NDG_FIX=$(diff <(awk "${NDG_A[@]}" "$NDG_F") <(awk '/# REPORT/ { print FILENAME ":" FNR }' "$NDG_F") | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
+[ -z "$NDG_FIX" ] || NDG_WHY="$NDG_WHY [wine_start.awk on its fixture, < reported and > not reported by mistake: $NDG_FIX]"
+NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name Makefile \) -print0 | xargs -0 awk "${NDG_A[@]}" 2>&1)
+[ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
+if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# wine_box_probe_unit (#585): wine_box_probe says whether helpers/wine/wine
+# starts programs on this host (empty) or refuses every start, because bwrap
+# does not work and the host has a GPU device (the helper's own message,
+# status 1). The rows that need the helper to start a program SKIP on its
+# word, so it must not say "refused" for anything else. Legs: the host as it
+# is, against bwrap and the device nodes; with a bwrap that always fails, in a
+# /dev of bwrap's own with /dev/dri (refused) and without it (empty), where
+# bwrap works; stand-in helpers: the bwrap refusal with 126 is a refusal, a
+# 126 for another reason or the same text with another status is not; and
+# the probe writes nothing to KR_WINE_START_LOG.
+TOTAL=$((TOTAL + 1))
+WBP_D=$(mktemp -d "$SUITE_TMP/wbp.XXXXXX"); WBP_WHY=""
+if ! declare -f wine_box_probe > /dev/null; then WBP_WHY=" [wine_box_probe is not defined]"
+else
+    wbp() {   # [DIR]: the probe's output and status, as "<status>|<first line>"
+        local o r
+        o=$(DIR=${1:-$DIR} wine_box_probe 2>&1); r=$?
+        printf '%s|%s' $r "$(head -1 <<< "$o")"
+    }
+    WBP_GPU=$(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null | tr '\n' ' ')
+    WBP_BOX=""; bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent true > /dev/null 2>&1 && WBP_BOX=1
+    # the host as it is, with the start log set: nothing is logged
+    : > "$WBP_D/starts"; WBP_G=$(KR_WINE_START_LOG="$WBP_D/starts" wbp)
+    if [ -z "$WBP_BOX" ] && [ -n "$WBP_GPU" ]; then
+        [[ $WBP_G == "1|"*"not started: bwrap does not work here"* ]] || WBP_WHY="$WBP_WHY [host: no bwrap, devices $WBP_GPU: '$WBP_G', want 1 and the refusal]"
+    else
+        [ "$WBP_G" = "0|" ] || WBP_WHY="$WBP_WHY [host: bwrap ${WBP_BOX:+works}${WBP_BOX:-does not work}, devices '${WBP_GPU}': '$WBP_G', want 0 and nothing]"
+    fi
+    [ ! -s "$WBP_D/starts" ] || WBP_WHY="$WBP_WHY [the probe wrote the start log: $(head -1 "$WBP_D/starts")]"
+    # a bwrap that always fails, in a /dev of bwrap's own: with /dev/dri refused, without it the helper starts
+    mkdir -p "$WBP_D/nobox"; printf '#!/bin/bash\nexit 1\n' > "$WBP_D/nobox/bwrap"; chmod +x "$WBP_D/nobox/bwrap"
+    WBP_FN="$(declare -f wine_box_probe wbp); DIR='$DIR'; SUITE_TMP='$SUITE_TMP'; PATH='$WBP_D/nobox':\$PATH; wbp"
+    if [ -n "$WBP_BOX" ]; then
+        WBP_G=$(bwrap --bind / / --dev /dev --dir /dev/dri bash -c "$WBP_FN" 2>&1)
+        [[ $WBP_G == "1|"*"not started: bwrap does not work here"* ]] || WBP_WHY="$WBP_WHY [failing bwrap, /dev/dri: '$WBP_G', want 1 and the refusal]"
+        WBP_G=$(bwrap --bind / / --dev /dev bash -c "$WBP_FN" 2>&1)
+        [ "$WBP_G" = "0|" ] || WBP_WHY="$WBP_WHY [failing bwrap, no device: '$WBP_G', want 0 and nothing]"
+    else
+        WBP_G=$(bash -c "$WBP_FN" 2>&1); WBP_W="0|"; [ -z "$WBP_GPU" ] || WBP_W="1|*not started: bwrap does not work here*"
+        [[ $WBP_G == $WBP_W ]] || WBP_WHY="$WBP_WHY [failing bwrap, the host's devices '$WBP_GPU': '$WBP_G', want '$WBP_W']"
+    fi
+    # stand-in helpers: only the bwrap refusal with status 126 counts
+    for WBP_C in "126|bwrap does not work here, and without it Wine could use the GPU|1" \
+                 "126|WINEPREFIX is unset or empty|0" "1|bwrap does not work here, and without it Wine could use the GPU|0" "0||0"; do
+        IFS='|' read -r WBP_RC WBP_T WBP_W <<< "$WBP_C"
+        mkdir -p "$WBP_D/t/helpers/wine"
+        printf '#!/bin/bash\n[ -z "%s" ] || echo "tests/helpers/wine/wine: not started: %s" >&2\nexit %s\n' "$WBP_T" "$WBP_T" "$WBP_RC" > "$WBP_D/t/helpers/wine/wine"
+        chmod +x "$WBP_D/t/helpers/wine/wine"
+        WBP_G=$(wbp "$WBP_D/t")
+        [ "${WBP_G%%|*}" = "$WBP_W" ] || WBP_WHY="$WBP_WHY [a helper that exits $WBP_RC saying '${WBP_T:-nothing}': '$WBP_G', want status $WBP_W]"
+    done
+fi
+rm -rf "$WBP_D"
+if [ -z "$WBP_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_box_probe_unit: PASS (the host, a failing bwrap with and without a GPU device, 4 stand-in helpers; nothing logged)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_box_probe_unit${WBP_WHY:+ }${WBP_WHY# }"; fi
+# wine_box_probe_unit end
+# The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
+# with a stand-in for Wine (helpers/wine_helper_check.sh). Row
+# wine_helper_refuses_home_prefix (--prefix), on every host: both helpers
+# refuse (126) a prefix that is not a private one of the run, and start and
+# log nothing; the wineserver helper never writes the log; kr_wine_prefix_stop
+# (helpers/wine/prefix.sh) stops with -k then -w, and is a silent no-op with
+# no prefix or no Wine. Row wine_helper_starts_and_logs (--starts), where the
+# helper starts programs (wine_box_probe; #585): it turns winemenubuilder off
+# and keeps the caller's WINEDLLOVERRIDES; it logs each start (the resolved
+# WINEPREFIX) to KR_WINE_START_LOG, and does not start Wine when that line
+# cannot be written (126); a --version start in a prefix that is never
+# created leaves it uncreated.
+TOTAL=$((TOTAL + 1))
+WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
+WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --prefix "$WRH_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WRH_D"
+if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_refuses_home_prefix: PASS (12 prefixes refused by both helpers, nothing started or logged; the wineserver helper writes no log; kr_wine_prefix_stop -k then -w, a no-op without a prefix or Wine)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_refuses_home_prefix $WRH_WHY"; fi
+TOTAL=$((TOTAL + 1))
+if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_helper_starts_and_logs
+else
+    WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
+    WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --starts "$WRH_D" 2>&1 | tr '\n' ' ')
+    rm -rf "$WRH_D"
+    if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_starts_and_logs: PASS (winemenubuilder off, the caller's overrides kept; one start-log line per start; a --version prefix stays uncreated; an unwritable log starts nothing)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_starts_and_logs $WRH_WHY"; fi
+fi
+# kr_wine_prefix_stop returns only once the prefix's wineserver has gone, so
+# the rm -rf after it cannot race wineserver's registry save (#534): a stand-in
+# wineserver whose server lingers 0.5 s on -k must be dead when it returns.
+TOTAL=$((TOTAL + 1))
+WSW_D=$(mktemp -d "$SUITE_TMP/wsw.XXXXXX")
+WSW_WHY=$("$DIR/helpers/wine_helper_check.sh" --stop-waits "$WSW_D" 2>&1 | tr '\n' ' ')
+rm -rf "$WSW_D"
+if [ -z "$WSW_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_prefix_stop_waits: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_stop_waits $WSW_WHY"; fi
+# wine_scripts_stop_before_rm (#534): a script under tests/ that starts Wine
+# (a code line runs helpers/wine/wine, or a variable set to it, with an
+# argument) stops its prefix's wineserver (kr_wine_prefix_stop) in its EXIT trap
+# before the trap's rm -rf, or the rm races wineserver's registry save and
+# leaves *.reg files behind; and it makes the prefix with `wineboot -i` through
+# the helper under `timeout 300` before its first timed Wine row, so no row's
+# own limit has to fit a wineboot. run_tests.sh is row wine_exit_stops_prefixes'.
+# The allow-list says why a script may differ, and each entry must still be found.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_scripts_stop_before_rm "no python3"
+else
+    WSR_O=$(python3 -B - "$DIR" <<'WSREOF' 2>&1
+import os, re, sys
+tests = sys.argv[1]
+ALLOW = {   # script: why it may keep its prefix, unstopped
+    'gates/diff_ir_legacy_stdout_win.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+    'gates/pe_unwind_fold_diff.sh': 'a persistent prefix under ~/.cache, reused by every run and never removed',
+}
+Q = '["\']'
+def code(line):
+    if re.match(r'\s*#', line):
+        return ''
+    return re.sub(r'\s+#\s.*$', '', line)
+found, bad = [], []
+for root, dirs, files in os.walk(tests):
+    for f in sorted(files):
+        p = os.path.join(root, f)
+        rel = os.path.relpath(p, tests)
+        if not f.endswith('.sh') or rel == 'run_tests.sh':
+            continue
+        lines = [code(l) for l in open(p, encoding='utf-8', errors='replace').read().split('\n')]
+        names = set()
+        for l in lines:
+            m = re.match(r'\s*(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=' + Q + r'?[^"\'\s]*helpers/wine/wine' + Q + r'?(\s|$)', l)
+            if m:
+                names.add(m.group(2))
+        run = [r'helpers/wine/wine' + Q + r'?\s+[^\s|;&)]'] + [r'"\$\{?%s\}?"\s+[^\s|;&)]' % n for n in names]
+        starts = [i for i, l in enumerate(lines, 1) if any(re.search(r, l) for r in run)]
+        if not starts:
+            continue
+        found.append(rel)
+        if rel in ALLOW:
+            continue
+        why = []
+        traps = [l for l in lines if re.search(r'\btrap\b.*\bEXIT\b', l)]
+        if not any('kr_wine_prefix_stop' in t and 'rm -rf' in t and t.index('kr_wine_prefix_stop') < t.index('rm -rf')
+                   for t in traps):
+            why.append('its EXIT trap does not run kr_wine_prefix_stop before rm -rf')
+        if not any(re.search(r'^\s*\.\s+"[^"]*/helpers/wine/prefix\.sh"', l) for l in lines):
+            why.append('it does not source helpers/wine/prefix.sh')
+        boot = [i for i in starts if re.search(r'\btimeout 300\s+\S+\s+wineboot -i\b', lines[i - 1])]
+        rows = [i for i in starts if i not in boot]
+        if not boot or (rows and min(boot) > min(rows)):
+            why.append('no `timeout 300 <helper> wineboot -i` before its first Wine row (line %s)' % (min(rows) if rows else '?'))
+        if why:
+            bad.append('%s: %s' % (rel, '; '.join(why)))
+stale = sorted(set(ALLOW) - set(found))
+if stale:
+    bad.append('allow-list entries that start no Wine: %s' % ', '.join(stale))
+print('FAIL: ' + ' | '.join(bad) if bad else 'PASS (%d scripts start Wine: %s; allow-listed: %s)'
+      % (len(found), ', '.join(sorted(set(found) - set(ALLOW))) or 'none', ', '.join(sorted(ALLOW))))
+WSREOF
+)
+    case "$WSR_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_scripts_stop_before_rm: ${WSR_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_scripts_stop_before_rm ($(printf '%s' "${WSR_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
+# wine_runner_kills_group (#532): a Python runner leaves nothing of a Windows
+# program running. helpers/proc_group.run_group, through helpers/wine/wine with
+# a stand-in for Wine that starts a child (a sleep, detached from its pipes)
+# and then exits at once or outlives a 2 s limit: the child dies either way, by
+# argv and by executable=; after the timeout the stand-in wineserver beside it
+# gets -k then -w for exactly the run's prefix. check_options.py, run through
+# the stand-in, leaves no child and stops the prefix once, at its end. These
+# legs need the helper to start programs: the row SKIPs where it starts none
+# (wine_box_probe, #585).
+# wine_runners_use_run_group (#532), on every host: stop_wine() gives the
+# stand-in wineserver -k then -w for the run's prefix, and nothing for another
+# runner or without WINEPREFIX; check_windows.py, check_options.py and
+# check_backup.py start every program through run_group and stop the prefix
+# at exit; run without -B, their import of proc_group writes no
+# helpers/__pycache__ into the checkout.
+WRK_PY=$(cat <<'WRKEOF'
+import os, re, shutil, subprocess, sys, time
+tests, d = sys.argv[1], sys.argv[2]
+helpers = os.path.join(tests, 'helpers')
+sys.path.insert(0, helpers)
+import proc_group
+helper = os.path.join(helpers, 'wine', 'wine')
+os.makedirs(os.path.join(d, 'bin'))
+os.makedirs(os.path.join(d, 'root'))
+stand, log, pids = os.path.join(d, 'bin', 'stand-in'), os.path.join(d, 'server.log'), os.path.join(d, 'pids')
+pfx = os.path.join(d, 'root', 'pfx')
+open(stand, 'w').write('#!/bin/bash\nsleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
+                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 10\n' % pids)
+open(os.path.join(d, 'bin', 'wineserver'), 'w').write('#!/bin/bash\necho "$* $WINEPREFIX" >> "%s"\n' % log)
+for f in ('stand-in', 'wineserver'):
+    os.chmod(os.path.join(d, 'bin', f), 0o755)
+for k in ('KR_WINE_START_LOG',):
+    os.environ.pop(k, None)
+os.environ.update(KR_WINE_REAL=stand, KR_WINE_PREFIX_ROOT=os.path.join(d, 'root'), WINEPREFIX=pfx)
+bad = []
+def alive(pid):
+    try:
+        return open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+def reset():
+    for f in (log, pids):
+        open(f, 'w').close()
+def read(f):
+    return open(f).read()
+def children(name):
+    got = [int(x) for x in read(pids).split()]
+    if not got:
+        bad.append('%s: the stand-in started no child' % name)
+    time.sleep(0.3)
+    for pid in got:
+        if alive(pid):
+            bad.append('%s: the child %d still runs' % (name, pid))
+            os.kill(pid, 9)
+STOP = '-k %s|-w %s|' % (pfx, pfx)
+part = sys.argv[3]   # starts: the legs where the helper starts the stand-in; static: the rest
+if part == 'starts':
+    for mode in ('exit', 'sleep'):
+        for how in ('argv', 'executable='):
+            name = '%s, %s' % (mode, how)
+            reset()
+            env = dict(os.environ, WRK_MODE=mode)
+            argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
+            timed = False
+            try:
+                r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+                if r.returncode != 0:
+                    bad.append('%s: rc %d' % (name, r.returncode))
+            except subprocess.TimeoutExpired:
+                timed = True
+            if timed != (mode == 'sleep'):
+                bad.append('%s: timed out: %s' % (name, timed))
+            children(name)
+            got = read(log).replace('\n', '|')
+            if got != (STOP if mode == 'sleep' else ''):
+                bad.append('%s: the wineserver helper got %r, want %r' % (name, got, STOP if mode == 'sleep' else ''))
+    # a runner through the stand-in: check_options.py with a ".exe" krc (its Wine mode)
+    reset()
+    r = subprocess.run([sys.executable, '-B', os.path.join(tests, 'check_options.py'), os.path.join(d, 'krc.exe'), d, helper],
+                       capture_output=True, text=True, timeout=120, env=dict(os.environ, WRK_MODE='exit'))
+    if 'Traceback' in r.stderr:
+        bad.append('check_options.py: %s' % r.stderr.strip().split('\n')[-1][:120])
+    children('check_options.py')
+    if read(log).replace('\n', '|') != STOP:
+        bad.append('check_options.py: the wineserver helper got %r, want %r once, at its end' % (read(log), STOP))
+else:
+    reset()
+    proc_group.stop_wine(helper)
+    if read(log).replace('\n', '|') != STOP:
+        bad.append('stop_wine: the wineserver helper got %r, want %r' % (read(log), STOP))
+    reset()
+    proc_group.stop_wine('/bin/true')
+    os.environ.pop('WINEPREFIX')
+    proc_group.stop_wine(helper)
+    if read(log):
+        bad.append('stop_wine for another runner, or with no WINEPREFIX: %r' % read(log))
+    os.environ['WINEPREFIX'] = pfx
+    # the three runners: every start through run_group, the prefix stopped at exit
+    for rel in ('apk/check_windows.py', 'check_options.py', 'apk/check_backup.py'):
+        src = open(os.path.join(tests, rel)).read()
+        why = []
+        if not re.search(r'^import proc_group', src, re.M):
+            why.append('does not import proc_group')
+        if not re.search(r'^atexit\.register\(proc_group\.stop_wine, ', src, re.M):
+            why.append('does not stop the prefix at exit')
+        if re.search(r'subprocess\.run\(\[\*\(?runner', src):
+            why.append('starts the runner with subprocess.run')
+        if not re.search(r'^def run\(.*\n(    .*\n)*?    r = proc_group\.run_group\(', src, re.M):
+            why.append('its run() does not use run_group')
+        # run without -B (the AL rows and test_so_apk.sh do), its import of proc_group
+        # must not write helpers/__pycache__ into the checkout: a copy of the runner and
+        # proc_group in the same layout, started with no arguments (it stops after the import)
+        s = os.path.join(d, 'pyc', rel.replace('/', '_'))
+        os.makedirs(os.path.join(s, 'tests', 'helpers')); os.makedirs(os.path.join(s, 'tests', 'apk'))
+        shutil.copy(os.path.join(tests, rel), os.path.join(s, 'tests', rel))
+        shutil.copy(os.path.join(helpers, 'proc_group.py'), os.path.join(s, 'tests', 'helpers'))
+        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX')}
+        r = subprocess.run([sys.executable, os.path.join(s, 'tests', rel)], capture_output=True, text=True, timeout=60, env=env)
+        if 'IndexError' not in r.stderr:
+            why.append('started with no arguments, it did not stop at sys.argv after the import: %r' % r.stderr.strip()[-120:])
+        if os.path.exists(os.path.join(s, 'tests', 'helpers', '__pycache__')):
+            why.append('imported without -B, proc_group writes helpers/__pycache__ into the checkout')
+        if why:
+            bad.append('%s: %s' % (rel, ', '.join(why)))
+if bad:
+    print('FAIL: ' + '; '.join(bad))
+elif part == 'starts':
+    print('PASS (the child dies after a normal exit and after a timeout, by argv and by executable=; -k then -w for '
+          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once)')
+else:
+    print('PASS (stop_wine: -k then -w for the prefix, nothing for another runner or without WINEPREFIX; the three '
+          'runners use run_group and leave no helpers/__pycache__)')
+WRKEOF
+)
+wrk_row() {   # ROW PART: the script above, one of its two parts
+    local d o
+    d=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
+    o=$(python3 -B - "$DIR" "$d" "$2" <<< "$WRK_PY" 2>&1)
+    rm -rf "$d"
+    case "$o" in
+        PASS*) PASS=$((PASS + 1)); echo "  $1: $o" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($(printf '%s' "${o#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+}
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runner_kills_group "no python3"
+elif [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_runner_kills_group
+else wrk_row wine_runner_kills_group starts; fi
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runners_use_run_group "no python3"
+else wrk_row wine_runners_use_run_group static; fi
+# wine_exit_stops_prefixes (#534, #532): the suite's EXIT trap and suite_abort
+# stop the wineserver of every registered Wine prefix (-k, then -w) while the
+# prefix still exists, before SUITE_TMP goes. wine_stop_all, the trap line and
+# suite_abort are taken from this file and run in a child shell whose
+# SUITE_TMP is a sandbox with two registered prefixes, through the wineserver
+# helper with a stand-in that logs each call and whether the prefix is there.
+TOTAL=$((TOTAL + 1))
+WES_D=$(mktemp -d "$SUITE_TMP/wes.XXXXXX"); WES_WHY=""
+mkdir -p "$WES_D/bin"
+printf '#!/bin/bash\nexit 0\n' > "$WES_D/bin/stand-in"
+printf '#!/bin/bash\necho "$1 ${WINEPREFIX##*/} $([ -d "$WINEPREFIX" ] && echo there || echo gone)" >> "%s/log"\n' "$WES_D" > "$WES_D/bin/wineserver"
+chmod +x "$WES_D/bin/stand-in" "$WES_D/bin/wineserver"
+WES_FN=$(sed -n '/^wine_stop_all() {/,/^}/p' "$DIR/run_tests.sh")
+WES_TRAP=$(grep '^SUITE_EXIT_TRAP="wine_stop_all; ' "$DIR/run_tests.sh")
+WES_AB=$(sed -n '/^suite_abort() {/,/^}/p' "$DIR/run_tests.sh")
+for WES_M in exit abort; do
+    WES_S="$WES_D/$WES_M/suite"; mkdir -p "$WES_S/wine/pfx/G.1" "$WES_S/wine/pfx/H.1"; : > "$WES_D/log"
+    printf '%s\n' "$WES_S/wine/pfx/G.1" "$WES_S/wine/pfx/H.1" > "$WES_S/wine/prefixes"
+    WES_END="SUMMARY_DONE=1; exit 0"; [ $WES_M = abort ] && WES_END="suite_abort 130"
+    env KR_WINE_REAL="$WES_D/bin/stand-in" KR_WINE_PREFIX_ROOT="$WES_S/wine/pfx" DIR="$WES_D/x/tests" SUITE_TMP="$WES_S" \
+        bash -c ". '$DIR/helpers/wine/prefix.sh'; $WES_FN
+$WES_AB
+SUITE_ABORT_HOOK=''; SUMMARY_DONE=0
+SUITE_EXIT_TRAP='[ \"\$SUMMARY_DONE\" = 1 ] || exit 1'
+$WES_TRAP
+trap \"\$SUITE_EXIT_TRAP\" EXIT
+$WES_END" > /dev/null 2>&1
+    WES_GOT=$(tr '\n' '|' < "$WES_D/log")
+    [ "$WES_GOT" = "-k G.1 there|-w G.1 there|-k H.1 there|-w H.1 there|" ] || WES_WHY="$WES_WHY [$WES_M: the wineserver helper got '$WES_GOT', want -k then -w for G.1 and H.1 while they exist]"
+    [ ! -e "$WES_S" ] || WES_WHY="$WES_WHY [$WES_M: SUITE_TMP is left]"
+done
+[ -n "$WES_FN" ] && [ -n "$WES_TRAP" ] && [ -n "$WES_AB" ] || WES_WHY="$WES_WHY [wine_stop_all, the EXIT trap line or suite_abort not found]"
+rm -rf "$WES_D"
+if [ -z "$WES_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_exit_stops_prefixes: PASS (the EXIT trap and suite_abort each stop both registered prefixes, -k then -w, before SUITE_TMP goes)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_exit_stops_prefixes$WES_WHY"; fi
+# wine_prefix_new_unit (#535): the prefix functions, taken from this file and
+# run in a sandbox suite with a stand-in Wine whose wineboot makes a small
+# prefix: one live clone per group; an unlisted leftover is an error, never
+# reused; the counter is anchored on the group's name; after done (or with
+# cur naming a removed clone) there is no current prefix and a start with it
+# is refused; a rebuild that fails early or partway leaves no cur, no partial
+# clone, and the next clone gets the same number; only PE files are
+# hardlinked, the rest is writable; the build runs under C.UTF-8 with the fake
+# HOME; a template file cannot be written in place (or the uid bypasses a-w:
+# not applicable, checked with a forced-writable file too); the canary sees an
+# added or removed file; a start after done is caught in the start log; a
+# dosdevices link into any of the three homes fails the build; a hung build
+# leaves nothing and later calls fail at once; .update-timestamp CRLF and
+# `disable` pass, a changed or missing wine.inf does not; a held lock is waited
+# for, a stale one fails after WINE_TMPL_WAIT; rebuilds count up, also inside
+# $(...); f1_pe_leg clones per row; wine_prefix_new writes cur only through a
+# mktemp file in cur/. Every leg that builds the template starts the stand-in
+# through the helper, so this row SKIPs where the helper starts no program
+# (wine_box_probe, #585); the legs that start nothing (cur naming a removed
+# clone, the lock, the structural ones) are row wine_prefix_state_unit, on
+# every host.
+WPN_S=$(cat <<'WPNEOF'
+# wine_prefix_new_unit's sandbox: bash - TESTS SCRATCH. Prints PASS (...) or FAIL: ...
+DIR=$1; D=$2; MODE=$3; RT="$DIR/run_tests.sh"; HW="$DIR/helpers/wine/wine"   # MODE: starts | state
+mkdir -p "$D"; D=$(cd "$D" && pwd -P)
+FNS=$(awk '/^WINE_TMPL_WAIT=/ { f = 1 } f { print } f && /^wine_starts_check\(\) \{/ { g = 1 } g && /^}$/ { exit }' "$RT")
+F1FN=$(sed -n '/^f1_pe_leg() {/,/^}/p' "$RT")
+NEWFN=$(sed -n '/^wine_prefix_new() {/,/^}/p' "$RT")
+[ -n "$FNS" ] && [ -n "$F1FN" ] && [ -n "$NEWFN" ] || { echo "FAIL: the functions were not found in run_tests.sh"; exit 0; }
+. "${HW%/wine}/prefix.sh"
+eval "$FNS"
+eval "$F1FN"
+WINE_TMPL_WAIT=2
+bad=""; legs=0; NA=""
+B() { bad="$bad; $*"; }
+# The stand-in Wine: wineboot makes a small prefix (a few PE files, the three
+# registry files, .update-timestamp as Wine writes it, dosdevices/c: and z:) and
+# records its environment; any other start is recorded with its WINEPREFIX.
+mkdir -p "$D/bin" "$D/share/wine" "$D/pbin" "$D/callerhome" "$D/passwdhome"
+: > "$D/share/wine/wine.inf"
+cat > "$D/bin/stand-in" <<'S'
+#!/bin/bash
+me=$(dirname "$0")/..
+if [ "$1" = wineboot ]; then
+    echo "LC_ALL=$LC_ALL LANG=$LANG HOME=$HOME" >> "$me/env.log"
+    m=$(cat "$me/mode" 2> /dev/null)
+    [ "$m" != hang ] || exec sleep 100
+    mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
+    for f in kernel32.dll ntdll.dll cmd.exe; do head -c 4096 /dev/urandom > "$WINEPREFIX/drive_c/windows/system32/$f"; done
+    printf '[mail]\r\n' > "$WINEPREFIX/drive_c/windows/win.ini"
+    for f in system.reg user.reg userdef.reg; do printf 'WINE REGISTRY Version 2\n' > "$WINEPREFIX/$f"; done
+    case "$m" in disable) printf 'disable\r\n' ;; *) printf '%s\r\n' "$(stat -c %Y "$me/share/wine/wine.inf")" ;; esac > "$WINEPREFIX/.update-timestamp"
+    ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"; ln -s / "$WINEPREFIX/dosdevices/z:"
+    case "$m" in link:*) ln -s "${m#link:}" "$WINEPREFIX/dosdevices/d::" ;; esac
+    exit 0
+fi
+echo "$WINEPREFIX" >> "$me/ran"; echo OK
+S
+printf '#!/bin/bash\necho "$* $WINEPREFIX" >> "%s/server.log"\n' "$D" > "$D/bin/wineserver"
+printf '#!/bin/bash\necho "u:x:%s:%s::%s:/bin/sh"\n' "$(id -u)" "$(id -g)" "$D/passwdhome" > "$D/pbin/getent"
+chmod +x "$D/bin/stand-in" "$D/bin/wineserver" "$D/pbin/getent"
+export KR_WINE_REAL="$D/bin/stand-in" HOME="$D/callerhome" PATH="$D/pbin:$PATH"
+WINE_RUNNER_IS='wine (stand-in)'   # the sandbox's runner; the suite's header is its one "-quoted site (wine_fault_text_not_native_accepted)
+wine_path() { echo "$HW"; }
+GROUPS_USED=" "
+sbx() {   # a fresh sandbox suite: SUITE_TMP and the variables the suite exports
+    legs=$((legs + 1))
+    SUITE_TMP="$D/s$legs"; mkdir -p "$SUITE_TMP"/wine/{pfx,tmpl,home,cur}
+    export KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/pfx" KR_WINE_START_LOG="$SUITE_TMP/wine/starts"
+    ROOT=$(realpath -m "$SUITE_TMP/wine/pfx")
+    rm -f "$D/mode" "$D/env.log" "$D/ran"; touch -d '2026-01-02 03:04:05' "$D/share/wine/wine.inf"
+}
+cur_only() {   # LEG: cur/ holds regular files named after the groups used, nothing else
+    local f
+    for f in $(ls -A "$SUITE_TMP/wine/cur"); do
+        [ -f "$SUITE_TMP/wine/cur/$f" ] && [[ $GROUPS_USED == *" $f "* ]] || B "$1: cur/ holds '$f'"
+    done
+}
+use() { GROUPS_USED="$GROUPS_USED$* "; }
+use G F1_a F1_rowA F1_rowB
+
+if [ "$MODE" = starts ]; then
+    # one live clone (M5); then done and new gives G.2
+    sbx; P1=$(wine_prefix_new G); out=$(wine_prefix_new G 2>&1); rc=$?
+    [ "$P1" = "$ROOT/G.1" ] || B "one live clone: the first clone is '$P1', want $ROOT/G.1"
+    [ $rc = 1 ] && [ "$(cat "$SUITE_TMP/wine/cur/G")" = "$ROOT/G.1" ] || B "one live clone: a second new without done gave rc $rc, cur/G '$(cat "$SUITE_TMP/wine/cur/G")'"
+    wine_prefix_done G; P2=$(wine_prefix_new G)
+    [ "$P2" = "$ROOT/G.2" ] && [ ! -e "$P1" ] || B "one live clone: after done, new gave '$P2' (want G.2), G.1 exists: $([ -e "$P1" ] && echo yes)"
+    cur_only "one live clone"
+    # an unlisted leftover (M5b)
+    sbx; mkdir "$ROOT/G.1"; : > "$ROOT/G.1/keep"; out=$(wine_prefix_new G 2>&1); rc=$?
+    [ $rc = 1 ] && [ -e "$ROOT/G.1/keep" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] || B "leftover: rc $rc, leftover kept: $([ -e "$ROOT/G.1/keep" ] && echo yes), cur/G: $(cat "$SUITE_TMP/wine/cur/G" 2> /dev/null)"
+    cur_only "leftover"
+    # the counter is anchored (M5c)
+    sbx; mkdir -p "$SUITE_TMP/wine/tmpl"; printf '%s\n' "$ROOT/F1_a_b.3" "$ROOT/F1_a.x" "$ROOT/F1_a.3.old" "$ROOT/F1_aX9" > "$SUITE_TMP/wine/prefixes"
+    P=$(wine_prefix_new F1_a); [ "$P" = "$ROOT/F1_a.1" ] || B "anchored counter: F1_a gave '$P', want $ROOT/F1_a.1"
+    cur_only "anchored counter"
+    # cur after done (M19a): nothing, and a start with it is refused
+    sbx; wine_prefix_new G > /dev/null; wine_prefix_done G; : > "$D/ran"
+    P=$(wine_prefix_cur G); rc=$?
+    out=$(WINEPREFIX="$(wine_prefix_cur G)" "$HW" x.exe 2>&1); src=$?
+    [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$P" ] && [ $rc = 1 ] && [ $src = 126 ] && [ ! -s "$D/ran" ] \
+        || B "cur after done: cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), wine_prefix_cur '$P' rc $rc, start rc $src, ran '$(head -1 "$D/ran")'"
+    cur_only "cur after done"
+fi
+if [ "$MODE" = state ]; then
+    # cur names a directory that is gone (M19b)
+    sbx; printf '%s\n' "$ROOT/G.9" > "$SUITE_TMP/wine/cur/G"; P=$(wine_prefix_cur G); rc=$?
+    [ -z "$P" ] && [ $rc = 1 ] || B "cur names a missing directory: wine_prefix_cur printed '$P', rc $rc"
+    rm -f "$SUITE_TMP/wine/cur/G"
+fi
+if [ "$MODE" = starts ]; then
+    # a rebuild that fails early (the update guard, before mkdir)
+    sbx; P1=$(wine_prefix_new G); touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"
+    out=$(wine_prefix_rebuild G 2>&1); rc=$?; P=$(wine_prefix_cur G); prc=$?
+    [ $rc = 1 ] && [ ! -e "$P1" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ $prc = 1 ] && [[ $out == *"Wine was updated during this run"* ]] \
+        || B "failed rebuild: rc $rc, old clone $([ -e "$P1" ] && echo kept), cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), '${out:0:100}'"
+    cur_only "failed rebuild"
+    # a clone that fails partway (M19c, M19f): a cp that fails on its second call
+    sbx; wine_template_ready; mkdir -p "$D/cpbin"; : > "$D/cpn"
+    printf '#!/bin/bash\necho >> "%s"\n[ "$(wc -l < "%s")" -lt 2 ] || exit 1\nexec %q "$@"\n' "$D/cpn" "$D/cpn" "$(command -v cp)" > "$D/cpbin/cp"; chmod +x "$D/cpbin/cp"
+    out=$(PATH="$D/cpbin:$PATH" wine_prefix_new G 2>&1); rc=$?
+    left=$(cd "$SUITE_TMP/wine/pfx" && ls -d G.* 2> /dev/null)
+    [ $rc = 1 ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$left" ] && ! grep -q "/G\." "$SUITE_TMP/wine/prefixes" \
+        || B "mid-clone failure: rc $rc, cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), left '$left', prefixes '$(tr '\n' ' ' < "$SUITE_TMP/wine/prefixes")'"
+    cur_only "mid-clone failure"
+    P=$(wine_prefix_new G); [ "$P" = "$ROOT/G.1" ] || B "mid-clone failure: the next new gave '$P', want the same n ($ROOT/G.1)"
+    # the clone: hardlinks only for PE files; the rest copied and writable (M13, M13b, M13c)
+    while IFS= read -r f; do
+        case "$f" in *.dll|*.exe|*.drv|*.sys|*.ocx|*.cpl|*.acm|*.ax) ;; *) B "clone: $f is hardlinked to the template" ;; esac
+    done < <(find "$P" -type f -links +1)
+    for f in system.reg user.reg userdef.reg .update-timestamp drive_c/windows/win.ini; do
+        [ "$(stat -c %h "$P/$f")" = 1 ] && [ -w "$P/$f" ] || B "clone: $f has $(stat -c %h "$P/$f") links, writable: $([ -w "$P/$f" ] && echo yes || echo no)"
+    done
+    [ "$(stat -c %h "$P/drive_c/windows/system32/kernel32.dll")" -gt 1 ] || B "clone: kernel32.dll is not hardlinked"
+    # the build's environment (M15c)
+    [ "$(head -1 "$D/env.log")" = "LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME=$SUITE_TMP/wine/home" ] || B "build environment: '$(head -1 "$D/env.log")'"
+    # in-place write (M13e), and its root branch with a forced-writable file (M13l)
+    inplace() {   # PROBE TEMPLATE-FILE CLONE-FILE TEMPLATE MANIFEST: the in-place write leg's verdict; PROBE is
+                  # the file wine_tmpl_ro_effective is asked about (the template file, or a forced-writable one)
+        case "$(stat -c %A "$2")" in *w*) echo "FAIL: the template file $2 is not read-only ($(stat -c %A "$2"))"; return 1 ;; esac
+        if ! wine_tmpl_ro_effective "$1"; then echo "not applicable: uid $(id -u) bypasses a-w; only the update guard and the canary protect the template"; return 0; fi
+        if ( printf x >> "$3" ) 2> /dev/null; then echo "FAIL: an in-place write to $3 succeeded"; return 1; fi
+        wine_canary "$4" "$5" > /dev/null || { echo "FAIL: the template changed"; return 1; }
+        echo "EACCES"
+    }
+    TF="$SUITE_TMP/wine/tmpl/ready/drive_c/windows/system32/kernel32.dll"
+    v=$(inplace "$TF" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+    case "$v" in EACCES) ;; "not applicable"*) NA=" (in-place write leg $v)" ;; *) B "in-place write: $v" ;; esac
+    : > "$D/forced"; chmod u+w "$D/forced"
+    v=$(inplace "$D/forced" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+    case "$v" in "not applicable"*) ;; *) B "forced-writable template file: '$v', want the not-applicable text" ;; esac
+    # the canary sees an added and a removed file (M13g)
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null || B "canary: the untouched template differs from its manifest"
+    : > "$SUITE_TMP/wine/tmpl/ready/added.txt"
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: an added file is not seen"
+    rm -f "$SUITE_TMP/wine/tmpl/ready/added.txt"; chmod u+w "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini"; mv "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini" "$D/win.ini"
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: a removed file is not seen"
+    # use after done (M19d): a start through a path saved before done is caught in the start log
+    sbx; P=$(wine_prefix_new G); WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1; wine_prefix_done G
+    WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1
+    v=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$ROOT" "$WINE_RUNNER_IS" 1)
+    [[ $v == FAIL:*"start after done: $P"* ]] || B "use after done: the start log check says '${v:0:120}'"
+    v=$(head -n 2 "$SUITE_TMP/wine/starts" | wine_starts_check /dev/stdin "$SUITE_TMP/wine/prefixes" "$ROOT" "wine (x)" 1)
+    [[ $v == FAIL:*"--version prefix, want exactly one"* ]] || B "the start log check without the header's line says '${v:0:120}'"
+    # the symlink rule, one leg per home (M15d, M15e, M15f); /dev/null passes
+    for c in "fake home|$D/s@/wine/home/x" "caller's home|$D/callerhome/x" "passwd home|$D/passwdhome/x" "nowhere|/dev/null"; do
+        sbx; t=${c#*|}; t=${t//@/$legs}; echo "link:$t" > "$D/mode"
+        out=$(wine_template_ready 2>&1); rc=$?
+        if [ "${c%%|*}" = nowhere ]; then [ $rc = 0 ] || B "symlink to /dev/null: rc $rc '${out:0:120}'"
+        else [ $rc = 1 ] && grep -q "is under the home" "$SUITE_TMP/wine/tmpl/failed" && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] \
+            || B "symlink into the ${c%%|*}: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"; fi
+    done
+    # a build that hangs (M13f): killed by the limit (a timeout that turns 300 s into 2), nothing partial, and later calls fail at once
+    sbx; echo hang > "$D/mode"; mkdir -p "$D/tbin"
+    printf '#!/bin/bash\n[ "$1" != 300 ] || { shift; set -- 2 "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" > "$D/tbin/timeout"; chmod +x "$D/tbin/timeout"
+    out=$(PATH="$D/tbin:$PATH" wine_template_ready 2>&1); rc=$?
+    t0=$(date +%s%N); x=$(wine_prefix_new G 2>&1); rc2=$?; ms=$((($(date +%s%N) - t0) / 1000000))
+    [ $rc = 1 ] && [ -f "$SUITE_TMP/wine/tmpl/failed" ] && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] && [ -z "$(ls -d "$SUITE_TMP"/wine/tmpl/build.* 2> /dev/null)" ] \
+        && [ $rc2 = 1 ] && [ $ms -lt 1000 ] || B "hung build: rc $rc, then rc $rc2 in $ms ms; tmpl/ holds $(ls -A "$SUITE_TMP/wine/tmpl" | tr '\n' ' ')"
+    # .update-timestamp: CRLF passes (every leg above), disable passes, a changed wine.inf is refused, no wine.inf fails naming the paths
+    sbx; echo disable > "$D/mode"; wine_prefix_new G > /dev/null || B ".update-timestamp 'disable': refused"
+    sbx; wine_template_ready; touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"; out=$(wine_prefix_new G 2>&1)
+    [ $? = 1 ] && [[ $out == *"Wine was updated during this run"* ]] || B "a changed wine.inf: new was not refused: '${out:0:100}'"
+    sbx; mv "$D/share/wine/wine.inf" "$D/wine.inf.away"; WINE_INF_SYS=("$D/no/wine.inf" "$D/no/wine/wine.inf")
+    out=$(wine_template_ready 2>&1); rc=$?; WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf); mv "$D/wine.inf.away" "$D/share/wine/wine.inf"
+    [ $rc = 1 ] && grep -q "no wine.inf found (searched .*$D/no/wine.inf $D/no/wine/wine.inf)" "$SUITE_TMP/wine/tmpl/failed" \
+        || B "no wine.inf: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+fi
+if [ "$MODE" = state ]; then
+    # lock contention (M13i): a held lock is waited for, then ready is used; a lock never released fails after WINE_TMPL_WAIT
+    sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; ( wine_template_ready ) & w=$!; sleep 0.5
+    kill -0 $w 2> /dev/null || B "lock contention: the second caller did not wait"
+    mkdir "$SUITE_TMP/wine/tmpl/ready"; wait $w; rc=$?
+    [ $rc = 0 ] || B "lock contention: rc $rc once ready appeared"
+    sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; out=$(timeout 10 bash -c "$(declare -f wine_template_ready wine_path); WINE_TMPL_WAIT=2; WINE_RUNNER_IS='$WINE_RUNNER_IS'; SUITE_TMP='$SUITE_TMP'; HW='$HW'; wine_template_ready" 2>&1); rc=$?
+    [ $rc = 1 ] && grep -q "template lock held for more than 2 s" "$SUITE_TMP/wine/tmpl/failed" || B "a lock never released: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+fi
+if [ "$MODE" = starts ]; then
+    # rebuild names (M13j) and a rebuild inside $(...) (M13k)
+    sbx; wine_prefix_new G > /dev/null
+    for n in 2 3 4; do wine_prefix_rebuild G; [ "$(wine_prefix_cur G)" = "$ROOT/G.$n" ] && [ ! -e "$ROOT/G.$((n - 1))" ] || B "rebuild $n: cur '$(wine_prefix_cur G)'"; done
+    x=$(wine_prefix_rebuild G; wine_prefix_cur G)
+    [ "$x" = "$ROOT/G.5" ] && [ "$(wine_prefix_cur G)" = "$x" ] && [ -d "$x" ] && [ ! -e "$ROOT/G.4" ] || B "rebuild inside \$(...): got '$x', then cur '$(wine_prefix_cur G)'"
+    cur_only "rebuilds"
+    # F1 names its clone after the row (M13m), through the suite's own f1_pe_leg
+    sbx; printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n' > "$D/bin/krc"; chmod +x "$D/bin/krc"
+    KRC="$D/bin/krc"; TOTAL=0 PASS=0 FAIL=0; : > "$D/ran"
+    wine_na() { :; }
+    f1_pe_leg rowA "$D/x.kr" > /dev/null; f1_pe_leg rowB "$D/x.kr" > /dev/null
+    got=$(xargs -r -n1 basename < "$D/ran" | tr '\n' ' ')
+    [ "$got" = "F1_rowA.1 F1_rowB.1 " ] && [ -z "$(ls -A "$ROOT")" ] || B "F1 naming: the stand-in ran in '$got' (want F1_rowA.1 F1_rowB.1), left: $(ls -A "$ROOT" | tr '\n' ' ')"
+    cur_only "F1 naming"
+fi
+if [ "$MODE" = state ]; then
+    # structural (M19e): wine_prefix_new makes its cur temp file with mktemp in cur/ and moves it onto cur/<group>; nothing else writes under cur/
+    grep -qF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' <<< "$NEWFN" || B "structural: no mktemp \"\$SUITE_TMP/wine/cur/.\$g.XXXXXX\" in wine_prefix_new"
+    grep -qF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"' <<< "$NEWFN" || B "structural: no mv onto cur/\$g in wine_prefix_new"
+    other=$(grep -F 'wine/cur/' <<< "$NEWFN" | grep -vF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' | grep -vF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"')
+    [ -z "$other" ] || B "structural: wine_prefix_new also writes under cur/: $(tr -s ' ' <<< "$other" | tr '\n' '|')"
+fi
+if [ -n "$bad" ]; then echo "FAIL: ${bad#; }"
+elif [ "$MODE" = starts ]; then echo "PASS ($legs sandboxes: one live clone, leftover, anchored counter, cur after done, failed and mid-clone rebuilds, PE-only hardlinks, C.UTF-8 + fake HOME build, in-place write, canary file set, use after done, three homes, hung build, .update-timestamp, rebuild names and \$(...), F1 naming$NA)"
+else echo "PASS ($legs sandboxes: cur naming a removed clone, a held lock waited for, a stale one failed after WINE_TMPL_WAIT; wine_prefix_new writes cur only through a mktemp file in cur/)"; fi
+WPNEOF
+)
+wpn_row() {   # ROW MODE: the sandbox above, one of its two parts
+    local d o
+    d=$(mktemp -d "$SUITE_TMP/wpn.XXXXXX")
+    o=$(bash -c "$WPN_S" "$1" "$DIR" "$d/d" "$2" < /dev/null 2>&1)
+    chmod -R u+w "$d" 2> /dev/null; rm -rf "$d"
+    case "$o" in
+        PASS*) PASS=$((PASS + 1)); echo "  $1: $(tail -1 <<< "$o")" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($(printf '%s' "${o#FAIL: }" | tr '\n' '|' | cut -c1-700))" ;;
+    esac
+}
+TOTAL=$((TOTAL + 1))
+if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_prefix_new_unit
+else wpn_row wine_prefix_new_unit starts; fi
+TOTAL=$((TOTAL + 1))
+wpn_row wine_prefix_state_unit state
+# wine_group_stop_kills_orphans (#532), with real Wine: a Windows program's
+# child outlives a normal exit (`cmd /c start /b sleeper.exe` returns at once;
+# sleeper.exe busy-waits for 120 s), and wine_prefix_done ends it: afterwards
+# no process has the group's prefix in its environment. If one survives, the
+# row fails and then kills what it started itself (by PID: the processes whose
+# WINEPREFIX is this row's clone), so a failing run leaves nothing behind.
+TOTAL=$((TOTAL + 1))
+WGS_WINE=$(wine_path)
+if [ -z "$WGS_WINE" ]; then wine_na wine_group_stop_kills_orphans
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_group_stop_kills_orphans "the native runner starts no Wine"
+else
+    WGS_D=$(mktemp -d "$SUITE_TMP/wgs.XXXXXX"); WGS_WHY=""; WGS_SL=""
+    printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 120000000000 { }\n    exit(0)\n}\n' > "$WGS_D/sleeper.kr"
+    wgs_pids() {   # PREFIX: the PIDs of this user's processes whose environment has WINEPREFIX=PREFIX
+        local f p
+        for f in /proc/[0-9]*/environ; do
+            { tr '\0' '\n' < "$f"; } 2> /dev/null | grep -qxF "WINEPREFIX=$1" || continue
+            p=${f#/proc/}; echo "${p%/environ}"
+        done
+    }
+    if ! $KRC --arch=x86_64 --target=windows --emit=pe "$WGS_D/sleeper.kr" -o "$WGS_D/sleeper.exe" > "$WGS_D/b.log" 2>&1; then
+        WGS_WHY=" (build: $(grep -m1 error "$WGS_D/b.log" | cut -c1-100))"
+    elif ! WGS_P=$(wine_prefix_new WGS); then
+        WGS_WHY=" (no Wine prefix: wine_prefix_new failed)"
+    else
+        (cd "$WGS_D" && WINEPREFIX="$(wine_prefix_cur WGS)" WINEDEBUG=-all timeout 60 "$WGS_WINE" cmd /c start /b sleeper.exe < /dev/null > /dev/null 2>&1); WGS_RC=$?
+        for WGS_I in $(seq 50); do
+            for WGS_X in $(wgs_pids "$WGS_P"); do grep -qa 'sleeper\.exe' "/proc/$WGS_X/cmdline" 2> /dev/null && WGS_SL="$WGS_SL $WGS_X"; done
+            [ -n "$WGS_SL" ] && break; sleep 0.2
+        done
+        [ -n "$WGS_SL" ] || WGS_WHY=" (inconclusive: sleeper.exe was not running after cmd /c start /b, rc $WGS_RC)"
+        wine_prefix_done WGS
+        sleep 0.3
+        WGS_LEFT=$(wgs_pids "$WGS_P" | tr '\n' ' ')
+        if [ -n "$WGS_LEFT" ]; then
+            WGS_WHY="$WGS_WHY (processes of the prefix outlived wine_prefix_done:$(for WGS_X in $WGS_LEFT; do printf ' %s' "$(tr '\0' ' ' < "/proc/$WGS_X/cmdline" 2> /dev/null | cut -c1-50)"; done))"
+            if [ -d "$WGS_P" ]; then WINEPREFIX="$WGS_P" "$DIR/helpers/wine/wineserver" -k > /dev/null 2>&1; WINEPREFIX="$WGS_P" "$DIR/helpers/wine/wineserver" -w > /dev/null 2>&1; fi
+            kill -9 $(wgs_pids "$WGS_P") 2> /dev/null
+            rm -rf "$WGS_P"
+        fi
+    fi
+    rm -rf "$WGS_D"
+    if [ -z "$WGS_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_group_stop_kills_orphans: PASS (sleeper.exe, left running by cmd /c start /b, ended by wine_prefix_done; no process of the prefix left)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_group_stop_kills_orphans$WGS_WHY"; fi
+fi
+rm -rf "$NDG_D"
 TOTAL=$((TOTAL + 1))
 SKP_HITS=$(awk "$SKP_AWK" "$DIR/run_tests.sh")   # SKIP-TRIPWIRE-OWN-LINE
 if [ -z "$SKP_HITS" ]; then   # SKIP-TRIPWIRE-OWN-LINE
@@ -18515,12 +19722,16 @@ rm -f $SUITE_TMP/krc_lz4_$$.kr $SUITE_TMP/krc_lz4_$$.krbo
 # Builds a .krbo, a kr runner binary, and runs the .krbo through it.
 # The runner must decompress the real LZ4 block and produce the right
 # output. Skipped if we can't rebuild a matching runner.
+# Arguments after the program are the program's; before it, kr refuses an option it does not know (#533).
 echo ""
 echo "--- fat binary round-trip via kr runner (regression) ---"
 TOTAL=$((TOTAL + 1))
 cat > $SUITE_TMP/krc_rt_$$.kr <<'KREOF'
+static u64 cli_argc
+static u64 cli_argv
 fn main() {
     println("roundtrip-ok")
+    if cli_argc > 1 { println_str(load64(cli_argv + 8)) }
     exit(123)
 }
 KREOF
@@ -18540,12 +19751,15 @@ else
     chmod +x $SUITE_TMP/krc_rt_kr_$$
     out=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ $SUITE_TMP/krc_rt_$$.krbo 2>&1)
     code=$?
-    if [ "$out" = "roundtrip-ok" ] && [ "$code" = "123" ]; then
+    RT_ARG=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ $SUITE_TMP/krc_rt_$$.krbo --bogus 2>&1 | tr '\n' ' ')
+    RT_OPT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/krc_rt_kr_$$ --vfoo $SUITE_TMP/krc_rt_$$.krbo 2>&1; echo "exit $?")
+    if [ "$out" = "roundtrip-ok" ] && [ "$code" = "123" ] && [ "$RT_ARG" = "roundtrip-ok --bogus " ] \
+       && [ "$RT_OPT" = "error: unknown option '--vfoo'"$'\n'"exit 1" ]; then
         PASS=$((PASS + 1))
         echo "  krbo_roundtrip: PASS"
     else
         FAIL=$((FAIL + 1))
-        echo "  krbo_roundtrip: FAIL (out='$out' code=$code)"
+        echo "  krbo_roundtrip: FAIL (out='$out' code=$code; with --bogus after the program '$RT_ARG'; kr --vfoo '$RT_OPT')"
     fi
 fi
 # Keep the runner this row built: custom_fat_single below uses it (no other
@@ -18757,8 +19971,9 @@ echo "--- PE import table: kernel32 + ws2_32 + bcrypt (fixed slots) ---"
 # it checks, and a bug in that arithmetic could cancel a bug in the
 # compiler's. A second literal golden checks the arm64 bytes as emitted.
 # What keeps the two from drifting apart when one is regenerated: everything
-# from the hint/name table on (offset 864 = golden line 55 onward) holds no
-# RVA, so it must be byte-identical between them -- checked below.
+# from the hint/name table on (offset 1240, FT-K1; not on a 16-byte golden line,
+# so the check compares byte tokens 1241..4096) holds no RVA, so it must be
+# byte-identical between them -- checked below.
 # Regenerate (only for a DELIBERATE table change, after checking it with
 # `llvm-objdump -p`): build the fixture as below, then
 #   od -An -v -tx1 -j <PointerToRawData> -N 4096 out.exe > tests/golden/pe_imports_<arch>.idata.hex
@@ -18780,6 +19995,8 @@ pei_check() {
         sec=$((lfa + 24 + optsz))
         ptr=""
         i=0
+        # #548: at most 96 sections (the loader's limit), the table inside the file; else no .idata is found
+        [ "${nsec:-0}" -le 96 ] && [ $((sec + 40 * ${nsec:-0})) -le $(( $(wc -c < "$PEI_OUT") )) ] || nsec=0
         while [ "$i" -lt "${nsec:-0}" ]; do
             h=$((sec + i * 40))
             nm=$(dd if="$PEI_OUT" bs=1 skip="$h" count=8 2>/dev/null | tr -d '\000')
@@ -18819,23 +20036,27 @@ pei_check() {
     fi
     rm -f "$PEI_OUT"
 }
-#                                                  .idata  SizeOf  FirstThunks (IAT region +488, then +0/+208/+392)
+#                                                  .idata  SizeOf  FirstThunks (IAT region +672, then +0/+336/+520:
+#                                                  kernel32 slot 0, ws2_32 42, bcrypt 65 -- FT-K1; the synch DLL's
+#                                                  descriptor is absent: the fixture calls none of its imports)
 # x86_64 SizeOfImage includes the .pdata and .xdata pages after .idata (#143:
 # the x86_64 backends write unwind tables, split per the phase-2 review's M1);
 # .idata itself is unchanged.
 pei_check pe_imports_three_dlls x86_64 "$DIR/golden/pe_imports_x86_64.idata.hex" \
-    8192  20480  8680  8888  9072     # 0x2000 0x5000  0x21E8 0x22B8 0x2370
+    8192  20480  8864  9200  9384     # 0x2000 0x5000  0x22A0 0x23F0 0x24A8
 # arm64 SizeOfImage likewise includes the .pdata and .xdata pages (#143 A9b);
 # .idata is unchanged (the 0x400 arm64 headers move file offsets only).
 pei_check pe_imports_three_dlls_arm64 arm64 "$DIR/golden/pe_imports_arm64.idata.hex" \
-    12288 24576  12776 12984 13168    # 0x3000 0x6000  0x31E8 0x32B8 0x3370
+    12288 24576  12960 13296 13480    # 0x3000 0x6000  0x32A0 0x33F0 0x34A8
 # The RVA-free tail (hint/name table + DLL names) must match across the two
 # goldens, so regenerating one cannot quietly leave the other describing a
 # different table. Counted: it is the cross-arch half of the pin.
 TOTAL=$((TOTAL + 1))
 if [ -s "$DIR/golden/pe_imports_x86_64.idata.hex" ] && [ -s "$DIR/golden/pe_imports_arm64.idata.hex" ] \
-   && [ "$(sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | wc -l)" = "200" ] \
-   && sed -n '57,256p' "$DIR/golden/pe_imports_x86_64.idata.hex" | cmp -s - <(sed -n '57,256p' "$DIR/golden/pe_imports_arm64.idata.hex"); then
+   && [ "$(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_x86_64.idata.hex" | grep -c .)" = "4096" ] \
+   && [ "$(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_arm64.idata.hex" | grep -c .)" = "4096" ] \
+   && tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_x86_64.idata.hex" | grep . | sed -n '1241,4096p' \
+      | cmp -s - <(tr -s ' \n' '\n\n' < "$DIR/golden/pe_imports_arm64.idata.hex" | grep . | sed -n '1241,4096p'); then
     PASS=$((PASS + 1))
     echo "  pe_imports_goldens_agree: PASS"
 else
@@ -18850,9 +20071,10 @@ fi
 # non-NUL-terminated prefix of a longer buffer, and the sentinel for an
 # unknown name, a strict prefix ("sen") and an extension ("sendx"). The
 # kernel32 tail (VirtualProtect 19, Sleep 20, GetCPInfo 21, GetLastError
-# 22), ws2_32's getsockname (37) and the four datagram/connect imports
-# (sendto 41, recvfrom 42, ioctlsocket 43, getsockopt 44) and sys_net_ifaces'
-# WSAIoctl (45, also through `_kr_w32_`; "WSAIoct" does not match) resolve;
+# 22, LoadLibraryA 23, GetProcAddress 24, and kr-w32-affinity-imports' six at
+# 25..30), ws2_32's getsockname (45) and the four datagram/connect imports
+# (sendto 49, recvfrom 50, ioctlsocket 51, getsockopt 52) and sys_net_ifaces'
+# WSAIoctl (53, also through `_kr_w32_`; "WSAIoct" does not match) resolve;
 # the three slot-16..18 kernel32 names std now calls resolve unchanged. The reserved
 # `_kr_w32_` prefix (std's Win32 externs) strips to the
 # real export: `_kr_w32_send` -> send's slot. NOT stripped, each its own
@@ -18869,23 +20091,33 @@ PIS_SRC=$SUITE_TMP/krc_pe_slot_$$.kr
 PIS_BIN=$SUITE_TMP/krc_pe_slot_$$
 sed -n '/^\/\/ @@pe-known-imports-begin$/,/^\/\/ @@pe-known-imports-end$/p' "$DIR/../src/format_pe.kr" > "$PIS_SRC"
 cat >> "$PIS_SRC" <<'KREOF'
-fn main() {
+// argv[1] picks the check set (kr-w32-affinity-imports, plan review Minor 2): `lookup` = the name -> slot table,
+// `selfcheck` = pe_idata_layout_ok on test layouts -- separate runs, so neither can mask the other.
+// The compiler fills these at entry (as std/args.kr declares them).
+@shared static u64 cli_argc
+@shared static u64 cli_argv
+static u64[24] pis_names       // a test slot-name table: one C-string pointer (or 0, a terminator) per slot
+static u64[8] pis_first
+static u64[8] pis_term
+static u64[2] pis_guard        // pis_guard + 8 is used as a table whose slot -1 holds a non-zero word
+
+fn pis_lookup() {
     if pe_import_slot("ExitProcess", 11) != 0 { exit(1) }
-    if pe_import_slot("send", 4) != 30 { exit(2) }
-    if pe_import_slot("recv", 4) != 31 { exit(3) }
-    if pe_import_slot("BCryptGenRandom", 15) != 49 { exit(4) }
+    if pe_import_slot("send", 4) != 46 { exit(2) }
+    if pe_import_slot("recv", 4) != 47 { exit(3) }
+    if pe_import_slot("BCryptGenRandom", 15) != 65 { exit(4) }
     if pe_import_slot("MoveFileExA", 11) != 18 { exit(5) }
-    if pe_import_slot("sendto", 4) != 30 { exit(6) }
+    if pe_import_slot("sendto", 4) != 46 { exit(6) }
     if pe_import_slot("sen", 3) != 0xFFFFFFFF { exit(7) }
     if pe_import_slot("sendx", 5) != 0xFFFFFFFF { exit(8) }
     if pe_import_slot("GetFileSizeEy", 13) != 0xFFFFFFFF { exit(9) }
     if pe_import_slot("", 0) != 0xFFFFFFFF { exit(10) }
     if pe_import_slot("VirtualProtect", 14) != 19 { exit(11) }
     if pe_import_slot("Sleep", 5) != 20 { exit(12) }
-    if pe_import_slot("getsockname", 11) != 39 { exit(13) }
-    if pe_import_slot("WSACreateEvent", 14) != 42 { exit(14) }
-    if pe_import_slot("_kr_w32_send", 12) != 30 { exit(15) }
-    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 49 { exit(16) }
+    if pe_import_slot("getsockname", 11) != 55 { exit(13) }
+    if pe_import_slot("WSACreateEvent", 14) != 58 { exit(14) }
+    if pe_import_slot("_kr_w32_send", 12) != 46 { exit(15) }
+    if pe_import_slot("_kr_w32_BCryptGenRandom", 23) != 65 { exit(16) }
     if pe_import_slot("_kr_w32_send", 8) != 0xFFFFFFFF { exit(17) }
     if pe_import_slot("_kr_w32_send", 11) != 0xFFFFFFFF { exit(18) }
     if pe_import_slot("_kr_w32_sen", 11) != 0xFFFFFFFF { exit(19) }
@@ -18900,18 +20132,167 @@ fn main() {
     if pe_import_slot("GetProcAddress", 14) != 24 { exit(39) }
     if pe_import_slot("_kr_w32_LoadLibraryA", 20) != 23 { exit(40) }
     if pe_import_slot("_kr_w32_GetProcAddress", 22) != 24 { exit(41) }
-    if pe_import_slot("sendto", 6) != 43 { exit(27) }
-    if pe_import_slot("recvfrom", 8) != 44 { exit(28) }
-    if pe_import_slot("ioctlsocket", 11) != 45 { exit(29) }
-    if pe_import_slot("getsockopt", 10) != 46 { exit(30) }
+    if pe_import_slot("sendto", 6) != 59 { exit(27) }
+    if pe_import_slot("recvfrom", 8) != 60 { exit(28) }
+    if pe_import_slot("ioctlsocket", 11) != 61 { exit(29) }
+    if pe_import_slot("getsockopt", 10) != 62 { exit(30) }
     if pe_import_slot("_kr_w32_GetLastError", 20) != 22 { exit(31) }
     if pe_import_slot("GetEnvironmentVariableA", 23) != 16 { exit(32) }
     if pe_import_slot("CreateDirectoryA", 16) != 17 { exit(33) }
     if pe_import_slot("recvfro", 7) != 0xFFFFFFFF { exit(34) }
-    if pe_import_slot("WSAIoctl", 8) != 47 { exit(35) }
-    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 47 { exit(36) }
+    if pe_import_slot("WSAIoctl", 8) != 63 { exit(35) }
+    if pe_import_slot("_kr_w32_WSAIoctl", 16) != 63 { exit(36) }
     if pe_import_slot("WSAIoct", 7) != 0xFFFFFFFF { exit(37) }
+    // kr-w32-affinity-imports: the six kernel32 appends and their _kr_w32_ forms
+    if pe_import_slot("GetCurrentThread", 16) != 25 { exit(42) }
+    if pe_import_slot("GetLogicalProcessorInformationEx", 32) != 26 { exit(43) }
+    if pe_import_slot("SetThreadGroupAffinity", 22) != 27 { exit(44) }
+    if pe_import_slot("GetThreadGroupAffinity", 22) != 28 { exit(45) }
+    if pe_import_slot("GetCurrentProcessorNumberEx", 27) != 29 { exit(46) }
+    if pe_import_slot("GetActiveProcessorCount", 23) != 30 { exit(47) }
+    if pe_import_slot("_kr_w32_GetCurrentThread", 24) != 25 { exit(48) }
+    if pe_import_slot("_kr_w32_GetLogicalProcessorInformationEx", 40) != 26 { exit(49) }
+    if pe_import_slot("_kr_w32_SetThreadGroupAffinity", 30) != 27 { exit(50) }
+    if pe_import_slot("_kr_w32_GetThreadGroupAffinity", 30) != 28 { exit(51) }
+    if pe_import_slot("_kr_w32_GetCurrentProcessorNumberEx", 35) != 29 { exit(52) }
+    if pe_import_slot("_kr_w32_GetActiveProcessorCount", 31) != 30 { exit(53) }
+    if pe_import_slot("WSAStartup", 10) != 42 { exit(54) }
+    // FT-K1 (P2-K): the ten kernel32 appends and the synch DLL's three, direct and _kr_w32_, and near misses
+    if pe_import_slot("CreateThread", 12) != 31 { exit(64) }
+    if pe_import_slot("ExitThread", 10) != 32 { exit(65) }
+    if pe_import_slot("SwitchToThread", 14) != 33 { exit(66) }
+    if pe_import_slot("TlsAlloc", 8) != 34 { exit(67) }
+    if pe_import_slot("TlsGetValue", 11) != 35 { exit(68) }
+    if pe_import_slot("TlsSetValue", 11) != 36 { exit(69) }
+    if pe_import_slot("ConvertThreadToFiber", 20) != 37 { exit(70) }
+    if pe_import_slot("CreateFiber", 11) != 38 { exit(71) }
+    if pe_import_slot("SwitchToFiber", 13) != 39 { exit(72) }
+    if pe_import_slot("DeleteFiber", 11) != 40 { exit(73) }
+    if pe_import_slot("WaitOnAddress", 13) != 67 { exit(74) }
+    if pe_import_slot("WakeByAddressSingle", 19) != 68 { exit(75) }
+    if pe_import_slot("WakeByAddressAll", 16) != 69 { exit(76) }
+    if pe_import_slot("_kr_w32_CreateThread", 20) != 31 { exit(77) }
+    if pe_import_slot("_kr_w32_DeleteFiber", 19) != 40 { exit(78) }
+    if pe_import_slot("_kr_w32_WaitOnAddress", 21) != 67 { exit(79) }
+    if pe_import_slot("_kr_w32_WakeByAddressAll", 24) != 69 { exit(80) }
+    if pe_import_slot("WaitOnAddres", 12) != 0xFFFFFFFF { exit(81) }
+    if pe_import_slot("CreateThreadX", 13) != 0xFFFFFFFF { exit(82) }
+    if pe_import_slot("_kr_w32_WakeByAddressAl", 23) != 0xFFFFFFFF { exit(83) }
+    // the named DLL runs: kernel32 0..40 (terminator 41), ws2_32 42..63 (64), bcrypt 65 (66), synch 67..69 (70)
+    if IAT_KERNEL32_FIRST != 0 || IAT_KERNEL32_TERM != 41 { exit(55) }
+    if IAT_WS2_32_FIRST != 42 || IAT_WS2_32_TERM != 64 { exit(56) }
+    if IAT_BCRYPT_FIRST != 65 || IAT_BCRYPT_TERM != 66 { exit(57) }
+    if IAT_SLOT_COUNT != 71 { exit(58) }
+    if pe_import_name_at_slot(41) != 0 || pe_import_name_at_slot(64) != 0 || pe_import_name_at_slot(66) != 0 || pe_import_name_at_slot(70) != 0 { exit(59) }
+    if IAT_SYNCH_FIRST != 67 || IAT_SYNCH_TERM != 70 { exit(84) }
+    // the 40-byte hint/name entry: a name of at most 37 bytes fits (a TEST table, not the real one) ...
+    if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk") == 0 { exit(60) }
+    if pe_import_name_fits("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl") != 0 { exit(61) }
+    if pe_import_name_fits("") != 0 { exit(62) }
+    // ... and every name of the REAL table fits
+    u64 sl = 0
+    while sl < IAT_SLOT_COUNT {
+        u64 nm = pe_import_name_at_slot(sl)
+        if nm != 0 && pe_import_name_fits(nm) == 0 { exit(63) }
+        sl = sl + 1
+    }
     exit(0)
+}
+
+// pe_idata_layout_ok(names, count, first, term, ndll) on test layouts: 0 = accepted, else the reason
+// (1 coverage, 2 a named terminator, 3 a named slot before a FIRST, 4 an unnamed slot inside a run).
+fn pis_set(u64 t, u64 n) {
+    u64 i = 0
+    while i < n {
+        store64(t + i * 8, "x")
+        i = i + 1
+    }
+}
+
+fn pis_selfcheck() {
+    // the REAL layout (the very arrays emit_pe_idata builds) is accepted
+    if pe_idata_layout_real() != 0 { exit(70) }
+    // a valid two-DLL test layout: A at 0..2 (terminator 3), B at 4..5 (terminator 6), 7 slots
+    pis_set(pis_names, 7)
+    store64(pis_names + 3 * 8, 0)
+    store64(pis_names + 6 * 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 3)
+    store64(pis_first + 8, 4)
+    store64(pis_term + 8, 6)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 0 { exit(71) }
+    // a gap: B starts at 5, so slot 4 belongs to no run
+    store64(pis_first + 8, 5)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 1 { exit(72) }
+    store64(pis_first + 8, 4)
+    // a named terminator
+    store64(pis_names + 3 * 8, "x")
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 2 { exit(73) }
+    store64(pis_names + 3 * 8, 0)
+    // an unnamed slot inside a run
+    store64(pis_names + 1 * 8, 0)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 4 { exit(74) }
+    store64(pis_names + 1 * 8, "x")
+    // the last terminator is not count - 1
+    if pe_idata_layout_ok(pis_names, 8, pis_first, pis_term, 2) != 1 { exit(75) }
+    // a first DLL that does not start at slot 0
+    store64(pis_first, 1)
+    if pe_idata_layout_ok(pis_names, 7, pis_first, pis_term, 2) != 1 { exit(76) }
+    store64(pis_first, 0)
+    // FIRST 0: slot -1 is never read -- the table sits right after a non-zero guard word
+    store64(pis_guard, 0xDEADBEEF)
+    u64 t = pis_guard + 8
+    store64(t, "x")
+    store64(t + 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 1)
+    if pe_idata_layout_ok(t, 2, pis_first, pis_term, 1) != 0 { exit(77) }
+    exit(0)
+}
+
+// FT-K1 (P2-K): the self-check over FOUR runs (kernel32, ws2_32, bcrypt, synch) -- the real table and a test
+// layout: A 0..1 (terminator 2), B 3..4 (5), C 6 (7), D 8..9 (10), 11 slots.
+fn pis_four() {
+    if IAT_SYNCH_FIRST != 67 || IAT_SYNCH_TERM != 70 { exit(100) }
+    if pe_idata_layout_real() != 0 { exit(101) }
+    pis_set(pis_names, 11)
+    store64(pis_names + 2 * 8, 0)
+    store64(pis_names + 5 * 8, 0)
+    store64(pis_names + 7 * 8, 0)
+    store64(pis_names + 10 * 8, 0)
+    store64(pis_first, 0)
+    store64(pis_term, 2)
+    store64(pis_first + 8, 3)
+    store64(pis_term + 8, 5)
+    store64(pis_first + 16, 6)
+    store64(pis_term + 16, 7)
+    store64(pis_first + 24, 8)
+    store64(pis_term + 24, 10)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 0 { exit(102) }
+    // a gap before the fourth run: it starts at 9, so slot 8 belongs to no run
+    store64(pis_first + 24, 9)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 1 { exit(103) }
+    store64(pis_first + 24, 8)
+    // the fourth run's terminator has a name
+    store64(pis_names + 10 * 8, "x")
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 2 { exit(104) }
+    store64(pis_names + 10 * 8, 0)
+    // an unnamed slot inside the fourth run
+    store64(pis_names + 8 * 8, 0)
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 4) != 4 { exit(105) }
+    store64(pis_names + 8 * 8, "x")
+    // three runs declared over a four-run table: the last terminator is not count - 1
+    if pe_idata_layout_ok(pis_names, 11, pis_first, pis_term, 3) != 1 { exit(106) }
+    exit(0)
+}
+
+fn main() {
+    if cli_argc < 2 { exit(90) }
+    u64 a = load64(cli_argv + 8)
+    if load8(a) == 108 { pis_lookup() }
+    if load8(a) == 115 { pis_selfcheck() }
+    if load8(a) == 102 { pis_four() }
+    exit(91)
 }
 KREOF
 if ! grep -q '^fn pe_import_slot(' "$PIS_SRC"; then
@@ -18922,7 +20303,7 @@ elif ! $KRC $KRC_FLAGS "$PIS_SRC" -o "$PIS_BIN" > /dev/null 2>&1; then
     echo "  pe_import_slot_lookup: FAIL (extracted block does not compile on its own)"
 else
     chmod +x "$PIS_BIN"
-    "$PIS_BIN" > /dev/null 2>&1; PIS_RC=$?
+    "$PIS_BIN" lookup > /dev/null 2>&1; PIS_RC=$?
     if [ "$PIS_RC" = "0" ]; then
         PASS=$((PASS + 1))
         echo "  pe_import_slot_lookup: PASS"
@@ -18931,6 +20312,32 @@ else
         echo "  pe_import_slot_lookup: FAIL (check #$PIS_RC failed)"
     fi
 fi
+# kr-w32-affinity-imports: the .idata layout self-check (pe_idata_layout_ok, inside the same block; emit_pe_idata
+# calls it on the real table) refuses a gap between two DLLs' runs, a named terminator, an unnamed slot inside a run,
+# a last terminator short of the table's end and a first run not at slot 0, and accepts a run at slot 0 without
+# reading slot -1 (the test table follows a non-zero guard word). Its own argv mode of the extracted program.
+TOTAL=$((TOTAL + 1))
+if [ ! -x "$PIS_BIN" ]; then
+    FAIL=$((FAIL + 1))
+    echo "  pe_idata_self_check_refuses: FAIL (the extracted @@pe-known-imports block did not build)"
+else
+    "$PIS_BIN" selfcheck > /dev/null 2>&1; PIS_RC=$?
+    if [ "$PIS_RC" = "0" ]; then PASS=$((PASS + 1)); echo "  pe_idata_self_check_refuses: PASS"
+    else FAIL=$((FAIL + 1)); echo "  pe_idata_self_check_refuses: FAIL (check #$PIS_RC failed)"; fi
+fi
+# FT-K1 (P2-K): the self-check over the four runs (kernel32, ws2_32, bcrypt, the api-set synch DLL): the real table
+# passes and has IAT_SYNCH_FIRST 67 / IAT_SYNCH_TERM 70, and a four-run test layout is refused with a gap before the
+# fourth run (1), a named fourth terminator (2), an unnamed slot inside the fourth run (4), and three runs declared
+# over four (1). The extracted program's `four` mode.
+TOTAL=$((TOTAL + 1))
+if [ ! -x "$PIS_BIN" ]; then
+    FAIL=$((FAIL + 1))
+    echo "  win32_idata_layout_four_runs: FAIL (the extracted @@pe-known-imports block did not build)"
+else
+    "$PIS_BIN" four > /dev/null 2>&1; PIS_RC=$?
+    if [ "$PIS_RC" = "0" ]; then PASS=$((PASS + 1)); echo "  win32_idata_layout_four_runs: PASS (real table: 4 runs, synch 67..69 + 70; a gap, a named terminator, a hole and 3-of-4 runs refused)"
+    else FAIL=$((FAIL + 1)); echo "  win32_idata_layout_four_runs: FAIL (check #$PIS_RC failed)"; fi
+fi
 rm -f "$PIS_SRC" "$PIS_BIN"
 
 # End-to-end PE dynamic DLL loading (LoadLibraryA + GetProcAddress):
@@ -18938,6 +20345,7 @@ rm -f "$PIS_SRC" "$PIS_BIN"
 # $KR_WINE / wine (exit 7 = all checks passed). Native Windows x86_64 and ARM64
 # execution is pinned in .github/workflows/ci.yml.
 PDL_WINE=$(wine_path)
+[ -z "$PDL_WINE" ] || wine_prefix_new PDL > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 PDL_EXE=$SUITE_TMP/krc_pe_dynload_$$.exe
 for pdl_mode in "ir:" "legacy:--legacy"; do
     pdl_tag="${pdl_mode%%:*}"
@@ -18950,7 +20358,7 @@ for pdl_mode in "ir:" "legacy:--legacy"; do
         FAIL=$((FAIL + 1))
         echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: FAIL (compile failed)"
     else
-        WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
+        WINEPREFIX="$(wine_prefix_cur PDL)" WINEDEBUG=-all timeout 30 "$PDL_WINE" "$PDL_EXE" > /dev/null 2>&1; PDL_RC=$?
         if [ "$PDL_RC" = "7" ]; then
             PASS=$((PASS + 1))
             echo "  pe_dynamic_load_x86_64_${pdl_tag}_wine: PASS"
@@ -18960,6 +20368,7 @@ for pdl_mode in "ir:" "legacy:--legacy"; do
         fi
     fi
 done
+wine_prefix_done PDL
 TOTAL=$((TOTAL + 1))
 rm -f "$PDL_EXE"
 if $KRC --arch=arm64 --target=windows --emit=pe "$DIR/fixtures/pe_dynamic_load.kr" -o "$PDL_EXE" > /dev/null 2>&1 && [ -s "$PDL_EXE" ]; then
@@ -18992,6 +20401,31 @@ else
     PASS=$((PASS + 1))
     echo "  os_prune_dead_windows_arm: PASS"
 fi
+#     A function of the program that only that arm calls, or takes the address
+#     of, is not compiled, and --legacy, which keeps the arm (#430), said
+#     "undefined function". A call or fn_addr that can run and has no function
+#     is still refused.
+TOTAL=$((TOTAL + 1))
+OSP_WHY=""
+for OSP_F in "" --legacy; do
+    rm -f "$OSP_BIN"
+    $KRC $KRC_FLAGS $OSP_F --target=linux --emit=elfexe "$DIR/fixtures/os_prune_own_fn.kr" -o "$OSP_BIN" > /dev/null 2>&1
+    chmod +x "$OSP_BIN" 2>/dev/null; "$OSP_BIN" > /dev/null 2>&1; OSP_RC=$?
+    [ $OSP_RC = 7 ] || OSP_WHY="$OSP_WHY [${OSP_F:-IR}: exit $OSP_RC, want 7]"
+    for OSP_A in x86_64 arm64; do
+        $KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$DIR/fixtures/os_prune_own_fn.kr" -o "$OSP_BIN" > /dev/null 2>&1 || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: refused]"
+        sed 's/only_os2(3)/no_such_fn(3)/; s/"only_os2_addr"/"no_such_fn"/' "$DIR/fixtures/os_prune_own_fn.kr" > "$OSP_BIN.kr"   # the arm does not count
+        $KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$OSP_BIN.kr" -o "$OSP_BIN" > /dev/null 2>&1 || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: names that no function has, in the arm that never runs, are refused]"
+        for OSP_X in 's/== 2 { w = only_os2/== 0 { w = no_such_fn/' 's/== 2 { w = call_ptr(fn_addr("only_os2_addr/== 0 { w = call_ptr(fn_addr("no_such_fn/'; do
+            sed "$OSP_X" "$DIR/fixtures/os_prune_own_fn.kr" > "$OSP_BIN.kr"
+            OSP_ERR=$($KRC --arch=$OSP_A $OSP_F --target=linux --emit=elfexe "$OSP_BIN.kr" -o "$OSP_BIN" 2>&1 >/dev/null) && OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: a live ${OSP_X##*/== 0 { w = } builds]"
+            [[ $OSP_ERR == *"undefined function 'no_such_fn'"* ]] || OSP_WHY="$OSP_WHY [$OSP_A ${OSP_F:-IR}: no message for it]"
+        done
+    done
+done
+rm -f "$OSP_BIN.kr"
+if [ -z "$OSP_WHY" ]; then PASS=$((PASS + 1)); echo "  os_prune_own_function: PASS (IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "  os_prune_own_function: FAIL ($OSP_WHY)"; fi
 # (2) UNKNOWN stays UNKNOWN. Each fixture is a condition const_os_cond must
 #     NOT decide, with the Windows-only extern in its then-arm: both arms stay
 #     live, so the Linux executable build must refuse the extern BY NAME. A
@@ -19190,6 +20624,7 @@ rm -f "$OSP_BIN"
 pe_u() {   # <file> <offset> <2|4> -> unsigned decimal
     od -An -tu"$3" -j "$2" -N"$3" "$1" | tr -d ' \n'
 }
+pe_fsize() { echo $(( $(wc -c < "$1" 2> /dev/null || echo 0) )); }   # <file> -> its size in bytes (0 when unreadable)
 pe_lfanew() { pe_u "$1" 60 4; }
 pe_image_base() {
     local lf; lf=$(pe_lfanew "$1")
@@ -19200,6 +20635,9 @@ pe_section() {   # <file> <rva | .text> -> "va size rawptr" of the section holdi
     local f="$1" want="$2" lf nsec osz sh i b vs va rs rp sz nm
     lf=$(pe_lfanew "$f"); nsec=$(pe_u "$f" $((lf + 6)) 2); osz=$(pe_u "$f" $((lf + 20)) 2)
     sh=$((lf + 24 + osz))
+    # #548: at most 96 sections (the loader's limit), and the whole table inside the file; else not found.
+    # The two are DELIBERATELY REDUNDANT (65535 sections fail both): either alone bounds the walk; keep both.
+    [ "${nsec:-0}" -le 96 ] && [ $((sh + 40 * ${nsec:-0})) -le "$(pe_fsize "$f")" ] || return 0
     for ((i = 0; i < nsec; i++)); do
         b=$((sh + i * 40))
         vs=$(pe_u "$f" $((b + 8)) 4); va=$(pe_u "$f" $((b + 12)) 4)
@@ -19218,12 +20656,19 @@ pe_rva_off() {   # <file> <rva> -> file offset
     set -- $s "$2"; echo $(( $3 + $4 - $1 ))
 }
 pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
-    local f="$1" d k oft ft j e o
+    # #548: the descriptor list must end (a null descriptor) inside the file, else <bad-eof>; a krc image imports
+    # from at most 3 DLLs and has 57 IAT slots in all (format_pe.kr), so more than 16 descriptors or 64 thunks in
+    # one (mi_names' ILT walk stops at 64 too) is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
+    local f="$1" d k oft ft j e o size
+    size=$(pe_fsize "$f")
     for ((k = 0; ; k++)); do
+        [ $k -lt 16 ] || { echo "<bad-cap>"; return; }
         d=$(($2 + k * 20))
+        [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
         oft=$(pe_u "$f" "$d" 4); ft=$(pe_u "$f" $((d + 16)) 4)
         [ "$oft" = "0" ] && [ "$ft" = "0" ] && break
         for ((j = 0; ; j++)); do
+            [ $j -lt 64 ] || { echo "<bad-cap>"; return; }
             e=$(pe_u "$f" "$(pe_rva_off "$f" $((ft + j * 8)))" 8)
             { [ -z "$e" ] || [ "$e" = "0" ]; } && break
             [ $((ft + j * 8)) = "$3" ] || continue
@@ -19448,6 +20893,8 @@ for rwi_a in x86_64 arm64; do
     RWI_RP=$(pe_u "$RWI_DIR/o.obj" 44 4)
     RWI_CT=4; [ $rwi_a = arm64 ] && RWI_CT=3
     RWI_NCALL=0; RWI_I=0
+    # #548: the relocation table must lie inside the object
+    if [ $((RWI_RP + 10 * ${RWI_NREL:-0})) -gt $(( $(wc -c < "$RWI_DIR/o.obj") )) ]; then RWI_WHY="$RWI_WHY $rwi_a:relocations-past-EOF"; continue; fi
     while [ $RWI_I -lt "$RWI_NREL" ]; do
         [ "$(pe_u "$RWI_DIR/o.obj" $((RWI_RP + RWI_I * 10 + 8)) 2)" = "$RWI_CT" ] && RWI_NCALL=$((RWI_NCALL + 1))
         RWI_I=$((RWI_I + 1))
@@ -19515,25 +20962,26 @@ rwi_refuses win_import_float_return_refused win_import_float_ret.kr \
 #     not that a strict loader would bind every name.
 TOTAL=$((TOTAL + 1))
 RWI_WINE="$(wine_path)"
+[ -z "$RWI_WINE" ] || wine_prefix_new RWI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 if [ -z "$RWI_WINE" ] || [ ! -x "$RWI_WINE" ]; then
     wine_na win_import_runs_under_wine
 else
     RWI_WHY=""
-    mkdir -p "$RWI_DIR/run" "$RWI_DIR/pfx"
+    mkdir -p "$RWI_DIR/run"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/win_iat_abi.kr" -o "$RWI_DIR/run/abi.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY abi:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/user_send.kr" -o "$RWI_DIR/run/us.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY user_send:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/os_prune.kr" -o "$RWI_DIR/run/osp.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY os_prune:no-build"
     $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/win_import_prefix.kr" -o "$RWI_DIR/run/pfx.exe" > /dev/null 2>&1 || RWI_WHY="$RWI_WHY prefix:no-build"
     if [ -z "$RWI_WHY" ]; then
-        RWI_OUT=$(cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$RWI_WINE" abi.exe 2>/dev/null); RWI_RC=$?
+        RWI_OUT=$(cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$RWI_WINE" abi.exe 2>/dev/null); RWI_RC=$?
         [ "$RWI_RC" = "42" ] || RWI_WHY="$RWI_WHY abi:status-$RWI_RC"
         echo "$RWI_OUT" | grep -q '^routed-ok' || RWI_WHY="$RWI_WHY abi:no-stdout"
         [ "$(od -An -c "$RWI_DIR/run/kr_win_iat_abi.tmp" 2>/dev/null | tr -d ' \n')" = 'routed\n' ] || RWI_WHY="$RWI_WHY abi:file-wrong"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" us.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" us.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "6" ] || RWI_WHY="$RWI_WHY user_send:status-$RWI_RC"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" osp.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" osp.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "0" ] || RWI_WHY="$RWI_WHY os_prune:status-$RWI_RC"
-        (cd "$RWI_DIR/run" && WINEPREFIX="$RWI_DIR/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" pfx.exe > /dev/null 2>&1); RWI_RC=$?
+        (cd "$RWI_DIR/run" && WINEPREFIX="$(wine_prefix_cur RWI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$RWI_WINE" pfx.exe > /dev/null 2>&1); RWI_RC=$?
         [ "$RWI_RC" = "9" ] || RWI_WHY="$RWI_WHY prefix:status-$RWI_RC"
     fi
     if [ -z "$RWI_WHY" ]; then
@@ -19542,11 +20990,7 @@ else
         FAIL=$((FAIL + 1)); echo "  win_import_runs_under_wine: FAIL ($RWI_WHY )"
     fi
 fi
-# Wine's server keeps writing into the prefix after the last process exits;
-# wait for it (wineserver -w) so the scratch dir can be removed.
-if [ -n "$RWI_WINE" ] && [ -x "$(dirname "$RWI_WINE")/wineserver" ]; then
-    WINEPREFIX="$RWI_DIR/pfx" "$(dirname "$RWI_WINE")/wineserver" -w > /dev/null 2>&1
-fi
+wine_prefix_done RWI   # its wineserver stopped and waited for, the clone removed
 rm -rf "$RWI_DIR"
 
 # syscall_raw on Windows (win_syscall_raw_refused, codegen.kr). Windows has a
@@ -19953,6 +21397,421 @@ else
 fi
 rm -rf "$WSR_DIR"
 
+# #424: --minimal-imports keeps an optional DLL's import descriptor exactly when the image uses one of its IAT
+# slots (format_pe.kr pe_note_iat_slot: ws2_32 = IAT_WS2_32_FIRST..TERM-1 = 42..63, bcrypt = 65), on BOTH arches. The arm64
+# fixup recorder (codegen_aarch64.kr) never recorded a slot, so an arm64 image dropped ws2_32 / bcrypt while calling through their
+# (then unbound) slots. mi_dlls decodes the image's import descriptors (data directory 1, 20-byte entries up to
+# the null one, each Name) with od only, so the rows run on every host.
+MI_DIR=$SUITE_TMP/krc_mi_$$; rm -rf "$MI_DIR"; mkdir -p "$MI_DIR"
+mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separated
+    # #548: <bad-eof> when the list runs to EOF without its null descriptor, <bad-cap> past 16 (as pe_slot_name)
+    local f="$1" idt d nm o out="" size
+    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
+    size=$(pe_fsize "$f")
+    for ((d = idt; ; d += 20)); do
+        [ $(((d - idt) / 20)) -lt 16 ] || { echo "<bad-cap>"; return; }
+        [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
+        nm=$(pe_u "$f" $((d + 12)) 4)
+        { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
+        o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
+        out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)"
+    done
+    echo "${out# }"
+}
+for MI_R in "ws2_32_kept mi_ws2|kernel32.dll ws2_32.dll" "unused_dropped mi_none|kernel32.dll" "bcrypt_kept mi_bcrypt|kernel32.dll bcrypt.dll" \
+            "ws2_32_upper_kept mi_ws2_upper|kernel32.dll ws2_32.dll"; do
+    MI_W=${MI_R#*|}; set -- ${MI_R%%|*}
+    for MI_A in x86_64 arm64; do
+        for MI_M in "" --legacy; do
+            # kr-w32-affinity-imports: the upper-range pin is IR only (2 rows)
+            [ $1 = ws2_32_upper_kept ] && [ -n "$MI_M" ] && continue
+            MI_N=min_imports_$1_$MI_A${MI_M:+_legacy}
+            TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+            if ! krc_raw --arch=$MI_A --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+                FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+            fi
+            MI_G=$(mi_dlls "$MI_DIR/o.exe")
+            if [ "$MI_G" = "$MI_W" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS ($MI_G)"
+            else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (imports '$MI_G', want '$MI_W')"; fi
+        done
+    done
+done
+# The flags describe the image being written: a fat build compiles win-x64 and win-arm64 in one process, and
+# pe_reset_import_use (emit_pe_headers_x64 / _a64) clears them per image. mi_fat.kr calls WSAStartup only in the
+# Windows x86_64 arm (get_arch_id() == 3), mi_fat_mirror.kr only in the arm64 one (== 4): whichever order
+# compile_fat builds the slices in, one of the two builds the non-using slice second -- where a missing reset leaks.
+# IR prunes the dead arm, so the non-using slice keeps only kernel32; --legacy keeps it (#430) and its routed call
+# still goes through the IAT, so both legacy slices keep ws2_32. The row prints the .krbo's slice order.
+for MI_R in "fat_reset mi_fat|kernel32.dll ws2_32.dll|kernel32.dll" "fat_reset_mirror mi_fat_mirror|kernel32.dll|kernel32.dll ws2_32.dll"; do
+    set -- ${MI_R%%|*}; MI_W=${MI_R#*|}; MI_WX=${MI_W%%|*}; MI_WA=${MI_W#*|}
+    for MI_K in ir legacy; do
+        MI_N=min_imports_$1_$MI_K; MI_M=""
+        [ $MI_K = legacy ] && { MI_M=--legacy; MI_WX="kernel32.dll ws2_32.dll"; MI_WA="kernel32.dll ws2_32.dll"; }
+        TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.krbo" "$MI_DIR/x.exe" "$MI_DIR/a.exe"
+        if ! command -v python3 > /dev/null 2>&1; then skip_row "$MI_N" "the slices need python3 (krbo_slice.py)"; continue; fi
+        if ! krc_raw --targets=win-x64,win-arm64 --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/o.krbo" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.krbo" ] \
+           || ! python3 "$DIR/helpers/krbo_slice.py" "$MI_DIR/o.krbo" 3 "$MI_DIR/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$MI_DIR/o.krbo" 4 "$MI_DIR/a.exe"; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build / slices: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_O=$(python3 -I "$DIR/helpers/krbo_slices.py" "$MI_DIR/o.krbo" "$MI_DIR/sl" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+        MI_GX=$(mi_dlls "$MI_DIR/x.exe"); MI_GA=$(mi_dlls "$MI_DIR/a.exe")
+        if [ "$MI_GX" = "$MI_WX" ] && [ "$MI_GA" = "$MI_WA" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (slice order ${MI_O% }; win-x64 '$MI_GX', win-arm64 '$MI_GA')"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (slice order ${MI_O% }; win-x64 '$MI_GX' want '$MI_WX'; win-arm64 '$MI_GA' want '$MI_WA')"; fi
+    done
+done
+# The minimal images RUN: WSAStartup succeeds and BCryptGenRandom fills 16 bytes (each exits 7) -- natively under
+# G-WIN, else Wine. The arm64 images run on CI's windows-11-arm (ci.yml).
+MI_WINE=$(wine_path)
+[ -z "$MI_WINE" ] || wine_prefix_new MI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
+for MI_R in "ws2_32 mi_ws2" "bcrypt mi_bcrypt"; do
+    set -- $MI_R
+    for MI_M in "" --legacy; do
+        MI_N=min_imports_$1_runs_x86_64${MI_M:+_legacy}_wine
+        TOTAL=$((TOTAL + 1))
+        if [ -z "$MI_WINE" ]; then wine_na "$MI_N"; continue; fi
+        rm -rf "$MI_DIR/w"; mkdir -p "$MI_DIR/w"
+        if ! krc_raw --arch=x86_64 --target=windows --emit=pe --minimal-imports $MI_M "$DIR/fixtures/$2.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_RC=$( ( cd "$MI_DIR/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur MI)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+        if [ "$MI_RC" = 7 ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (exit 7)"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (exit $MI_RC, want 7)"; fi
+    done
+done
+# kr-w32-affinity-imports: six kernel32 imports for #439 / FT-K1 (GetCurrentThread, GetLogicalProcessorInformationEx,
+# SetThreadGroupAffinity, GetThreadGroupAffinity, GetCurrentProcessorNumberEx, GetActiveProcessorCount), declared in
+# std/win32_threads.kr, which std/win32.kr imports. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
+# of its descriptor, hint/name read back by NAME -- never a slot number).
+mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
+    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors
+    local f="$1" want="$2" idt d nm o oft k e out="" size
+    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
+    size=$(pe_fsize "$f")
+    for ((d = idt; ; d += 20)); do
+        [ $(((d - idt) / 20)) -lt 16 ] || return 3
+        [ $((d + 20)) -le "$size" ] || return 2
+        nm=$(pe_u "$f" $((d + 12)) 4)
+        { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
+        o=$(pe_rva_off "$f" "$nm") || return
+        [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)" = "$want" ] || continue
+        oft=$(pe_u "$f" "$d" 4)
+        for ((k = 0; k < 64; k++)); do
+            e=$(pe_u "$f" $(( $(pe_rva_off "$f" "$oft") + k * 8 )) 4)
+            [ "$e" = 0 ] && break
+            o=$(pe_rva_off "$f" $((e + 2))) || return
+            out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | head -1)"
+        done
+    done
+    echo "${out# }"
+}
+MI_SIX="GetCurrentThread GetLogicalProcessorInformationEx SetThreadGroupAffinity GetThreadGroupAffinity GetCurrentProcessorNumberEx GetActiveProcessorCount"
+for MI_A in x86_64 arm64; do
+    for MI_M in "" --legacy; do
+        MI_N=w32_affinity_imports_bound_${MI_A}_$( [ -n "$MI_M" ] && echo legacy || echo ir )
+        TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+        if ! krc_raw --arch=$MI_A --target=windows --emit=pe $MI_M "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+            FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+        fi
+        MI_K=" $(mi_names "$MI_DIR/o.exe" kernel32.dll) "; MI_MISS=""
+        for MI_F in $MI_SIX; do case "$MI_K" in *" $MI_F "*) ;; *) MI_MISS="$MI_MISS $MI_F" ;; esac; done
+        if [ -z "$MI_MISS" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (all six imported from kernel32.dll by name)"
+        else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (kernel32.dll does not import:$MI_MISS)"; fi
+    done
+    MI_N=w32_affinity_imports_minimal_$MI_A
+    TOTAL=$((TOTAL + 1)); rm -f "$MI_DIR/o.exe"
+    if ! krc_raw --arch=$MI_A --target=windows --emit=pe --minimal-imports "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/o.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+    fi
+    MI_G=$(mi_dlls "$MI_DIR/o.exe")
+    if [ "$MI_G" = "kernel32.dll" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (--minimal-imports: kernel32.dll only)"
+    else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (imports '$MI_G', want 'kernel32.dll': the six are kernel32 slots)"; fi
+done
+# The six RUN (x86_64; natively under G-WIN, else Wine; the arm64 image runs on CI's windows-11-arm). The line
+#   cpus=<n> cur=<p> group=<g> lpi=<records|nosys> lcpus=<k|nosys> affinity=<ok|nosys>
+# must show n >= 1, p < n and exit 0 always; and records >= 1, k == n, affinity=ok -- except that `nosys` (the
+# call returned 0 with GetLastError 120, ERROR_CALL_NOT_IMPLEMENTED) is accepted ONLY under Wine, never natively.
+for MI_M in "" --legacy; do
+    MI_N=w32_affinity_imports_run${MI_M:+_legacy}_windows_wine
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$MI_WINE" ]; then wine_na "$MI_N"; continue; fi
+    rm -rf "$MI_DIR/w"; mkdir -p "$MI_DIR/w"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe $MI_M "$DIR/fixtures/w32_affinity.kr" -o "$MI_DIR/w/p.exe" > "$MI_DIR/err" 2>&1 || [ ! -s "$MI_DIR/w/p.exe" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL (build: $(grep -m1 error "$MI_DIR/err" | cut -c1-120))"; continue
+    fi
+    MI_O=$( cd "$MI_DIR/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur MI)" timeout -k 5 "$RUN_TEST_TIMEOUT" "$MI_WINE" ./p.exe < /dev/null 2> /dev/null; echo "rc=$?" )
+    MI_RC=${MI_O##*rc=}; MI_L=$(printf '%s\n' "$MI_O" | tr -d '\r' | grep -m1 '^cpus=')
+    MI_WHY=""
+    [ "$MI_RC" = 0 ] || MI_WHY="$MI_WHY exit $MI_RC (3 LPI, 4 Get, 5 Set, 6 Get again, 7 masks differ; else the image did not load)"
+    MI_CPUS=$(printf '%s' "$MI_L" | sed -n 's/^cpus=\([0-9]*\) .*/\1/p'); MI_CUR=$(printf '%s' "$MI_L" | sed -n 's/.* cur=\([0-9]*\) .*/\1/p')
+    MI_LPI=$(printf '%s' "$MI_L" | sed -n 's/.* lpi=\([0-9a-z]*\) .*/\1/p'); MI_LC=$(printf '%s' "$MI_L" | sed -n 's/.* lcpus=\([0-9a-z]*\) .*/\1/p')
+    MI_AF=$(printf '%s' "$MI_L" | sed -n 's/.* affinity=\([a-z]*\)$/\1/p')
+    if [ -z "$MI_CPUS" ] || [ "$MI_CPUS" -lt 1 ] || [ -z "$MI_CUR" ] || [ "$MI_CUR" -ge "$MI_CPUS" ]; then MI_WHY="$MI_WHY cpus/cur wrong in '$MI_L'"; fi
+    MI_NOSYS_OK=0; [ "$WINE_RUNNER_IS" != native ] && MI_NOSYS_OK=1
+    if [ "$MI_LPI" = nosys ] || [ "$MI_AF" = nosys ]; then
+        [ $MI_NOSYS_OK = 1 ] || MI_WHY="$MI_WHY a call is unimplemented natively ('$MI_L')"
+    fi
+    if [ "$MI_LPI" != nosys ]; then
+        { [ -n "$MI_LPI" ] && [ "$MI_LPI" -ge 1 ] && [ "$MI_LC" = "$MI_CPUS" ]; } || MI_WHY="$MI_WHY lpi/lcpus wrong in '$MI_L'"
+    fi
+    [ "$MI_AF" = ok ] || [ "$MI_AF" = nosys ] || MI_WHY="$MI_WHY affinity not ok in '$MI_L'"
+    if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS ($MI_L)"
+    else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
+done
+# --arch=x86 (Win32 PE32) does not route externs: its writer (pe_finalize_x86) has its own 12-slot import table for the
+# compiler's own calls, and nothing lowers a user's extern call to it. So a name of the PE32+ table -- the six above,
+# their _kr_w32_ form from std/win32.kr, and an older one (send) -- is refused there like any other undefined extern:
+# the located diagnostic naming the function, no output. Red before the arch gate in routed_win_import_by_name: "x86:
+# undefined function call" / "x86: fn_addr target not found", no location and no name. Control: std/win32.kr imported
+# with nothing called still builds.
+TOTAL=$((TOTAL + 1)); MI_N=win_table_externs_refused_on_x86_pe32; MI_WHY=""
+printf 'extern fn GetCurrentThread() -> u64\nfn main() { exit(GetCurrentThread() & 1) }\n' > "$MI_DIR/x1.kr"
+printf 'import "%s/std/win32.kr"\nfn main() { exit(_kr_w32_GetCurrentThread() & 1) }\n' "$(cd "$DIR/.." && pwd)" > "$MI_DIR/x2.kr"
+printf 'extern fn send(u64 a, u64 b, u64 c, u64 d) -> u64\nfn main() { exit(send(0, 0, 0, 0) & 1) }\n' > "$MI_DIR/x3.kr"
+printf 'extern fn send(u64 a, u64 b, u64 c, u64 d) -> u64\nfn main() { exit(fn_addr("send") & 1) }\n' > "$MI_DIR/x4.kr"
+printf 'import "%s/std/win32.kr"\nfn main() { exit(0) }\n' "$(cd "$DIR/.." && pwd)" > "$MI_DIR/x5.kr"
+for MI_X in x1:GetCurrentThread x2:_kr_w32_GetCurrentThread x3:send x4:send; do
+    rm -f "$MI_DIR/o.exe"
+    if krc_raw --arch=x86 --emit=pe "$MI_DIR/${MI_X%%:*}.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1; then MI_WHY="$MI_WHY ${MI_X%%:*}: built;"
+    elif [ -e "$MI_DIR/o.exe" ]; then MI_WHY="$MI_WHY ${MI_X%%:*}: refused but left an output;"
+    elif ! grep -qE "\.kr:[0-9]+:11: error: extern fn '${MI_X#*:}' is never defined" "$MI_DIR/err"; then
+        MI_WHY="$MI_WHY ${MI_X%%:*}: not the located refusal of '${MI_X#*:}': $(grep -m1 'error: ' "$MI_DIR/err" | cut -c1-100);"
+    fi
+done
+rm -f "$MI_DIR/o.exe"
+krc_raw --arch=x86 --emit=pe "$MI_DIR/x5.kr" -o "$MI_DIR/o.exe" > "$MI_DIR/err" 2>&1 && [ -s "$MI_DIR/o.exe" ] || MI_WHY="$MI_WHY x5: std/win32.kr with nothing called does not build;"
+if [ -z "$MI_WHY" ]; then PASS=$((PASS + 1)); echo "  $MI_N: PASS (3 calls and 1 fn_addr refused at the declaration; std/win32.kr imports)"
+else FAIL=$((FAIL + 1)); echo "  $MI_N: FAIL ($MI_WHY)"; fi
+wine_prefix_done MI
+rm -rf "$MI_DIR"
+
+# #255: the inliner's rotation matcher wrote a leftover debug line, "[rot] init1 not BinOp", to stderr for any
+# function with two parameters, two variable declarations and a return whose first initialiser is not a binary
+# operator: once per slice, 8 times for a fat build. A clean compile writes nothing to stderr.
+TOTAL=$((TOTAL + 1)); RQ_WHY=""; RQ_D=$SUITE_TMP/krc_rotq_$$; mkdir -p "$RQ_D"
+printf 'fn f(uint64 a, uint64 b) -> uint64 {\n    uint64 x = a\n    uint64 y = x + b\n    return y\n}\nfn main() { exit(f(3, 4)) }\n' > "$RQ_D/a.kr"
+for RQ_A in --arch=x86_64 --arch=arm64 "--arch=x86_64 --legacy" "--arch=x86_64 --emit=obj" fat; do
+    rm -f "$RQ_D/o"; RQ_F=$RQ_A; [ "$RQ_A" != fat ] || RQ_F=""
+    krc_raw $RQ_F "$RQ_D/a.kr" -o "$RQ_D/o" > /dev/null 2> "$RQ_D/err"; RQ_RC=$?
+    if [ $RQ_RC != 0 ] || [ ! -s "$RQ_D/o" ]; then RQ_WHY="$RQ_WHY [$RQ_A: rc $RQ_RC, want a build]"
+    elif [ -s "$RQ_D/err" ]; then RQ_WHY="$RQ_WHY [$RQ_A: $(wc -l < "$RQ_D/err") lines on stderr, want none: $(head -1 "$RQ_D/err" | cut -c1-80)]"; fi
+done
+if [ -z "$RQ_WHY" ]; then PASS=$((PASS + 1)); echo "  clean_compile_stderr_empty: PASS (x86_64, arm64, --legacy, obj, fat)"
+else FAIL=$((FAIL + 1)); echo "  clean_compile_stderr_empty: FAIL ($RQ_WHY)"; fi
+rm -rf "$RQ_D"
+
+# ... and no source of the compiler holds a string that starts with such a tag ("[rot] ...") outside a comment.
+TOTAL=$((TOTAL + 1))
+RQ_RE='"\[[A-Za-z_][A-Za-z0-9_ .:-]+\]'
+RQ_HITS=$(grep -nE "$RQ_RE" "$DIR"/../src/*.kr | sed 's,^.*/src/,src/,' | grep -vE '^[^"]*//' | cut -c1-160)
+if ! printf 'write(2, "[rot] x\\n", 8)\n' | grep -qE "$RQ_RE"; then FAIL=$((FAIL + 1)); echo "  no_debug_tag_writes_in_src: FAIL (the pattern does not match the line it is for)"
+elif [ -n "$RQ_HITS" ]; then FAIL=$((FAIL + 1)); echo "  no_debug_tag_writes_in_src: FAIL ($RQ_HITS)"
+else PASS=$((PASS + 1)); echo "  no_debug_tag_writes_in_src: PASS ($(ls "$DIR"/../src/*.kr | wc -l) files)"; fi
+
+# #444: --apk-asset and --apk-perm hold at most 16 entries each; a 17th was dropped without a word (the APK simply
+# lacked the asset / permission). It is now refused, naming the flag, the limit and the entry, and no APK is
+# written; 16 still build. One row per flag.
+AL_DIR=$SUITE_TMP/krc_apklim_$$; rm -rf "$AL_DIR"; mkdir -p "$AL_DIR"
+# For the rest of the suite, hence in $SUITE_TMP: later rows build APKs too. The last row checks that nothing touched
+# the key of the person who runs this.
+AL_USER_KEY="${XDG_CONFIG_HOME:-$HOME/.config}/kernrift/apk-signing.key"
+AL_USER_WAS=$(ls -li "$AL_USER_KEY" 2> /dev/null)
+. "$DIR/helpers/apk_test_key.sh"; kr_apk_test_key "$SUITE_TMP/apk_test_xdg"
+
+# #483-#486, #492: what an APK is signed with and what its manifest says. The signer against RFC 6979 and an independent
+# implementation; labels, package names and the certificate, whose bytes are pinned because no user could update an app
+# if they changed; the user's own key, which krc makes once, privately, and never overwrites; and the backup rules.
+for AL_P in sign identity key backup; do
+    TOTAL=$((TOTAL + 1)); mkdir -p "$AL_DIR/$AL_P"
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v openssl > /dev/null 2>&1; then skip_row apk_check_$AL_P "needs python3 and openssl"
+    elif python3 "$DIR/apk/check_$AL_P.py" "$KRC" "$AL_DIR/$AL_P" > "$AL_DIR/$AL_P.log" 2>&1; then
+        PASS=$((PASS + 1)); echo "  apk_check_$AL_P: PASS ($(tail -1 "$AL_DIR/$AL_P.log"))"
+    else FAIL=$((FAIL + 1)); echo "  apk_check_$AL_P: FAIL"; tail -20 "$AL_DIR/$AL_P.log" | sed 's/^/    /'; fi
+done
+
+# #483: every APK built without --apk-key used to be signed with a private key in this source. Every 32-byte constant
+# in src/ that could be a key, written as \x escapes or as 64 hex characters, must be one of the known public values.
+TOTAL=$((TOTAL + 1))
+AL_RE='"(\\x[0-9a-fA-F]{2}){32}"|(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'
+# the curve's p (and p-2), n (and n-2), b, Gx and Gy; the x coordinate of the public key that krc warns about
+AL_PUB='"\xff\xff\xff\xff\x00\x00\x00\x01
+"\xff\xff\xff\xff\x00\x00\x00\x00
+"\x5a\xc6\x35\xd8\xaa\x3a\x93\xe7
+"\x6b\x17\xd1\xf2\xe1\x2c\x42\x47
+"\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b
+"\x1e\x6f\xfe\x76\x5c\x04\x4d\xe6'
+AL_HITS=$(grep -nE "$AL_RE" "$DIR"/../src/*.kr | grep -vF "$AL_PUB" | sed 's,^.*/src/,src/,' | cut -c1-100)
+if ! printf '"%s"\n"%s"\n' "$(printf '\\x0%.0s' 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8 | sed 's/\\x0/\\x0a/g')" "$(printf '%064d' 7)" | grep -cE "$AL_RE" | grep -qx 2; then
+    FAIL=$((FAIL + 1)); echo "  no_signing_key_in_src: FAIL (the pattern does not match the keys it is for)"
+elif grep -q 'apk_debug_priv32' "$DIR"/../src/*.kr || [ -n "$AL_HITS" ]; then
+    FAIL=$((FAIL + 1)); echo "  no_signing_key_in_src: FAIL ($AL_HITS)"
+else PASS=$((PASS + 1)); echo "  no_signing_key_in_src: PASS"; fi
+printf 'fn main() { exit(0) }\n' > "$AL_DIR/a.kr"; printf 'x' > "$AL_DIR/f.bin"
+for AL_R in "asset|--apk-asset=$AL_DIR/f.bin:assets/a@.bin" "perm|--apk-perm=PERM_@"; do
+    AL_K=${AL_R%%|*}; AL_T=${AL_R#*|}; AL_N=apk_${AL_K}_limit_refused
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    for AL_C in 16 17; do
+        AL_A=(); for ((AL_I = 1; AL_I <= AL_C; AL_I++)); do AL_A+=("${AL_T//@/$AL_I}"); done
+        rm -f "$AL_DIR/o.apk"
+        krc_raw --emit=apk --arch=arm64 "${AL_A[@]}" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; AL_RC=$?
+        if [ $AL_C = 16 ]; then
+            { [ $AL_RC = 0 ] && [ -s "$AL_DIR/o.apk" ]; } || AL_WHY="$AL_WHY [16: rc $AL_RC, want a built APK]"
+        elif [ $AL_RC = 0 ] || [ -e "$AL_DIR/o.apk" ]; then AL_WHY="$AL_WHY [17: rc $AL_RC$([ -e "$AL_DIR/o.apk" ] && echo ', an APK written'), want a refusal and no APK]"
+        elif ! grep -qF -- "error: --apk-$AL_K: at most 16" "$AL_DIR/err" || { AL_V=${AL_T#*=}; ! grep -qF -- "'${AL_V//@/17}'" "$AL_DIR/err"; }; then
+            AL_WHY="$AL_WHY [17: the refusal does not name the flag, the limit and the 17th entry: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+        fi
+    done
+    if [ -z "$AL_WHY" ]; then PASS=$((PASS + 1)); echo "  $AL_N: PASS (16 build; the 17th is refused, named, no APK)"
+    else FAIL=$((FAIL + 1)); echo "  $AL_N: FAIL ($AL_WHY)"; fi
+done
+
+# #454, #453: an APK's buffers hold its real contents. Each one krc writes is read back by helpers/apk_check.py,
+# which shares no code with krc (ZIP structure, CRC-32, alignment, v1 and v2 signatures, manifest strings).
+# ap_case LABEL CHECKS KRC-ARGS... -- build $AL_DIR/o.apk and check it; a failure adds to AL_WHY
+ap_case() {
+    local l=$1 c=$2 rc out; shift 2
+    rm -f "$AL_DIR/o.apk"
+    krc_raw --emit=apk "$@" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; rc=$?
+    if [ $rc != 0 ] || [ ! -s "$AL_DIR/o.apk" ]; then AL_WHY="$AL_WHY [$l: rc $rc, want a built APK: $(head -1 "$AL_DIR/err" | cut -c1-120)]"; return; fi
+    eval "set -- $c"
+    out=$(python3 -I "$DIR/helpers/apk_check.py" "$AL_DIR/o.apk" "$@" 2>&1)
+    [ "$out" = OK ] || AL_WHY="$AL_WHY [$l: rc 0, but the APK is broken: $(printf '%s' "$out" | tail -1 | cut -c1-200)]"
+}
+ap_row() {   # ap_row NAME TEXT -- the verdict on AL_WHY
+    if [ -z "$AL_WHY" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($2)"
+    else FAIL=$((FAIL + 1)); echo "  $1: FAIL ($AL_WHY)"; fi
+}
+ap_rep() { printf "%*s" "$1" "" | tr ' ' n; }   # a name of $1 letters
+
+# #454: four .so paddings, the names and the META-INF entries did not fit the fixed 65536 bytes allowed for them;
+# with a 13 400-byte icon the file was written past its buffer, and one 800-letter name beside it broke CERT.EC.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_fat_all_v1_fits_buffer "needs python3"
+else
+    head -c 13400 /dev/zero | tr '\0' 'i' > "$AL_DIR/i.png"
+    AP_HAS='--v1 --has res/drawable/icon.png --has lib/arm64-v8a/libmain.so --has lib/x86_64/libmain.so --has lib/armeabi-v7a/libmain.so --has lib/x86/libmain.so'
+    ap_case "icon" "$AP_HAS --min-sdk 21" --apk-fat-all --apk-min-sdk=21 "--apk-icon=$AL_DIR/i.png"
+    for AL_I in 800 3000; do
+        AL_V=assets/$(ap_rep $AL_I)
+        ap_case "icon + $AL_I-letter name" "$AP_HAS --asset '$AL_DIR/f.bin:$AL_V'" --apk-fat-all --apk-min-sdk=21 "--apk-icon=$AL_DIR/i.png" "--apk-asset=$AL_DIR/f.bin:$AL_V"
+    done
+    ap_row apk_fat_all_v1_fits_buffer "4 ABIs, v1 + v2, icon, names up to 3000 letters: all read back"
+fi
+
+# #453: the central directory, MANIFEST.MF and CERT.SF were fixed buffers of 8192 bytes: 16 long names overran them
+# and the APK was broken, with exit 0. Names up to the most a ZIP entry holds (65489 bytes) are now written ...
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_long_names_read_back "needs python3"
+else
+    for AL_N in 600 3000 65489; do
+        AL_A=(); AL_C=""
+        for AL_I in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do
+            [ $AL_N != 65489 ] || [ $AL_I -le 2 ] || break
+            AL_V=assets/$AL_I$(ap_rep $((AL_N - 9)))
+            AL_A+=("--apk-asset=$AL_DIR/f.bin:$AL_V"); AL_C="$AL_C --asset '$AL_DIR/f.bin:$AL_V'"
+        done
+        ap_case "$AL_N-byte names, v2" "$AL_C" --arch=arm64 "${AL_A[@]}"
+        ap_case "$AL_N-byte names, v1 + v2" "--v1 $AL_C" --arch=arm64 --apk-v1 "${AL_A[@]}"
+    done
+    AL_V=$(ap_rep 32767)
+    ap_case "32767-byte strings" "--string $AL_V --version-code 2147483647" --arch=arm64 "--apk-label=$AL_V" "--apk-version-name=$AL_V" --apk-version-code=2147483647
+    ap_row apk_long_names_read_back "16 names of 600 and 3000 bytes, 2 of 65489, v1 and v2; manifest strings of 32767: all read back"
+fi
+
+# ... and an input that does not fit its field is refused, naming the flag, with no APK written. Each of these
+# built one that was broken, or that said something else than asked.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+ap_bad() {   # ap_bad FLAG TEXT KRC-ARG
+    local rc
+    rm -f "$AL_DIR/o.apk"
+    krc_raw --emit=apk --arch=arm64 "$3" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; rc=$?
+    if [ $rc != 1 ] || [ -e "$AL_DIR/o.apk" ] || ! grep -qF -- "error: $1: $2" "$AL_DIR/err"; then
+        AL_WHY="$AL_WHY [$1: rc $rc$([ -e "$AL_DIR/o.apk" ] && echo ', an APK written'), want \"error: $1: $2\" and no APK: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+    fi
+}
+ap_bad --apk-asset "the name in the APK is longer than 65489 bytes" "--apk-asset=$AL_DIR/f.bin:$(ap_rep 65490)"
+ap_bad --apk-asset "" "--apk-asset=$AL_DIR:assets/d"   # a directory: its size, or else the read, is refused
+ap_bad --apk-asset "the file must hold 1 to 16777216 bytes" "--apk-asset=/dev/null:assets/d"
+ap_bad --apk-asset "cannot open file" "--apk-asset=$AL_DIR/nothere:assets/d"
+# a file whose read fails although it has a size: the loopback interface has no speed
+[ ! -s /sys/class/net/lo/speed ] || cat /sys/class/net/lo/speed > /dev/null 2>&1 || ap_bad --apk-asset "cannot read the file" "--apk-asset=/sys/class/net/lo/speed:assets/d"
+ap_bad --apk-asset "the APK has a file of this name already" "--apk-asset=$AL_DIR/f.bin:AndroidManifest.xml"
+for AL_V in pkg label version-name perm; do
+    AL_E="longer than 32767 UTF-16 units"; [ $AL_V = pkg ] && AL_E="longer than 127 characters"
+    ap_bad --apk-$AL_V "$AL_E" "--apk-$AL_V=a.$(ap_rep 32767)"
+done
+for AL_V in version-code min-sdk; do
+    ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=2147483648"
+    ap_bad --apk-$AL_V "larger than 2147483647" "--apk-$AL_V=18446744073709551617"
+    ap_bad --apk-$AL_V "must be at least 1" "--apk-$AL_V=0"
+    for AL_E in "" 12abc -5 0x10; do ap_bad --apk-$AL_V "not a decimal number" "--apk-$AL_V=$AL_E"; done
+done
+ap_row apk_oversized_input_refused "asset names and files, 4 manifest strings, versionCode, minSdkVersion"
+
+# Two files of one name in an APK, with the names krc writes itself; a name is free when krc does not use it.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+AL_E="the APK has a file of this name already"
+for AL_V in "a/b|--apk-asset=$AL_DIR/f.bin:a/b" "META-INF/CERT.SF|--apk-v1" "lib/arm64-v8a/libmain.so|--apk-v1" "resources.arsc|--apk-icon=$AL_DIR/f.bin" "classes.dex|--apk-media-service"; do
+    for AL_C in with without; do
+        AL_A=("--apk-asset=$AL_DIR/f.bin:${AL_V%%|*}"); [ $AL_C = without ] || AL_A+=("${AL_V#*|}")
+        rm -f "$AL_DIR/o.apk"; krc_raw --emit=apk --arch=arm64 "${AL_A[@]}" "$AL_DIR/a.kr" -o "$AL_DIR/o.apk" > "$AL_DIR/err" 2>&1; AL_RC=$?
+        if [ $AL_C = with ] || [ "${AL_V%%|*}" = lib/arm64-v8a/libmain.so ]; then
+            { [ $AL_RC = 1 ] && [ ! -e "$AL_DIR/o.apk" ] && grep -qF -- "--apk-asset: $AL_E: '${AL_V%%|*}'" "$AL_DIR/err"; } || AL_WHY="$AL_WHY [$AL_V: rc $AL_RC, want a refusal: $(head -1 "$AL_DIR/err" | cut -c1-120)]"
+        else { [ $AL_RC = 0 ] && [ -s "$AL_DIR/o.apk" ]; } || AL_WHY="$AL_WHY [${AL_V%%|*} alone: rc $AL_RC, want a built APK]"; fi
+    done
+done
+ap_row apk_duplicate_name_refused "an asset twice, and the names of 4 files krc writes"
+
+# #533: an option krc does not know was taken for the source file, which the next argument replaced: `krc --legcy a.kr`
+# built without --legacy and said nothing. The native krc and one for the other 64-bit host; 32bit_errno.sh has the rest.
+for AL_V in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "unknown_option_refused_$AL_V" "needs python3"
+    elif ! arch_runner $AL_V; then skip_row "unknown_option_refused_$AL_V" "$ARCH_NORUN"
+    else
+        krc_raw --arch=$AL_V --target=linux "$DIR/../src/main.kr" -o "$AL_DIR/krc_$AL_V" > "$AL_DIR/err" 2>&1
+        python3 "$DIR/check_options.py" "$AL_DIR/krc_$AL_V" "$AL_DIR" $ARCH_RUNNER > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "unknown_option_refused_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+done
+# ... and a krc on another host writes the same backup rules.
+TOTAL=$((TOTAL + 1)); AL_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row apk_backup_same_on_arm64 "needs python3"
+elif ! arch_runner arm64; then skip_row apk_backup_same_on_arm64 "$ARCH_NORUN"
+else
+    python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc_arm64" "$AL_DIR" --like "$KRC_RAW_CC" $ARCH_RUNNER > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+    ap_row apk_backup_same_on_arm64 "$(tail -1 "$AL_DIR/err2")"
+fi
+
+# A Windows krc gets its arguments in the ANSI code page; what goes into the APK is taken from the UTF-16 command line.
+AL_W=$(wine_path)
+[ -z "$AL_W" ] || wine_prefix_new AL > /dev/null   # the group's Wine prefix (#535), outside any row timeout
+for AL_V in x86_64 x86; do
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "apk_windows_text_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_windows_text_$AL_V" "needs python3"
+    else
+        krc_raw --arch=$AL_V --target=windows --emit=pe "$DIR/../src/main.kr" -o "$AL_DIR/krc.exe" > "$AL_DIR/err" 2>&1
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/apk/check_windows.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "apk_windows_text_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "unknown_option_refused_windows_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "unknown_option_refused_windows_$AL_V" "needs python3"
+    else
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/check_options.py" "$AL_DIR/krc.exe" "$AL_DIR" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "unknown_option_refused_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+    TOTAL=$((TOTAL + 1)); AL_WHY=""
+    if [ -z "$AL_W" ]; then wine_na "apk_backup_windows_$AL_V"
+    elif ! command -v python3 > /dev/null 2>&1; then skip_row "apk_backup_windows_$AL_V" "needs python3"
+    else
+        WINEPREFIX="$(wine_prefix_cur AL)" WINEDEBUG=-all python3 "$DIR/apk/check_backup.py" "$AL_DIR/krc.exe" "$AL_DIR" --like "$KRC_RAW_CC" "$AL_W" > "$AL_DIR/err2" 2>&1 || AL_WHY=" $(grep -v '^$' "$AL_DIR/err2" | head -3 | tr '\n' ' ' | cut -c1-300)"
+        ap_row "apk_backup_windows_$AL_V" "$(tail -1 "$AL_DIR/err2")"
+    fi
+done
+wine_prefix_done AL
+rm -rf "$AL_DIR"
+
 echo ""
 echo "--- extern fn (libc linking) ---"
 # These tests link against the HOST gcc's libc. On cross-compile runs
@@ -20055,6 +21914,253 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_extir_$$.kr $SUITE_TMP/krc_extir_bin_$$ $SUITE_TMP/krc_extir_err_$$
+
+# #423: a macOS executable binds externs only on arm64 with the IR backend -- a GOT stub per extern
+# (`adrp x16; ldr x16; br x16`) whose slot is a DYLD_CHAINED_PTR_64_BIND to libSystem (ordinal 1). x86_64 (IR and
+# --legacy) and arm64 --legacy bind nothing, so a called extern nothing defines must be refused there, as before
+# 044c8292 skipped the check for every macOS executable (codegen.kr macho_binds_externs, shared with main.kr's
+# stub decision). arm64 IR binds EVERY name: a name libSystem lacks fails at LAUNCH ("Symbol not found"), which
+# CI's macos-26 job checks; here the images are decoded (macho_imports: LC_DYLD_CHAINED_FIXUPS' imports).
+mo_u() { od -An -tu"$3" -j "$2" -N"$3" "$1" | tr -d ' \n'; }
+mo_hdr() {   # <macho> -> 0 when the 64-bit header and every load command fit the file; sets mo_size mo_n
+    # A count read from the file bounds nothing by itself (#548): ncmds must fit sizeofcmds (8 bytes a command at
+    # least, at most 4096), sizeofcmds the file, every cmdsize (>= 8) the command area, and every LC_SEGMENT_64's
+    # nsects its own cmdsize. Anything else is malformed: rejected, never capped.
+    # DELIBERATELY REDUNDANT, keep them all: `32 + sc <= size`, `n <= sc / 8`, `n <= 4096`, `cs >= 8` and the
+    # command-area check back each other up (any one of them alone still bounds the walk), so no single image can
+    # turn one red alone; the magic, cs >= 72 and nsects checks each have their own image in
+    # macho_helpers_bounded_on_malformed.
+    local f="$1" sc i off c cs ns
+    mo_size=$(pe_fsize "$f"); [ "$mo_size" -ge 32 ] && [ "$(mo_u "$f" 0 4)" = $((0xfeedfacf)) ] || return 1
+    mo_n=$(mo_u "$f" 16 4); sc=$(mo_u "$f" 20 4)
+    [ $((32 + sc)) -le "$mo_size" ] && [ "$mo_n" -le $((sc / 8)) ] && [ "$mo_n" -le 4096 ] || return 1
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        [ "${cs:-0}" -ge 8 ] && [ $((off + cs)) -le $((32 + sc)) ] || return 1
+        if [ "$c" = $((0x19)) ]; then
+            [ "$cs" -ge 72 ] || return 1
+            ns=$(mo_u "$f" $((off + 64)) 4); [ "${ns:-0}" -le $(((cs - 72) / 80)) ] || return 1
+        fi
+        off=$((off + cs))
+    done
+}
+macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CHAINED_FIXUPS, "nofixups", or "malformed"
+    local f="$1" off i c cs d io so ic k w no
+    mo_hdr "$f" || { echo "malformed"; return; }
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        if [ "$c" = $((0x80000034)) ]; then
+            d=$(mo_u "$f" $((off + 8)) 4)
+            [ $((d + 28)) -le "$mo_size" ] || { echo "malformed"; return; }   # the 7-word dyld_chained_fixups_header
+            io=$(mo_u "$f" $((d + 8)) 4); so=$(mo_u "$f" $((d + 12)) 4); ic=$(mo_u "$f" $((d + 16)) 4)
+            # the symbol pool may be empty and end the file, hence <= size. `ic <= 4096` is a deliberately redundant
+            # backup of the import-table check; the other three each have an image (mo_fx_*)
+            [ "$ic" -le 4096 ] && [ $((d + io + 4 * ic)) -le "$mo_size" ] && [ $((d + so)) -le "$mo_size" ] || { echo "malformed"; return; }
+            local out="$ic"
+            for ((k = 0; k < ic; k++)); do
+                w=$(mo_u "$f" $((d + io + k * 4)) 4); no=$((d + so + (w >> 9)))
+                [ "$no" -lt "$mo_size" ] || { echo "malformed"; return; }
+                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$no count=64 2>/dev/null | tr '\0' '\n' | head -1)"
+            done
+            echo "$out"; return
+        fi
+        off=$((off + cs))
+    done
+    echo "nofixups"
+}
+mo_text() {   # <macho> -> "<file offset> <size>" of the code: __TEXT,__text (arm64 executables), else (x86_64
+             # executables have no sections: LC_UNIXTHREAD) the entry rip to the end of the __TEXT segment;
+             # nothing for a malformed image (mo_hdr)
+    local f="$1" off i c cs k ns so tvm=0 tfo=0 tfs=0 rip=""
+    mo_hdr "$f" || return 0
+    off=32
+    for ((i = 0; i < mo_n; i++)); do
+        c=$(mo_u "$f" $off 4); cs=$(mo_u "$f" $((off + 4)) 4)
+        if [ "$c" = $((0x19)) ]; then
+            if [ "$(dd if="$f" bs=1 skip=$((off + 8)) count=16 2>/dev/null | tr -d '\0')" = "__TEXT" ]; then
+                tvm=$(mo_u "$f" $((off + 24)) 8); tfo=$(mo_u "$f" $((off + 40)) 8); tfs=$(mo_u "$f" $((off + 48)) 8)
+            fi
+            ns=$(mo_u "$f" $((off + 64)) 4)
+            for ((k = 0; k < ns; k++)); do
+                so=$((off + 72 + k * 80))
+                if [ "$(dd if="$f" bs=1 skip=$so count=16 2>/dev/null | tr -d '\0')" = "__text" ]; then
+                    echo "$(mo_u "$f" $((so + 48)) 4) $(mo_u "$f" $((so + 40)) 8)"; return
+                fi
+            done
+        elif [ "$c" = 5 ] && [ "$(mo_u "$f" $((off + 8)) 4)" = 4 ]; then
+            rip=$(mo_u "$f" $((off + 16 + 16 * 8)) 8)     # x86_THREAD_STATE64: rip is the 17th register
+        fi
+        off=$((off + cs))
+    done
+    if [ -n "$rip" ] && [ "$tfs" -gt 0 ]; then local s=$((rip - tvm + tfo)); echo "$s $((tfo + tfs - s))"; fi
+}
+MX_DIR=$SUITE_TMP/krc_mx_$$; rm -rf "$MX_DIR"; mkdir -p "$MX_DIR"
+MX_TXT="is never defined and this emit mode produces"
+MX_HX="macOS x86_64 executables bind no imports; use --emit=obj and link with the system linker."
+MX_HA="macOS arm64 binds externs from libSystem with the IR backend only; drop --legacy."
+for MX_R in "x86_64_ir|--arch=x86_64|$MX_HX" "x86_64_legacy|--arch=x86_64 --legacy|$MX_HX" "arm64_legacy|--arch=arm64 --legacy|$MX_HA"; do
+    IFS='|' read -r MX_K MX_F MX_H <<< "$MX_R"; MX_N=macho_extern_unresolved_refused_$MX_K
+    TOTAL=$((TOTAL + 1)); rm -f "$MX_DIR/o"
+    if krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_bad.kr" -o "$MX_DIR/o" > /dev/null 2> "$MX_DIR/err"; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (built, rc 0: nothing binds nosuchfn_kr423 in this executable)"
+    elif [ -e "$MX_DIR/o" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (refused but left an output file)"
+    elif ! grep -qF "extern fn 'nosuchfn_kr423' $MX_TXT" "$MX_DIR/err" || ! grep -qF "  $MX_H" "$MX_DIR/err"; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (refusal text or hint missing: $(tr '\n' '|' < "$MX_DIR/err" | cut -c1-200))"
+    else
+        PASS=$((PASS + 1)); echo "  $MX_N: PASS (refused with the hint, no output)"
+    fi
+done
+# arm64 IR binds: puts + fflush import _puts and _fflush; the unknown name imports _nosuchfn_kr423 (dyld decides, at launch).
+TOTAL=$((TOTAL + 1)); MX_WHY=""
+for MX_P in "macho_ext_good|2 1:_puts 1:_fflush" "macho_ext_bad|1 1:_nosuchfn_kr423"; do
+    rm -f "$MX_DIR/o"
+    if ! krc_raw --arch=arm64 --target=macos "$DIR/fixtures/${MX_P%%|*}.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        MX_WHY="$MX_WHY [${MX_P%%|*}: build: $(grep -m1 error "$MX_DIR/err" | cut -c1-100)]"; continue
+    fi
+    MX_G=$(macho_imports "$MX_DIR/o"); [ "$MX_G" = "${MX_P#*|}" ] || MX_WHY="$MX_WHY [${MX_P%%|*}: imports '$MX_G', want '${MX_P#*|}']"
+done
+if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_bound_arm64: PASS (_puts + _fflush / _nosuchfn_kr423: libSystem imports, ordinal 1)"
+else FAIL=$((FAIL + 1)); echo "  macho_extern_bound_arm64: FAIL ($MX_WHY)"; fi
+# An extern that is never called is never live: it builds everywhere and is imported nowhere (an imported dead
+# extern would make a correct arm64 program fail at launch).
+TOTAL=$((TOTAL + 1)); MX_WHY=""
+for MX_F in "--arch=x86_64" "--arch=x86_64 --legacy" "--arch=arm64 --legacy" "--arch=arm64"; do
+    rm -f "$MX_DIR/o"
+    if ! krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_uncalled.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        MX_WHY="$MX_WHY [$MX_F: build: $(grep -m1 error "$MX_DIR/err" | cut -c1-100)]"; continue
+    fi
+    if [ "$MX_F" = "--arch=arm64" ]; then MX_G=$(macho_imports "$MX_DIR/o"); [ "$MX_G" = 0 ] || MX_WHY="$MX_WHY [arm64 IR: imports '$MX_G', want 0]"; fi
+done
+if [ -z "$MX_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_extern_uncalled_builds: PASS (x86_64 IR / legacy, arm64 legacy / IR; arm64 IR imports nothing)"
+else FAIL=$((FAIL + 1)); echo "  macho_extern_uncalled_builds: FAIL ($MX_WHY)"; fi
+# F1: an extern called only in a dead compile-time OS arm is never refused, on any backend (refuse_unresolved_externs
+# asks dce_is_live, which prunes the arm everywhere). IR drops the arm from the image; --legacy keeps it (#430): a
+# never-taken unresolved call (one E8 00000000 on x86_64, one BL to itself on arm64 -- counted in __text), with no
+# relocation, import or bind. arm64 IR imports nothing.
+for MX_R in "x86_64_ir|--arch=x86_64|e8|0" "x86_64_legacy|--arch=x86_64 --legacy|e8|1" "arm64_legacy|--arch=arm64 --legacy|bl|1" "arm64_ir|--arch=arm64|bl|0"; do
+    IFS='|' read -r MX_K MX_F MX_C MX_W <<< "$MX_R"; MX_N=macho_extern_in_dead_target_arm_$MX_K
+    TOTAL=$((TOTAL + 1)); rm -f "$MX_DIR/o"
+    if ! krc_raw $MX_F --target=macos "$DIR/fixtures/macho_ext_deadarm.kr" -o "$MX_DIR/o" > "$MX_DIR/err" 2>&1 || [ ! -s "$MX_DIR/o" ]; then
+        FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (build: $(grep -m1 error "$MX_DIR/err" | cut -c1-120))"; continue
+    fi
+    # counted in the code only (mo_text: __text, or x86_64's entry..__TEXT end): no header / load-command bytes
+    read -r MX_TO MX_TS <<< "$(mo_text "$MX_DIR/o")"
+    if [ -z "$MX_TS" ]; then MX_G="no __text"
+    elif [ $MX_C = e8 ]; then MX_G=$(od -An -v -tx1 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | tr -s ' \n' ' ' | grep -o 'e8 00 00 00 00' | wc -l)
+    else MX_G=$(od -An -v -tx4 -w4 -j "$MX_TO" -N "$MX_TS" "$MX_DIR/o" | grep -c '^ *94000000$'); fi
+    MX_I=""; [ $MX_K = arm64_ir ] && MX_I=$(macho_imports "$MX_DIR/o")
+    if [ "$MX_G" = "$MX_W" ] && { [ $MX_K != arm64_ir ] || [ "$MX_I" = 0 ]; }; then PASS=$((PASS + 1)); echo "  $MX_N: PASS (built; dead unresolved calls: $MX_G${MX_I:+; imports $MX_I})"
+    else FAIL=$((FAIL + 1)); echo "  $MX_N: FAIL (dead unresolved calls $MX_G, want $MX_W${MX_I:+; imports '$MX_I', want 0})"; fi
+done
+# One predicate decides both "this macOS executable binds externs" uses: the refusal's skip and main.kr's arm64 IR
+# stub emission both call macho_binds_externs(), and neither old open-coded test remains.
+TOTAL=$((TOTAL + 1))
+MX_A=$(grep -c 'macho_binds_externs() != 0' "$DIR/../src/codegen.kr"); MX_B=$(grep -c 'macho_binds_externs() != 0' "$DIR/../src/main.kr")
+MX_C=$(grep -cE 'cg_emit_mode == 1 && target_os == 1\)|emit_mode == 13 \|\| emit_mode == 1\) && \(ast_data4' "$DIR/../src/codegen.kr" "$DIR/../src/main.kr" | awk -F: '{s += $2} END {print s}')
+if [ "$MX_A" -ge 1 ] && [ "$MX_B" -ge 1 ] && [ "$MX_C" = 0 ]; then PASS=$((PASS + 1)); echo "  macho_binds_externs_single_predicate: PASS (codegen.kr $MX_A, main.kr $MX_B uses; no open-coded test left)"
+else FAIL=$((FAIL + 1)); echo "  macho_binds_externs_single_predicate: FAIL (uses codegen.kr $MX_A, main.kr $MX_B (want >= 1 each); open-coded tests left: $MX_C)"; fi
+rm -rf "$MX_DIR"
+
+# #548: the image decoders above (macho_imports / mo_text, pe_section / pe_slot_name / mi_dlls / mi_names,
+# s1_layout_py) and the Python ones (macho_errno_fixup.py, s2_objcheck.py, apk/check_backup.py) loop over counts
+# read from the file. On a malformed image each must stop and say so, not walk 2^32 load commands or an
+# unterminated import table (krc-2.11.0's macho_extern rows hung there). The images are written here; each shell
+# helper runs as `timeout bash -c` on exported functions, in a subshell, so nothing stays exported.
+bp_le() { local v=$2 i; for ((i = 0; i < $1; i++)); do printf "\\$(printf %03o $(( (v >> (8 * i)) & 255 )))"; done; }
+bp_z() { head -c "$1" /dev/zero; }
+BP_D=$SUITE_TMP/krc_bp_$$; rm -rf "$BP_D"; mkdir -p "$BP_D"
+bp_mo() { bp_le 4 $((0xfeedfacf)); bp_le 4 $((0x0100000c)); bp_le 4 0; bp_le 4 2; bp_le 4 "$1"; bp_le 4 "$2"; bp_z 8; }   # NCMDS SIZEOFCMDS
+{ bp_mo $((0xffffffff)) 8; bp_le 4 $((0x19)); bp_le 4 0; bp_z 64; } > "$BP_D/mo_zero"        # cmdsize 0
+{ bp_mo $((0x10000000)) 72; bp_le 4 $((0x19)); bp_le 4 72; } > "$BP_D/mo_trunc"              # commands past EOF
+{ bp_mo 1 72; bp_le 4 $((0x19)); bp_le 4 72; printf '__TEXT'; bp_z 50; bp_le 4 $((0xffffffff)); bp_le 4 0; } > "$BP_D/mo_bigns"   # nsects 2^32-1
+{ bp_mo 1 16; bp_le 4 $((0x19)); bp_le 4 16; bp_z 8; } > "$BP_D/mo_seg16"                     # LC_SEGMENT_64 of 16 bytes
+bp_fx() {   # DATAOFF IMPORTS_OFF SYMBOLS_OFF IMPORTS_COUNT NAME_OFF -> one LC_DYLD_CHAINED_FIXUPS; the 28-byte header and
+    # one import (ordinal 1) follow at offset 48 when DATAOFF is 48
+    bp_mo 1 16; bp_le 4 $((0x80000034)); bp_le 4 16; bp_le 4 "$1"; bp_le 4 36
+    bp_le 4 0; bp_le 4 0; bp_le 4 "$2"; bp_le 4 "$3"; bp_le 4 "$4"; bp_le 4 1; bp_le 4 0; bp_le 4 $(( ($5 << 9) | 1 )); printf '_f\0\0'
+}
+bp_fx 1000 28 32 1 0 > "$BP_D/mo_fx_eof"       # the fixups header past EOF
+{ bp_mo 1 16; bp_le 4 $((0x80000034)); bp_le 4 16; bp_le 4 48; bp_le 4 36; bp_le 4 0; bp_le 4 0; bp_le 4 32; bp_le 4 28
+  bp_le 4 2; bp_le 4 1; bp_le 4 0; printf '_f\0\0'; bp_le 4 1; } > "$BP_D/mo_fx_imp"   # names first, then 2 imports with room for 1
+bp_fx 48 28 900 0 0 > "$BP_D/mo_fx_sym"        # the symbol pool past EOF
+bp_fx 48 28 32 1 1000 > "$BP_D/mo_fx_name"     # the import's name past EOF
+{ printf '\177ELF\2\1\1'; bp_z 57; } > "$BP_D/elf"; : > "$BP_D/empty"
+bp_pe() {   # NSEC IDATA_SIZE -> a PE32+ header, 0x200 bytes: DataDirectory[1] = .idata at RVA 0x1000, file offset 0x200
+    printf 'MZ'; bp_z 58; bp_le 4 64; printf 'PE\0\0'; bp_le 2 $((0x8664)); bp_le 2 "$1"; bp_z 12; bp_le 2 240; bp_le 2 0
+    bp_le 2 $((0x20b)); bp_z 118; bp_le 4 $((0x1000)); bp_le 4 "$2"; bp_z 112
+    printf '.idata\0\0'; bp_le 4 "$2"; bp_le 4 $((0x1000)); bp_le 4 "$2"; bp_le 4 $((0x200)); bp_z 160
+}
+bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8; bp_le 4 $((0x1000)); bp_le 4 $((0x1000)); done; }   # N nonzero descriptors
+{ bp_pe $((0xffff)) 0; bp_z 3584; } > "$BP_D/pe_nsec"                                          # 65535 sections claimed
+{ bp_pe 1 512; bp_desc 25; printf 'AAAAAAAAAAAA'; } > "$BP_D/pe_unterm"                        # 25 descriptors, no null one
+{ bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
+{ bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
+  for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
+bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads, so do not shrink 60 s back toward 15-20 s
+    local s=$1 o; shift
+    o=$( export -f mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py 2> /dev/null
+         timeout -k 2 "$s" bash -c '"$0" "$@"' "$@" 2> "$BP_D/err" )
+    echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')"
+}
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
+    BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
+    BP_G=$(bp_run 60 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
+done
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (10 images: malformed / no __text, no hang)"
+else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<bad-cap>|0" "mi_dlls pe_unterm|0|<bad-cap>|0" \
+            "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
+            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
+    set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
+    BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
+done
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64)"
+else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+if ! command -v python3 > /dev/null 2>&1; then skip_row parser_py_helpers_bounded_on_malformed "no python3"
+else
+    python3 -I - "$BP_D" <<'PY'
+import struct, sys
+NS = "http://schemas.android.com/apk/res/android"
+def pool(strs):
+    offs, data, at = [], b"", 0
+    for s in strs:
+        e = struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\0\0"; offs.append(at); data += e; at += len(e)
+    start = 28 + 4 * len(strs); size = start + at; pad = (-size) % 4
+    return struct.pack("<HHIIIIII", 1, 28, size + pad, len(strs), 0, 0, start, 0) + struct.pack("<%dI" % len(strs), *offs) + data + b"\0" * pad
+body = pool(["android", NS]) + struct.pack("<HHIIIII", 0x100, 16, 0, 0, 0xFFFFFFFF, 0, 1)          # a namespace chunk of size 0
+open(sys.argv[1] + "/cb_xml", "wb").write(struct.pack("<HHI", 3, 8, 8 + len(body)) + body)
+types, keys = pool(["xml"]), pool(["k"])
+spec = struct.pack("<HHIBBHI", 0x202, 16, 16, 1, 0, 0, 0)
+typ = struct.pack("<HHIBBHI", 0x201, 84, 0, 1, 0, 0, 0) + struct.pack("<II", 84, 64) + bytes(60)      # a type chunk of size 0
+body = types + keys + spec + typ
+pkg = struct.pack("<HHII", 0x200, 288, 288 + len(body), 0x7F) + "p".encode("utf-16-le").ljust(256, b"\0") + struct.pack("<IIIII", 288, 1, 288 + len(types), 1, 0)
+pkg = pkg.ljust(288, b"\0") + body; files = pool(["f"])
+open(sys.argv[1] + "/cb_table", "wb").write(struct.pack("<HHII", 2, 12, 12 + len(files) + len(pkg), 1) + files + pkg)
+PY
+    # Python under a memory cap: a regressed guard must show as a FAIL here, not grow a list to many GB. Its 20 s bounds are hang-only too (#591): these helpers take 44-232 ms even at load 68
+    for BP_F in mo_zero mo_trunc mo_bigns mo_seg16; do
+        BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects; [ $BP_F = mo_seg16 ] && BP_W="cmdsize 16"
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
+        { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
+        { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
+        BP_G=$( ulimit -v 1000000; bp_run 60 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
+    done
+    for BP_C in "xml cb_xml|refused: xml chunk size" "table cb_table|refused: type chunk"; do
+        set -- ${BP_C%%|*}
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1 ); BP_RC=$?
+        [ $BP_RC = 1 ] && [ "$BP_O" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [check_backup $1: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 '${BP_C#*|}']"
+    done
+    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
+    else FAIL=$((FAIL + 1)); echo "  parser_py_helpers_bounded_on_malformed: FAIL (124 = hung:$BP_WHY)"; fi
+fi
+rm -rf "$BP_D"
 
 TOTAL=$((TOTAL + 1))
 cat > $SUITE_TMP/krc_extref_$$.kr <<'KREOF'
@@ -20696,6 +22802,11 @@ rm -f "$UEX_IMG"
 # at the last audit 146 of 153 pointed at unrelated code while still being IN
 # RANGE, so they read as valid. This checks each citation still points at the
 # same source line it was recorded against, and names the ones that moved.
+# The same holds for src/ citations elsewhere (#445, scope 4): in the other
+# .md files at the top and under docs/ (spelled with src/), and in this
+# file's comment lines (with or without src/; a diagnostic such as
+# name.kr:<line>:<column>, a backquoted span and a line named "at <commit>"
+# are not citations). They get the shape checks, not the two meaning checks.
 #
 # Regenerate after editing src/ or the doc's citations:
 #   python3 scripts/gen-ir-reference-citations.py
@@ -20836,6 +22947,102 @@ if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_refuses_bad_shapes$CSH_WHY"
+fi
+
+# Scope 4 (#445): src/ citations outside IR_REFERENCE.md -- in the other .md
+# files at the top and under docs/ (spelled with src/), and in this file's
+# comment lines -- are fingerprinted and shape-checked, but not given the two
+# meaning checks. Each case runs on a fresh copy of the tree's prose (the copy
+# above, restored). As above, no literal wrong citation is written here: the
+# planted ones are printf data, in files of the copy.
+csh_reset() {
+    cp "$CSH_D/doc.orig" "$csh_doc"; cp "$CSH_D/main.orig" "$CSH_D/src/main.kr"
+    cp "$DIR/../src/ir.kr" "$CSH_D/src/ir.kr"; cp "$DIR/../docs/LANGUAGE.md" "$DIR/../docs/EFFECT_SYSTEM.md" "$CSH_D/docs/"
+    cp "$DIR/run_tests.sh" "$CITE_MANIFEST" "$CSH_D/tests/"
+}
+csh_gen() { python3 "$CSH_D/scripts/gen-ir-reference-citations.py" > "$CSH_D/gen.out" 2>&1; }
+# csh_fresh: an ir.kr function line the manifest does not record, so a
+# citation of it can only be recorded through the planted one.
+csh_fresh=""
+for csh_n in $(grep -n '^fn ' "$DIR/../src/ir.kr" | cut -d: -f1); do
+    grep -qF "src/ir.kr:$csh_n " "$CITE_MANIFEST" || { csh_fresh=$csh_n; break; }
+done
+csh_lang="$CSH_D/docs/LANGUAGE.md"; csh_eff="$CSH_D/docs/EFFECT_SYSTEM.md"; csh_rt="$CSH_D/tests/run_tests.sh"
+csh_plant() { printf "$2" "${@:3}" >> "$1"; wc -l < "$1"; }   # FILE FORMAT ARGS -> the planted line's number
+
+# ir_reference_citations_md_src_cite: (i) a LANGUAGE.md citation of a src/
+# line is recorded, and editing that line fails --check; (ii) a backwards
+# range, (iii) a line past the end and (iv) a missing file in EFFECT_SYSTEM.md
+# fail with the shape message at their line; (v) the unchanged copy passes;
+# (vi) a bare name without src/ is not read in markdown.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_check s4control 0
+[ -n "$csh_fresh" ] || CSH_WHY="$CSH_WHY [no unrecorded fn line in src/ir.kr]"
+csh_plant "$csh_lang" '\nSee `src/ir.kr:%s`.\n' "$csh_fresh" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [could not record the LANGUAGE.md citation: $(head -1 "$CSH_D/gen.out")]"
+grep -qF "src/ir.kr:$csh_fresh " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" || CSH_WHY="$CSH_WHY [the manifest has no src/ir.kr:$csh_fresh entry from LANGUAGE.md]"
+csh_check s4mdrecorded 0
+sed -i "${csh_fresh}s/\$/ \\/\\/ (edited)/" "$CSH_D/src/ir.kr"
+csh_check s4mdmoved 1 "src/ir.kr:$csh_fresh moved"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\nbackwards (`src/ir.kr:20`\342\200\223`10`)\n')
+csh_check s4back 1 "EFFECT_SYSTEM.md:$csh_l: range src/ir.kr:20-10 runs backwards"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\npast the end (`src/ir.kr:%s`)\n' 99999999)
+csh_check s4eof 1 "EFFECT_SYSTEM.md:$csh_l: src/ir.kr:99999999 is past the end of the file"
+csh_reset; csh_l=$(csh_plant "$csh_eff" '\nno such file (`src/%s.kr:1`)\n' nosuch)
+csh_check s4nofile 1 "EFFECT_SYSTEM.md:$csh_l: src/nosuch.kr does not exist"
+csh_reset; csh_plant "$csh_lang" '\nbare (`ir.kr:%s`)\n' 99999999 > /dev/null
+csh_check s4bare 0
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_md_src_cite: PASS (a LANGUAGE.md src/ citation is recorded and its edited line fails; backwards, past-the-end and nonexistent-file citations in EFFECT_SYSTEM.md fail at their line; a bare name is not read)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_md_src_cite$CSH_WHY"
+fi
+
+# ir_reference_citations_runtests_comment_cite: in this file's comment lines,
+# (i) a citation is recorded and its edited line fails; (ii) a same-line
+# `, :<n>` follow-on past the end fails at its line. Not citations: (iii) the
+# same text on a code line, (iv) in backquotes, (v) followed by `at <commit>`,
+# (vi) a diagnostic (`name.kr:<line>:<col>`) -- the same text without the
+# column is read, and fails as a missing file.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_plant "$csh_rt" '# see ir.kr:%s\n' "$csh_fresh" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [could not record the run_tests.sh citation: $(head -1 "$CSH_D/gen.out")]"
+grep -qF "src/ir.kr:$csh_fresh " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" || CSH_WHY="$CSH_WHY [the manifest has no src/ir.kr:$csh_fresh entry from run_tests.sh]"
+csh_check s4rtrecorded 0
+sed -i "${csh_fresh}s/\$/ \\/\\/ (edited)/" "$CSH_D/src/ir.kr"
+csh_check s4rtmoved 1 "src/ir.kr:$csh_fresh moved"
+csh_reset; csh_l=$(csh_plant "$csh_rt" '# see ir.kr:%s, :%s\n' "$csh_fresh" 99999999)
+csh_check s4rtmore 1 "run_tests.sh:$csh_l: src/ir.kr:99999999 is past the end of the file"
+csh_reset; csh_plant "$csh_rt" 'printf "%s\\n"\n' "ir.kr:99999999" > /dev/null
+csh_check s4rtcode 0
+csh_reset; csh_plant "$csh_rt" '# an example: `ir.kr:%s`\n' 99999999 > /dev/null
+csh_check s4rttick 0
+csh_reset; csh_plant "$csh_rt" '# was ir.kr:%s at 0123abc\n' 99999999 > /dev/null
+csh_check s4rthist 0
+csh_reset; csh_plant "$csh_rt" '# The located lines (%s:3:11, the string).\n' f.kr > /dev/null
+csh_check s4rtdiag 0
+csh_reset; csh_l=$(csh_plant "$csh_rt" '# The located lines (%s:3, the string).\n' f.kr)
+csh_check s4rtnodiag 1 "run_tests.sh:$csh_l: src/f.kr does not exist"
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_runtests_comment_cite: PASS (a comment citation is recorded and its edited line fails; a follow-on past the end fails at its line; code lines, backquotes, 'at <commit>' and diagnostics are not read)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_runtests_comment_cite$CSH_WHY"
+fi
+
+# ir_reference_citations_meaning_checks_scope: the two meaning checks stay
+# IR_REFERENCE-only -- a backquoted function name before a citation outside
+# that function passes in LANGUAGE.md, and fails in IR_REFERENCE.md (control).
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset; csh_plant "$csh_lang" '\n`ir_opt_cse_is_pure` (`src/ir.kr:%s`) is the whitelist.\n' "$csh_other" > /dev/null
+csh_gen || CSH_WHY="$CSH_WHY [LANGUAGE.md: the generator refused: $(head -1 "$CSH_D/gen.out")]"
+csh_check s4meanlang 0
+csh_reset; csh_plant "$csh_doc" '\n`ir_opt_cse_is_pure` (`src/ir.kr:%s`) is the whitelist.\n' "$csh_other" > /dev/null
+csh_gen && CSH_WHY="$CSH_WHY [IR_REFERENCE.md: the generator wrote the manifest]"
+csh_check s4meanir 1 "src/ir.kr:$csh_other is cited for ir_opt_cse_is_pure but is not in it and does not mention it"
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_meaning_checks_scope: PASS (a citation outside its backquoted function passes in LANGUAGE.md and fails in IR_REFERENCE.md)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_meaning_checks_scope$CSH_WHY"
 fi
 rm -rf "$CSH_D"
 
@@ -23440,8 +25647,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:4478 emits IR_STACK_ADDR only ever
-# paired with an unconditional IR_MEMSET zero-init for every local array, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -23532,8 +25739,8 @@ fi
 # --- Xtensa LX6 inline assembly (Task 8): IR_ASM_BLOCK(96) ---
 # inline_asm.kr prints 'X', then an operand-less multi-line `asm { "memw" "nop" }`
 # block, then 'Y'. Boot equality (XY) proves the block did not perturb the
-# surrounding putc calls. The block is deliberately operand-less — the upstream
-# constraint binding hardcodes x86 reg codes (ir.kr:5481), out of scope here.
+# surrounding putc calls. The block is deliberately operand-less (written when
+# constraint binding still used x86 register codes; fixed by #215).
 # Structural gate (when the xtensa objdump is present): assert a `nop` is emitted.
 # A `memw` grep would NOT discriminate — putc emits its own MEMW MMIO barriers on
 # every device access — but NOTHING else in the backend emits `nop`, so a present
@@ -24951,7 +27158,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:484) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:511) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
@@ -25773,15 +27980,14 @@ t6_builds "t6_emit_obj_arm64_debug_builds" -- --arch=arm64 --emit=obj --debug "$
 # --emit=lkm on arm64 is STILL refused -- but now for the unrelated,
 # pre-existing reason (loadable kernel modules are x86_64-only), which used
 # to be masked because the --debug refusal ran first and won. Pinned on the
-# x86_64-only wording precisely to assert that the message CHANGED: a row
-# that only asserted "some refusal fired" would have passed unchanged
-# across this whole commit and proved nothing.
+# exact arch refusal (#552: it names the arch) precisely to assert that the
+# message CHANGED: a row that only asserted "some refusal fired" would have
+# passed unchanged across this whole commit and proved nothing.
 TOTAL=$((TOTAL + 1))
 T6_LKM_ERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$T6_KRC" --arch=arm64 --emit=lkm --debug "$T6_D/arr.kr" -o "$T6_D/lkm_out" 2>&1); T6_LKM_ST=$?
-if [ "$T6_LKM_ST" != "0" ] && echo "$T6_LKM_ERR" | grep -q -- "--emit=lkm" \
-   && echo "$T6_LKM_ERR" | grep -q "x86_64" \
+if [ "$T6_LKM_ST" != "0" ] && echo "$T6_LKM_ERR" | grep -qxF "error: --emit=lkm has no arm64 form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)" \
    && ! echo "$T6_LKM_ERR" | grep -q -- "--debug"; then
-    PASS=$((PASS + 1)); echo "  t6_emit_lkm_arm64_debug_refused_for_arch: PASS (x86_64-only message, no --debug refusal left)"
+    PASS=$((PASS + 1)); echo "  t6_emit_lkm_arm64_debug_refused_for_arch: PASS (the arm64 LKM refusal, no --debug refusal left)"
 else
     echo "FAIL: t6_emit_lkm_arm64_debug_refused_for_arch (exit $T6_LKM_ST: '$T6_LKM_ERR')"; FAIL=$((FAIL + 1))
 fi
@@ -26341,19 +28547,14 @@ img_refuses stacktop_range "must be below 2^32 on arm64" --arch=arm64 --target=n
 #    consume it (mirrors --load-addr=0's existing refusal).
 img_refuses stacktop_zero_refused "stack-top=0 is refused" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0
 
-# 5. x86_64 ACCEPTS a stack top that is not 16-byte aligned -- the asymmetry
-#    with arm64 is deliberate (D4) and must be pinned as an ACCEPT, not a
-#    refusal: a shared alignment rule would be wrong on one of the two
-#    arches. 0x90001 is neither 16-byte aligned nor 4-byte aligned.
-TOTAL=$((TOTAL + 1))
-rm -f $SUITE_TMP/krc_stk_$$
-if $KRC $KRC_FLAGS "$STK_SRC" -o $SUITE_TMP/krc_stk_$$ --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90001 >/dev/null 2>&1 \
-   && [ -f $SUITE_TMP/krc_stk_$$ ]; then
-    PASS=$((PASS + 1)); echo "  stacktop_x86_accepts_unaligned_16: PASS"
-else
-    echo "FAIL: stacktop_x86_accepts_unaligned_16"; FAIL=$((FAIL + 1))
-fi
-rm -f $SUITE_TMP/krc_stk_$$
+# 5. x86_64 REFUSES a stack top that is not 16-byte aligned (#352, FT-K3).
+#    This row used to pin the opposite (D4: "x86_64 accepts any alignment",
+#    stacktop_x86_accepts_unaligned_16). That was wrong: the stub sets rsp to
+#    the value and `call`s the entry function, and the ABI wants rsp a
+#    multiple of 16 at a call, so the entry started misaligned. 0x90001 is
+#    neither 16- nor 4-byte aligned; 0x90008 is the 8-mod-16 case.
+img_refuses image_x86_64_stack_top_unaligned_refused "must be 16-byte aligned on x86_64" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90001
+img_refuses image_x86_64_stack_top_unaligned8_refused "must be 16-byte aligned on x86_64" --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x90008
 
 # 6. x86_64 has its OWN range rule, independent of arm64's 2^32/alignment
 #    rules (review C4/N2): a stack top >= 0x80000000 is refused because the
@@ -26392,7 +28593,7 @@ img_refuses stacktop_x86_range_collision "0x1000-0x4000 on x86_64" --arch=x86_64
 #     Both edges are pinned as rows because a one-sided fix is exactly how the
 #     off-by-eight got here: the refusal above (6b, 0x2000) is green under BOTH
 #     the wrong rule and the right one, so it could never have caught this.
-#     0x4007 is the last refused value and 0x4008 the first accepted one.
+#     0x4007 is the last value the band refuses; 0x4008 is then refused by the 16-byte rule (#352), so 0x4010 is the first accepted one.
 stk_accepts() {   # $1 label, $2... krc args -- the accept twin of img_refuses
     local label="$1"; shift
     TOTAL=$((TOTAL + 1))
@@ -26411,8 +28612,12 @@ img_refuses stacktop_x86_page_table_high_edge_refused "0x1000-0x4000 on x86_64" 
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4000
 img_refuses stacktop_x86_page_table_last_refused "0x1000-0x4000 on x86_64" \
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4007
-stk_accepts stacktop_x86_page_table_first_accepted \
+# 0x4008 clears the tables but is not 16-aligned (#352): refused by the
+# alignment rule, which runs after the band so 0x4007 keeps the band message.
+img_refuses stacktop_x86_page_table_edge_unaligned_refused "must be 16-byte aligned on x86_64" \
     --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4008
+stk_accepts stacktop_x86_page_table_first_accepted \
+    --arch=x86_64 --target=none --emit=image --load-addr=0x400000 --stack-top=0x4010
 
 # 7. arm64 refuses a stack top INSIDE THE IMAGE, exactly as x86_64 does.
 #    This rule is architecture-independent -- the first push writes
@@ -26661,8 +28866,15 @@ img_refuses reset_vector_page_table_low_edge_refused "0x1000-0x7000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x1001
 img_refuses reset_vector_page_table_high_edge_refused "0x1000-0x7000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7007
-stk_accepts reset_vector_page_table_high_edge_accepted \
+# 0x7008 clears the band but is not 16-aligned (#352): the first accepted
+# value is 0x7010. resetvec_x86_64_stack_top_unaligned_refused: the 16-byte
+# rule applies under --reset-vector too (the stage does movabs rsp + call).
+img_refuses reset_vector_page_table_edge_unaligned_refused "must be 16-byte aligned on x86_64" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7008
+stk_accepts reset_vector_page_table_high_edge_accepted \
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x7010
+img_refuses resetvec_x86_64_stack_top_unaligned_refused "must be 16-byte aligned on x86_64" \
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x80004
 
 # 8. --stack-top= at or above the reset-vector stage's own 4 GiB identity
 #    map ceiling: refused (review r1 Important 1). Excluding B2's whole x86
@@ -26682,7 +28894,7 @@ stk_accepts reset_vector_page_table_high_edge_accepted \
 img_refuses reset_vector_above_4gib_map_refused "below 0x100000000" \
     --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0x100000000
 stk_accepts reset_vector_at_4gib_map_edge_accepted \
-    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0xFFFFFFFF
+    --target=none --arch=x86_64 --emit=image --reset-vector --stack-top=0xFFFFFFF0
 
 # 9. Payload too large for the fixed 65536-byte image: THE REFUSAL THAT
 #    MATTERS MOST, and the one Task 1 does NOT implement. Its absence is not
@@ -27253,7 +29465,8 @@ else
     rvs_ovl_row resetvec_stack_top_in_payload_refused 1048584 R
     # High edge: one byte of the push still inside, then fully clear.
     rvs_ovl_row resetvec_stack_top_payload_high_edge_refused $(( 1048576 + rvs_pl + 7 )) R
-    rvs_ovl_row resetvec_stack_top_payload_high_edge_accepted $(( 1048576 + rvs_pl + 8 )) A
+    # the first value past the band that is also 16-aligned (#352)
+    rvs_ovl_row resetvec_stack_top_payload_high_edge_accepted $(( (1048576 + rvs_pl + 8 + 15) / 16 * 16 )) A
 fi
 rm -f "$RVS_SRC" "$RVS_A" "$RVS_B" "$RVS_P"
 
@@ -27946,7 +30159,7 @@ fi
 #    "document this", the other says "the manual describes a flag that is gone".
 TOTAL=$((TOTAL + 1))
 hd_stale=""
-for hd_f in $(hd_flags "$HD_DOC"); do
+for hd_f in $(hd_flags <(grep -v '^apksigner ' "$HD_DOC")); do   # a command of another program
     grep -qF -- "$hd_f" "$HD_HELP" || hd_stale="$hd_stale $hd_f"
 done
 if [ -z "$hd_stale" ]; then
@@ -27955,6 +30168,36 @@ else
     echo "FAIL: docs_flags_are_in_help (docs/LANGUAGE.md names these and --help does not:$hd_stale)"
     FAIL=$((FAIL + 1))
 fi
+
+# 2b. Every flag main() parses is in both texts. Rows 1 and 2 compare the two
+#     texts with each other, so a flag missing from BOTH passes them, and their
+#     substring greps find --apk-fat inside --apk-fat-arm32: v2.12.0 shipped
+#     --emit=so, --emit=apk and every --apk-* flag undocumented and green. The
+#     list comes from main.kr's own arms, matched as whole tokens; internal test
+#     hooks (--test-*, --selftest-*, --dump-argv-*, --report-duplicates) are the
+#     only exemptions. --emit= values are read the same way for so and apk.
+TOTAL=$((TOTAL + 1))
+hd_parsed=$(python3 -I - "$DIR/../src/main.kr" "$HD_HELP" "$HD_DOC" <<'HDPYEOF'
+import re, sys
+src, help_, doc = (open(p).read() for p in sys.argv[1:4])
+flags = sorted(set(re.findall(r'str_(?:eq_full|starts_with)\(arg, "(--?[A-Za-z0-9][A-Za-z0-9-]*)', src)))
+internal = re.compile(r'--(test-|selftest-|dump-argv-|report-duplicates$)')
+flags = [f for f in flags if not internal.match(f)]
+bad = []
+for f in flags + ['--emit=so', '--emit=apk']:
+    tok = re.compile(r'(?<![A-Za-z0-9-])' + re.escape(f) + r'(?![A-Za-z0-9-])')
+    for name, text in (('--help', help_), ('LANGUAGE.md', doc)):
+        if not tok.search(text):
+            bad.append('%s not in %s' % (f, name))
+if len(flags) < 40:
+    bad.append('only %d parsed flags found' % len(flags))
+print('BAD ' + '; '.join(bad) if bad else 'OK %d' % len(flags))
+HDPYEOF
+)
+case $hd_parsed in
+    "OK "*) PASS=$((PASS + 1)); echo "  parsed_flags_are_documented: PASS (${hd_parsed#OK } flags)" ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL: parsed_flags_are_documented (${hd_parsed#BAD })" ;;
+esac
 
 # 3. The x86_64 --stack-top bounds: stated in both texts, enforced by the
 #    compiler, one row per claim.
@@ -27996,8 +30239,417 @@ hd_bound() {
 hd_bound help_docs_stacktop_ceiling      0x40000000 0x40000000 A "the identity map covers exactly the first 1 GiB, and the bound is inclusive: the first push from 0x40000000 lands at 0x3FFFFFF8, inside the map"
 hd_bound help_docs_stacktop_above_ceiling 0x40000000 0x40000010 R "one step past the stated ceiling must be refused, or the ceiling is decorative"
 hd_bound help_docs_stacktop_pt_low        0x1000     0x1000     A "0x1000 is the highest stack top whose first push clears the page tables (it lands at 0xFF8)"
-hd_bound help_docs_stacktop_pt_high       0x4008     0x4008     A "0x4008 is the lowest stack top whose first push clears the page tables (it lands at 0x4000)"
-hd_bound help_docs_stacktop_pt_inside     0x4008     0x4007     R "one below the stated low bound pushes into the page directory's last entry"
+hd_bound help_docs_stacktop_pt_high       0x4010     0x4010     A "0x4010 is the lowest accepted stack top above the page tables: 0x4008 is the lowest whose first push clears them (it lands at 0x4000), and the stack top must also be 16-aligned (#352)"
+hd_bound help_docs_stacktop_pt_inside     0x4010     0x4007     R "below the stated low bound the first push lands in the page directory's last entry"
+
+# --- FT-K3 (#334, #352): statics are 8-aligned on every backend and
+# container, and the bare-metal flags that could break it are refused.
+# Measured at 8a55d7fa (design note): every container already places statics
+# 8-aligned EXCEPT a flat x86_64 image at an x86_64 --load-addr that is not a
+# multiple of 8 (accepted; the multiboot stub embeds it). The layout rows are
+# therefore guards -- their mutation proofs (static_declare_array's
+# after-array pad removed; the 8-byte pad before emit_static_data removed) are
+# recorded with the task. A 3-byte string literal sits before the statics so
+# the second mutation actually moves them.
+K3_D=$SUITE_TMP/k3; rm -rf $K3_D; mkdir -p $K3_D
+cat > $K3_D/mk.kr <<'K3EOF'
+struct P { u8 x  u64 y }
+static u64 mk1 = 0x1122334455667788
+static u8[3] a
+static u16 h = 0x7a7b
+static u64[1] w
+static u8[5] c
+static u64[4] w4
+static P ps
+static u32[3] t3
+static u64 mk2 = 0x8877665544332211
+fn main() {
+    u64 va = a
+    w[0] = va + h
+    w4[1] = c
+    w4[2] = "abc"
+    ps.y = t3
+}
+K3EOF
+# The lkm form needs init/exit functions; same statics.
+sed 's/^fn main() {/@module_init\nfn kinit() -> u64 {/; s/^    ps.y = t3$/    ps.y = t3\n    return 0/' $K3_D/mk.kr > $K3_D/lkm.kr
+printf '\n@module_exit\nfn kexit() {\n}\n' >> $K3_D/lkm.kr
+# The markers are never READ: a read can fold to an immediate, putting the
+# marker bytes in the code too (the checker then refuses them as not unique).
+# k3_struct ROW SOURCE FLAGS...: build, then static_align_check.py.
+k3_check() {   # $1 row, $2 file, [$3 --flat BASE]
+    # one line per copy of the static block (some containers carry two): joined,
+    # so the PASS/FAIL line stays one line
+    local out rc; out=$(python3 -I -B "$DIR/helpers/static_align_check.py" "$2" $3 2>&1); rc=$?
+    out=$(sed 's/^ok: //' <<< "$out" | tr '\n' ';' | sed 's/;$//')
+    if [ $rc = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($out)"
+    else echo "FAIL: $1 (rc=$rc: $out)"; FAIL=$((FAIL + 1)); fi
+}
+k3_struct() {   # $1 row, $2 source, rest = flags
+    local row=$1 src=$2; shift 2
+    TOTAL=$((TOTAL + 1))
+    rm -f $K3_D/o.bin
+    if ! command -v python3 > /dev/null 2>&1; then skip_row $row "needs python3"; return; fi
+    if ! ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" $src -o o.bin > o.log 2>&1 ) || [ ! -f $K3_D/o.bin ]; then
+        echo "FAIL: $row (did not build: $(grep -m1 error $K3_D/o.log | cut -c1-160))"; FAIL=$((FAIL + 1)); return
+    fi
+    k3_check $row $K3_D/o.bin
+}
+for K3_M in ir legacy; do
+    K3_L=""; [ $K3_M = legacy ] && K3_L=--legacy
+    for K3_C in "linux x86_64" "linux arm64" "android x86_64" "android arm64" "windows x86_64" "windows arm64" "macos x86_64" "macos arm64"; do
+        set -- $K3_C
+        K3_N=$1_$2; [ $1 = linux ] && K3_N=elf_$2; [ $1 = windows ] && K3_N=pe_$2; [ $1 = macos ] && K3_N=macho_$2
+        k3_struct static_u64_naturally_aligned_${K3_N}_$K3_M mk.kr --arch=$2 --target=$1 $K3_L
+    done
+done
+k3_struct static_u64_naturally_aligned_freestanding_x86_64 mk.kr --arch=x86_64 --freestanding
+k3_struct static_u64_naturally_aligned_freestanding_arm64 mk.kr --arch=arm64 --freestanding
+for K3_A in x86_64 arm64; do
+    for K3_T in linux windows macos; do
+        k3_struct static_u64_naturally_aligned_obj_${K3_T}_$K3_A mk.kr --arch=$K3_A --target=$K3_T -c
+    done
+    k3_struct static_u64_naturally_aligned_uefi_$K3_A mk.kr --arch=$K3_A --target=none --emit=uefi
+done
+k3_struct static_u64_naturally_aligned_lkm lkm.kr --arch=x86_64 --emit=lkm
+# Flat images: the address is the load address plus the file offset.
+k3_flat() {   # $1 row, $2 base, [$3 file-offset of the slice], rest = flags
+    local row=$1 base=$2 slice_off=$3; shift 3
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/o.bin
+    if ! ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o o.bin > o.log 2>&1 ) || [ ! -f $K3_D/o.bin ]; then
+        echo "FAIL: $row (did not build: $(grep -m1 error $K3_D/o.log | cut -c1-160))"; FAIL=$((FAIL + 1)); return
+    fi
+    k3_check $row $K3_D/o.bin "--flat $(( base - slice_off ))"
+}
+k3_flat static_u64_naturally_aligned_image_x86_64 0x100008 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100008
+k3_flat static_u64_naturally_aligned_image_stub_x86_64 0x100000 0 --arch=x86_64 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000
+k3_flat static_u64_naturally_aligned_image_arm64 0x40000000 0 --arch=arm64 --target=none --emit=image --load-addr=0x40000000
+k3_flat static_u64_naturally_aligned_image_header_arm64 0x40000000 0 --arch=arm64 --target=none --emit=image --load-addr=0x40000000 --stack-top=0x40800000 --image-header
+k3_flat static_u64_naturally_aligned_reset_vector 0xFFFF0000 0 --arch=x86_64 --target=none --emit=image --reset-vector --stack-top=0x80000
+# ARX: the loader places the container page-congruently (header align 4096),
+# so the file offset's residue is the load address's.
+k3_flat static_u64_naturally_aligned_arx_x86_64 0 0 --arch=x86_64 --target=none --emit=arx
+k3_flat static_u64_naturally_aligned_arx_arm64 0 0 --arch=arm64 --target=none --emit=arx
+# The fat .krbo: every slice.
+TOTAL=$((TOTAL + 1))
+rm -rf $K3_D/sl $K3_D/fat.krbo; mkdir -p $K3_D/sl
+K3_BAD=""
+if ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" mk.kr -o fat.krbo > o.log 2>&1 ) \
+   && python3 -I -B "$DIR/helpers/krbo_slices.py" $K3_D/fat.krbo $K3_D/sl > /dev/null 2>&1; then
+    K3_NS=0
+    for K3_F in $K3_D/sl/*; do
+        K3_NS=$((K3_NS + 1))
+        python3 -I -B "$DIR/helpers/static_align_check.py" $K3_F > /dev/null 2>&1 || K3_BAD="$K3_BAD $(basename $K3_F)"
+    done
+    [ $K3_NS = 8 ] || K3_BAD="$K3_BAD (want 8 slices, got $K3_NS)"
+else K3_BAD="did not build or slice"; fi
+if [ -z "$K3_BAD" ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_krbo: PASS (all 8 slices)"
+else echo "FAIL: static_u64_naturally_aligned_krbo ($K3_BAD)"; FAIL=$((FAIL + 1)); fi
+# The fat boot image: the x86_64 multiboot slice at x86_load + its offset.
+TOTAL=$((TOTAL + 1)); rm -f $K3_D/fat.img
+K3_O=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --target=none --arch=x86_64,arm64 --emit=fatimage mk.kr -o fat.img 2>&1 )
+K3_MB=$(sed -n 's/.*x86_64 multiboot: file=\([0-9]*\) .* load=\([0-9]*\) .*/\1 \2/p' <<< "$K3_O" | head -1)
+if [ -f $K3_D/fat.img ] && [ -n "$K3_MB" ]; then
+    set -- $K3_MB
+    K3_R=$(python3 -I -B - $K3_D/fat.img $1 $2 <<'K3PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read(); fo = int(sys.argv[2]); load = int(sys.argv[3])
+m = struct.pack('<Q', 0x1122334455667788)
+hits = [i for i in range(len(d)) if d[i:i+8] == m and i >= fo]
+print('none' if not hits else ('ok' if (load + hits[0] - fo) % 8 == 0 else 'misaligned %#x' % (load + hits[0] - fo)))
+K3PY
+)
+else K3_R="did not build: $(head -1 <<< "$K3_O" | cut -c1-120)"; fi
+if [ "$K3_R" = ok ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_fatimage: PASS (x86_64 multiboot slice)"
+else echo "FAIL: static_u64_naturally_aligned_fatimage ($K3_R)"; FAIL=$((FAIL + 1)); fi
+# Runtime: the gaps between statics and every address & 7, natively or qemu.
+cat > $K3_D/rt.kr <<'K3EOF'
+struct P { u8 x  u64 y }
+static u8[3] a
+static u64 s1
+static u16 h
+static u8[1] b
+static u64[1] w
+static u8[5] c
+static u64[4] w4
+static P ps
+static f64 fl
+static u32[3] t3
+static u8[1] d
+fn main() {
+    u64 va = a
+    u64 vb = b
+    u64 vw = w
+    u64 vc = c
+    u64 vw4 = w4
+    u64 vps = ps
+    u64 vt3 = t3
+    u64 vd = d
+    u64 all = va | vb | vw | vc | vw4 | vps | vt3 | vd
+    if (all & 7) != 0 { exit(1) }
+    if vb - va != 24 || vw - va != 32 || vc - va != 40 || vw4 - va != 48 { exit(2) }
+    if vps - va != 80 || vt3 - va != 104 || vd - va != 120 { exit(3) }
+    // A scalar has no address to print, so find s1 by its value: it must be
+    // the slot right after a (offset 8) -- an array-only check cannot see a
+    // misplaced scalar, because the next array rounds up again.
+    s1 = 0x0123456789ABCDEF
+    u64 i = 0
+    u64 pos = 99
+    while i < 24 { if load64(va + i) == 0x0123456789ABCDEF { pos = i } i = i + 1 }
+    if pos != 8 { exit(4) }
+    // a string before the static block moves it unless the pad is there
+    u64 str = "abc"
+    if load8(str) != 97 { exit(5) }
+    exit(0)
+}
+K3EOF
+for K3_A in x86_64 arm64; do
+    for K3_M in ir legacy; do
+        K3_L=""; [ $K3_M = legacy ] && K3_L=--legacy
+        TOTAL=$((TOTAL + 1)); rm -f $K3_D/rt
+        K3_Q=""; if [ $K3_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then K3_Q=$(qemu_bin aarch64); fi
+        if [ $K3_A = arm64 ] && [ "$(uname -m)" != aarch64 ] && [ -z "$K3_Q" ]; then skip_row static_u64_naturally_aligned_run_${K3_A}_$K3_M "needs qemu-aarch64"; continue; fi
+        if [ $K3_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row static_u64_naturally_aligned_run_${K3_A}_$K3_M "needs an x86_64 host"; continue; fi
+        ( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K3_A --target=linux $K3_L rt.kr -o rt > /dev/null 2>&1 )
+        if [ -f $K3_D/rt ]; then timeout -k 5 60 $K3_Q $K3_D/rt; K3_RC=$?; else K3_RC=build; fi
+        if [ "$K3_RC" = 0 ]; then PASS=$((PASS + 1)); echo "  static_u64_naturally_aligned_run_${K3_A}_$K3_M: PASS"
+        else echo "FAIL: static_u64_naturally_aligned_run_${K3_A}_$K3_M (exit $K3_RC: 1 = an address not 8-aligned, 2/3 = a gap moved, 4 = the scalar s1 is not at a+8)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# The refusals (#334, #352): rc 1, the message, no artifact.
+k3_refuses() {   # $1 row, $2 message substring, rest = flags
+    local row=$1 pat=$2; shift 2
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/r.bin
+    local out st; out=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o r.bin 2>&1 ); st=$?
+    if [ $st = 1 ] && grep -qF -- "$pat" <<< "$out" && [ ! -f $K3_D/r.bin ]; then PASS=$((PASS + 1)); echo "  $row: PASS"
+    else echo "FAIL: $row (exit=$st, artifact=$([ -f $K3_D/r.bin ] && echo yes || echo no), out=$(head -1 <<< "$out" | cut -c1-160))"; FAIL=$((FAIL + 1)); fi
+}
+k3_accepts() {   # $1 row, rest = flags
+    local row=$1; shift
+    TOTAL=$((TOTAL + 1)); rm -f $K3_D/r.bin
+    local out st; out=$( cd $K3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" mk.kr -o r.bin 2>&1 ); st=$?
+    if [ $st = 0 ] && [ -f $K3_D/r.bin ]; then PASS=$((PASS + 1)); echo "  $row: PASS"
+    else echo "FAIL: $row (exit=$st, out=$(grep -m1 error <<< "$out" | cut -c1-160))"; FAIL=$((FAIL + 1)); fi
+}
+K3_LA="must be a multiple of 8 on x86_64"
+k3_refuses image_x86_64_load_addr_unaligned_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100004
+k3_refuses image_x86_64_load_addr_unaligned_stub_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100004 --stack-top=0x90000
+k3_refuses image_x86_64_load_addr_odd_refused "$K3_LA" --arch=x86_64 --target=none --emit=image --load-addr=0x100001
+k3_accepts image_x86_64_load_addr_8_aligned_accepted --arch=x86_64 --target=none --emit=image --load-addr=0x100008
+k3_refuses fatimage_x86_64_load_addr_unaligned_refused "--load-addr=x86_64: must be a multiple of 8" --target=none --arch=x86_64,arm64 --emit=fatimage --load-addr=x86_64:0x400004
+k3_refuses fatimage_x86_64_stack_top_unaligned_refused "--stack-top=x86_64: must be 16-byte aligned" --target=none --arch=x86_64,arm64 --emit=fatimage --stack-top=x86_64:0x3f0008
+k3_accepts image_x86_64_stack_top_16_aligned_accepted --arch=x86_64 --target=none --emit=image --load-addr=0x100000 --stack-top=0x90000
+# cli_help_bare_alignment_rules: --help states the x86_64 rules, and no
+# message or help line keeps the stale "any address" / "never embedded" /
+# "accepts any alignment" wording (FT-K3 review).
+TOTAL=$((TOTAL + 1)); K3_BAD=""
+grep -- '--load-addr=<addr>' "$HD_HELP" | grep -qF 'x86_64: a multiple of 8' || K3_BAD="$K3_BAD --load-addr line lacks the x86_64 multiple-of-8 rule;"
+grep -- '--stack-top=<addr>' "$HD_HELP" | grep -qF 'arm64, x86 and x86_64: 16-byte aligned' || K3_BAD="$K3_BAD --stack-top line lacks the 16-byte rule;"
+grep -- '--stack-top=<addr>' "$HD_HELP" | grep -qF 'except the 16-byte alignment' || K3_BAD="$K3_BAD --stack-top line keeps 'NONE of the x86_64 rules' for --reset-vector;"
+grep -- '--reset-vector ' "$HD_HELP" | grep -qF -- '--stack-top= (16-byte aligned)' || K3_BAD="$K3_BAD --reset-vector line lacks the 16-byte rule;"
+K3_ST=$(cat "$DIR/../src/main.kr" "$HD_HELP" | grep -cE 'boots? at any address|never embedded in the bytes|x86_64 accepts any alignment|validated \(arm64: 4096-aligned\) and reported, never embedded')
+[ "$K3_ST" = 0 ] || K3_BAD="$K3_BAD $K3_ST stale-wording lines remain in src/main.kr or --help;"
+if [ -z "$K3_BAD" ]; then PASS=$((PASS + 1)); echo "  cli_help_bare_alignment_rules: PASS"
+else echo "FAIL: cli_help_bare_alignment_rules ($K3_BAD)"; FAIL=$((FAIL + 1)); fi
+# lang_doc_static_alignment_rule: section 10 states the rule.
+TOTAL=$((TOTAL + 1))
+K3_S10=$(awk '/^## 10\. /{s=1} /^## 11\. /{s=0} s' "$HD_DOC")
+if grep -qF 'Every static begins at a multiple of 8 bytes in memory' <<< "$K3_S10" && grep -qF 'Struct fields are' <<< "$K3_S10" \
+   && grep -qF 'must be a multiple of 8 on x86_64' <<< "$K3_S10"; then PASS=$((PASS + 1)); echo "  lang_doc_static_alignment_rule: PASS"
+else echo "FAIL: lang_doc_static_alignment_rule (section 10 does not state the static alignment rule, the packed-field caveat and the x86_64 --load-addr rule)"; FAIL=$((FAIL + 1)); fi
+rm -rf $K3_D
+
+# --- FT-K4 (#336): a plain read in a loop is performed on every iteration
+# (LANGUAGE.md section 12, "Plain reads in loops"). Measured at 8a55d7fa:
+# LICM hoists no load of any kind, CSE merges only scalar-static reads in one
+# basic block, the AST inliner expands single-return helpers (`ready()`)
+# before every backend and the read stays in the loop. The structural and
+# runtime rows are guards: a scratch compiler whose LICM may hoist loads (ops
+# 30, 77) turns the IR rows red (spin_brk/spin_loop hoisted; the runtime
+# spin hangs), one that also keeps the optimizer under --O0 turns the o0
+# rows red, and one where static_load is not CSE-pure turns the cse rows red
+# (the proofs are recorded with the task). The --legacy rows are declared
+# guards: the legacy code generator has no optimizer to mutate.
+K4_D=$SUITE_TMP/k4; rm -rf $K4_D; mkdir -p $K4_D
+cat > $K4_D/spin.kr <<'K4EOF'
+static u64 flag = 0
+static u64[1] fa
+fn spin_static() -> u64 {
+    u64 n = 0
+    while flag == 0 { n = n + 1 }
+    return n
+}
+fn spin_arr() -> u64 {
+    u64 n = 0
+    while fa[0] == 0 { n = n + 1 }
+    return n
+}
+fn spin_load64(u64 p) -> u64 {
+    u64 n = 0
+    while load64(p) == 0 { n = n + 1 }
+    return n
+}
+fn spin_deref(u64 p) -> u64 {
+    u64 n = 0
+    u64 v = 0
+    unsafe { *(p as u64) -> v }
+    while v == 0 { unsafe { *(p as u64) -> v }  n = n + 1 }
+    return n
+}
+fn get(u64 p) -> u64 { return load64(p) }
+fn spin_call(u64 p) -> u64 {
+    u64 n = 0
+    while get(p) == 0 { n = n + 1 }
+    return n
+}
+fn spin_empty(u64 p) {
+    while load64(p) == 0 { }
+}
+fn spin_static_empty() {
+    while flag == 0 { }
+}
+fn ready() -> u64 { return flag }
+fn notready() -> u64 { return flag == 0 }
+fn spin_inl() -> u64 {
+    u64 n = 0
+    while ready() == 0 { n = n + 1 }
+    return n
+}
+fn spin_inl2() {
+    while notready() { }
+}
+fn spin_brk() -> u64 {
+    u64 n = 0
+    while 1 {
+        if flag != 0 { break }
+        n = n + 1
+    }
+    return n
+}
+fn spin_loop() -> u64 {
+    u64 n = 0
+    loop {
+        if flag != 0 { return n }
+        n = n + 1
+    }
+    return n
+}
+fn spin_two() -> u64 {
+    u64 a = flag
+    u64 n = 0
+    while flag == a { n = n + 1 }
+    return n
+}
+fn main() {
+    u64 p = fa
+    spin_empty(p)
+    spin_static_empty()
+    spin_inl2()
+    exit(spin_static() + spin_arr() + spin_load64(p) + spin_deref(p) + spin_call(p) + spin_inl() + spin_brk() + spin_loop() + spin_two())
+}
+K4EOF
+K4_FNS="spin_static spin_arr spin_load64 spin_deref spin_call:call spin_empty spin_static_empty spin_inl spin_inl2 spin_brk spin_loop spin_two"
+for K4_A in x86_64 arm64; do
+    for K4_M in ir o0 legacy; do
+        K4_F=""; [ $K4_M = o0 ] && K4_F=--O0; [ $K4_M = legacy ] && K4_F=--legacy
+        TOTAL=$((TOTAL + 1)); rm -f $K4_D/s.s
+        if ! command -v python3 > /dev/null 2>&1; then skip_row spin_loop_plain_read_reloaded_${K4_A}_$K4_M "needs python3"; continue; fi
+        ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux $K4_F --emit=asm spin.kr -o s.s > /dev/null 2>&1 )
+        K4_O=$(python3 -I -B "$DIR/helpers/spin_reload_check.py" $K4_A $K4_D/s.s $K4_FNS 2>&1); K4_RC=$?
+        if [ $K4_RC = 0 ]; then PASS=$((PASS + 1)); echo "  spin_loop_plain_read_reloaded_${K4_A}_$K4_M: PASS (12 spin shapes keep their read in the loop)"
+        else echo "FAIL: spin_loop_plain_read_reloaded_${K4_A}_$K4_M (rc=$K4_RC: $(grep -v '^ok' <<< "$K4_O" | tr '\n' ' ' | cut -c1-300))"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# spin_loop_plain_read_terminates_<arch>: the read really is redone. A child
+# (fork; arm64 clone(SIGCHLD)) stores 1 into a MAP_SHARED page after 50 ms;
+# the parent spins on a plain load64 in the loop BODY (the shape LICM could
+# hoist) and exits 42 only after it has seen the store. Hoisted: it hangs.
+k4_term_src() {
+    local mm=9 fk='syscall_raw(57, 0, 0, 0, 0, 0, 0)' ns=35
+    [ "$1" = arm64 ] && { mm=222; fk='syscall_raw(220, 17, 0, 0, 0, 0, 0)'; ns=101; }
+    cat <<KR
+static u64[2] ts
+fn main() {
+    u64 p = syscall_raw($mm, 0, 4096, 3, 33, 0xFFFFFFFFFFFFFFFF, 0)
+    if p > 0xFFFFFFFFFFFFF000 { exit(3) }
+    store64(p, 0)
+    u64 pid = $fk
+    if pid == 0 {
+        ts[0] = 0
+        ts[1] = 50000000
+        syscall_raw($ns, ts, 0, 0, 0, 0, 0)
+        store64(p, 1)
+        exit(0)
+    }
+    if pid > 0xFFFFFFFFFFFFF000 { exit(4) }
+    u64 n = 0
+    loop {
+        if load64(p) != 0 { break }
+        n = n + 1
+    }
+    if load64(p) != 1 { exit(5) }
+    exit(42)
+}
+KR
+}
+for K4_A in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1)); rm -f $K4_D/t
+    K4_Q=""
+    if [ $K4_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then
+        K4_Q=$(qemu_bin aarch64)
+        [ -n "$K4_Q" ] || { skip_row spin_loop_plain_read_terminates_$K4_A "needs qemu-aarch64"; continue; }
+    fi
+    if [ $K4_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row spin_loop_plain_read_terminates_$K4_A "needs an x86_64 host"; continue; fi
+    k4_term_src $K4_A > $K4_D/t.kr
+    ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux t.kr -o t > /dev/null 2>&1 )
+    if [ -f $K4_D/t ]; then timeout -k 5 20 $K4_Q $K4_D/t; K4_RC=$?; else K4_RC=build; fi
+    if [ "$K4_RC" = 42 ]; then PASS=$((PASS + 1)); echo "  spin_loop_plain_read_terminates_$K4_A: PASS (the spin saw the other process's store)"
+    else echo "FAIL: spin_loop_plain_read_terminates_$K4_A (exit $K4_RC; 124 = the spin never saw the store, i.e. the read was hoisted)"; FAIL=$((FAIL + 1)); fi
+done
+# cse_static_read_merged_in_block_<arch> / cse_static_read_merged_across_
+# inlined_call_<arch>: pin the "may be merged" half of the rule, so a change
+# to it is visible. two_static reads `flag` twice in one block -> one read;
+# two_inl reads flag, calls peek() (other) and ready() (flag), both inlined
+# -> one read of flag and one of other.
+cat > $K4_D/c.kr <<'K4EOF'
+static u64 flag = 0
+static u64 other = 0
+fn ready() -> u64 { return flag }
+fn peek() -> u64 { return other }
+fn two_static() -> u64 {
+    u64 a = flag
+    u64 b = flag
+    return a + b
+}
+fn two_inl() -> u64 {
+    u64 a = flag
+    u64 x = peek()
+    u64 b = ready()
+    return a + b + x
+}
+fn main() { exit(two_static() + two_inl()) }
+K4EOF
+for K4_A in x86_64 arm64; do
+    rm -f $K4_D/c.s
+    ( cd $K4_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$K4_A --target=linux --emit=asm c.kr -o c.s > /dev/null 2>&1 )
+    for K4_P in "cse_static_read_merged_in_block_$K4_A|two_static:reads=1" "cse_static_read_merged_across_inlined_call_$K4_A|two_inl:reads=2"; do
+        TOTAL=$((TOTAL + 1))
+        if ! command -v python3 > /dev/null 2>&1; then skip_row ${K4_P%%|*} "needs python3"; continue; fi
+        K4_O=$(python3 -I -B "$DIR/helpers/spin_reload_check.py" $K4_A $K4_D/c.s ${K4_P#*|} 2>&1); K4_RC=$?
+        if [ $K4_RC = 0 ]; then PASS=$((PASS + 1)); echo "  ${K4_P%%|*}: PASS (${K4_O#ok: })"
+        else echo "FAIL: ${K4_P%%|*} (rc=$K4_RC: $K4_O)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# lang_doc_spin_loop_rule: section 12 states the rule, section 11 points to it.
+TOTAL=$((TOTAL + 1))
+K4_S12=$(awk '/^## 12\. /{s=1} /^## 13\. /{s=0} s' "$DIR/../docs/LANGUAGE.md")
+K4_S11=$(awk '/^## 11\. /{s=1} /^## 12\. /{s=0} s' "$DIR/../docs/LANGUAGE.md")
+if grep -qF 'A plain read is re-executed on every loop iteration' <<< "$K4_S12" \
+   && grep -qF 'A call to a function the compiler inlines does not separate reads' <<< "$K4_S12" \
+   && grep -qF 'atomic_load' <<< "$K4_S12" && grep -qF 'Plain reads in loops' <<< "$K4_S11"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_spin_loop_rule: PASS"
+else echo "FAIL: lang_doc_spin_loop_rule (section 12 does not state the plain-read loop rule and its inlining carve-out, or section 11 does not point to it)"; FAIL=$((FAIL + 1)); fi
+rm -rf $K4_D
 
 # 4. THE --image-header HONESTY TEXT IS A DELIVERABLE, SO IT IS GUARDED
 #    (sub-project C, final review, I7).
@@ -29703,8 +32355,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5150 and arm64 through the one at
-# :4005 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5519 and arm64 through the one at
+# src/main.kr:5534 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -29742,7 +32394,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:8648) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9408) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -30285,6 +32937,86 @@ PVEOF
     fi
     rm -f "$PV_D/hb.out"
 done
+
+# --- FT-S3 (#335): std/heap_bump.kr on one CPU, hosted, every backend: the
+# block addresses, heap_bump_used(), 16-byte alignment, and the halt reasons.
+# The success path imports the REAL module. The halt checks use a copy the row
+# generates from the real file with exactly one edit -- heap_bump_halt's
+# `loop { }` turned into `exit(100 + reason)` -- so the tested code cannot
+# drift from the module (exit 2 unless that edit applied exactly once).
+# Guards at 8a55d7fa (the plain bump is right on one CPU); with the CAS bump
+# they are also the regression rows of #351 (x86_64 IR atomic_cas through a
+# spilled pointer swapped through the expected value; before F1 the reviewer's
+# shape crashed, exit 139, unless the CAS sat in its own function), now that
+# alloc() calls atomic_cas directly.
+S3_D=$SUITE_TMP/s3; rm -rf $S3_D; mkdir -p $S3_D/std
+cp "$DIR/../std/heap_bump.kr" $S3_D/std/heap_bump.kr
+S3_N=$(grep -c '^    loop { }$' "$DIR/../std/heap_bump.kr")
+sed 's/^    loop { }$/    exit(100 + reason)/' "$DIR/../std/heap_bump.kr" > $S3_D/std/heap_bump_exit.kr
+cat > $S3_D/ok.kr <<'S3EOF'
+import "std/heap_bump.kr"
+static u8[512] buf
+fn main() {
+    u64 base = buf
+    base = (base + 15) & 0xFFFFFFFFFFFFFFF0
+    heap_bump_init(base, 0x100)
+    u64 a = alloc(1)
+    u64 b = alloc(16)
+    u64 c = alloc(17)
+    u64 d = alloc(0)
+    if a != base { exit(1) }
+    if b != base + 0x10 { exit(2) }
+    if c != base + 0x20 { exit(3) }
+    if d != base + 0x40 { exit(4) }
+    if heap_bump_used() != 0x50 { exit(5) }
+    if heap_bump_remaining() != 0xb0 { exit(6) }
+    if ((a | b | c | d) & 15) != 0 { exit(7) }
+    u64 e = alloc(0xb0)
+    if e != base + 0x50 { exit(8) }
+    if heap_bump_remaining() != 0 { exit(10) }
+    exit(9)
+}
+S3EOF
+sed 's#^import "std/heap_bump.kr"$#import "std/heap_bump_exit.kr"#' $S3_D/ok.kr | sed 's/^    exit(9)$/    u64 f = alloc(1)\n    exit(11)/' > $S3_D/full.kr
+cat > $S3_D/uninit.kr <<'S3EOF'
+import "std/heap_bump_exit.kr"
+fn main() {
+    u64 p = alloc(8)
+    exit(12)
+}
+S3EOF
+for S3_A in x86_64 arm64; do
+    for S3_M in ir legacy; do
+        S3_R=heap_bump_hosted_single_cpu_${S3_A}_$S3_M
+        TOTAL=$((TOTAL + 1))
+        S3_L=""; [ $S3_M = legacy ] && S3_L=--legacy
+        S3_Q=""
+        if [ $S3_A = arm64 ] && [ "$(uname -m)" != aarch64 ]; then
+            S3_Q=$(qemu_bin aarch64); [ -n "$S3_Q" ] || { skip_row $S3_R "needs qemu-aarch64"; continue; }
+        fi
+        if [ $S3_A = x86_64 ] && [ "$(uname -m)" != x86_64 ]; then skip_row $S3_R "needs an x86_64 host"; continue; fi
+        if [ "$S3_N" != 1 ]; then echo "FAIL: $S3_R (std/heap_bump.kr has $S3_N 'loop { }' lines, want exactly 1 -- the halt copy cannot be generated)"; FAIL=$((FAIL + 1)); continue; fi
+        S3_BAD=""
+        for S3_P in ok:9 full:102 uninit:101; do
+            rm -f $S3_D/t
+            ( cd $S3_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$S3_A --target=linux $S3_L ${S3_P%%:*}.kr -o t > t.log 2>&1 )
+            if [ -f $S3_D/t ]; then timeout -k 5 30 $S3_Q $S3_D/t; S3_RC=$?; else S3_RC="build($(grep -m1 error $S3_D/t.log | cut -c1-80))"; fi
+            [ "$S3_RC" = "${S3_P#*:}" ] || S3_BAD="$S3_BAD ${S3_P%%:*}: exit $S3_RC want ${S3_P#*:};"
+        done
+        if [ -z "$S3_BAD" ]; then PASS=$((PASS + 1)); echo "  $S3_R: PASS (addresses, used, alignment; exhaustion halts with reason 2, use before init with reason 1)"
+        else echo "FAIL: $S3_R ($S3_BAD exit 1-10 = which check: see the row source)"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# heap_bump_halt_first_reason_kept: the module keeps ONE `loop { }` (boot leg
+# L3 locates the halt by the image's unique self-branch) and the halt records
+# the first reason with atomic_cas, so CPUs halting together leave one
+# consistent (reason, request) pair. Red at 8a55d7fa: a plain store.
+TOTAL=$((TOTAL + 1))
+S3_H=$(awk '/^fn heap_bump_halt\(/{s=1} s{print} s && /^}/{exit}' "$DIR/../std/heap_bump.kr")
+if [ "$S3_N" = 1 ] && grep -qF 'atomic_cas(heap_bump_fail_reason, 0, reason)' <<< "$S3_H" && grep -qF 'loop { }' <<< "$S3_H"; then
+    PASS=$((PASS + 1)); echo "  heap_bump_halt_first_reason_kept: PASS"
+else echo "FAIL: heap_bump_halt_first_reason_kept (want exactly one 'loop { }', inside heap_bump_halt, and the reason recorded by atomic_cas(heap_bump_fail_reason, 0, reason); loop lines: $S3_N)"; FAIL=$((FAIL + 1)); fi
+rm -rf $S3_D
 
 # Both providers in one program: a UART for output and a bump heap for
 # storage is the shape a real bare-metal program has, and nothing about
@@ -31004,13 +33736,13 @@ fi
 # claimed every site. Three live wrong lengths sat behind that blind spot the
 # whole time, all in the --emit=asm listing writer, which writes to an opened
 # file rather than to stdout/stderr:
-#   main.kr:1952  "; KernRift assembly listing\n" declared 27, real 28 -- the
-#                 listing header lost its newline and ran straight into
-#                 "; Architecture: x86_64". Observed on the wire.
-#   main.kr:2587  "           mfence"            declared 18, real 17 -- a NUL
-#                 byte after every disassembled mfence.
-#   main.kr:2696  "...          lock ..."        declared 20, real 21 -- the
-#                 lock-prefix line lost its last ".".
+#   main.kr:903 at be885c6c   "; KernRift assembly listing\n" declared 27, real 28 -- the
+#                             listing header lost its newline and ran straight
+#                             into "; Architecture: x86_64". Observed on the wire.
+#   main.kr:1461 at be885c6c  "           mfence"            declared 18, real 17 -- a NUL
+#                             byte after every disassembled mfence.
+#   main.kr:1535 at be885c6c  "...          lock ..."        declared 20, real 21 -- the
+#                             lock-prefix line lost its last ".".
 # A guard whose scope is narrower than its comment is worse than no guard: it
 # reads as coverage. Two lessons are wired in below rather than written down.
 #
@@ -32373,9 +35105,9 @@ rm -rf "$LKM_DIR"
 # Discriminating mutation: change any one of the four strings, or add a
 # CHANGELOG heading without bumping them, and this fails.
 #
-# The one exception is the release being written: while 2.11.1 is under way
-# the CHANGELOG opens with `## v2.11.1 (unreleased)` (exactly that suffix)
-# and the binaries still say 2.11.0. Such a heading names no released
+# The one exception is the release being written: while 2.13.0 is under way
+# the CHANGELOG opens with `## v2.13.0 (unreleased)` (exactly that suffix)
+# and the binaries still say 2.12.1. Such a heading names no released
 # version, so the rows check the first heading WITHOUT the suffix -- but only
 # in this shape, and anything else fails all three rows with the reason:
 #   - the `(unreleased)` heading must be the FIRST version heading;
@@ -32445,7 +35177,7 @@ fi
 # Measured 2026-08-17: 72 citations had drifted, uniformly -8 across ir.kr and
 # +8/+72/+94 in three regions of codegen.kr, while every manifest entry still
 # resolved and this suite stayed green. The doc claimed `tok_text_eq()` was at
-# codegen.kr:1467, which is `str_len = str_len + 1`.
+# a codegen.kr line that held `str_len = str_len + 1`.
 #
 # This row stays as the simplest, independent form of that check (the first
 # number of each citation only). ir_reference_citations above now runs the
@@ -32508,6 +35240,7 @@ else
         printf "\turl = %s\n" "$url"
         for a in "${arch[@]}"; do printf "\tarch = %s\n" "$a"; done
         for l in "${license[@]}"; do printf "\tlicense = %s\n" "$l"; done
+        for d in "${depends[@]}"; do printf "\tdepends = %s\n" "$d"; done
         for pr in "${provides[@]}"; do printf "\tprovides = %s\n" "$pr"; done
         for o in "${options[@]}"; do printf "\toptions = %s\n" "$o"; done
         for x in "${source_x86_64[@]}"; do printf "\tsource_x86_64 = %s\n" "$x"; done
@@ -32526,6 +35259,485 @@ else
     fi
 fi
 
+# --- packaging (#395): the .deb build, the apt repo check, the wrapper layout in every POSIX channel ---
+# build-deb.sh --local runs on a stub dist/: the host-arch slot holds the compiler binary (it must report the version) and
+# a distinct stand-in for kr-bin; the other arch's slot holds 64-byte ELF headers with that arch's e_machine
+# (the build reads only e_machine there). update-apt-repo.sh --check-only then runs on fixture repos made
+# from those packages: a good one and one per refusal, each read-only and with a gpg / curl on PATH that
+# record a call and fail. No row signs, downloads or writes outside SUITE_TMP.
+# One function, so its working names stay local and no suite global is clobbered; the counters are global.
+pkr_rows() {
+local a b d f k l n o p r t u v w x kv k0 k1 leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
+PKR="$SUITE_TMP/pkgrows"; mkdir -p "$PKR"
+PKR_ROOT="$(cd "$DIR/.." && pwd)"
+PKR_DEB="$PKR_ROOT/packaging/deb/build-deb.sh"; PKR_APT="$PKR_ROOT/packaging/deb/update-apt-repo.sh"
+PKR_WHY=""
+for t in dpkg-deb dpkg; do command -v "$t" > /dev/null 2>&1 || PKR_WHY="${PKR_WHY:-no $t on this host}"; done
+case "$(uname -m)" in
+    x86_64) PKR_HX=x86_64; PKR_OX=arm64; PKR_OM='\267' ;;
+    aarch64|arm64) PKR_HX=arm64; PKR_OX=x86_64; PKR_OM='\076' ;;
+    *) PKR_WHY="${PKR_WHY:-host $(uname -m) is neither x86_64 nor aarch64}" ;;
+esac
+# the compiler binary itself: under `make test` $KRC is the build/krc-test wrapper script, not an ELF
+PKR_K="${KRC_RAW:-$KRC}"
+PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+# PATH shims: gpg / gpgv / curl that record the call and fail (check-only must need none of them)
+mkdir -p "$PKR/shim"
+for t in gpg gpgv curl; do printf '#!/bin/sh\ntouch "%s/called.%s"\nexit 1\n' "$PKR" "$t" > "$PKR/shim/$t"; chmod +x "$PKR/shim/$t"; done
+pkr_called() { ls "$PKR"/called.* 2> /dev/null | sed 's|.*/called\.||' | tr '\n' ' '; }
+pkr_stub() {   # <e_machine as a printf octal escape> <tag>: a 64-byte ELF64 header, then the tag
+    { printf '\177ELF\002\001\001'; head -c 11 /dev/zero; printf "$1\000"; head -c 44 /dev/zero; printf '%s' "$2"; }
+}
+PKR_D="$PKR/dist"; PKR_BRC=1; PKR_BCALLED=""
+if [ -z "$PKR_WHY" ]; then
+    mkdir -p "$PKR_D" "$PKR/out"
+    cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
+    { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
+    pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
+    chmod +x "$PKR_D"/*
+    if [ "$(head -c 4 "$PKR_K" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
+        # never a fallback to some build/ compiler: the rows fail, saying why
+        echo "no bare compiler binary: KRC_RAW is unset and \$KRC ($PKR_K) is not an ELF" > "$PKR/build.err"
+        : > "$PKR/build.out"
+    else
+    (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
+    PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
+    fi
+fi
+PKR_L_amd64="$PKR/out/kernrift_${PKR_VER}_amd64_local.deb"; PKR_L_arm64="$PKR/out/kernrift_${PKR_VER}_arm64_local.deb"
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_control_provides "$PKR_WHY"
+else
+    pkr_bad=""
+    [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"
+    [ -n "$pkr_bad" ] || [ -z "$PKR_BCALLED" ] || pkr_bad="build-deb.sh --local called: $PKR_BCALLED(a local build downloads nothing)"
+    for a in amd64 arm64; do
+        [ -n "$pkr_bad" ] && break
+        f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
+        [ -f "$f" ] || { pkr_bad="no $(basename "$f")"; break; }
+        for kv in "Package=kernrift" "Version=$PKR_VER" "Architecture=$a" "Provides=krc, kr" "Depends=bash" "X-KernRift-Build=local"; do
+            got=$(dpkg-deb -f "$f" "${kv%%=*}")
+            [ "$got" = "${kv#*=}" ] || { pkr_bad="$a: ${kv%%=*} is '$got', want '${kv#*=}'"; break; }
+        done
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  deb_control_provides: PASS (both --local packages: Provides krc, kr; Depends bash; X-KernRift-Build local)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_control_provides ($pkr_bad)"; fi
+fi
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_layout_kr_wrapper "$PKR_WHY"
+else
+    pkr_bad=""; pkr_nstd=$(ls "$PKR_ROOT"/std/*.kr | wc -l)
+    for p in amd64:x86_64 arm64:arm64; do
+        a=${p%%:*}; x="$PKR/x_$a"; f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
+        rm -rf "$x"; dpkg-deb -x "$f" "$x" 2> /dev/null || { pkr_bad="$a: cannot extract $(basename "$f")"; break; }
+        cmp -s "$x/usr/bin/kr" "$PKR_ROOT/packaging/kr.sh" || { pkr_bad="$a: usr/bin/kr is not packaging/kr.sh"; break; }
+        cmp -s "$x/usr/bin/kr-bin" "$PKR_D/kr-linux-${p#*:}" || { pkr_bad="$a: usr/bin/kr-bin is not kr-linux-${p#*:}"; break; }
+        cmp -s "$x/usr/bin/krc" "$PKR_D/krc-linux-${p#*:}" || { pkr_bad="$a: usr/bin/krc is not krc-linux-${p#*:}"; break; }
+        for b in krc kr-bin kr; do [ -x "$x/usr/bin/$b" ] || pkr_bad="$a: usr/bin/$b is not executable"; done
+        n=$(ls "$x/usr/share/kernrift/std/"*.kr 2> /dev/null | wc -l)
+        [ "$n" = "$pkr_nstd" ] || pkr_bad="${pkr_bad:-$a: $n std modules, the tree has $pkr_nstd}"
+        for d in LICENSE NOTICE; do [ -f "$x/usr/share/doc/kernrift/$d" ] || pkr_bad="${pkr_bad:-$a: no usr/share/doc/kernrift/$d}"; done
+        [ -z "$pkr_bad" ] || break
+    done
+    # the host package's wrapper runs the kr-bin beside it (here the stand-in, the compiler: it prints the version)
+    if [ -z "$pkr_bad" ]; then
+        hx="$PKR/x_amd64"; [ "$PKR_HX" = arm64 ] && hx="$PKR/x_arm64"
+        out=$(timeout -k 5 30 "$hx/usr/bin/kr" --version 2>&1)
+        printf '%s' "$out" | grep -q "$PKR_VER" || pkr_bad="the host package's usr/bin/kr --version did not run kr-bin: '$out'"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  deb_layout_kr_wrapper: PASS (both arches: kr = kr.sh, kr-bin = the runner, krc; $pkr_nstd std modules; the wrapper runs kr-bin)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_layout_kr_wrapper ($pkr_bad)"; fi
+fi
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row deb_arch_check_refuses "$PKR_WHY"
+else
+    # an x86-64 binary (e_machine 62) in the arm64 slot: refused, and no package of either arch written
+    mkdir -p "$PKR/dist2" "$PKR/out2"; cp "$PKR_D"/* "$PKR/dist2/"
+    cp "$PKR_D/krc-linux-x86_64" "$PKR/dist2/krc-linux-arm64"
+    (cd "$PKR/out2" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR/dist2" "$PKR_VER") > /dev/null 2> "$PKR/build2.err"; rc=$?
+    left=$(ls "$PKR/out2" | tr '\n' ' ')
+    if [ "$rc" != 0 ] && grep -q "arm64: usr/bin/krc is not an ELF for arm64 (e_machine 62, want 183)" "$PKR/build2.err" && [ -z "$left" ]; then
+        PASS=$((PASS + 1)); echo "  deb_arch_check_refuses: PASS (x86-64 krc in the arm64 slot refused; no package written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: deb_arch_check_refuses (rc=$rc; left: '$left'; $(head -1 "$PKR/build2.err"))"; fi
+fi
+
+# ---- the apt repo check ----
+pkr_reldeb() {   # <local .deb> <out .deb> [Version]: the package without its local marker (what a release builds)
+    local u="$PKR/unpack"; rm -rf "$u"
+    dpkg-deb -R "$1" "$u" && sed -i '/^X-KernRift-Build:/d' "$u/DEBIAN/control" \
+        && { [ -z "${3:-}" ] || sed -i "s/^Version: .*/Version: $3/" "$u/DEBIAN/control"; } \
+        && dpkg-deb --build --root-owner-group "$u" "$2" > /dev/null
+    local rc=$?; rm -rf "$u"; return $rc
+}
+pkr_index() {   # <repo>: Packages, Packages.gz, Release (the live header) over every debs/*.deb (no dpkg-scanpackages)
+    ( cd "$1" && for f in debs/*.deb; do
+          dpkg-deb -f "$f" Package Version Architecture
+          printf 'Filename: %s\nSize: %s\nSHA256: %s\n\n' "$f" "$(stat -c %s "$f")" "$(sha256sum < "$f" | cut -d' ' -f1)"
+      done > Packages && gzip -9cn Packages > Packages.gz \
+      && { printf 'Origin: KernRift\nLabel: KernRift\nSuite: stable\nCodename: stable\nArchitectures: amd64 arm64\nComponents: main\n'
+           printf 'Date: %s\n' "$(date -R -u)"
+           for alg in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum SHA512:sha512sum; do
+             echo "${alg%%:*}:"
+             for f in Packages Packages.gz; do printf ' %s %16d %s\n' "$(${alg#*:} < $f | cut -d' ' -f1)" "$(stat -c %s $f)" "$f"; done
+           done; } > Release )
+}
+pkr_snap() {   # every path, its size, mtime and content (not its mode: pkr_check toggles that)
+    (cd "$1" && find . -printf '%p %s %T@\n' | LC_ALL=C sort; find . -type f | LC_ALL=C sort | xargs sha256sum) 2>&1 | sha256sum
+}
+pkr_check() {   # <repo> [SUMS] [rw]: --check-only, the repo read-only (unless rw), the shims on PATH -> PKR_RC, PKR_OUT
+    rm -f "$PKR"/called.*
+    [ "${3:-}" = rw ] || chmod -R a-w "$1"
+    PKR_OUT=$(PATH="$PKR/shim:$PATH" timeout -k 5 120 bash "$PKR_APT" --check-only --sums="${2:-$PKR/SUMS}" "$1" 2>&1); PKR_RC=$?
+    chmod -R u+w "$1"
+}
+PKR_G="$PKR/repo_good"; PKR_FWHY="$PKR_WHY"
+if [ -z "$PKR_FWHY" ]; then
+    mkdir -p "$PKR_G/debs"
+    { pkr_reldeb "$PKR_L_amd64" "$PKR_G/debs/kernrift_${PKR_VER}_amd64.deb" \
+      && pkr_reldeb "$PKR_L_arm64" "$PKR_G/debs/kernrift_${PKR_VER}_arm64.deb" && pkr_index "$PKR_G"; } \
+        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages"
+    (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
+fi
+pkr_fixture() {   # <name>: a copy of the good repo
+    rm -rf "$PKR/repo_$1"; cp -a "$PKR_G" "$PKR/repo_$1"
+}
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$PKR_WHY" ]; then skip_row apt_repo_check_passes_good_readonly "$PKR_WHY"
+elif [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_check_passes_good_readonly ($PKR_FWHY)"
+else
+    # read-only (the verdict needs no write access), then a writable copy (and still writes nothing)
+    pkr_bad=""
+    for leg in ro rw; do
+        r="$PKR_G"; [ $leg = rw ] && { pkr_fixture good_rw; r="$PKR/repo_good_rw"; }
+        s0=$(pkr_snap "$r"); pkr_check "$r" "$PKR/SUMS" $leg; s1=$(pkr_snap "$r"); called=$(pkr_called)
+        if [ "$PKR_RC" != 0 ] || ! printf '%s' "$PKR_OUT" | grep -q "check-only: OK (nothing written)" \
+           || ! printf '%s' "$PKR_OUT" | grep -q "binaries match the release's SHA256SUMS" || [ "$s0" != "$s1" ] || [ -n "$called" ]; then
+            pkr_bad="$leg: rc=$PKR_RC; called: '$called'; changed: $([ "$s0" = "$s1" ] && echo no || echo YES); $(printf '%s' "$PKR_OUT" | tail -1)"; break
+        fi
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_check_passes_good_readonly: PASS (read-only and writable fixture: no gpg / curl called, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_check_passes_good_readonly ($pkr_bad)"; fi
+fi
+
+# one fixture per refusal: <row> <defect command, run in the fixture> <the refusal it must print>
+pkr_refusal() {
+    local row="$1" mk="$2" want="$3" sums="${4:-$PKR/SUMS}" r="$PKR/repo_$1" called
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PKR_WHY" ]; then skip_row "$row" "$PKR_WHY"; return; fi
+    if [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $row ($PKR_FWHY)"; return; fi
+    pkr_fixture "$row"
+    (cd "$r" && eval "$mk") > /dev/null 2>&1 || { FAIL=$((FAIL + 1)); echo "FAIL: $row (FIXTURE: could not make the defect)"; return; }
+    pkr_check "$r" "$sums"; called=$(pkr_called)
+    if [ "$PKR_RC" = 1 ] && printf '%s' "$PKR_OUT" | grep -qF -- "$want" && [ -z "$called" ]; then
+        PASS=$((PASS + 1)); echo "  $row: PASS (refused: $want)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (rc=$PKR_RC, want 1 and '$want'; called: '$called'; got: $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1))"; fi
+}
+pkr_refusal apt_repo_check_refuses_missing_file \
+    'printf "Package: kernrift\nVersion: 0.0.1\nArchitecture: amd64\nFilename: debs/kernrift_0.0.1_amd64.deb\nSize: 1\nSHA256: %064d\n\n" 0 >> Packages' \
+    "lists debs/kernrift_0.0.1_amd64.deb, which does not exist"
+pkr_refusal apt_repo_check_refuses_size_mismatch \
+    'awk '"'"'/^Size:/ && !d {print "Size: " $2 + 1; d = 1; next} {print}'"'"' Packages > P && mv P Packages' \
+    "debs/kernrift_${PKR_VER}_amd64.deb Size "
+pkr_refusal apt_repo_check_refuses_sha_mismatch \
+    'awk '"'"'/^SHA256:/ && !d {printf "SHA256: %064d\n", 0; d = 1; next} {print}'"'"' Packages > P && mv P Packages' \
+    "SHA256 differs from the file"
+pkr_refusal apt_repo_check_refuses_missing_arch \
+    'rm debs/kernrift_'"$PKR_VER"'_arm64.deb && pkr_index .' \
+    "the newest version $PKR_VER has no arm64 package"
+pkr_refusal apt_repo_check_refuses_duplicate \
+    'cp debs/kernrift_'"$PKR_VER"'_amd64.deb debs/kernrift_'"$PKR_VER"'_zcopy.deb && pkr_index .' \
+    "duplicate (Package, Version, Architecture) = (kernrift, $PKR_VER, amd64)"
+pkr_refusal apt_repo_check_refuses_name_mismatch \
+    'pkr_reldeb "$PKR_L_amd64" debs/kernrift_0.0.8_amd64.deb 0.0.9 && pkr_index .' \
+    "its control says kernrift_0.0.9_amd64 -- the file name and the control disagree"
+pkr_refusal apt_repo_refuses_local_build \
+    'cp "$PKR_L_amd64" debs/ && pkr_index .' \
+    "kernrift_${PKR_VER}_amd64_local.deb: a local build (X-KernRift-Build: local)"
+[ -f "$PKR/SUMS" ] && awk 'NR == 1 {$1 = substr($1, 1, 63) (substr($1, 64) == "0" ? "1" : "0")} {print $1 "  " $2}' "$PKR/SUMS" > "$PKR/SUMS.bad"
+pkr_refusal apt_repo_check_refuses_sums_mismatch 'true' \
+    "usr/bin/krc is not the released krc-linux-x86_64" "$PKR/SUMS.bad"
+
+# ---- signing runs (need gpg): two throwaway keys, A in the fixture's LIVE keyring, B not ----
+# Every signing run gets GNUPGHOME=$PKR/gnupg and a curl shim serving the fixture SHA256SUMS and kr.sh; the
+# real gpg signs. The key check, the kr.sh check and three failures after staging are pinned; each failure
+# leaves every live metadata file byte-identical and no staging directory.
+PKR_GWHY=""
+for t in gpg gpgv gpgconf; do command -v "$t" > /dev/null 2>&1 || PKR_GWHY="${PKR_GWHY:-no $t on this host}"; done
+PKR_GH="$PKR/gnupg"; PKR_FA=""; PKR_FB=""
+if [ -z "$PKR_WHY$PKR_FWHY$PKR_GWHY" ]; then
+    mkdir -m 700 -p "$PKR_GH"
+    for k in A B; do
+        GNUPGHOME="$PKR_GH" timeout -k 5 60 gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-gen-key "KR Test $k <$k@kr-test.invalid>" ed25519 sign never > /dev/null 2>&1
+    done
+    PKR_FA=$(GNUPGHOME="$PKR_GH" gpg --batch --with-colons --list-secret-keys a@kr-test.invalid 2> /dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    PKR_FB=$(GNUPGHOME="$PKR_GH" gpg --batch --with-colons --list-secret-keys b@kr-test.invalid 2> /dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    if [ ${#PKR_FA} = 40 ] && [ ${#PKR_FB} = 40 ]; then
+        PKR_S="$PKR/repo_sign"; pkr_fixture sign
+        GNUPGHOME="$PKR_GH" gpg --batch --export "$PKR_FA" > "$PKR_S/kernrift-archive-keyring.gpg"
+        # with an armor Comment line, as a hand-placed file can have: a run that re-exported it would differ
+        GNUPGHOME="$PKR_GH" gpg --batch --armor --export "$PKR_FA" | sed '1a Comment: the live repository key' > "$PKR_S/kernrift-repo-public.asc"
+        for f in Release.gpg InRelease; do printf 'live %s\n' "$f" > "$PKR_S/$f"; done
+        cp "$PKR_ROOT/packaging/kr.sh" "$PKR/krsh_serve"
+        mkdir -p "$PKR/shim_sign"
+        printf '#!/bin/sh\no=""; u=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) o="$2"; shift ;; http*) u="$1" ;; esac; shift; done\ncase "$u" in\n  */SHA256SUMS) cp "%s" "$o" ;;\n  */packaging/kr.sh) cp "%s" "$o" ;;\n  *) exit 22 ;;\nesac\n' \
+            "$PKR/SUMS" "$PKR/krsh_serve" > "$PKR/shim_sign/curl"
+        chmod +x "$PKR/shim_sign/curl"
+    else PKR_GWHY="FIXTURE: gpg could not make the two throwaway keys (got '$PKR_FA' / '$PKR_FB')"; fi
+fi
+PKR_META="Packages Packages.gz Release Release.gpg InRelease kernrift-archive-keyring.gpg kernrift-repo-public.asc"
+pkr_meta() { (cd "$1" && sha256sum $PKR_META 2>&1); }
+pkr_sign() {   # <repo> <KEY> [extra shim dir]: a signing run -> PKR_RC, PKR_OUT
+    PKR_OUT=$(GNUPGHOME="$PKR_GH" PATH="${3:+$3:}$PKR/shim_sign:$PATH" timeout -k 5 120 bash "$PKR_APT" --key="$2" "$1" 2>&1); PKR_RC=$?
+}
+pkr_gate() {   # <row>: 0 when the signing fixtures exist, else counts the row as a skip / fail and returns 1
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PKR_WHY" ]; then skip_row "$1" "$PKR_WHY"; return 1; fi
+    if [ -n "$PKR_FWHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($PKR_FWHY)"; return 1; fi
+    case "$PKR_GWHY" in "") return 0 ;; FIXTURE:*) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($PKR_GWHY)"; return 1 ;; esac
+    skip_row "$1" "$PKR_GWHY"; return 1
+}
+# a refused signing run: <repo> <KEY> <shim dir or ""> <the refusal> -> "" or what went wrong
+pkr_sign_refused() {
+    local m0 m1 st
+    m0=$(pkr_meta "$1"); pkr_sign "$1" "$2" "$3"; m1=$(pkr_meta "$1")
+    st=$(ls -a "$1" | grep '^\.staging' | tr '\n' ' ')
+    if [ "$PKR_RC" != 1 ] || ! printf '%s' "$PKR_OUT" | grep -qF -- "$4" || [ "$m0" != "$m1" ] || [ -n "$st" ]; then
+        echo "--key=$2: rc=$PKR_RC (want 1, '$4'); metadata $([ "$m0" = "$m1" ] && echo same || echo CHANGED); staging left: '$st'; $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    fi
+}
+
+if pkr_gate apt_repo_sign_run_ok; then
+    # --key=A: signs; both signatures verify against the LIVE keyring; the public-key files are not written
+    r="$PKR/repo_sign_ok"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    k0=$(cd "$r" && sha256sum kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+    pkr_sign "$r" "$PKR_FA"
+    k1=$(cd "$r" && sha256sum kernrift-archive-keyring.gpg kernrift-repo-public.asc)
+    pkr_bad=""
+    [ "$PKR_RC" = 0 ] && printf '%s' "$PKR_OUT" | grep -qF "signing key $PKR_FA is the live keyring's" \
+        || pkr_bad="rc=$PKR_RC: $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    [ -n "$pkr_bad" ] || { gpgv --keyring "$r/kernrift-archive-keyring.gpg" "$r/InRelease" > /dev/null 2>&1 \
+        && gpgv --keyring "$r/kernrift-archive-keyring.gpg" "$r/Release.gpg" "$r/Release" > /dev/null 2>&1; } \
+        || pkr_bad="the installed signatures do not verify against the live keyring"
+    [ -n "$pkr_bad" ] || [ "$k0" = "$k1" ] || pkr_bad="a public-key file was rewritten"
+    [ -n "$pkr_bad" ] || gzip -cd "$r/Packages.gz" | cmp -s - "$r/Packages" || pkr_bad="the installed Packages.gz is not Packages"
+    [ -n "$pkr_bad" ] || [ -z "$(ls -a "$r" | grep '^\.staging')" ] || pkr_bad="a staging directory was left"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_run_ok: PASS (signed with the live keyring's key; gpgv against the live keyring; public-key files untouched)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_run_ok ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_signing_key_must_match_live; then
+    # a secret key other than the live keyring's, a KEY that matches two keys, and one that matches none:
+    # each refused before staging, nothing written
+    r="$PKR/repo_sign_key"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FB" "" "--key=$PKR_FB is $PKR_FB, but the live keyring's key is $PKR_FA")
+    [ -n "$pkr_bad" ] || pkr_bad=$(pkr_sign_refused "$r" "kr-test.invalid" "" "--key=kr-test.invalid matches 2 secret keys")
+    [ -n "$pkr_bad" ] || pkr_bad=$(pkr_sign_refused "$r" "nobody@kr-test.invalid" "" "no secret key 'nobody@kr-test.invalid'")
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_signing_key_must_match_live: PASS (another key, an ambiguous key, an unknown key: refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_signing_key_must_match_live ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_sign_refuses_two_key_keyring; then
+    # a live keyring holding two primary keys (A and B): which one clients trust is unclear -> refused
+    r="$PKR/repo_sign_twokeys"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    GNUPGHOME="$PKR_GH" gpg --batch --export "$PKR_FA" "$PKR_FB" > "$r/kernrift-archive-keyring.gpg"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "the live keyring holds 2 primary keys")
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_two_key_keyring: PASS (a two-key live keyring refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_two_key_keyring ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_sign_refuses_missing_keyring; then
+    # no live kernrift-archive-keyring.gpg: nothing to check the key against -> refused
+    r="$PKR/repo_sign_nokeyring"; rm -rf "$r"; cp -a "$PKR_S" "$r"; rm "$r/kernrift-archive-keyring.gpg"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "no live $r/kernrift-archive-keyring.gpg")
+    [ -n "$pkr_bad" ] || [ ! -e "$r/kernrift-archive-keyring.gpg" ] || pkr_bad="a keyring was written"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_missing_keyring: PASS (no live keyring: refused, nothing written)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_missing_keyring ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_gz_not_packages_refused; then
+    # a Packages.gz that is VALID gzip of something else: refused in staging (a signing run) and by --check-only
+    mkdir -p "$PKR/shim_gzother"
+    printf '#!/bin/sh
+case "$1" in -9cn) printf "Package: other\n" | "%s" -9cn; exit 0 ;; esac
+exec "%s" "$@"
+' "$(command -v gzip)" "$(command -v gzip)" > "$PKR/shim_gzother/gzip"
+    chmod +x "$PKR/shim_gzother/gzip"
+    r="$PKR/repo_gz_other"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_gzother" "Packages.gz does not decompress to Packages")
+    [ -z "$pkr_bad" ] || pkr_bad="staging: $pkr_bad"
+    if [ -z "$pkr_bad" ]; then
+        r="$PKR/repo_gz_other_co"; pkr_fixture gz_other_co
+        { cat "$r/Packages"; echo "Package: extra"; } | gzip -9cn > "$r/Packages.gz"
+        pkr_check "$r"
+        { [ "$PKR_RC" = 1 ] && printf '%s' "$PKR_OUT" | grep -qF "Packages.gz does not decompress to Packages"; } \
+            || pkr_bad="--check-only: rc=$PKR_RC; $(printf '%s' "$PKR_OUT" | grep -m1 FAIL || printf '%s' "$PKR_OUT" | tail -1)"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_gz_not_packages_refused: PASS (valid gzip of other content: refused in staging and by --check-only)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_gz_not_packages_refused ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_sign_refuses_krsh_mismatch; then
+    # the tag's packaging/kr.sh differs from the packages' usr/bin/kr: refused
+    r="$PKR/repo_sign_krsh"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+    { cat "$PKR_ROOT/packaging/kr.sh"; echo '# not the packaged one'; } > "$PKR/krsh_serve"
+    pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "usr/bin/kr is not packaging/kr.sh of the v$PKR_VER tag")
+    cp "$PKR_ROOT/packaging/kr.sh" "$PKR/krsh_serve"
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_sign_refuses_krsh_mismatch: PASS (a usr/bin/kr that is not the tag's kr.sh refused)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_sign_refuses_krsh_mismatch ($pkr_bad)"; fi
+fi
+
+if pkr_gate apt_repo_failure_leaves_live_metadata; then
+    # Failing signing runs on a repo with live signed metadata: a bad .deb (refused before anything is built);
+    # a corrupt Packages.gz, a live Release whose header differs from the one a run writes (Origin), a gpg that
+    # cannot sign, and one whose InRelease does not verify (all four after the staging directory is built).
+    mkdir -p "$PKR/shim_gz" "$PKR/shim_nosign"
+    printf '#!/bin/sh\ncase "$1" in -9cn) printf "not gzip"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(command -v gzip)" > "$PKR/shim_gz/gzip"
+    printf '#!/bin/sh\ncase " $* " in *" -abs "*|*" --clearsign "*) echo "gpg shim: cannot sign" >&2; exit 1 ;; esac\nexec "%s" "$@"\n' "$(command -v gpg)" > "$PKR/shim_nosign/gpg"
+    mkdir -p "$PKR/shim_badsig"
+    printf '#!/bin/sh\ncase " $* " in *" --clearsign "*) o=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; echo "not a signature" > "$o"; exit 0 ;; esac\nexec "%s" "$@"\n' "$(command -v gpg)" > "$PKR/shim_badsig/gpg"
+    chmod +x "$PKR/shim_gz/gzip" "$PKR/shim_nosign/gpg" "$PKR/shim_badsig/gpg"
+    pkr_bad=""
+    for leg in bad_deb gz_corrupt header_differs sign_fails bad_signature; do
+        r="$PKR/repo_live_$leg"; rm -rf "$r"; cp -a "$PKR_S" "$r"
+        case $leg in
+            bad_deb) cp "$PKR_L_amd64" "$r/debs/"; pkr_index "$r"
+                     pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "a local build") ;;
+            gz_corrupt) pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_gz" "Packages.gz is not a valid gzip file") ;;
+            header_differs) sed -i 's/^Origin: KernRift$/Origin: Elsewhere/' "$r/Release"
+                            pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "" "the new Release header differs from the live one") ;;
+            sign_fails) want="gpg could not sign Release"
+                        command -v dpkg-scanpackages > /dev/null 2>&1 || want="dpkg-scanpackages (dpkg-dev) is required"
+                        pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_nosign" "$want") ;;
+            bad_signature) pkr_bad=$(pkr_sign_refused "$r" "$PKR_FA" "$PKR/shim_badsig" "InRelease does not verify against the live keyring") ;;
+        esac
+        [ -z "$pkr_bad" ] || { pkr_bad="$leg: $pkr_bad"; break; }
+    done
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_failure_leaves_live_metadata: PASS (bad .deb; corrupt Packages.gz, a changed Release header, a signing failure, an unverifiable InRelease: live metadata byte-identical, staging removed)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_failure_leaves_live_metadata ($pkr_bad)"; fi
+fi
+[ -d "$PKR_GH" ] && { GNUPGHOME="$PKR_GH" gpgconf --kill all > /dev/null 2>&1; GNUPGHOME="$PKR_GH" gpgconf --remove-socketdir > /dev/null 2>&1; }
+
+TOTAL=$((TOTAL + 1))
+# The option parser accepts exactly --check-only, --key=, --sums= (and rejects any other -option); the only
+# environment variable read is KERNRIFT_APT_KEY (every other upper-case variable is assigned in the script);
+# --sums= without --check-only, and an unknown option, are refused before anything runs. No dpkg needed.
+pkr_bad=""
+labels=$(awk '/^for a in "\$@"; do$/ {on = 1; next} on && /^done$/ {exit} on' "$PKR_APT" | grep -oE '^ +[^ ]+\)' | tr -d ' ' | tr '\n' ' ')
+[ "$labels" = "--check-only) --key=*) --sums=*) -*) *) " ] || pkr_bad="option labels are '$labels'"
+refs=$(grep -v '^ *#' "$PKR_APT" | grep -oE '\$\{?[A-Z_][A-Z0-9_]*' | tr -d '${' | sort -u)
+for v in $refs; do
+    [ "$v" = KERNRIFT_APT_KEY ] && continue
+    grep -v '^ *#' "$PKR_APT" | grep -qE "(^|[ ;(])$v=" || pkr_bad="${pkr_bad:-reads \$$v, which the script never assigns (an environment switch?)}"
+done
+r="$PKR/noswitch"; mkdir -p "$r/debs"
+out=$(timeout -k 5 30 bash "$PKR_APT" --key=X --sums=/dev/null "$r" 2>&1); rc=$?
+{ [ "$rc" = 2 ] && printf '%s' "$out" | grep -qF -- "--sums= is accepted only with --check-only"; } || pkr_bad="${pkr_bad:-'--key=X --sums=FILE' (no --check-only): rc=$rc, $out}"
+for o in --force --skip-check --no-sums --check-only=0; do
+    out=$(timeout -k 5 30 bash "$PKR_APT" --check-only "$o" "$r" 2>&1); rc=$?
+    { [ "$rc" = 2 ] && printf '%s' "$out" | grep -qF "unknown option '$o'"; } || pkr_bad="${pkr_bad:-'$o': rc=$rc, $out}"
+done
+if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  apt_repo_has_no_skip_switch: PASS (options: --check-only --key= --sums=; env: KERNRIFT_APT_KEY only; --sums without --check-only refused)"
+else FAIL=$((FAIL + 1)); echo "FAIL: apt_repo_has_no_skip_switch ($pkr_bad)"; fi
+
+TOTAL=$((TOTAL + 1))
+# No key material and no private path under packaging/: no PRIVATE KEY block, no secret keyring, no key ID or
+# home / .gnupg path in the scripts; a tracked public keyring, if any, holds exactly the repo key.
+PKR_FPR=8D9ECA0E5D57A461F915B1D27EFA44E68B10EA02
+pkr_bad=""
+hit=$(grep -rlE -- '-----BEGIN [A-Z ]*PRIVATE KEY' "$PKR_ROOT/packaging" 2> /dev/null | tr '\n' ' ')
+[ -z "$hit" ] || pkr_bad="a PRIVATE KEY block in: $hit"
+hit=$(find "$PKR_ROOT/packaging" \( -name 'secring*' -o -name '*.sec' -o -name 'private-keys-v1.d' -o -name 'trustdb.gpg' \) 2> /dev/null | tr '\n' ' ')
+[ -z "$hit" ] || pkr_bad="${pkr_bad:-secret keyring material: $hit}"
+hit=$(grep -nE '\b[0-9A-Fa-f]{16}([0-9A-Fa-f]{24})?\b|/home/|\.gnupg' "$PKR_DEB" "$PKR_APT" | grep -v ':[0-9]*: *#' | head -2)
+[ -z "$hit" ] || pkr_bad="${pkr_bad:-a key ID or private path in a script: $hit}"
+for k in $(find "$PKR_ROOT/packaging" \( -name '*.gpg' -o -name '*.asc' \) 2> /dev/null); do
+    if ! command -v gpg > /dev/null 2>&1; then pkr_bad="${pkr_bad:-$k is tracked and no gpg here to verify it holds only the repo key}"; break; fi
+    fprs=$(gpg --batch --show-keys --with-colons "$k" 2> /dev/null | awk -F: '/^fpr/ {print $10}' | tr '\n' ' ')
+    [ "$fprs" = "$PKR_FPR " ] || pkr_bad="${pkr_bad:-$k holds '$fprs', want only $PKR_FPR}"
+done
+if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  packaging_has_no_private_key: PASS (no private key, secret keyring, key ID or private path under packaging/)"
+else FAIL=$((FAIL + 1)); echo "FAIL: packaging_has_no_private_key ($pkr_bad)"; fi
+
+TOTAL=$((TOTAL + 1))
+# The generator (scripts/update-packaging.sh, what release.yml runs) emits the wrapper layout for AUR and
+# Homebrew: run OFFLINE (SUMS_FILE, curl shimmed) on a scratch copy at version 9.9.9, then run the generated
+# PKGBUILD's package() on stub sources and inspect the formula and .SRCINFO.
+if ! command -v python3 > /dev/null 2>&1; then skip_row packaging_manifests_install_wrapper "no python3 (the generator needs it)"
+else
+    W="$PKR/manifests"; rm -rf "$W"; mkdir -p "$W/scripts" "$W/packaging" "$W/bucket"
+    cp "$PKR_ROOT/scripts/update-packaging.sh" "$W/scripts/"; cp -r "$PKR_ROOT/packaging/aur" "$PKR_ROOT/packaging/homebrew" "$W/packaging/"
+    cp "$PKR_ROOT/packaging/kr.sh" "$W/packaging/"; cp "$PKR_ROOT/bucket/kernrift.json" "$W/bucket/"; cp -r "$PKR_ROOT/std" "$W/"
+    for n in krc-linux-x86_64 krc-linux-arm64 kr-linux-x86_64 kr-linux-arm64 krc-macos-x86_64 krc-macos-arm64 \
+             kr-macos-x86_64 kr-macos-arm64 krc-windows-x86_64.zip krc-windows-arm64.zip LICENSE; do
+        printf '%s  %s\n' "$(printf 'fixture %s' "$n" | sha256sum | cut -d' ' -f1)" "$n"
+    done > "$W/SUMS"
+    rm -f "$PKR"/called.*
+    out=$(cd "$W" && PATH="$PKR/shim:$PATH" SUMS_FILE="$W/SUMS" timeout -k 5 60 bash scripts/update-packaging.sh 9.9.9 2>&1); rc=$?
+    pkr_bad=""; called=$(pkr_called); krsh=$(sha256sum < "$PKR_ROOT/packaging/kr.sh" | cut -d' ' -f1)
+    [ "$rc" = 0 ] && [ -z "$called" ] || pkr_bad="the offline generator: rc=$rc, called '$called': $(printf '%s' "$out" | tail -1)"
+    if [ -z "$pkr_bad" ]; then
+        mkdir -p "$W/src" "$W/pkg"
+        pkr_bad=$(cd "$W" && bash -c '
+            set -u; source packaging/aur/PKGBUILD
+            want_krbin_x="'"$(awk '$2 == "kr-linux-x86_64" {print $1}' "$W/SUMS")"'"; want_krbin_a="'"$(awk '$2 == "kr-linux-arm64" {print $1}' "$W/SUMS")"'"
+            case " ${depends[*]} " in *" bash "*) ;; *) echo "depends lacks bash: ${depends[*]}"; exit ;; esac
+            for arch in x86_64 aarch64; do
+                eval "src=(\"\${source_$arch[@]}\"); sum=(\"\${sha256sums_$arch[@]}\")"
+                [ ${#src[@]} = ${#sum[@]} ] || { echo "$arch: ${#src[@]} sources, ${#sum[@]} sums"; exit; }
+                aa=$arch; [ $arch = aarch64 ] && aa=arm64
+                ok_bin=""; ok_sh=""
+                for i in "${!src[@]}"; do
+                    case "${src[$i]}" in
+                        kr::*) echo "$arch: still installs the runner as kr: ${src[$i]}"; exit ;;
+                        "kr-bin::https://github.com/Heniokhos-Systems/KernRift/releases/download/v9.9.9/kr-linux-$aa")
+                            w=$want_krbin_x; [ $aa = arm64 ] && w=$want_krbin_a
+                            [ "${sum[$i]}" = "$w" ] && ok_bin=1 ;;
+                        "kr.sh::https://raw.githubusercontent.com/Heniokhos-Systems/KernRift/v9.9.9/packaging/kr.sh")
+                            [ "${sum[$i]}" = "'"$krsh"'" ] && ok_sh=1 ;;
+                    esac
+                done
+                [ -n "$ok_bin" ] || { echo "$arch: no kr-bin source with the SHA256SUMS hash"; exit; }
+                [ -n "$ok_sh" ] || { echo "$arch: no kr.sh source with the tree'"'"'s kr.sh hash"; exit; }
+                for s in "${src[@]}"; do n=${s%%::*}; [ -f "src/$n" ] || printf "%s" "$n" > "src/$n"; done
+            done
+            cp packaging/kr.sh src/kr.sh
+            srcdir="$PWD/src"; pkgdir="$PWD/pkg"; package > /dev/null 2>&1 || { echo "package() failed"; exit; }
+            cmp -s pkg/usr/bin/kr packaging/kr.sh || { echo "package(): usr/bin/kr is not kr.sh"; exit; }
+            [ "$(cat pkg/usr/bin/kr-bin 2> /dev/null)" = kr-bin ] || { echo "package(): usr/bin/kr-bin is not the kr-bin source"; exit; }
+            [ "$(cat pkg/usr/bin/krc 2> /dev/null)" = krc ] || { echo "package(): usr/bin/krc is not the krc source"; exit; }
+            for b in krc kr-bin kr; do [ -x pkg/usr/bin/$b ] || { echo "package(): usr/bin/$b not executable"; exit; }; done
+            # the hash rows are labelled with what they hash: a "# kr" label on the runner would mislead a reader
+            for l in kr-bin kr.sh; do [ "$(grep -c "'"'"'  # $l\$" packaging/aur/PKGBUILD)" = 2 ] || { echo "PKGBUILD: not two hash rows labelled # $l"; exit; }; done
+            ! grep -q "'"'"'  # kr\$" packaging/aur/PKGBUILD || { echo "PKGBUILD: a hash row labelled # kr"; exit; }
+        ' 2>&1)
+    fi
+    if [ -z "$pkr_bad" ]; then
+        rb="$W/packaging/homebrew/kernrift.rb"
+        [ "$(grep -c 'resource "kr-bin" do' "$rb")" = 4 ] || pkr_bad="formula: $(grep -c 'resource "kr-bin" do' "$rb") kr-bin resources, want 4"
+        ! grep -q 'resource "kr" do' "$rb" || pkr_bad="${pkr_bad:-formula: still a resource \"kr\" (the runner installed as kr)}"
+        grep -A2 'resource "kr_sh" do' "$rb" | tr -d '\n' | grep -qF 'url "#{RAW}/packaging/kr.sh"    sha256 "'"$krsh"'"' \
+            || pkr_bad="${pkr_bad:-formula: no kr_sh resource at #{RAW}/packaging/kr.sh with the tree's hash}"
+        grep -qF 'resource("kr-bin").stage { bin.install Dir["*"].first => "kr-bin" }' "$rb" || pkr_bad="${pkr_bad:-formula: kr-bin is not installed as kr-bin}"
+        grep -qF 'resource("kr_sh").stage { bin.install Dir["*"].first => "kr" }' "$rb" || pkr_bad="${pkr_bad:-formula: kr.sh is not installed as kr}"
+        grep -qE 'chmod 0755, \[.*bin/"kr-bin".*bin/"kr"\]' "$rb" || pkr_bad="${pkr_bad:-formula: no chmod 0755 of kr-bin and kr}"
+        grep -qF 'assert_match "9.9.9", shell_output("#{bin}/kr --version")' "$rb" || pkr_bad="${pkr_bad:-formula: the test does not run kr --version}"
+        si="$W/packaging/aur/.SRCINFO"
+        grep -qx $'\tdepends = bash' "$si" || pkr_bad="${pkr_bad:-.SRCINFO: no depends = bash}"
+        [ "$(grep -c '= kr.sh::https://raw.githubusercontent.com/Heniokhos-Systems/KernRift/v9.9.9/packaging/kr.sh' "$si")" = 2 ] \
+            || pkr_bad="${pkr_bad:-.SRCINFO: kr.sh is not in both source arrays}"
+    fi
+    if [ -z "$pkr_bad" ]; then PASS=$((PASS + 1)); echo "  packaging_manifests_install_wrapper: PASS (generated offline: PKGBUILD package() installs kr = kr.sh + kr-bin; formula kr_sh + kr-bin, chmod, kr --version test; .SRCINFO)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: packaging_manifests_install_wrapper ($pkr_bad)"; fi
+fi
+chmod -R u+w "$PKR" 2> /dev/null
+}
+pkr_rows
+
 # The built runner binary, when present, must agree too. Built by `make kr-runner`.
 TOTAL=$((TOTAL + 1))
 if [ -x "$DIR/../build/kr-bin" ]; then
@@ -32541,6 +35753,33 @@ else
     FAIL=$((FAIL + 1))
     echo "FAIL: version_kr_binary_matches (build/kr-bin missing — run 'make kr-runner'; not skipping, the point is to check the built artifact)"
 fi
+
+# #455: without its secret, a publish step of release.yml printed one line into its own log and ended green: at
+# v2.12.0 the Homebrew tap and the AUR stayed on 2.11.0 and nothing said so. Each step, run here without the
+# secret, must still succeed, and leave a ::warning:: annotation and a job-summary line that name the channel, the
+# secret and the files to publish by hand. git and ssh are stubs that fail: a skip must not reach them.
+TOTAL=$((TOTAL + 1)); PKS_WHY=""; PKS_D=$SUITE_TMP/krc_pubskip_$$; mkdir -p "$PKS_D/bin"
+for PKS_T in git ssh ssh-keyscan; do printf '#!/bin/sh\necho "reached: %s" >&2; exit 97\n' $PKS_T > "$PKS_D/bin/$PKS_T"; chmod +x "$PKS_D/bin/$PKS_T"; done
+while IFS='|' read -r PKS_S PKS_K PKS_C PKS_F; do
+    awk -v s="      - name: $PKS_S" '$0 == s {on = 1; next} on && /^      - |^  [a-z]/ {exit} on && /^        run: \|/ {r = 1; next} r {sub(/^          /, ""); print}' \
+        "$DIR/../.github/workflows/release.yml" > "$PKS_D/step.sh"
+    [ -s "$PKS_D/step.sh" ] || { PKS_WHY="$PKS_WHY [no step '$PKS_S' with a run block]"; continue; }
+    : > "$PKS_D/sum"
+    ( cd "$PKS_D" && env -i PATH="$PKS_D/bin:$PATH" HOME="$PKS_D" GITHUB_REF_NAME=v9.9.9 GITHUB_STEP_SUMMARY="$PKS_D/sum" "$PKS_K=" bash step.sh > out 2>&1 ); PKS_RC=$?
+    [ $PKS_RC = 0 ] || PKS_WHY="$PKS_WHY [$PKS_C: exit $PKS_RC, want 0: a missing secret must not fail the release]"
+    grep '^::warning' "$PKS_D/out" > "$PKS_D/ann"
+    for PKS_T in "annotation:ann" "job summary:sum"; do
+        for PKS_W in "$PKS_C" "$PKS_K" 9.9.9 $PKS_F; do
+            grep -qF -- "$PKS_W" "$PKS_D/${PKS_T#*:}" || PKS_WHY="$PKS_WHY [$PKS_C: the ${PKS_T%:*} does not name $PKS_W]"
+        done
+    done
+done <<'PKS_EOF'
+Publish formula to the Homebrew tap|TAP_TOKEN|Homebrew|packaging/homebrew/kernrift.rb homebrew-kernrift
+Publish PKGBUILD to the AUR|AUR_SSH_KEY|AUR|packaging/aur/PKGBUILD packaging/aur/.SRCINFO aur.archlinux.org/kernrift.git
+PKS_EOF
+if [ -z "$PKS_WHY" ]; then PASS=$((PASS + 1)); echo "  release_publish_skip_is_visible: PASS (Homebrew, AUR: annotation and job summary, exit 0)"
+else FAIL=$((FAIL + 1)); echo "  release_publish_skip_is_visible: FAIL ($PKS_WHY)"; fi
+rm -rf "$PKS_D"
 
 # --- esp32 TWAI loopback example ---
 # Build guard for examples/esp32/twai_loopback.kr, which is hardware-validated
@@ -34421,7 +37660,7 @@ emit_recipe() {
         # this list that refuses a host arch. `--emit=lkm` without it takes the
         # NATIVE arch, so this row passed on x86_64 and failed on the Linux
         # ARM64 runner with "krc: --emit=lkm currently supports x86_64 only"
-        # (exit 1) -- measured, run 30959429718. The pre-existing LKM section
+        # (the text before v2.13.1; exit 1) -- measured, run 30959429718. The pre-existing LKM section
         # below pins the same flag for the same reason; this arm was written
         # without it and only CI could see the difference.
         lkm)   echo "7f454c46|--arch=x86_64|$EV_LKM" ;;
@@ -37268,7 +40507,7 @@ rm -rf "$R7_D"
 #   arm64:  crc32cb wD, wN, wM   and   crc32cx wD, wN, xM
 # x86_crc32_encoding_llvm / a64_crc32c_encoding_llvm: every string below is
 # assembled by krc and by llvm-mc (the x86 twin is written from llvm-mc's
-# bytes at run time, tests/helpers/x86_asm_reference.py; arm64 reuses
+# bytes at run time, tests/helpers/x86_asm_llvm_twin.py; arm64 reuses
 # a64_asm_reference.py). Both sides cover r8-r15 / w16-w30 and register 31.
 CRC_D=$(mktemp -d)
 cat > $CRC_D/x86.txt <<'CRCENC'
@@ -37318,7 +40557,7 @@ crc32cx w30, w29, x28
 crc32cx w0, w0, xzr
 crc32cx w2, wzr, x0
 CRCENC
-for CRC_P in "x86_crc32_encoding_llvm|x86|x86_asm_reference.py" "a64_crc32c_encoding_llvm|a64|a64_asm_reference.py"; do
+for CRC_P in "x86_crc32_encoding_llvm|x86|x86_asm_llvm_twin.py" "a64_crc32c_encoding_llvm|a64|a64_asm_reference.py"; do
     CRC_N=${CRC_P%%|*}; CRC_R=${CRC_P#*|}; CRC_H=${CRC_R#*|}; CRC_R=${CRC_R%%|*}
     TOTAL=$((TOTAL + 1))
     if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1; then
@@ -37557,6 +40796,7 @@ else
 fi
 # Wine helpers (shared by the smoke run row and the Wine rows below).
 LOG_WINE="$(wine_path)"
+[ -z "$LOG_WINE" ] || wine_prefix_new LOG > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 # stderr is KEPT (log_errtail shows it in a FAIL). One retry of exactly "status
 # 53 with empty stdout" -- Wine's "could not load kernel32.dll, status
 # c0000135": a prefix whose initialisation did not complete (seen only inside
@@ -37565,12 +40805,11 @@ LOG_WINE="$(wine_path)"
 # it is recorded in $LOG_D/retried53 so the PASS text says so (log_note).
 log_wine() {
     local out rc
-    out=$(cd "$LOG_D" && WINEPREFIX="$LOG_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
+    out=$(cd "$LOG_D" && WINEPREFIX="$(wine_prefix_cur LOG)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
     if [ "$rc" = "53" ] && [ -z "$out" ]; then
         cp "$LOG_D/wine.err" "$LOG_D/wine.err.53" 2>/dev/null; touch "$LOG_D/retried53"
-        WINEPREFIX="$LOG_D/pfx" "$(dirname "$LOG_WINE")/wineserver" -k > /dev/null 2>&1
-        rm -rf "$LOG_D/pfx"; mkdir -p "$LOG_D/pfx"
-        out=$(cd "$LOG_D" && WINEPREFIX="$LOG_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
+        wine_prefix_rebuild LOG   # on disk: also seen by the callers' next $(log_wine ...)
+        out=$(cd "$LOG_D" && WINEPREFIX="$(wine_prefix_cur LOG)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 180 "$LOG_WINE" "$@" 2> "$LOG_D/wine.err"); rc=$?
     fi
     printf '%s\n' "$out"
     return $rc
@@ -37699,7 +40938,6 @@ TOTAL=$((TOTAL + 1))
 if [ -z "$LOG_WINE" ] || [ ! -x "$LOG_WINE" ]; then
     wine_na smoke_pe_runs_under_wine
 else
-    mkdir -p "$LOG_D/pfx"
     LOG_WHY=""; LOG_N=0
     rm -f "$LOG_D/retried53"
     for LOG_F in "$DIR"/smoke/*.kr; do
@@ -37740,7 +40978,6 @@ if [ -z "$LOG_WINE" ] || [ ! -x "$LOG_WINE" ]; then
         wine_na "$LOG_R"
     done
 else
-    mkdir -p "$LOG_D/pfx"
     printf 'fn main() { println("hello-krbo")\n    exit(7) }\n' > "$LOG_D/h.kr"
     LOG_WHY=""
     "$LOG_KRC" "$LOG_D/h.kr" -o "$LOG_D/h.krbo" > /dev/null 2>&1 || LOG_WHY="$LOG_WHY no-krbo"
@@ -37791,10 +41028,8 @@ else
     else
         FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_clean_on_windows ($LOG_WHY ; wine stderr tail: $(log_errtail))"
     fi
-    if [ -x "$(dirname "$LOG_WINE")/wineserver" ]; then
-        WINEPREFIX="$LOG_D/pfx" "$(dirname "$LOG_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
+wine_prefix_done LOG
 rm -rf "$LOG_D"
 
 rm -rf "$G18L_D"
@@ -38276,6 +41511,7 @@ else
     ALI_OTHER=arm64; ALI_QEMU="$(qemu_bin aarch64)"
 fi
 ALI_WINE="$(wine_path)"
+[ -z "$ALI_WINE" ] || wine_prefix_new ALI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 ali_check() {   # <row> <rc> <stdout file>
     if [ "$2" = "0" ] && [ "$(tr -d '\r' < "$3")" = "OK" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
     else FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$2 -- the failing check's number -- stdout '$(tr -d '\r' < "$3" | head -c 40)')"; fi
@@ -38294,20 +41530,18 @@ TOTAL=$((TOTAL + 1))
 if [ -z "$ALI_WINE" ]; then
     wine_na alias_byte_addr_windows_wine
 elif "$DIR/../build/krc2" --arch=x86_64 --target=windows --emit=pe "$ALI_FX" -o "$ALI_D/a.exe" > "$ALI_D/b.log" 2>&1; then
-    mkdir -p "$ALI_D/pfx"
     for ALI_T in 1 2; do
-        (cd "$ALI_D" && WINEPREFIX="$ALI_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$ALI_WINE" a.exe > "$ALI_D/out" 2>/dev/null); ALI_RC=$?
+        (cd "$ALI_D" && WINEPREFIX="$(wine_prefix_cur ALI)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$ALI_WINE" a.exe > "$ALI_D/out" 2>/dev/null); ALI_RC=$?
         # status 53 with no output = Wine's fresh-prefix kernel32 load race
         # (see t10_wine); one retry on a new prefix, anything else is final.
         if [ "$ALI_RC" = "53" ] && [ ! -s "$ALI_D/out" ] && [ "$ALI_T" = "1" ]; then
-            WINEPREFIX="$ALI_D/pfx" "$(dirname "$ALI_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$ALI_D/pfx"; mkdir -p "$ALI_D/pfx"; continue
+            wine_prefix_rebuild ALI; continue
         fi
         break
     done
     ali_check alias_byte_addr_windows_wine "$ALI_RC" "$ALI_D/out"
-    WINEPREFIX="$ALI_D/pfx" "$(dirname "$ALI_WINE")/wineserver" -k > /dev/null 2>&1
 else FAIL=$((FAIL + 1)); echo "FAIL: alias_byte_addr_windows_wine (build: $(grep -m1 error "$ALI_D/b.log"))"; fi
+wine_prefix_done ALI
 # --- Windows I/O builtins report failure and map std fds (#136 #138 #145 #162
 # #163 #165 #167 #168 #170 #171) ------------------------------------------------
 # On Windows, read/file_read, file_size, write and file_write return the count,
@@ -38325,6 +41559,7 @@ WFE_D=$(mktemp -d $SUITE_TMP/krwfe_XXXXXX)
 WFE_FX="$DIR/fixtures"
 WFE_KRC="$DIR/../build/krc2"
 WFE_WINE="$(wine_path)"
+[ -z "$WFE_WINE" ] || wine_prefix_new WFE > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 WFE_QEMU="$(qemu_bin aarch64)"
 WFE_SHAPE="$DIR/helpers/win_file_err_shape.py"
 # Lines the Windows rows do not compare (none: every probe is compared).
@@ -38358,16 +41593,14 @@ wfe_cmp() {
 # one retry on a rebuilt prefix; anything else is final.
 wfe_wine() {
     local t rc
-    mkdir -p "$WFE_D/pfx"
     for t in 1 2; do
         case "$2" in
-            none)   (cd "$WFE_D" && WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < /dev/null > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
-            file:*) (cd "$WFE_D" && WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < "${2#file:}" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
-            pipe:*) (cd "$WFE_D" && printf '%s' "${2#pipe:}" | WINEPREFIX="$WFE_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            none)   (cd "$WFE_D" && WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < /dev/null > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            file:*) (cd "$WFE_D" && WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" < "${2#file:}" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
+            pipe:*) (cd "$WFE_D" && printf '%s' "${2#pipe:}" | WINEPREFIX="$(wine_prefix_cur WFE)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$WFE_WINE" "$1" > "$WFE_D/wine.out" 2>"$WFE_D/run.err"); rc=$? ;;
         esac
         if [ "$rc" = "53" ] && [ ! -s "$WFE_D/wine.out" ] && [ "$t" = "1" ]; then
-            WINEPREFIX="$WFE_D/pfx" "$(dirname "$WFE_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$WFE_D/pfx"; mkdir -p "$WFE_D/pfx"; continue
+            wine_prefix_rebuild WFE; continue
         fi
         break
     done
@@ -38441,6 +41674,14 @@ wfe_win win_alloc_wrap_windows_wine_legacy legacy win_alloc_wrap "$WFE_FX/win_al
 # pe-unwind's unwind tables changed every PE; 233af31's md5s held before that.
 # A change here that is intended -- a later codegen change -- re-pins the file
 # with its reason in the commit.
+# Re-pinned by kr-w32-affinity-imports (six kernel32 imports, 40-byte hint/name
+# entries): every PE's .idata and IAT references moved; the four old/new pairs
+# were checked import-reference by import-reference (each moved reference names
+# the same import), so print's code itself did not change.
+# Re-pinned by FT-K1 (ten kernel32 thread imports and the api-set synch DLL; the
+# IAT moved to +672 in the page): tests/helpers/pe_outside_idata_diff.py found
+# each old/new pair SAME outside .idata, every moved reference naming the same
+# import (44 references IR, 56 --legacy, on each arch).
 TOTAL=$((TOTAL + 1))
 WFE_PB=""
 for WFE_V in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy"; do
@@ -38501,7 +41742,7 @@ else
         *) wfe_bad runner_missing_krbo_is_an_error "rc=$WFE_RC stderr '$(echo "$WFE_O" | head -c 80)'" ;;
     esac
 fi
-[ -n "$WFE_WINE" ] && WINEPREFIX="$WFE_D/pfx" "$(dirname "$WFE_WINE")/wineserver" -k > /dev/null 2>&1
+wine_prefix_done WFE
 rm -rf "$WFE_D"
 # A return type and a slice element type have no runtime width on hosted
 # targets (a `-> u8` return is not truncated; `[u8] d` and `[foo] d` index
@@ -38511,14 +41752,14 @@ rm -rf "$WFE_D"
 # type token (and `byte` in the same places accepted).
 TOTAL=$((TOTAL + 1))
 ALI_BAD=""
-printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r1.kr"
+printf 'fn f() -> addr { return 1 }\nfn main() -> uint32 { if sizeof(addr) != 8 { return 1 }; return f() }\n' > "$ALI_D/r1.kr"
 printf 'fn s([addr] d) -> uint32 { return 0 }\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r2.kr"
 printf 'fn f() -> byte { return 1 }\nfn s([byte] d) -> uint32 { return 0 }\nfn main() -> uint32 { return f() }\n' > "$ALI_D/r3.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r1.kr:1:11: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD return-addr-accepted"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r2.kr:1:7: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD slice-addr-accepted"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r1.kr" -o "$ALI_D/r.img" > "$ALI_D/r1.log" 2>&1 || ALI_BAD="$ALI_BAD return-addr-refused($(grep -m1 error "$ALI_D/r1.log"))"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r2.kr" -o "$ALI_D/r.img" > "$ALI_D/r2.log" 2>&1 || ALI_BAD="$ALI_BAD slice-addr-refused($(grep -m1 error "$ALI_D/r2.log"))"
 "$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r3.kr" -o "$ALI_D/r.img" > "$ALI_D/r3.log" 2>&1 || ALI_BAD="$ALI_BAD byte-refused($(grep -m1 error "$ALI_D/r3.log"))"
-printf 'type T = addr\nfn main() -> uint32 { return 0 }\n' > "$ALI_D/r4.kr"
-"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" 2>&1 | grep -q "r4.kr:1:10: error: 64-bit integers not supported on riscv32" || ALI_BAD="$ALI_BAD type-alias-addr-accepted"
+printf 'type T = addr\nfn main() -> uint32 { return sizeof(T) }\n' > "$ALI_D/r4.kr"
+"$DIR/../build/krc2" --arch=riscv32 --freestanding "$ALI_D/r4.kr" -o "$ALI_D/r.img" > "$ALI_D/r4.log" 2>&1 || ALI_BAD="$ALI_BAD type-alias-addr-refused($(grep -m1 error "$ALI_D/r4.log"))"
 if [ -z "$ALI_BAD" ]; then PASS=$((PASS + 1)); echo "  alias_addr_is_64bit_on_riscv32: PASS"
 else FAIL=$((FAIL + 1)); echo "FAIL: alias_addr_is_64bit_on_riscv32 ($ALI_BAD)"; fi
 # The alias NAMES cannot be declared as types of the user's own, exactly as
@@ -38691,10 +41932,14 @@ rm -rf "$ALI_D"
 # argv_leafrun.kr runs the SAME tables on them under qemu-aarch64. The
 # expected files are hand-written (UCRT rules), shared by both arches.
 C7_D=$SUITE_TMP/krc_c7_$$
-mkdir -p "$C7_D/run" "$C7_D/pfx" "$C7_D/pfxja"
+mkdir -p "$C7_D/run"
 C7_FX="$DIR/fixtures"
 C7_KRC="$DIR/../build/krc2"
 C7_WINE="$(wine_path)"
+# Two Wine prefixes (#535), both clones of the run's template (built under
+# C.UTF-8): C7JA's rows run with the Japanese locale, which sets the ANSI code
+# page; their outputs are those of a fresh ja_JP prefix (measured).
+[ -z "$C7_WINE" ] || { wine_prefix_new C7 > /dev/null; wine_prefix_new C7JA > /dev/null; }
 C7_QEMU="$(qemu_bin aarch64)"
 c7_ok() { PASS=$((PASS + 1)); echo "  $1: PASS${2:+ ($2)}"; }
 c7_bad() { FAIL=$((FAIL + 1)); echo "  $1: FAIL ($2 )"; }
@@ -38713,16 +41958,16 @@ c7_skip() { skip_row "$1" "$2"; }
 #    and a launch failure the program causes (a wrong path, a line Windows
 #    refuses) repeats on all 3 tries and the row fails on the 124.
 # c7_wine <out> <err> <prog> <args...>: status of the last try. The prefix is
-# $C7_D/pfx, or $C7_D/pfxja under C7_JA=1 -- there with the Japanese locale,
+# group C7's, or group C7JA's under C7_JA=1 -- there with the Japanese locale,
 # so Wine's ANSI code page is 932 (Shift-JIS; checked from inside by
 # argv_cpinfo.exe before any row relies on it).
 c7_wine() {
     local o="$1" e="$2" t rc; shift 2
     for t in 1 2 3; do
         if [ "${C7_JA:-0}" = "1" ]; then
-            (cd "$C7_D/run" && LC_ALL=ja_JP.UTF-8 LANG=ja_JP.UTF-8 WINEPREFIX="$C7_D/pfxja" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
+            (cd "$C7_D/run" && LC_ALL=ja_JP.UTF-8 LANG=ja_JP.UTF-8 WINEPREFIX="$(wine_prefix_cur C7JA)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
         else
-            (cd "$C7_D/run" && WINEPREFIX="$C7_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
+            (cd "$C7_D/run" && WINEPREFIX="$(wine_prefix_cur C7)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$C7_WINE" "$@" > "$o" 2> "$e"); rc=$?
         fi
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         return $rc
@@ -39516,11 +42761,9 @@ else
     else
         c7_bad c7_exec_argv_roundtrip_cp932_wine "first difference$C7_ACPWHY: $(diff -a "$C7_D/wr932.out" "$C7_FX/argv_roundtrip_cp932.expected" | head -3 | cut -c1-80 | tr '\n' '|')"
     fi
-    if [ -x "$(dirname "$C7_WINE")/wineserver" ]; then
-        WINEPREFIX="$C7_D/pfx" "$(dirname "$C7_WINE")/wineserver" -w > /dev/null 2>&1
-        WINEPREFIX="$C7_D/pfxja" "$(dirname "$C7_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
+wine_prefix_done C7
+wine_prefix_done C7JA
 rm -rf "$C7_D"
 
 # --- Task 10: std/sys.kr, std/args.kr, std/win32.kr, Unix backend (spec C2, C3 unix, C5) --
@@ -39531,10 +42774,11 @@ rm -rf "$C7_D"
 # other one (arch_runner; a counted SKIP without it), Windows slices under
 # Wine for the C7 convergence (step 3b).
 T10_D=$SUITE_TMP/krc_t10_$$
-mkdir -p "$T10_D/pfx"
+mkdir -p "$T10_D"
 T10_FX="$DIR/fixtures"
 T10_KRC="$DIR/../build/krc2"
 T10_WINE="$(wine_path)"
+[ -z "$T10_WINE" ] || wine_prefix_new T10 > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 # t10_pfx <arch>: the runner prefix for an <arch> binary (arch_runner), on
 # stdout -- empty when native. Callers check arch_runner first and skip the row
 # when it fails.
@@ -39584,12 +42828,11 @@ t10_wine() {
     local o="$1" e="$2" t rc r53=0; shift 2
     T10_RETRY53=0
     for t in 1 2 3; do
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
             r53=1; T10_RETRY53=1; cp "$e" "$e.53" 2>/dev/null
-            WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$T10_D/pfx"; mkdir -p "$T10_D/pfx"
+            wine_prefix_rebuild T10
             continue
         fi
         return $rc
@@ -39759,12 +43002,10 @@ else
     else
         t10_bad sys_args_legacy_sentinel_reads_as_no_arguments_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
     fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 # --- Task 11: the Windows backend of std/sys.kr (spec C3 Windows, C5 win32.kr) --
-# win32.kr owns every Win32 extern (`_kr_w32_<Export>`), the Winsock
+# win32.kr owns every Win32 extern (`_kr_w32_<Export>`; GetLastError and the
+# threads library's six it takes from std/win32_threads.kr), the Winsock
 # lifecycle, the 32-bit return masking, the WSAGetLastError -> errno map and
 # the Win64 fd_set / timeval builders; sys.kr's os==2 arms use them. The SAME
 # fixtures run on Linux (x86_64 native, arm64 under qemu) and on Windows
@@ -39891,9 +43132,6 @@ else
         fi
     else
         t10_bad sys_send_epipe_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
-    fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 
@@ -41633,6 +44871,9 @@ stp xzr, xzr, [sp, #-16]!
 movz x0, #0x3C5
 dsb ish
 dmb ish
+yield
+wfe
+sev
 and x0, x1, #0xffff0000ffff0000
 orr x0, xzr, #0x5555555555555555
 and x0, x1, #0xffffffff00000000
@@ -42040,7 +45281,2537 @@ A1PY
     if [ "${A1_O#ok }" != "$A1_O" ]; then PASS=$((PASS + 1)); echo "  docs_asm_examples_follow_rules: PASS (${A1_O#ok })"
     else echo "FAIL: docs_asm_examples_follow_rules ($(tr '\n' ';' <<< "$A1_O" | cut -c1-400))"; FAIL=$((FAIL + 1)); fi
 fi
+
+# --- FT-K2 (#333, #353): arm64 `yield`, the arm64 listing's missing hint and
+# compare mnemonics, and section 14's x86_64 list complete. Red at 8a55d7fa:
+# `yield` was "unrecognized" (unlocated), wfe/sev listed with a blank
+# mnemonic, `cmp` listed as `sub sp, ...`, and the x86 list missed 37 forms.
+# k2_words TARGET MODE TEXT -> the listing words between the A1 markers.
+k2_words() {
+    a1_flags $1 $2
+    printf 'fn f() {\n    asm { "movz x17, #0xbeef"; "%s"; "movz x17, #0xfeed" } clobbers(x17)\n}\nfn main() { f()  exit(0) }\n' "$3" > $A1_D/k2.kr
+    rm -f $A1_D/k2.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k2.kr -o k2.s > /dev/null 2>&1 )
+    awk '/: d297ddf1/ {on=1; next} /: d29fddb1/ {on=0} on { print $2 }' $A1_D/k2.s 2> /dev/null | tr '\n' ' ' | sed 's/ $//'
+}
+# k2_lst TARGET MODE HEXWORD -> the listing text of a raw word (after the word).
+k2_lst() {
+    a1_flags $1 $2
+    printf 'fn f() {\n    asm { "movz x17, #0xbeef"; "0x%s"; "movz x17, #0xfeed" } clobbers(x0, x2, x17)\n}\nfn main() { f()  exit(0) }\n' "$3" > $A1_D/k2l.kr
+    rm -f $A1_D/k2l.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k2l.kr -o k2l.s > /dev/null 2>&1 )
+    awk '/: d297ddf1/ {on=1; next} /: d29fddb1/ {on=0} on { sub(/^[ \t]*[0-9a-f]+: [0-9a-f]+[ \t]*/, ""); print }' $A1_D/k2l.s 2> /dev/null | head -1
+}
+# asm_a64_yield_encodes: "yield" is HINT #1, d503203f, IR / --legacy / -c.
+for K2_M in ir legacy obj; do
+    K2_W=$(k2_words linux $K2_M yield)
+    [ "$K2_W" = d503203f ] || A1_BAD="$A1_BAD $K2_M: got '$K2_W';"
+done
+a1_row asm_a64_yield_encodes "yield = d503203f, IR/--legacy/-c"
+# asm_a64_yield_trailing_text_refused: the located #245 trailing-text error,
+# as for wfe/sev (it was the unlocated "unrecognized asm instruction").
+a1_try linux "ir legacy obj" 'yield x' "$(a1_trail 'yield x' 'x')"
+a1_row asm_a64_yield_trailing_text_refused "'yield x': the located #245 trailing-text error"
+# win_asm_a64_yield_accepted: a Windows arm64 build of the new mnemonic (the
+# #143 scanner runs there). It does not test the write classification -- a
+# zero-operand mnemonic names no register either way; asm_write_class_covers_
+# assembler is that guard.
+for K2_M in ir legacy; do
+    K2_W=$(k2_words windows $K2_M yield)
+    [ "$K2_W" = d503203f ] || A1_BAD="$A1_BAD windows $K2_M: got '$K2_W';"
+done
+a1_row win_asm_a64_yield_accepted "--target=windows arm64: yield builds as d503203f, IR/--legacy"
+# asm_listing_a64_yield / asm_listing_a64_wfe_sev: the listing names them.
+for K2_M in ir legacy; do
+    K2_T=$(k2_lst linux $K2_M d503203f); [ "$K2_T" = yield ] || A1_BAD="$A1_BAD $K2_M d503203f: '$K2_T';"
+done
+a1_row asm_listing_a64_yield "d503203f lists as yield"
+for K2_P in d503205f:wfe d503209f:sev; do
+    for K2_M in ir legacy; do
+        K2_T=$(k2_lst linux $K2_M ${K2_P%%:*}); [ "$K2_T" = "${K2_P#*:}" ] || A1_BAD="$A1_BAD $K2_M ${K2_P%%:*}: '$K2_T';"
+    done
+done
+a1_row asm_listing_a64_wfe_sev "d503205f lists as wfe, d503209f as sev (they were blank)"
+# asm_listing_a64_cmp_not_sub_sp (#353): ADDS/SUBS set flags, and with Rd = 31
+# they are cmn/cmp (Rd 31 is xzr there). The listing ignored the S bit and
+# printed `subs xzr, x0, #5` as `sub sp, x0, #5`. The register form also
+# listed register 31 as sp (it is xzr there) and dropped Rm's shift, and the
+# 32-bit immediate form listed wsp as wzr.
+for K2_P in 'f100141f|cmp x0, #5' 'eb01001f|cmp x0, x1' 'f1001402|subs x2, x0, #5' 'b100141f|cmn x0, #5' \
+            'ab01001f|cmn x0, x1' 'b1001402|adds x2, x0, #5' 'eb010002|subs x2, x0, x1' 'd1001402|sub x2, x0, #5' \
+            'cb010802|sub x2, x0, x1, lsl #2' '8b1f0002|add x2, x0, xzr' '11001fe2|add w2, wsp, #7'; do
+    for K2_M in ir legacy; do
+        K2_T=$(k2_lst linux $K2_M ${K2_P%%|*}); [ "$K2_T" = "${K2_P#*|}" ] || A1_BAD="$A1_BAD $K2_M ${K2_P%%|*}: '$K2_T' want '${K2_P#*|}';"
+    done
+done
+a1_row asm_listing_a64_cmp_not_sub_sp "cmp/cmn/subs/adds listed by their flag-setting names (#353)"
+# lang_doc_lists_a64_yield / lang_doc_lists_x86_pause_mfence: section 14's
+# "Supported instructions" lists name them.
+K2_DOC=$DIR/../docs/LANGUAGE.md
+K2_X86=$(awk '/^## 14\. /{s=1} s && /^\*\*x86_64\*\*/{x=1} s && /^\*\*ARM64\*\*/{x=0; a=1} s && /^Register 31 must/{a=0} x {print "X " $0} a {print "A " $0}' $K2_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -q '^A .*`yield`' <<< "$K2_X86"; then PASS=$((PASS + 1)); echo "  lang_doc_lists_a64_yield: PASS"
+else echo "FAIL: lang_doc_lists_a64_yield (section 14's ARM64 list does not name \`yield\`)"; FAIL=$((FAIL + 1)); fi
+TOTAL=$((TOTAL + 1))
+if grep -q '^X .*`pause`' <<< "$K2_X86" && grep -q '^X .*`mfence`' <<< "$K2_X86"; then PASS=$((PASS + 1)); echo "  lang_doc_lists_x86_pause_mfence: PASS"
+else echo "FAIL: lang_doc_lists_x86_pause_mfence (section 14's x86_64 list does not name both \`pause\` and \`mfence\`)"; FAIL=$((FAIL + 1)); fi
+# lang_doc_x86_asm_list_complete: a declared keyword -> doc-form manifest over
+# asm_emit_x86 (exit 2 = a keyword unmapped or stale, 1 = a form undocumented).
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row lang_doc_x86_asm_list_complete "needs python3"
+else
+    K2_O=$(python3 -I -B "$DIR/helpers/x86_asm_doc_manifest.py" "$DIR/../src/codegen.kr" $K2_DOC 2>&1); K2_RC=$?
+    if [ $K2_RC = 0 ]; then PASS=$((PASS + 1)); echo "  lang_doc_x86_asm_list_complete: PASS (${K2_O#x86_asm_doc_manifest: })"
+    else echo "FAIL: lang_doc_x86_asm_list_complete (rc=$K2_RC: $(cut -c1-400 <<< "$K2_O"))"; FAIL=$((FAIL + 1)); fi
+fi
+
+# --- FT-K10 (#342 doc): x86_64 `mov r64, [r64]` / `mov [r64], r64`. Red at
+# 8a55d7fa: every form was the unlocated "unrecognized asm instruction", the
+# listing left REX.B/REX.X `mov` blank, and Appendix A gave Win64 as KernRift's
+# Windows x64 convention.
+# asm_x86_mem_{load,store}_base_<reg>: each base with data rax and r15 and the
+# diagonal, IR and --legacy, byte-compared with llvm-mc AND GNU as
+# (tests/helpers/x86_asm_reference.py; the references must agree).
+K10_REGS="rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+for K10_B in $K10_REGS; do
+    for K10_DIR in load store; do
+        K10_N=asm_x86_mem_${K10_DIR}_base_$K10_B
+        TOTAL=$((TOTAL + 1))
+        # GNU as/objcopy FOR x86_64: the x86_64-linux-gnu-* cross tools, or the
+        # plain ones on an x86_64 host only (the helper picks the same way; on
+        # an arm64 host the plain `as` is the aarch64 assembler).
+        K10_GAS=$(command -v x86_64-linux-gnu-as 2>/dev/null); [ -z "$K10_GAS" ] && [ "$ARCH" = x86_64 ] && K10_GAS=$(command -v as 2>/dev/null)
+        K10_GOC=$(command -v x86_64-linux-gnu-objcopy 2>/dev/null); [ -z "$K10_GOC" ] && [ "$ARCH" = x86_64 ] && K10_GOC=$(command -v objcopy 2>/dev/null)
+        if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1 || [ -z "$K10_GAS" ] || [ -z "$K10_GOC" ]; then
+            skip_row $K10_N "needs python3, llvm-mc, and GNU as and objcopy for x86_64 (the independent encoders)"; continue
+        fi
+        : > $A1_D/k10.txt
+        for K10_R in rax r15 $K10_B; do
+            if [ $K10_DIR = load ]; then echo "mov $K10_R, [$K10_B]" >> $A1_D/k10.txt; else echo "mov [$K10_B], $K10_R" >> $A1_D/k10.txt; fi
+        done
+        K10_O=$(timeout 600 python3 -I -B "$DIR/helpers/x86_asm_reference.py" $A1_D/k10.txt $A1_D/k10ref "$KRC_RAW_CC" 2>&1); K10_RC=$?
+        if [ $K10_RC = 0 ]; then PASS=$((PASS + 1)); echo "  $K10_N: PASS ($(tail -1 <<< "$K10_O"))"
+        else echo "FAIL: $K10_N (rc=$K10_RC: $(grep -v '^ok ' <<< "$K10_O" | tr '\n' ' ' | cut -c1-300))"; FAIL=$((FAIL + 1)); fi
+    done
+done
+# asm_x86_mem_store_rsp_data / asm_x86_mem_load_rsp_data: the two forms
+# ctx_switch needs (they were raw hex), exact bytes. rsp as the DATA register
+# is legal text; the constraint clauses still cannot name rsp (section 14).
+k10_bytes() {   # MODE TEXT -> the listing bytes between the markers
+    a1_flags x86_64 $1
+    printf '@naked fn g() {\n    asm { "mov r11, r11"; "%s"; "mov r10, r10"; "ret" }\n}\nfn main() { exit(fn_addr("g") & 0) }\n' "$2" > $A1_D/k10b.kr
+    rm -f $A1_D/k10b.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k10b.kr -o k10b.s > /dev/null 2>&1 )
+    awk '/: 4d 89 db/ {on=1; next} /: 4d 89 d2/ {on=0} on { sub(/^[ \t]*[0-9a-f]+: /, ""); print }' $A1_D/k10b.s 2> /dev/null | head -1
+}
+for K10_P in "asm_x86_mem_store_rsp_data|mov [rdi], rsp|48 89 27  mov [rdi], rsp" "asm_x86_mem_load_rsp_data|mov rsp, [rsi]|48 8b 26  mov rsp, [rsi]"; do
+    K10_N=${K10_P%%|*}; K10_R=${K10_P#*|}; K10_T=${K10_R%%|*}; K10_W=${K10_R#*|}
+    for K10_M in ir legacy obj; do
+        K10_G=$(k10_bytes $K10_M "$K10_T"); [ "$K10_G" = "$K10_W" ] || A1_BAD="$A1_BAD $K10_M: '$K10_G';"
+    done
+    a1_row $K10_N "'$K10_T' = ${K10_W%%  *}, listed as written, IR/--legacy/-c"
+done
+# asm_x86_rsp_disp_load_still_accepted (guard): the older [rsp+d] load form.
+for K10_M in ir legacy; do
+    K10_G=$(k10_bytes $K10_M "mov rax, [rsp+0x100]"); [ "${K10_G%%  *}" = "48 8b 84 24 00 01 00 00" ] || A1_BAD="$A1_BAD $K10_M: '$K10_G';"
+done
+a1_row asm_x86_rsp_disp_load_still_accepted "mov rax, [rsp+0x100] = 48 8b 84 24 00 01 00 00"
+# The located refusals.
+k10_form() { echo "${A1_L}x86_64 asm '$1': $2"; }
+K10_DISP="a memory operand with a displacement or an index is not supported by the inline assembler; only [reg] is, and mov reg, [rsp+d] as a load"
+for K10_T in 'mov rax, [rcx+8]' 'mov rax, [rax+rbx*8]' 'mov rax, [rcx-8]' 'mov [rsp+8], rax' 'mov [rcx+8], rax'; do
+    a1_try x86_64 "ir legacy obj" "$K10_T" "$(k10_form "$K10_T" "$K10_DISP")"
+done
+a1_row asm_x86_mem_disp_refused "a displacement or index on a base register (and the [rsp+d] STORE): the located error"
+K10_BASE="the base of a memory operand must be a 64-bit general-purpose register, rax ... r15"
+for K10_T in 'mov rax, [eax]' 'mov rax, [rip]' 'mov [foo], rax'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_BASE")"
+done
+a1_row asm_x86_mem_bad_reg_refused "a base that is not a 64-bit register: the located error"
+K10_NAR="only 64-bit data registers (rax ... r15) are supported with a memory operand; a 32/16/8-bit load or store is not encoded by the inline assembler"
+for K10_T in 'mov eax, [rcx]' 'mov [rcx], ax' 'mov al, [rcx]' 'mov r8d, [rcx]' 'mov [rcx], r9b'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_NAR")"
+done
+a1_row asm_x86_mem_narrow_data_refused "32/16/8-bit data registers with a memory operand: the located error"
+K10_IMM="storing an immediate to memory is not supported by the inline assembler; load it into a register first"
+for K10_T in 'mov [rcx], 5' 'mov [rcx], 0x10'; do
+    a1_try x86_64 "ir legacy" "$K10_T" "$(k10_form "$K10_T" "$K10_IMM")"
+done
+a1_row asm_x86_mem_imm_store_refused "an immediate store: the located error"
+a1_try x86_64 "ir legacy obj" 'mov rax, [rcx] x' "$(a1_trail 'mov rax, [rcx] x' 'x')"
+a1_try x86_64 "ir legacy" 'mov rax, [rcx]  x' "$(a1_trail 'mov rax, [rcx]  x' 'x')"
+a1_try x86_64 "ir legacy" 'mov [rcx] x, rax' "$(k10_form 'mov [rcx] x, rax' 'a memory operand is written [reg], with nothing after the closing bracket')"
+a1_row asm_x86_mem_trailing_text_refused "text after a memory operand: the located #245 trailing-text error (or the bracket error)"
+a1_try x86_64 "ir legacy" 'MOV RAX, [RCX]' "$(a1_case x86_64 M)"
+a1_try x86_64 "ir legacy" 'mov rax, [RCX]' "$(a1_case x86_64 R)"
+a1_row asm_x86_mem_upper_case_refused "upper case: the A1 lower-case rule (#245) refuses it first"
+# asm_listing_x86_mem_rex_b: REX.B / REX.X mov lists its mnemonic (it was blank).
+for K10_P in "mov rax, [r12]|49 8b 04 24  mov rax, [r12]" "mov rax, [r13]|49 8b 45 00  mov rax, [r13+0x00]" \
+             "mov [r15], r15|4d 89 3f  mov [r15], r15" "mov r8, [r9]|4d 8b 01  mov r8, [r9]" "mov [r8], rax|49 89 00  mov [r8], rax"; do
+    for K10_M in ir legacy; do
+        K10_G=$(k10_bytes $K10_M "${K10_P%%|*}"); [ "$K10_G" = "${K10_P#*|}" ] || A1_BAD="$A1_BAD $K10_M '${K10_P%%|*}': '$K10_G';"
+    done
+done
+a1_row asm_listing_x86_mem_rex_b "REX.B/REX.X memory moves list as written"
+# win_asm_mov_rbp_from_mem_refused (guard: #143's first-operand rule already
+# refused it at 8a55d7fa; mutation proof recorded with the task) and
+# win_asm_mov_mem_rbp_base_allowed (red: it was "unrecognized").
+a1_try x86_64_windows "ir legacy" 'mov rbp, [rcx]' "${A1_L}this asm instruction writes rbp -- on Windows rbp is the frame pointer every unwind record relies on (#143); use another register"
+a1_row win_asm_mov_rbp_from_mem_refused "--target=windows: mov rbp, [rcx] writes rbp: refused (#143)"
+for K10_M in ir legacy; do
+    a1_flags x86_64_windows $K10_M
+    printf 'fn f(uint64 a) -> uint64 {\n    uint64 v = a\n    asm { "mov [rbp], rax" } in(v -> rax)\n    return v\n}\nfn main() { exit(f(0) & 0) }\n' > $A1_D/k10w.kr
+    rm -f $A1_D/k10w.s
+    ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC $A1_F --emit=asm k10w.kr -o k10w.s > /dev/null 2> k10w.se )
+    grep -q ': 48 89 45 00  mov \[rbp+0x00\], rax$' $A1_D/k10w.s 2> /dev/null || A1_BAD="$A1_BAD $K10_M: $(head -1 $A1_D/k10w.se | cut -c1-160);"
+done
+a1_row win_asm_mov_mem_rbp_base_allowed "--target=windows: mov [rbp], rax reads rbp: builds as 48 89 45 00"
+# win_asm_x86_mem_roundtrip (FT-K10, coordinator): the [reg] forms RUN in a
+# Windows PE -- store and load through r12/r13 (data rax, r15), through [rsp]
+# (save, store, load, restore in one block) and through [rbp] (the frame
+# pointer of a Windows function with asm; a load via [rbp] must equal the
+# same address loaded via rcx). Windows-only: a Linux IR function has no
+# frame pointer, so [rbp] there is not a pointer. IR and --legacy, under Wine
+# here and natively in the laptop batch (native_corpus.lst). Exit 42 = all
+# four round trips held; 1-4 name the one that did not. Red at 8a55d7fa: the
+# forms were refused ("unrecognized asm instruction").
+cat > $A1_D/k10rt.kr <<'K10EOF'
+static u64[4] buf
+fn rt_regs(u64 p, u64 v) -> u64 {
+    u64 q = p
+    u64 got = 0
+    asm { "mov [r12], rax"; "mov r15, [r13]" } in(p -> r12, q -> r13, v -> rax) out(r15 -> got)
+    return got
+}
+fn rt_rsp(u64 v) -> u64 {
+    u64 got = 0
+    asm { "mov rcx, [rsp]"; "mov [rsp], rax"; "mov rdx, [rsp]"; "mov [rsp], rcx" } in(v -> rax) out(rdx -> got) clobbers(rcx)
+    return got
+}
+fn rt_rbp() -> u64 {
+    u64 a = 0
+    u64 b = 0
+    asm { "mov rax, [rbp]"; "mov rcx, rbp"; "mov rdx, [rcx]" } out(rax -> a, rdx -> b) clobbers(rcx)
+    if a == b { return 1 }
+    return 0
+}
+fn main() {
+    u64 p = buf
+    if rt_regs(p, 0x1122334455667788) != 0x1122334455667788 { exit(1) }
+    if load64(p) != 0x1122334455667788 { exit(2) }
+    if rt_rsp(0x0123456789ABCDEF) != 0x0123456789ABCDEF { exit(3) }
+    if rt_rbp() != 1 { exit(4) }
+    exit(42)
+}
+K10EOF
+K10_WINE="$(wine_path)"
+TOTAL=$((TOTAL + 1))
+if [ -z "$K10_WINE" ]; then wine_na win_asm_x86_mem_roundtrip
+else
+    wine_prefix_new K10 > /dev/null   # the row's Wine prefix (#535), outside the row timeout
+    for K10_M in ir legacy; do
+        K10_L=""; [ $K10_M = legacy ] && K10_L=--legacy
+        rm -f $A1_D/k10rt.exe
+        ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $K10_L k10rt.kr -o k10rt.exe > k10rt.log 2>&1 )
+        if [ ! -f $A1_D/k10rt.exe ]; then A1_BAD="$A1_BAD $K10_M: did not build ($(grep -m1 error $A1_D/k10rt.log | cut -c1-120));"; continue; fi
+        ( cd $A1_D && WINEPREFIX="$(wine_prefix_cur K10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$K10_WINE" k10rt.exe < /dev/null > /dev/null 2>&1 ); K10_RC=$?
+        [ $K10_RC = 42 ] || A1_BAD="$A1_BAD $K10_M: exit $K10_RC (1-2 r12/r13, 3 rsp, 4 rbp);"
+    done
+    wine_prefix_done K10
+    TOTAL=$((TOTAL - 1)); a1_row win_asm_x86_mem_roundtrip "[r12]/[r13]/[rsp]/[rbp] round trips ran under Wine, IR and --legacy"
+fi
+# lang_doc_appendix_a_win64_first_arg_rdi / lang_doc_x86_mem_operand_forms.
+K10_DOC=$DIR/../docs/LANGUAGE.md
+K10_APPA=$(awk '/^## Appendix A\. /{s=1} /^## Appendix B\. /{s=0} s' $K10_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -qF '| IR backend (the default) | `rdi rsi rdx rcx r8 r9` |' <<< "$K10_APPA" && grep -qF '| `--legacy` and `-c` | `rcx rdx r8 r9` |' <<< "$K10_APPA" \
+   && grep -qF '**The callback rule:**' <<< "$K10_APPA" && grep -qF 'mov rdi, rcx' <<< "$K10_APPA"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_appendix_a_win64_first_arg_rdi: PASS"
+else echo "FAIL: lang_doc_appendix_a_win64_first_arg_rdi (Appendix A lacks the IR (rdi first) and --legacy Windows x64 rows, or the callback rule)"; FAIL=$((FAIL + 1)); fi
+K10_S14=$(awk '/^## 14\. /{s=1} /^## 15\. /{s=0} s' $K10_DOC)
+TOTAL=$((TOTAL + 1))
+if grep -qF '`mov <reg>, [<reg>]` and `mov [<reg>], <reg>`' <<< "$K10_S14" && ! grep -qF 'there is **no memory operand**' <<< "$K10_S14" \
+   && grep -qF 'sound only in a' <<< "$K10_S14"; then
+    PASS=$((PASS + 1)); echo "  lang_doc_x86_mem_operand_forms: PASS"
+else echo "FAIL: lang_doc_x86_mem_operand_forms (section 14 does not list the two memory forms with the rsp caveat, or still says there is no memory operand)"; FAIL=$((FAIL + 1)); fi
 rm -rf $A1_D
+
+# --- FT-L1: std/ctx.kr, the execution-context core of the threads library
+# (ctx_make / ctx_switch / ctx_tramp). tests/threads/ctx_switch.kr checks, on
+# Linux x86_64 and arm64 (IR: the library is IR-only, --legacy is not in its
+# matrix): ctx_make's frame word by word (x86_64 72 bytes, arm64 160, below a
+# 16-aligned top, ctx_tramp as the return address); a ctx_make frame starting
+# fn(arg), a ctx_switch ping-pong with f64 state live on both sides, and fn's
+# result reaching on_exit; and a ctx_switch round trip keeping every
+# callee-saved register -- x86_64 rbx rbp r12-r15, arm64 x19-x29 and d8-d15 --
+# set in one asm block and overwritten by the other context. Exit 42 = all
+# pass; 2-3 frame, 4-7 ping-pong, 10+i register i lost (x86_64: rbx rbp r12
+# r13 r14 r15; arm64: x19..x29 then d8..d15), 30 round count. Red before
+# std/ctx.kr exists (the import does not resolve).
+TC_D=$SUITE_TMP/ft_ctx; rm -rf $TC_D; mkdir -p $TC_D
+for TC_A in x86_64 arm64; do
+    TC_R=threads_ctx_switch_$TC_A
+    TOTAL=$((TOTAL + 1))
+    or_runner $TC_A "$TC_R" || continue
+    rm -f $TC_D/cs
+    TC_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TC_A --target=linux "$DIR/threads/ctx_switch.kr" -o $TC_D/cs 2>&1)
+    if [ ! -f $TC_D/cs ]; then
+        echo "FAIL: $TC_R (does not compile: $(printf '%s\n' "$TC_E" | grep -m1 -i error | cut -c1-160))"; FAIL=$((FAIL + 1)); continue
+    fi
+    chmod +x $TC_D/cs
+    TC_RC=$( ( ulimit -c 0; timeout -k 2 30 $OR_R $TC_D/cs < /dev/null > /dev/null 2>&1; echo $? ) 2>/dev/null )
+    case $TC_RC in
+        42) PASS=$((PASS + 1)); echo "  $TC_R: PASS (frame layout, start/ping-pong/on_exit, every callee-saved register kept)" ;;
+        2|3) echo "FAIL: $TC_R (exit $TC_RC: ctx_make's frame is not the documented layout)"; FAIL=$((FAIL + 1)) ;;
+        4|5|6|7) echo "FAIL: $TC_R (exit $TC_RC: the ping-pong lost state or on_exit did not get fn's result)"; FAIL=$((FAIL + 1)) ;;
+        1[0-9]|2[0-8]) echo "FAIL: $TC_R (exit $TC_RC: callee-saved register $((TC_RC - 10)) not kept across ctx_switch -- see the row comment for the order)"; FAIL=$((FAIL + 1)) ;;
+        *) echo "FAIL: $TC_R (exit $TC_RC, want 42)"; FAIL=$((FAIL + 1)) ;;
+    esac
+done
+rm -rf $TC_D
+# threads_spin_relax_encoding_<arch>: std/relax.kr's spin_relax is this
+# architecture's spin-loop hint -- x86_64 `pause` (F3 90), arm64 `yield`
+# (D503203F, K2) -- in the --emit=asm listing of a program that calls it, and
+# the body holds nothing else. Red before std/relax.kr exists.
+TC_D=$SUITE_TMP/ft_relax; rm -rf $TC_D; mkdir -p $TC_D
+printf 'import "%s"\nfn main() {\n    spin_relax()\n    exit(0)\n}\n' "$DIR/../std/relax.kr" > $TC_D/r.kr
+for TC_A in x86_64 arm64; do
+    TC_R=threads_spin_relax_encoding_$TC_A; TOTAL=$((TOTAL + 1))
+    TC_H=pause; [ $TC_A = arm64 ] && TC_H=yield
+    TC_L=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TC_A --target=linux --emit=asm $TC_D/r.kr -o $TC_D/r.s 2>&1)
+    TC_B=$(awk '/^spin_relax:/{f=1; next} f && /^[A-Za-z_][A-Za-z0-9_]*:$/{exit} f' $TC_D/r.s 2>/dev/null)
+    TC_N=$(printf '%s\n' "$TC_B" | grep -cw "$TC_H")
+    TC_O=$(printf '%s\n' "$TC_B" | grep -vw "$TC_H" | grep -cwE 'pause|yield|nop|wfe|sev')
+    if [ "$TC_N" = 1 ] && [ "$TC_O" = 0 ]; then PASS=$((PASS + 1)); echo "  $TC_R: PASS (one $TC_H, no other hint)"
+    else echo "FAIL: $TC_R (spin_relax's listing has $TC_N x $TC_H and $TC_O other hints; want 1 and 0: $(printf '%s\n' "$TC_L" | grep -m1 -i error | cut -c1-120))"; FAIL=$((FAIL + 1)); fi
+done
+rm -rf $TC_D
+
+# --- FT-L1: the threads library (std/relax.kr, ctx.kr, fiber.kr, thread.kr,
+# sync.kr) on Linux -- spec rows H1-H3, H6, H7, L1, FH1, N1 and the note's
+# pool and identity rows. Programs in tests/threads/, each importing the REAL
+# modules (../../std/...). A mutation control builds the same program against a
+# copy of std/ with exactly one documented edit (th_mutant), and the row checks
+# the edit applied. IR only: the library is not in --legacy's matrix. Red before
+# the library exists (the imports do not resolve).
+# Counts: x86_64 native full; arm64 under qemu-user small (emulated exclusives
+# are slow); arm64 native (the Pi, G-ARM) full.
+TH_D=$SUITE_TMP/ft_threads; rm -rf $TH_D; mkdir -p $TH_D
+TH_NATIVE_A64=0; [ "$RUN_ARCH" = arm64 ] && TH_NATIVE_A64=1
+# th_build ARCH SRC OUT [TREE] -> 0 when built (TREE: a copied repo root for mutants)
+th_build() {
+    local src="$2"
+    [ -n "${4:-}" ] && src="$4/tests/threads/$(basename "$2")"
+    rm -f "$3"
+    TH_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 --target=linux "$src" -o "$3" 2>&1)
+    [ -f "$3" ] && chmod +x "$3"
+}
+# th_exec ARCH BIN SECS [ARGS...] -> echoes the exit status (124/137 = timed out)
+th_exec() {
+    local a=$1 b=$2 s=$3; shift 3
+    local r=""
+    [ "$a" = arm64 ] && [ "$RUN_ARCH" != arm64 ] && r="$ARCH_QEMU_A64"
+    [ "$a" = x86_64 ] && [ "$RUN_ARCH" != x86_64 ] && r="$ARCH_QEMU_X86"
+    ( ulimit -c 0; timeout -k 2 "$s" $r "$b" "$@" < /dev/null > "$b.out" 2>&1; echo $? ) 2>/dev/null
+}
+# th_mutant NAME FILE PY-OLD PY-NEW -> a repo copy at $TH_D/m_NAME with one edit
+# (python literal strings, exact match, exactly once); 0 if applied.
+th_mutant() {
+    rm -rf "$TH_D/m_$1"; mkdir -p "$TH_D/m_$1/std" "$TH_D/m_$1/tests"
+    cp "$DIR"/../std/*.kr "$TH_D/m_$1/std/"; cp -r "$DIR/threads" "$TH_D/m_$1/tests/"
+    [ -f "$TH_D/m_$1/$2" ] || return 1
+    python3 - "$TH_D/m_$1/$2" "$3" "$4" <<'THPY'
+import sys
+p, a, b = sys.argv[1], sys.argv[2].encode().decode('unicode_escape'), sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, b))
+THPY
+}
+th_pass() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
+th_fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; }
+
+for TH_A in x86_64 arm64; do
+    TH_QEMU=0; [ $TH_A = arm64 ] && [ $TH_NATIVE_A64 = 0 ] && TH_QEMU=1
+    # ---- H1/H2: thread_pool_hello (ML's example, import line only) ----
+    TH_R=threads_pool_hello_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        TH_N=100; [ $TH_QEMU = 1 ] && TH_N=10
+        if th_build $TH_A "$DIR/threads/pool_hello.kr" $TH_D/ph; then
+            TH_OK=0; TH_LAST=""
+            for TH_I in $(seq $TH_N); do
+                TH_LAST=$(th_exec $TH_A $TH_D/ph 30)
+                [ "$TH_LAST" = 0 ] && grep -q '^PASS$' $TH_D/ph.out && TH_OK=$((TH_OK + 1))
+            done
+            if [ $TH_OK = $TH_N ]; then th_pass $TH_R "$TH_N/$TH_N runs counter=6000 PASS"
+            else th_fail $TH_R "$TH_OK/$TH_N runs passed; last exit $TH_LAST: $(tail -2 $TH_D/ph.out | tr '\n' ' ')"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    fi
+    # ---- H1/H2: stress rows and their _nolock_controls ----
+    for TH_P in spin mutex cond sem barrier once; do
+        TH_N=100000; [ $TH_P = barrier ] && TH_N=20000; [ $TH_QEMU = 1 ] && TH_N=5000
+        TH_R=threads_${TH_P}_$TH_A; TOTAL=$((TOTAL + 1))
+        if or_runner $TH_A "$TH_R"; then
+            if th_build $TH_A "$DIR/threads/stress_$TH_P.kr" $TH_D/s_$TH_P; then
+                TH_RC=$(th_exec $TH_A $TH_D/s_$TH_P 60 $TH_N)
+                if [ "$TH_RC" = 42 ]; then th_pass $TH_R "4 threads x $TH_N"
+                else th_fail $TH_R "exit $TH_RC, want 42 (4 threads x $TH_N; exit codes in tests/threads/stress_$TH_P.kr)"; fi
+            else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+        fi
+        TH_R=threads_${TH_P}_nolock_control_$TH_A; TOTAL=$((TOTAL + 1))
+        if or_runner $TH_A "$TH_R"; then
+            sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
+            TH_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$TH_P.kr")
+            if [ "$TH_CN" -lt 1 ]; then th_fail $TH_R "stress_$TH_P.kr has no '// LOCK' lines -- the control would be the program itself"
+            elif th_build $TH_A "$DIR/threads/.ctl_$TH_P.$$.kr" $TH_D/c_$TH_P; then
+                # A race is probabilistic: up to 5 runs, and one wrong result
+                # (or no progress) is enough; 5 lucky runs in a row FAIL the row.
+                TH_K=0; TH_RC=42
+                while [ $TH_K -lt 5 ] && [ "$TH_RC" = 42 ]; do
+                    TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N); TH_K=$((TH_K + 1))
+                done
+                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result or no progress)"
+                else th_fail $TH_R "the program without its synchronisation exited 42 in 5 runs out of 5 -- the stress row cannot tell the primitive from none"; fi
+            else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+            rm -f "$DIR/threads/.ctl_$TH_P.$$.kr"
+        fi
+    done
+    # ---- H6: join with stack reuse, dirty tid upper half, and controls ----
+    TH_N=1000; [ $TH_QEMU = 1 ] && TH_N=200
+    for TH_V in plain dirty; do
+        TH_R=threads_join_stack_reuse_$TH_A; [ $TH_V = dirty ] && TH_R=threads_join_dirty_tid_slot_$TH_A
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jr; then
+            TH_RC=$(th_exec $TH_A $TH_D/jr 30 $TH_N $TH_V)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_N spawn/join on one stack${TH_V:+ ($TH_V tid slot)}"
+            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a join never returned)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    # op-128 control: thr_join's shared wait made private -> never woken
+    TH_R=threads_join_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant op128 std/thread.kr '    return _kr_thr_sys(202, 98, addr, 0, val, 0, 0, 0)' '    return _kr_thr_sys(202, 98, addr, 128, val, 0, 0, 0)'; then th_fail $TH_R "the op-0 wait in _kr_thr_futex_wait_shared was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jm $TH_D/m_op128; then
+            TH_RC=$(th_exec $TH_A $TH_D/jm 10 $TH_N plain)
+            case $TH_RC in 124|137) th_pass $TH_R "thr_join with FUTEX_WAIT_PRIVATE timed out: the kernel's CHILD_CLEARTID wake is shared" ;;
+                *) th_fail $TH_R "the op-128 join exited $TH_RC instead of hanging -- the row does not tell the two waits apart" ;; esac
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+    # dirty-slot double mutant: no zeroing store AND no 32-bit mask (each alone
+    # survives by design: note section 3) -> a join never sees 0
+    TH_R=threads_join_dirty_tid_double_mutant_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_mutant dbl std/thread.kr '    atomic_store(h + 8, 0)\n' '' && python3 - "$TH_D/m_dbl/std/thread.kr" 2>/dev/null <<'THPY'
+import sys
+p = sys.argv[1]; s = open(p).read(); a = '        u64 t = atomic_load(h + 8) & 0xFFFFFFFF\n'
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, '        u64 t = atomic_load(h + 8)\n'))
+THPY
+        then
+            if th_build $TH_A "$DIR/threads/join_reuse.kr" $TH_D/jd $TH_D/m_dbl; then
+                TH_RC=$(th_exec $TH_A $TH_D/jd 10 $TH_N dirty)
+                case $TH_RC in 124|137) th_pass $TH_R "without the zeroing store and the mask the tid word never read 0 (upper half dirty): timed out" ;;
+                    *) th_fail $TH_R "exit $TH_RC: the double mutant did not hang -- the dirty-slot leg does not test the tid word's width" ;; esac
+            else th_fail $TH_R "mutant does not compile"; fi
+        else th_fail $TH_R "the zeroing store or the mask was not found exactly once -- the control never ran"; fi
+    fi
+    # ---- H7: shutdown -> init cycles, and the op-128 control ----
+    TH_R=threads_pool_shutdown_init_cycles_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pc; then
+            TH_RC=$(th_exec $TH_A $TH_D/pc 60)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown"
+            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    fi
+    TH_R=threads_pool_shutdown_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if [ -d $TH_D/m_op128 ] && th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pm $TH_D/m_op128; then
+            TH_RC=$(th_exec $TH_A $TH_D/pm 10)
+            case $TH_RC in 124|137) th_pass $TH_R "shutdown's join with FUTEX_WAIT_PRIVATE timed out" ;;
+                *) th_fail $TH_R "exit $TH_RC instead of a hang -- the cycles row does not tell the two waits apart" ;; esac
+        else th_fail $TH_R "the op-128 mutant tree is missing or does not compile"; fi
+    fi
+    # ---- note section 5: shutdown while jobs run, hook off / on, two mutants ----
+    for TH_G in off on; do
+        TH_R=threads_pool_shutdown_during_job_$TH_A; [ $TH_G = on ] && TH_R=threads_pool_shutdown_during_job_pickup_gate_$TH_A
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        TH_GA=x; [ $TH_G = on ] && TH_GA=gate
+        if th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sj; then
+            TH_RC=$(th_exec $TH_A $TH_D/sj 20 $TH_GA)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every submitted job ran; shutdown returned (pickup hook $TH_G)"
+            else th_fail $TH_R "exit $TH_RC, want 42 (5 = a submitted job never ran, 7 = hook on but a job had started, 124 = shutdown hung)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    TH_NOWAIT_A='            if c == 1 {\n                thr_park(st, 1)\n            } else if c == 3 || c == 4 {'
+    TH_NOWAIT_B='            if c == 3 || c == 4 {'
+    TH_R=threads_pool_shutdown_nowait_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant nowait std/thread.kr "$TH_NOWAIT_A" "$TH_NOWAIT_B"; then th_fail $TH_R "shutdown's wait-while-1 was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sn $TH_D/m_nowait; then
+            TH_RC=$(th_exec $TH_A $TH_D/sn 20 gate)
+            if [ "$TH_RC" = 5 ]; then th_pass $TH_R "shutdown without the wait-for-1 lost the submitted jobs (exit 5, pickup hook on)"
+            else th_fail $TH_R "exit $TH_RC, want 5: the no-wait shutdown did not lose a job -- the row does not test the wait"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+    TH_R=threads_pool_shutdown_overwrite_hang_control_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant hang std/thread.kr "$TH_NOWAIT_A" "$TH_NOWAIT_B"; then th_fail $TH_R "shutdown's wait-while-1 was not found exactly once -- the control never ran"
+        elif ! python3 - "$TH_D/m_hang/std/thread.kr" 2>/dev/null <<'THPY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+a = '            if atomic_cas(st, 1, 2) == 0 {\n                if atomic_cas(st, 3, 4) != 0 {\n                    thr_wake(st, 1)\n                    return 0\n                }\n            }\n'
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, '            atomic_store(st, 2)\n'))
+THPY
+        then th_fail $TH_R "the worker's CAS 1->2 block was not found exactly once -- the control never ran"
+        elif th_build $TH_A "$DIR/threads/pool_shutdown_job.kr" $TH_D/sh $TH_D/m_hang; then
+            TH_RC=$(th_exec $TH_A $TH_D/sh 10 x)
+            case $TH_RC in 124|137) th_pass $TH_R "store-2 worker + no-wait shutdown: shutdown hung (timed out), pickup hook off" ;;
+                *) th_fail $TH_R "exit $TH_RC instead of a hang -- the row does not reach the overwrite path" ;; esac
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+done
+
+# ---- checkpoint (c) Minors 1 and 3: the library under a user allocator ----
+# tests/threads/alloc_override.kr: an overriding alloc/dealloc keeps one freed
+# large block and reuses it; a freed provider stack must come back with its
+# guard page writable again -- after thr_join, and on thr_spawn's clone-failure
+# path (forced with RLIMIT_NPROC soft 0); and if re-protecting the guard page
+# fails (test hook _kr_thr_test_mprotect_fail), the block is leaked, never
+# handed back. tests/threads/pool_alloc_fail.kr: a
+# failed slot-array allocation leaves tp_n = 0, gives back what was taken, and
+# jobs run inline (no write through an array at address 0).
+# The clone_fail leg is PLATFORM-GATED to the host's own arch (counted there,
+# not a row elsewhere): under qemu-user, a guest clone that fails because of
+# RLIMIT_NPROC leaves qemu itself unable to exit (its host thread creation
+# fails too; measured: a defunct multi-threaded qemu-aarch64 after the guest's
+# thr_spawn had returned 0). G-ARM checks the arm64 name in the Pi's log.
+for TH_A in x86_64 arm64; do
+    for TH_V in join clone_fail mprotect_fail; do
+        [ $TH_V = clone_fail ] && [ $TH_A != "$RUN_ARCH" ] && continue
+        TH_R=threads_stack_free_to_override_allocator_${TH_V}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if th_build $TH_A "$DIR/threads/alloc_override.kr" $TH_D/ao; then
+            TH_M=join; [ $TH_V = clone_fail ] && TH_M=fail; [ $TH_V = mprotect_fail ] && TH_M=mpfail
+            TH_RC=$(th_exec $TH_A $TH_D/ao 30 $TH_M)
+            case $TH_RC in
+                42) if [ $TH_V = mprotect_fail ]; then th_pass $TH_R "the guard page's re-protect failed: the stack was leaked, not handed back"
+                    else th_pass $TH_R "the reused stack block was writable end to end"; fi ;;
+                139) th_fail $TH_R "SIGSEGV writing the reused block: its guard page was still PROT_NONE when the library freed it" ;;
+                5) th_fail $TH_R "the block came back to the allocator although re-protecting its guard page failed (it must be leaked)" ;;
+                *) th_fail $TH_R "exit $TH_RC, want 42 (2 spawn/join, 3 block not reused, 4 clone did not fail)" ;;
+            esac
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    done
+    TH_R=threads_pool_init_alloc_failure_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if th_build $TH_A "$DIR/threads/pool_alloc_fail.kr" $TH_D/pf; then
+            TH_RC=$(th_exec $TH_A $TH_D/pf 30)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "4th slot-array alloc fails: tp_n 0, arrays given back, jobs inline"
+            else th_fail $TH_R "exit $TH_RC, want 42 (1 tp_n != 0, 2 jobs not inline, 3 arrays not freed, 139 a write near 0, 124 hung)"; fi
+        else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    fi
+done
+
+# ---- arm64 mode B identity (preset TPIDR_EL0) and its stop-at-hole control ----
+for TH_V in real hole; do
+    TH_R=threads_self_mode_b_arm64; [ $TH_V = hole ] && TH_R=threads_self_mode_b_stop_at_hole_control_arm64
+    TOTAL=$((TOTAL + 1))
+    or_runner arm64 "$TH_R" || continue
+    TH_T=""
+    if [ $TH_V = hole ]; then
+        if ! th_mutant hole std/thread.kr '        if atomic_load(s) == t { return atomic_load(s + 8) }\n' '        if atomic_load(s) == t { return atomic_load(s + 8) }\n        if atomic_load(s) == 0 { return 0 }\n'; then
+            th_fail $TH_R "the slot lookup was not found exactly once -- the control never ran"; continue
+        fi
+        TH_T=$TH_D/m_hole
+    fi
+    if th_build arm64 "$DIR/threads/self_mode_b.kr" $TH_D/mb $TH_T; then
+        TH_RC=$(th_exec arm64 $TH_D/mb 120)
+        if [ $TH_V = real ]; then
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "300 threads in waves of 64, then main + 255 live fill 256 slots, the next spawn returns 0, one join frees a slot"
+            else th_fail $TH_R "exit $TH_RC, want 42 (codes in tests/threads/self_mode_b.kr)"; fi
+        else
+            if [ "$TH_RC" != 42 ]; then th_pass $TH_R "a lookup that stops at the first EMPTY slot fails (exit $TH_RC)"
+            else th_fail $TH_R "the stop-at-hole lookup still passed -- the waves leave no holes before live slots"; fi
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+
+# ---- L1: Dekker litmus. x86_64: on x86_64 hardware only (TSO store buffering
+# is a hardware effect). arm64: under qemu-user an execution check only --
+# qemu does not order an arm64 STLR before a later LDAR (#431) -- and natively
+# the ordering check, with the store64 control.
+sed 's#        atomic_store(mine + o, 1)               // FLAG STORE#        store64(mine + o, 1)                    // FLAG STORE#' "$DIR/threads/dekker.kr" > "$DIR/threads/.dekker_ctl.$$.kr"
+TH_DC_OK=1; grep -q '^        store64(mine + o, 1)  ' "$DIR/threads/.dekker_ctl.$$.kr" || TH_DC_OK=0
+for TH_R in threads_dekker_litmus_x86_64 threads_dekker_litmus_store64_control_x86_64; do
+    TOTAL=$((TOTAL + 1))
+    if [ "$ARCH" != x86_64 ]; then skip_row $TH_R "host is $ARCH, not x86_64 hardware (TSO store buffering is a hardware effect)"; continue; fi
+    TH_S="$DIR/threads/dekker.kr"; [ $TH_R = threads_dekker_litmus_store64_control_x86_64 ] && TH_S="$DIR/threads/.dekker_ctl.$$.kr"
+    if [ $TH_DC_OK = 0 ]; then th_fail $TH_R "the FLAG STORE line was not found -- the control cannot be generated"; continue; fi
+    if th_build x86_64 "$TH_S" $TH_D/dk; then
+        TH_RC=$(th_exec x86_64 $TH_D/dk 60 1000000)
+        if [ $TH_R = threads_dekker_litmus_x86_64 ]; then
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "0 of 10^6 rounds both-zero (atomic_store / atomic_load)"
+            else th_fail $TH_R "exit $TH_RC: both-zero rounds (capped 250), 251 = no thread, 252 = bad result; want 0"; fi
+        else
+            case $TH_RC in [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "store64 flag: $TH_RC both-zero rounds (capped at 250) -- the litmus sees the reordering" ;;
+                *) th_fail $TH_R "exit $TH_RC: the plain-store control saw no both-zero round, so the litmus cannot tell SC from plain" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+TH_R=threads_dekker_litmus_arm64; TOTAL=$((TOTAL + 1))
+if or_runner arm64 "$TH_R"; then
+    if th_build arm64 "$DIR/threads/dekker.kr" $TH_D/da; then
+        if [ $TH_NATIVE_A64 = 1 ]; then
+            TH_RC=$(th_exec arm64 $TH_D/da 120 1000000)
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "native: 0 of 10^6 rounds both-zero (STLR / LDAR)"
+            else th_fail $TH_R "native: exit $TH_RC both-zero rounds (capped 250; 251/252 setup/result), want 0"; fi
+        else
+            TH_RC=$(th_exec arm64 $TH_D/da 120 20000)
+            case $TH_RC in [0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "qemu-user: execution check only -- 20000 rounds ran, every result 0 or 1; ordering is not judged under qemu, whose TCG does not order STLR before a later LDAR (#431); the native leg judges it" ;;
+                *) th_fail $TH_R "qemu-user: exit $TH_RC (251 = a thread did not start, 252 = a result not 0/1, 124 = hung)" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+fi
+# The native legs are PLATFORM-GATED: they exist (and count) only on an arm64
+# host, like the x86_64-hardware rows on the Pi; there every name must run
+# and pass (REQUIRE_FULL_RUN=1 fails anything less), and G-ARM checks both
+# names in the Pi log. On any other host they are not rows at all.
+for TH_R in threads_dekker_litmus_arm64_native threads_dekker_litmus_store64_control_arm64_native; do
+    [ $TH_NATIVE_A64 = 1 ] || continue
+    TOTAL=$((TOTAL + 1))
+    TH_S="$DIR/threads/dekker.kr"; [ $TH_R = threads_dekker_litmus_store64_control_arm64_native ] && TH_S="$DIR/threads/.dekker_ctl.$$.kr"
+    if th_build arm64 "$TH_S" $TH_D/dn; then
+        TH_RC=$(th_exec arm64 $TH_D/dn 120 1000000)
+        if [ $TH_R = threads_dekker_litmus_arm64_native ]; then
+            if [ "$TH_RC" = 0 ]; then th_pass $TH_R "0 of 10^6 rounds both-zero"; else th_fail $TH_R "exit $TH_RC, want 0"; fi
+        else
+            case $TH_RC in [1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|250) th_pass $TH_R "store64 flag: $TH_RC both-zero rounds" ;;
+                *) th_fail $TH_R "exit $TH_RC: the plain-store control saw no reordering -- the native leg does not discriminate" ;; esac
+        fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+done
+rm -f "$DIR/threads/.dekker_ctl.$$.kr"
+
+# ---- H1: pool submit->wait latency vs a frozen thread.mlr (x86_64 hardware) ----
+# A PAIRED, INTERLEAVED A/B, valid on a loaded box: 15 pairs, each a library run
+# next to a thread.mlr run (order alternating A,B / B,A to cancel drift); each
+# run prints its median of 1000 submit->wait rounds; the row takes the median
+# of the 15 per-pair ratios library/thread.mlr, limit x1.10. (Medians taken per
+# side drift with the load; a ratio inside a pair sees the same load.)
+TH_R=threads_pool_latency_vs_threadmlr; TOTAL=$((TOTAL + 1))
+if [ "$ARCH" != x86_64 ]; then skip_row $TH_R "host is $ARCH: thread.mlr is x86_64-only"
+else
+    sed 's#^import "../../std/thread.kr"$#import "thread_mlr_baseline.kr"#' "$DIR/threads/pool_latency.kr" > "$DIR/threads/.lat_bl.$$.kr"
+    if th_build x86_64 "$DIR/threads/pool_latency.kr" $TH_D/la && th_build x86_64 "$DIR/threads/.lat_bl.$$.kr" $TH_D/lb; then
+        : > $TH_D/lr.all
+        for TH_I in $(seq 15); do
+            if [ $((TH_I % 2)) = 1 ]; then
+                th_exec x86_64 $TH_D/la 30 > /dev/null; th_exec x86_64 $TH_D/lb 30 > /dev/null
+            else
+                th_exec x86_64 $TH_D/lb 30 > /dev/null; th_exec x86_64 $TH_D/la 30 > /dev/null
+            fi
+            TH_VA=$(head -1 $TH_D/la.out); TH_VB=$(head -1 $TH_D/lb.out)
+            case "$TH_VA$TH_VB" in ''|*[!0-9]*) ;; *) [ "$TH_VB" -gt 0 ] && echo $(( TH_VA * 1000 / TH_VB )) >> $TH_D/lr.all ;; esac
+        done
+        TH_NR=$(wc -l < $TH_D/lr.all)
+        TH_MR=$(sort -n $TH_D/lr.all | sed -n "$(( (TH_NR + 1) / 2 ))p")
+        if [ "$TH_NR" != 15 ]; then th_fail $TH_R "only $TH_NR of 15 pairs printed both medians"
+        elif [ "$TH_MR" -le 1100 ]; then th_pass $TH_R "paired interleaved A/B, 15 pairs: median ratio library/thread.mlr $TH_MR/1000 (limit 1100/1000)"
+        else th_fail $TH_R "paired interleaved A/B, 15 pairs: median ratio library/thread.mlr $TH_MR/1000, over 1100/1000 (pairs: $(sort -n $TH_D/lr.all | tr '\n' ' '))"; fi
+    else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
+    rm -f "$DIR/threads/.lat_bl.$$.kr"
+fi
+# ---- the frozen baseline cannot drift: its body's sha256 is the header's ----
+TH_R=threads_thread_mlr_baseline_provenance; TOTAL=$((TOTAL + 1))
+TH_F="$DIR/threads/thread_mlr_baseline.kr"
+TH_WANT=$(sed -n 's#^// sha256 of the original: \([0-9a-f]\{64\}\)$#\1#p' "$TH_F" 2>/dev/null)
+TH_GOT=$(awk 'h { print; next } /^\/\/ ---- end of provenance header ----$/ { h = 1 }' "$TH_F" 2>/dev/null | sha256sum | cut -d' ' -f1)
+if [ -n "$TH_WANT" ] && [ "$TH_WANT" = "$TH_GOT" ] && [ "$TH_WANT" = e5bc85f35b60370dc0dcef373d77ec1ab8ad55cd513f1d03bbe203e0635ff88e ]; then
+    th_pass $TH_R "body sha256 $TH_GOT = ML 44ad992 std/thread.mlr"
+else th_fail $TH_R "header says '${TH_WANT:-none}', body hashes to $TH_GOT, ML 44ad992's std/thread.mlr is e5bc85f3..."; fi
+
+# ---- H3: Android builds; FH1: the default fat build ----
+for TH_A in x86_64 arm64; do
+    TH_R=threads_android_${TH_A}_builds; TOTAL=$((TOTAL + 1))
+    rm -f $TH_D/an
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_A --target=android "$DIR/threads/pool_hello.kr" -o $TH_D/an 2>&1)
+    if [ -s $TH_D/an ] && ! printf '%s\n' "$TH_E" | grep -qi 'error'; then th_pass $TH_R "--target=android builds a program using the library"
+    else th_fail $TH_R "$(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-160)"; fi
+done
+TH_R=threads_fat_hosted_builds; TOTAL=$((TOTAL + 1))
+rm -f $TH_D/fat
+TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" "$DIR/threads/pool_hello.kr" -o $TH_D/fat 2>&1)
+if [ -s $TH_D/fat ] && ! printf '%s\n' "$TH_E" | grep -qi 'error'; then th_pass $TH_R "the default 8-slice build of a program importing std/thread.kr"
+else th_fail $TH_R "$(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-160)"; fi
+# ---- N1: --target=none images hold no trap instruction of any arch ----
+TH_R=threads_target_none_no_syscalls; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+for TH_A in "x86_64 0x90000 0x400000" "arm64 0x40800000 0x40400000"; do
+    read -r TH_X TH_ST TH_LD <<< "$TH_A"
+    rm -f $TH_D/n1_$TH_X
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_X --target=none --emit=image --stack-top=$TH_ST --load-addr=$TH_LD "$DIR/threads/bare_all.kr" -o $TH_D/n1_$TH_X 2>&1)
+    if [ ! -s $TH_D/n1_$TH_X ]; then TH_BAD="$TH_BAD $TH_X: no image ($(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-120));"; continue; fi
+    TH_T=$(python3 - $TH_D/n1_$TH_X <<'THPY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+T = {"x86_SYSCALL": b"\x0f\x05", "x86_SYSENTER": b"\x0f\x34", "arm64_SVC": b"\x01\x00\x00\xd4",
+     "riscv32_ECALL": b"\x73\x00\x00\x00", "xtensa_SIMCALL": b"\x00\x51\x00"}
+print(" ".join("%d x %s" % (d.count(v), k) for k, v in T.items() if d.count(v)))
+THPY
+)
+    [ -n "$TH_T" ] && TH_BAD="$TH_BAD $TH_X: $TH_T;"
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "x86_64 and arm64 --target=none images of every library entry point: no SYSCALL/SYSENTER/SVC/ECALL/SIMCALL bytes"
+else th_fail $TH_R "$TH_BAD"; fi
+# ---- #439 step 1: the core-type query (tests/threads/topo.kr). Fixture trees are
+# written here; their CPU counts match no host (14 CPUs, ids 0-5 and 64-71), so a
+# read that escaped to the host's /sys could not produce them.
+TH_TS_ONLINE=/devices/system/cpu/online
+th_topo_fix_intel() { mkdir -p "$1/devices/system/cpu" "$1/devices/cpu_core" "$1/devices/cpu_atom"; printf '0-5,64-71\n' > "$1/devices/system/cpu/online"; printf '0-5\n' > "$1/devices/cpu_core/cpus"; printf '64-71\n' > "$1/devices/cpu_atom/cpus"; }
+# th_topo_root BASE LEN -> a directory path of exactly LEN bytes under BASE
+th_topo_root() { python3 - "$1" "$2" <<'THPY'
+import os, sys
+base, want = sys.argv[1], int(sys.argv[2])
+p = base
+while len(p) < want:
+    room = want - len(p) - 1
+    p = os.path.join(p, 'd' * min(200, room)) if room > 0 else p + 'x'
+print(p if len(p) == want else '')
+THPY
+}
+TH_TF=$TH_D/topo_fix; rm -rf $TH_TF; mkdir -p $TH_TF; th_topo_fix_intel $TH_TF/intel
+# Only one hybrid PMU list readable = no data (note 3): fixture mode -> all UNKNOWN.
+th_topo_fix_intel $TH_TF/single; rm -f $TH_TF/single/devices/cpu_atom/cpus
+# The longest valid list within 1024 CPUs ("two on, one off" to 1023): 2674 bytes, 683 CPUs.
+mkdir -p $TH_TF/long/devices/system/cpu
+python3 -c "
+r=[]; i=0
+while i<=1023:
+    r.append('%d-%d'%(i,i+1) if i+1<=1023 else '%d'%i); i+=3
+print(','.join(r))" > $TH_TF/long/devices/system/cpu/online
+# arm64 trees: cpu_capacity per CPU (th_topo_fix_cap ROOT "cap cap ..."), MIDR per CPU.
+th_topo_fix_cap() { mkdir -p "$1/devices/system/cpu"; TH_I=0; for TH_C in $2; do mkdir -p "$1/devices/system/cpu/cpu$TH_I"; echo $TH_C > "$1/devices/system/cpu/cpu$TH_I/cpu_capacity"; TH_I=$((TH_I + 1)); done; printf '0-%d\n' $((TH_I - 1)) > "$1/devices/system/cpu/online"; }
+th_topo_fix_midr() { mkdir -p "$1/devices/system/cpu"; TH_I=0; for TH_C in $2; do mkdir -p "$1/devices/system/cpu/cpu$TH_I/regs/identification"; echo $TH_C > "$1/devices/system/cpu/cpu$TH_I/regs/identification/midr_el1"; TH_I=$((TH_I + 1)); done; printf '0-%d\n' $((TH_I - 1)) > "$1/devices/system/cpu/online"; }
+th_topo_fix_cap $TH_TF/biglittle "1024 1024 1024 446 446 446 446 446 446 446"
+th_topo_fix_cap $TH_TF/threetier "1024 800 800 800 800 800 300 300 300 300 300 300"
+TH_A72=0x00000000410fd083; TH_A53=0x00000000410fd034
+th_topo_fix_midr $TH_TF/midr_equal "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+th_topo_fix_midr $TH_TF/midr_mixed "$TH_A72 $TH_A72 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53"
+# Variant/revision are ignored: same implementer + part number, r0p3 and r1p2 -> UNIFORM.
+th_topo_fix_midr $TH_TF/midr_varrev "$TH_A72 0x00000000411fd082 $TH_A72 0x00000000411fd082 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+# Any online CPU without a readable cpu_capacity -> MIDR decides for ALL (capacity
+# on CPUs 0-3 only, two different values there).
+th_topo_fix_midr $TH_TF/capmixed "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+th_topo_fix_midr $TH_TF/capmixed_midrmixed "$TH_A72 $TH_A72 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53 $TH_A53"
+for TH_I in 0 1 2 3; do TH_C=1024; [ $TH_I -ge 2 ] && TH_C=446; echo $TH_C > $TH_TF/capmixed/devices/system/cpu/cpu$TH_I/cpu_capacity; echo $TH_C > $TH_TF/capmixed_midrmixed/devices/system/cpu/cpu$TH_I/cpu_capacity; done
+# A capacity file with no digits is UNREADABLE (not capacity 0): every CPU has one,
+# CPU 4's is garbage -> the MIDR path (equal MIDRs) -> UNIFORM.
+th_topo_fix_midr $TH_TF/capgarbage "$TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72 $TH_A72"
+for TH_I in 0 1 2 3 4 5 6 7 8; do echo 1024 > $TH_TF/capgarbage/devices/system/cpu/cpu$TH_I/cpu_capacity; done
+printf 'x\n' > $TH_TF/capgarbage/devices/system/cpu/cpu4/cpu_capacity
+TH_TOPO_INTEL="hybrid= 1  n= 14  perf= 6 eff= 8  uniform= 0 unknown= 0  canary= 0"
+for TH_A in x86_64 arm64; do
+    TH_TOK=0; or_runner $TH_A "threads_topo_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/topo.kr" $TH_D/topo_$TH_A && TH_TOK=1
+    for TH_V in parser map fill pinned; do
+        case $TH_V in parser) TH_R=threads_cpu_list_parser_$TH_A ;; map) TH_R=threads_cpu_core_type_map_$TH_A ;; fill) TH_R=threads_topo_fill_cpuid_unit_$TH_A ;;
+            pinned) TH_R=threads_hybrid_online_pinned_before_query_$TH_A ;; esac
+        TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_RC=$(th_exec $TH_A $TH_D/topo_$TH_A 30 $TH_V)
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "every case of tests/threads/topo.kr $TH_V"
+        else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/topo.kr)"; fi
+    done
+    if [ $TH_A = arm64 ]; then
+        # #439 step 2: arm64 detection (cpu_capacity, then MIDR).
+        TH_R=threads_hybrid_query_uniform_arm64; TOTAL=$((TOTAL + 1))
+        if or_runner arm64 "$TH_R"; then
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+            else
+                TH_RC=$(th_exec arm64 $TH_D/topo_arm64 60 uniform)
+                case $TH_RC in
+                    42) th_pass $TH_R "$(head -1 $TH_D/topo_arm64.out) (the program's own capacity/MIDR oracle; $( [ "$RUN_ARCH" = arm64 ] && echo native || echo qemu-user on the host sysfs))" ;;
+                    90) th_fail $TH_R "the oracle found more than one capacity/MIDR class -- the uniform expectation does not hold here" ;;
+                    *) th_fail $TH_R "exit $TH_RC, want 42" ;;
+                esac
+            fi
+        fi
+        for TH_V in "biglittle|hybrid= 1  n= 10  perf= 3 eff= 7  uniform= 0 unknown= 0  canary= 0" \
+                    "threetier|hybrid= 1  n= 12  perf= 6 eff= 6  uniform= 0 unknown= 0  canary= 0" \
+                    "midr_equal|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "midr_mixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 0 unknown= 9  canary= 0" \
+                    "intel|hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0" \
+                    "midr_varrev|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "capmixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0" \
+                    "capmixed_midrmixed|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 0 unknown= 9  canary= 0" \
+                    "capgarbage|hybrid= 0  n= 9  perf= 0 eff= 0  uniform= 9 unknown= 0  canary= 0"; do
+            TH_FN=${TH_V%%|*}; TH_WANT=${TH_V#*|}
+            TH_R=threads_hybrid_sysfs_fixture_${TH_FN}_arm64; [ $TH_FN = intel ] && TH_R=threads_hybrid_sysfs_fixture_intel_ignored_arm64
+            TOTAL=$((TOTAL + 1))
+            or_runner arm64 "$TH_R" || continue
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"; continue; fi
+            th_exec arm64 $TH_D/topo_arm64 60 fixture $TH_TF/$TH_FN > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_arm64.out)
+            if [ "$TH_GOT" = "$TH_WANT" ]; then th_pass $TH_R "$TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WANT'"; fi
+        done
+        # Boundary pair: the longest arm64 read here is cpu<d>/cpu_capacity (37 bytes).
+        TH_R=threads_sysfs_root_overlong_arm64; TOTAL=$((TOTAL + 1))
+        if or_runner arm64 "$TH_R"; then
+            TH_CS=/devices/system/cpu/cpu0/cpu_capacity; TH_S=$(( 511 - ${#TH_CS} ))
+            TH_RA=$(th_topo_root $TH_TF/ab $TH_S); TH_RB=$(th_topo_root $TH_TF/ac $((TH_S + 1)))
+            if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+            elif [ -z "$TH_RA" ] || [ -z "$TH_RB" ]; then th_fail $TH_R "could not build roots of $TH_S / $((TH_S + 1)) bytes"
+            else
+                mkdir -p "$TH_RA" "$TH_RB"
+                th_topo_fix_cap "$TH_RA" "1024 1024 1024 446 446 446 446 446 446 446"; th_topo_fix_cap "$TH_RB" "1024 1024 1024 446 446 446 446 446 446 446"
+                th_exec arm64 $TH_D/topo_arm64 60 fixture "$TH_RA" > /dev/null; TH_GA=$(head -1 $TH_D/topo_arm64.out)
+                th_exec arm64 $TH_D/topo_arm64 60 fixture "$TH_RB" > /dev/null; TH_GB=$(head -1 $TH_D/topo_arm64.out)
+                TH_WA="hybrid= 1  n= 10  perf= 3 eff= 7  uniform= 0 unknown= 0  canary= 0"; TH_WB="hybrid= 0  n= 10  perf= 0 eff= 0  uniform= 0 unknown= 10  canary= 0"
+                if [ "$TH_GA" = "$TH_WA" ] && [ "$TH_GB" = "$TH_WB" ]; then th_pass $TH_R "root $TH_S bytes: every read fits; $((TH_S + 1)): the capacity (and MIDR) reads no longer fit, online does -> 10 UNKNOWN; canary intact"
+                else th_fail $TH_R "root $TH_S: '$TH_GA' (want '$TH_WA'); root $((TH_S + 1)): '$TH_GB' (want '$TH_WB')"; fi
+            fi
+        fi
+    fi
+    [ $TH_A = x86_64 ] || continue
+    TH_R=threads_hybrid_query_uniform_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            TH_RC=$(th_exec x86_64 $TH_D/topo_x86_64 30 uniform)
+            case $TH_RC in
+                42) th_pass $TH_R "$(head -1 $TH_D/topo_x86_64.out): every online CPU UNIFORM, thr_hybrid 0, counts = the sysfs online count" ;;
+                90) th_fail $TH_R "the host's own oracle says hybrid (sysfs cpu_core/cpu_atom or CPUID 7.EDX[15]) -- the uniform expectation does not hold here" ;;
+                *) th_fail $TH_R "exit $TH_RC, want 42" ;;
+            esac
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_intel_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/intel > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out)
+            if [ "$TH_GOT" = "$TH_TOPO_INTEL" ]; then th_pass $TH_R "$TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_TOPO_INTEL'"; fi
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_single_list_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/single > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out); TH_WS="hybrid= 0  n= 14  perf= 0 eff= 0  uniform= 0 unknown= 14  canary= 0"
+            if [ "$TH_GOT" = "$TH_WS" ]; then th_pass $TH_R "cpu_core/cpus without cpu_atom/cpus = no data: $TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WS'"; fi
+        fi
+    fi
+    TH_R=threads_hybrid_sysfs_fixture_long_online_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture $TH_TF/long > /dev/null
+            TH_GOT=$(head -1 $TH_D/topo_x86_64.out); TH_WL="hybrid= 0  n= 683  perf= 0 eff= 0  uniform= 0 unknown= 683  canary= 0"
+            if [ "$TH_GOT" = "$TH_WL" ]; then th_pass $TH_R "the longest valid list within 1024 CPUs (2674 bytes) parses fully: $TH_GOT"
+            else th_fail $TH_R "got '$TH_GOT', want '$TH_WL'"; fi
+        fi
+    fi
+    TH_R=threads_core_mask_short_buffer_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        else
+            TH_RC=$(th_exec x86_64 $TH_D/topo_x86_64 30 shortmask $TH_TF/intel)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "8 bytes: full count, CPUs 64+ dropped; 16 bytes: bits 64-71; 0/12 bytes: untouched"
+            else th_fail $TH_R "exit $TH_RC, want 42"; fi
+        fi
+    fi
+    # Boundary pair: 511 usable bytes; the x86 reads' suffixes are 26
+    # (/devices/system/cpu/online) and 22 (cpu_core/cpus, cpu_atom/cpus).
+    TH_R=threads_sysfs_root_overlong_x86_64; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        TH_S=$(( 511 - ${#TH_TS_ONLINE} ))
+        TH_RA=$(th_topo_root $TH_TF/b $TH_S); TH_RB=$(th_topo_root $TH_TF/c $((TH_S + 1)))
+        if [ $TH_TOK = 0 ]; then th_fail $TH_R "tests/threads/topo.kr does not compile"
+        elif [ -z "$TH_RA" ] || [ -z "$TH_RB" ]; then th_fail $TH_R "could not build roots of $TH_S / $((TH_S + 1)) bytes"
+        else
+            mkdir -p "$TH_RA" "$TH_RB"; th_topo_fix_intel "$TH_RA"; th_topo_fix_intel "$TH_RB"
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture "$TH_RA" > /dev/null; TH_GA=$(head -1 $TH_D/topo_x86_64.out)
+            th_exec x86_64 $TH_D/topo_x86_64 30 fixture "$TH_RB" > /dev/null; TH_GB=$(head -1 $TH_D/topo_x86_64.out)
+            TH_WB="hybrid= 0  n= 0  perf= 0 eff= 0  uniform= 0 unknown= 0  canary= 0"
+            if [ "$TH_GA" = "$TH_TOPO_INTEL" ] && [ "$TH_GB" = "$TH_WB" ]; then th_pass $TH_R "root $TH_S bytes: every read fits ($TH_GA); $((TH_S + 1)): the online read no longer fits -> empty online set; canary intact"
+            else th_fail $TH_R "root $TH_S: '$TH_GA' (want '$TH_TOPO_INTEL'); root $((TH_S + 1)): '$TH_GB' (want '$TH_WB')"; fi
+        fi
+    fi
+done
+
+# ---- #439 step 3: affinity on Linux (tests/threads/affinity.kr). Pinning is
+# real under qemu-user too: each guest thread is a host thread, and
+# sched_setaffinity / getcpu pass through (measured on qemu-aarch64 10.2.1).
+for TH_A in x86_64 arm64; do
+    TH_AOK=0; or_runner $TH_A "threads_affinity_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/affinity.kr" $TH_D/aff_$TH_A && TH_AOK=1
+    for TH_V in "pin|pin_each_cpu|pinned to each CPU of the process mask in turn: thr_current_cpu reached it, thr_get_affinity returned exactly it; restored" \
+                "bad|bad_mask|0 / 7 / 136 bytes, an empty mask and nonexistent CPUs -> THR_EINVAL, the caller's mask unchanged" \
+                "tail|get_tail|0xFF-prefilled 128-byte buffer: result 0, the process CPUs set, every byte past them 0" \
+                "handle|handle|a live thread pinned by handle ran there; an exited, unjoined handle -> THR_EINVAL with the caller's mask unchanged (dirty-tid hook on)" \
+                "errmap|errno_map|kernel errno -> THR_E*: ESRCH and EFAULT -> EINVAL; EINVAL, EPERM, ENOSYS kept; anything else EINVAL"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_N=${TH_X%%|*}; TH_P=${TH_X#*|}
+        TH_R=threads_affinity_${TH_N}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_AOK = 0 ]; then th_fail $TH_R "tests/threads/affinity.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_RC=$(th_exec $TH_A $TH_D/aff_$TH_A 60 $TH_M)
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_P"
+        else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/affinity.kr)"; fi
+    done
+done
+
+# ---- #439 step 4: thr_spawn_on (tests/threads/spawn_on.kr). The shared-buffer
+# row runs TH_SO_K separate processes and needs every one to pass: K comes from
+# the keep-the-caller's-pointer mutant's measured lucky-run rate (100
+# separate-process rounds, Clopper-Pearson 99.9% upper bound p_u,
+# K = ceil(ln 1e-6 / ln p_u)), so that mutant fails at least one round with
+# probability >= 1 - 1e-6. Measured 2026-12-07: lucky 3/100 on x86_64 (native)
+# and 3/100 on arm64 (qemu-user) -> p_u = 0.1242 -> K = 7.
+TH_SO_K=7
+for TH_A in x86_64 arm64; do
+    TH_AOK=0; or_runner $TH_A "threads_spawn_on_build_$TH_A" > /dev/null 2>&1 && th_build $TH_A "$DIR/threads/spawn_on.kr" $TH_D/so_$TH_A && TH_AOK=1
+    for TH_V in "basic|spawn_on|single-CPU mask: the thread's first act saw exactly that CPU and mask; status 0 during the run (never PENDING); join freed the copy; 0 / 7 / 136 bytes and an empty mask -> 0, nothing ran, nothing allocated" \
+                "shared|spawn_on_shared_buffer|one mask buffer rewritten and zero-filled after each spawn: every thread landed on its own CPU, status 0 ($TH_SO_K separate processes)" \
+                "status|spawn_on_status|refuse hook on: THR_EINVAL during the run (never PENDING) and after release; off: 0; the rc came back" \
+                "failfree|spawn_on_copy_freed_on_failure|the stack allocation fails after the mask copy was taken -> 0, nothing ran, the allocation balance restored"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_N=${TH_X%%|*}; TH_P=${TH_X#*|}
+        TH_R=threads_${TH_N}_$TH_A; TOTAL=$((TOTAL + 1))
+        or_runner $TH_A "$TH_R" || continue
+        if [ $TH_AOK = 0 ]; then th_fail $TH_R "tests/threads/spawn_on.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+        TH_ROUNDS=1; [ $TH_M = shared ] && TH_ROUNDS=$TH_SO_K
+        TH_I=0; TH_RC=42
+        while [ $TH_I -lt $TH_ROUNDS ] && [ "$TH_RC" = 42 ]; do
+            TH_RC=$(th_exec $TH_A $TH_D/so_$TH_A 60 $TH_M); TH_I=$((TH_I + 1))
+        done
+        if [ "$TH_RC" = 42 ]; then th_pass $TH_R "$TH_P"
+        else th_fail $TH_R "round $TH_I: exit $TH_RC, want 42 (the failing check is numbered in tests/threads/spawn_on.kr)"; fi
+    done
+done
+
+# ---- #439 step 5: the no-provider fallback, RUN on Linux through its helpers
+# (tests/threads/noprov.kr), and the fat, macOS (fallback) and Windows
+# (provider W) builds of hybrid_all.kr.
+for TH_A in x86_64 arm64; do
+    TH_R=threads_affinity_no_provider_unit_$TH_A; TOTAL=$((TOTAL + 1))
+    or_runner $TH_A "$TH_R" || continue
+    if ! th_build $TH_A "$DIR/threads/noprov.kr" $TH_D/np_$TH_A; then th_fail $TH_R "tests/threads/noprov.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; continue; fi
+    TH_RC=$(th_exec $TH_A $TH_D/np_$TH_A 30)
+    if [ "$TH_RC" = 42 ]; then th_pass $TH_R "_kr_thr_np_*: type UNKNOWN (CPUs 0-3), UNKNOWN/ALL count = thr_cpu_count(), PERF/EFF/UNIFORM/unrecognised 0, hybrid 0, set/get affinity ENOSYS (buffer untouched), current CPU unknown, spawn_on 0 (nothing ran)"
+    else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/noprov.kr)"; fi
+done
+TH_R=threads_hybrid_fallback_builds; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+# Each build must exit 0, report no error, and produce the right format: the
+# fat container (KRBOFAT, all 8 slices, read back by tests/helpers/krbo_slices.py),
+# Mach-O 64 (0xFEEDFACF) with the arch's cputype, PE (MZ, PE\0\0) with the
+# arch's machine type.
+for TH_B in "fat" "x86_64 macos" "arm64 macos" "x86_64 windows" "arm64 windows"; do
+    rm -rf $TH_D/hfb $TH_D/hfbs
+    if [ "$TH_B" = fat ]; then TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1)
+    else TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=${TH_B% *} --target=${TH_B#* } "$DIR/threads/hybrid_all.kr" -o $TH_D/hfb 2>&1); fi
+    TH_RC=$?
+    if [ $TH_RC != 0 ] || [ ! -s $TH_D/hfb ] || printf '%s\n' "$TH_E" | grep -qi 'error'; then
+        TH_BAD="$TH_BAD $TH_B: rc $TH_RC $(printf '%s\n' "$TH_E" | grep -m1 -i 'error' | cut -c1-120);"; continue
+    fi
+    TH_F=$(python3 -I - "$TH_B" $TH_D/hfb "$DIR/helpers/krbo_slices.py" $TH_D/hfbs <<'THPY'
+import struct, subprocess, sys
+kind, path, helper, outdir = sys.argv[1:5]
+# any crash in this checker must print (an empty stdout is the PASS)
+sys.excepthook = lambda t, v, tb: print('format checker failed: %s: %s' % (t.__name__, v))
+d = open(path, 'rb').read()
+if kind == 'fat':
+    if d[:8] != b'KRBOFAT\0': print('not a KRBOFAT container'); sys.exit()
+    r = subprocess.run([sys.executable, '-I', helper, path, outdir], capture_output=True, text=True)
+    names = sorted(l.split()[0] for l in r.stdout.splitlines() if l.strip())
+    want = sorted(['linux-x64', 'linux-arm64', 'win-x64', 'win-arm64', 'mac-x64', 'mac-arm64', 'android-arm64', 'android-x64'])
+    if r.returncode != 0 or names != want: print('slices %s (rc %d)' % (' '.join(names), r.returncode))
+elif kind.endswith('macos'):
+    cpu = {'x86_64': 0x01000007, 'arm64': 0x0100000C}[kind.split()[0]]
+    if len(d) < 8 or struct.unpack_from('<II', d, 0) != (0xFEEDFACF, cpu): print('not Mach-O 64 for %s' % kind)
+else:
+    mach = {'x86_64': 0x8664, 'arm64': 0xAA64}[kind.split()[0]]
+    ok = len(d) > 0x40 and d[:2] == b'MZ'
+    if ok:
+        o = struct.unpack_from('<I', d, 0x3C)[0]
+        ok = d[o:o + 4] == b'PE\0\0' and struct.unpack_from('<H', d, o + 4)[0] == mach
+    if not ok: print('not PE with machine 0x%X' % mach)
+THPY
+)
+    [ -n "$TH_F" ] && TH_BAD="$TH_BAD $TH_B: $TH_F;"
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "a program using the whole #439 API builds (rc 0, no error): fat KRBOFAT with all 8 slices, Mach-O 64 x86_64/arm64, PE x64/ARM64"
+else th_fail $TH_R "$TH_BAD"; fi
+
+# ---- #439 step 7: Windows. The pure helpers of the Windows arms run on Linux
+# (tests/threads/w32_topo_unit.kr), with a P/E-swap mutant that must make the
+# unit fail; the arms themselves run as Windows x86_64 programs
+# (tests/threads/w32_rows.kr) under Wine here -- a uniform machine -- and
+# natively on the hybrid laptop. The query row accepts hybrid=0; G-WIN's
+# hybrid=1 with nonzero perf and eff (and agree=<cpus>/<cpus>) on the laptop is
+# a MANUAL check of the native run's log (spec section 6, Q3) -- neither this
+# row nor tests/windows/native_judge.py enforces it.
+for TH_A in x86_64 arm64; do
+    TH_R=threads_w32_topo_helpers_unit_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wu_$TH_A; then th_fail $TH_R "tests/threads/w32_topo_unit.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"
+        else
+            TH_RC=$(th_exec $TH_A $TH_D/wu_$TH_A 30)
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a 24-byte cache record, a Size-0 stop; a 48-byte cache record, a GroupCount past the Size, a record past len and 17 x 64 CPUs, each stopped by its guard), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL, the 16-word CPU count and any-CPU test, the two-call read against a fake GLPIEx (grow once, grow every time, other error, size 0, failed alloc, grow then error), provider W's TLS index encoding (TLS_OUT_OF_INDEXES -> 0, t -> t + 1, and back)"
+            else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/w32_topo_unit.kr)"; fi
+        fi
+    fi
+    # P/E swap: the record walk stores 255 - EfficiencyClass -> the unit's
+    # first class check (16) fails
+    TH_R=threads_w32_pe_swap_mutant_red_$TH_A; TOTAL=$((TOTAL + 1))
+    if or_runner $TH_A "$TH_R"; then
+        if ! th_mutant pe std/thread.kr '                        store64(vals + n * 8, cls)\n' '                        store64(vals + n * 8, 255 - cls)\n'; then th_fail $TH_R "the EfficiencyClass store in _kr_thr_win_map was not found exactly once -- the mutant never ran"
+        elif th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wpe_$TH_A $TH_D/m_pe; then
+            TH_RC=$(th_exec $TH_A $TH_D/wpe_$TH_A 30)
+            if [ "$TH_RC" = 16 ]; then th_pass $TH_R "with P and E swapped the unit fails its first class check (exit 16)"
+            else th_fail $TH_R "the P/E-swap mutant exited $TH_RC, want 16 -- the unit does not tell the classes apart"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+    fi
+done
+# The four guards of the record walk (_kr_thr_win_map), each removed in turn:
+# the unit must fail at that guard's own fixture (review of #439, finding 3).
+for TH_V in "relationship;        if rel == 0 && sz >= 32 {\n;        if sz >= 32 {\n;24;a 48-byte cache record is counted" \
+            "group_bound;            while g < gc && 32 + g * 16 + 16 <= sz {\n;            while g < gc {\n;25;a GroupCount past the record's Size reads the next record" \
+            "end_stop;        if sz < 8 || off + sz > len { return n }\n;        if sz < 8 { return n }\n;26;a record running past len is walked" \
+            "cpu_cap;                    if ((m >> b) & 1) != 0 && n < 1024 {\n;                    if ((m >> b) & 1) != 0 {\n;27;more than 1024 CPUs are mapped"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_walk_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant w_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the guard was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/ww_$TH_N $TH_D/m_w_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/ww_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "without the guard $TH_T and the unit fails check $TH_X"
+            else th_fail $TH_R "without the guard the unit exited $TH_RC, want $TH_X -- its fixture does not exercise the guard"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_w_$TH_N
+    fi
+done
+# The CPU count and the "any CPU mapped" test read the online set's 16 words,
+# not its 1024 bits (review of #439, finding 5): reading one word fewer must
+# fail the unit (CPU 1023 alone: checks 19 and 76).
+for TH_V in "ncpu;    while w < 16 {\n        n = n + _kr_thr_pop64(;    while w < 15 {\n        n = n + _kr_thr_pop64(;19;_kr_thr_win_ncpu" \
+            "any;    while w < 16 {\n        if load64(online + w * 8) != 0 { return 1 };    while w < 15 {\n        if load64(online + w * 8) != 0 { return 1 };76;_kr_thr_win_any"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_scan_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant s_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the word loop of $TH_T was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/ws_$TH_N $TH_D/m_s_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/ws_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "$TH_T reading 15 of the 16 words misses CPU 1023: the unit fails check $TH_X"
+            else th_fail $TH_R "with $TH_T reading 15 words the unit exited $TH_RC, want $TH_X"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_s_$TH_N
+    fi
+done
+# What a non-Windows image pays for the Windows arms is the jump each folded
+# `get_target_os() == 2` arm leaves behind (review of #439, finding 1): the
+# four table queries test _kr_thr_provider_l() inline, as before the Windows
+# code, and take the Windows answer in an arm of their own -- no wrapper
+# function that every slice would compile and call. Each of thr_core_type,
+# thr_core_count, thr_hybrid and thr_core_mask must hold these three lines in
+# order (the Windows arm opens the get_arch_id() != 15 arm, #556; a trailing
+# // comment is ignored), and no _kr_thr_topo_tables may remain.
+TH_R=threads_os2_arms_fold_out_of_table_queries; TOTAL=$((TOTAL + 1))
+TH_BAD=$(python3 - "$DIR/../std/thread.kr" <<'THPY'
+import re, sys
+s = open(sys.argv[1]).read()
+bad = []
+want = ["    u64 tt = _kr_thr_provider_l()", "    if get_target_os() == 2 { if get_arch_id() != 15 { tt = _kr_thr_win_ok() } }", "    if tt == 0 {"]
+for f in ("thr_core_type", "thr_core_count", "thr_hybrid", "thr_core_mask"):
+    m = re.search(r"^fn " + f + r"\(.*?^}\n", s, re.S | re.M)
+    if not m: bad.append(f + ": not found"); continue
+    L = m.group(0).split("\n")
+    k = next((i for i, l in enumerate(L) if l == want[0]), None)
+    if k is None or L[k + 1].split("//")[0].rstrip() != want[1] or not L[k + 2].startswith(want[2]): bad.append(f + ": the inline provider test and its Windows arm are not there")
+if "_kr_thr_topo_tables" in s: bad.append("_kr_thr_topo_tables still exists")
+print("; ".join(bad))
+THPY
+)
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "thr_core_type/count/hybrid/mask test _kr_thr_provider_l() inline and take Windows in a get_target_os() == 2 arm that opens the get_arch_id() != 15 arm; no wrapper function"
+else th_fail $TH_R "$TH_BAD"; fi
+# The two-call read's block: the records' size rounded up to 8, plus 8 KiB for
+# the classification's values behind them (review of #439, round 2, R2-1).
+# Each mutant must fail the unit (fake final size 196: block 200 + 8192, rcap
+# 200): no scratch (100), no round-up (100), the unrounded size reported as
+# the capacity (85).
+for TH_V in "scratch;        buf = call_ptr(al, cap + 8192)\n;        buf = call_ptr(al, cap)\n;100;the block lacks the 8 KiB scratch" \
+            "roundup;        u64 cap = (need + 7) / 8 * 8\n;        u64 cap = need\n;100;the records' size is not rounded up to 8" \
+            "capacity;        store64(capp, cap)\n;        store64(capp, need)\n;85;the unrounded size is reported as the capacity"; do
+    IFS=';' read -r TH_N TH_O TH_W TH_X TH_T <<< "$TH_V"
+    TH_R=threads_w32_read_mutant_${TH_N}_red; TOTAL=$((TOTAL + 1))
+    if or_runner x86_64 "$TH_R"; then
+        if ! th_mutant r_$TH_N std/thread.kr "$TH_O" "$TH_W"; then th_fail $TH_R "the line was not found exactly once in std/thread.kr -- the mutant never ran"
+        elif th_build x86_64 "$DIR/threads/w32_topo_unit.kr" $TH_D/wr_$TH_N $TH_D/m_r_$TH_N; then
+            TH_RC=$(th_exec x86_64 $TH_D/wr_$TH_N 30)
+            if [ "$TH_RC" = "$TH_X" ]; then th_pass $TH_R "when $TH_T the unit fails check $TH_X"
+            else th_fail $TH_R "when $TH_T the unit exited $TH_RC, want $TH_X"; fi
+        else th_fail $TH_R "mutant does not compile"; fi
+        rm -rf $TH_D/m_r_$TH_N
+    fi
+done
+# win32_threads.kr is what std/thread.kr imports instead of win32.kr: it must
+# stay declarations only (the compiler keeps every static of an imported file
+# in every image, and a function body would be compiled for every slice).
+TH_R=threads_w32_imports_statics_free; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+grep -qx 'import "win32_threads.kr"' "$DIR/../std/thread.kr" || TH_BAD="$TH_BAD std/thread.kr does not import win32_threads.kr;"
+grep -qx 'import "win32.kr"' "$DIR/../std/thread.kr" && TH_BAD="$TH_BAD std/thread.kr imports win32.kr (its Winsock statics would be in every image);"
+grep -qx 'import "win32_threads.kr"' "$DIR/../std/win32.kr" || TH_BAD="$TH_BAD std/win32.kr does not import win32_threads.kr;"
+TH_N=$(grep -cvE '^[[:space:]]*(//.*)?$|^extern fn _kr_w32_[A-Za-z0-9]+\(.*\) -> u64$' "$DIR/../std/win32_threads.kr")
+[ "$TH_N" = 0 ] || TH_BAD="$TH_BAD std/win32_threads.kr has $TH_N lines that are neither a comment nor an extern fn _kr_w32_ declaration;"
+# The externs are read from the file itself, so a declaration added there is
+# checked without editing this row (FT-K1 added 13 to the original 7).
+TH_FS=$(sed -nE 's/^extern fn _kr_w32_([A-Za-z0-9]+)\(.*/\1/p' "$DIR/../std/win32_threads.kr")
+TH_FN=$(printf '%s\n' $TH_FS | grep -c .)
+[ "$TH_FN" -ge 1 ] || TH_BAD="$TH_BAD std/win32_threads.kr declares no extern fn _kr_w32_;"
+for TH_F in $TH_FS; do
+    [ "$(cat "$DIR"/../std/*.kr | grep -c "^extern fn _kr_w32_$TH_F(")" = 1 ] || TH_BAD="$TH_BAD _kr_w32_$TH_F is not declared exactly once in std/;"
+done
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "std/thread.kr imports std/win32_threads.kr (declarations only, each of its $TH_FN externs declared once in std/), not std/win32.kr; win32.kr imports it"
+else th_fail $TH_R "$TH_BAD"; fi
+# A program importing std/win32.kr AND std/thread.kr, defining a _kr_w32_ name
+# of its own: builds for Linux (runs: 42) and for Windows x86_64 / ARM64. One
+# that redefines a name std declares gets the located redefinition error.
+TH_R=threads_w32_import_no_clash; TOTAL=$((TOTAL + 1))
+TH_BAD=""
+if th_build x86_64 "$DIR/threads/w32_noclash.kr" $TH_D/nc; then
+    if or_runner x86_64 "$TH_R"; then TH_RC=$(th_exec x86_64 $TH_D/nc 30); [ "$TH_RC" = 42 ] || TH_BAD="$TH_BAD Linux run exited $TH_RC, want 42;"
+    else TH_BAD="$TH_BAD no x86_64 runner;"; fi
+else TH_BAD="$TH_BAD Linux build: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-120);"; fi
+for TH_A in x86_64 arm64; do
+    rm -f $TH_D/nc.exe
+    TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$TH_A --target=windows --emit=pe "$DIR/threads/w32_noclash.kr" -o $TH_D/nc.exe 2>&1)
+    if [ ! -s $TH_D/nc.exe ] || printf '%s\n' "$TH_E" | grep -qi error; then TH_BAD="$TH_BAD Windows $TH_A build: $(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-120);"; fi
+done
+printf 'import "%s/../std/thread.kr"\nfn _kr_w32_GetLastError() -> u64 { return 0 }\nfn main() { exit(thr_cpu_count() * 0) }\n' "$DIR" > $TH_D/nc_re.kr
+TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=linux $TH_D/nc_re.kr -o $TH_D/nc_re 2>&1)
+printf '%s\n' "$TH_E" | grep -q 'nc_re.kr:2:[0-9]*: error: redefinition of function' || TH_BAD="$TH_BAD redefining _kr_w32_GetLastError: no located redefinition error ($(printf '%s\n' "$TH_E" | grep -m1 -i error | cut -c1-100));"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "win32.kr + thread.kr + a _kr_w32_ name of the program's own: Linux runs (42), PE x64/ARM64 build; redefining a declared one is the located redefinition error"
+else th_fail $TH_R "$TH_BAD"; fi
+if [ -z "$T10_WINE" ]; then
+    for TH_R in threads_hybrid_query_windows_wine threads_affinity_pin_each_cpu_windows_wine threads_spawn_on_windows_wine threads_topo_fail_fallback_windows_wine; do
+        TOTAL=$((TOTAL + 1)); wine_na "$TH_R"
+    done
+else
+    TH_WOK=0
+    $KRC --arch=x86_64 --target=windows --emit=pe "$DIR/threads/w32_rows.kr" -o "$T10_D/thw.exe" > "$T10_D/thw.log" 2>&1 && TH_WOK=1
+    for TH_V in "query|threads_hybrid_query_windows_wine|0" "pin|threads_affinity_pin_each_cpu_windows_wine|42" "spawnon|threads_spawn_on_windows_wine|42" "fail|threads_topo_fail_fallback_windows_wine|42"; do
+        TH_M=${TH_V%%|*}; TH_X=${TH_V#*|}; TH_R=${TH_X%%|*}; TH_W=${TH_X#*|}
+        TOTAL=$((TOTAL + 1))
+        if [ $TH_WOK = 0 ]; then t10_bad "$TH_R" "build: $(grep -m1 error "$T10_D/thw.log" | cut -c1-120)"; continue; fi
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" thw.exe $TH_M; T10_RC=$?
+        TH_GOT=$(tr -d '\r' < "$T10_D/win.out")
+        TH_OK=0
+        if [ "$T10_RC" = "$TH_W" ]; then
+            if [ $TH_M = query ]; then
+                printf '%s\n' "$TH_GOT" | grep -qE '^hybrid=[01] perf=[0-9]+ eff=[0-9]+ agree=([0-9]+)/\1$' && TH_OK=1
+            else TH_OK=1; fi
+        fi
+        if [ $TH_OK = 1 ]; then t10_ok "$TH_R" "rc=$T10_RC${TH_GOT:+, $TH_GOT}$(t10_note)"
+        else t10_bad "$TH_R" "rc=$T10_RC want $TH_W, got '$(printf '%s' "$TH_GOT" | head -c 80)'; wine output tail: $(t10_errtail)"; fi
+    done
+    rm -f "$T10_D/thw.exe"
+fi
+
+# --- #556: i386 Windows (--arch=x86 --target=windows, get_arch_id() 15) ----
+# Its PE32 writer (codegen_x86.kr pe_finalize_x86) routes no _kr_w32_ externs
+# (row win_table_externs_refused_on_x86_pe32), but get_target_os() is 2 there,
+# so every Windows arm of the threads library must open an inner
+# `if get_arch_id() != 15 {` arm that folds out on id 15.
+# threads_win32_gate_grep: every code line of std/thread.kr, fiber.kr and
+# sync.kr whose condition is get_target_os() == 2 opens that inner arm as its
+# first statement (same line, or the next code line); comment lines and the text
+# after // are not code. Control: a copy of thread.kr whose thr_cpu_count arm
+# is written without the inner arm must be reported, at that line.
+TH_R=threads_win32_gate_grep; TOTAL=$((TOTAL + 1))
+cp "$DIR/../std/thread.kr" $TH_D/gate_ctl.kr
+python3 - $TH_D/gate_ctl.kr <<'THPY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read().split('\n')
+k = [i for i, l in enumerate(s) if 'return _kr_thr_win_ncpu(_kr_thr_topo_online)' in l and 'get_target_os()' in l]
+if len(k) != 1: sys.exit(1)
+s[k[0]] = '    if get_target_os() == 2 { if _kr_thr_win_ok() != 0 { return _kr_thr_win_ncpu(_kr_thr_topo_online) } }'
+open(p, 'w').write('\n'.join(s))
+THPY
+TH_GCTL=$?
+TH_GCHK=$TH_D/gate_check.py
+cat > $TH_GCHK <<'THPY'
+import re, sys
+COND = re.compile(r'get_target_os\(\)\s*==\s*2\b|\b2\s*==\s*get_target_os\(\)')
+INNER = re.compile(r'^if\s+get_arch_id\(\)\s*!=\s*15\s*\{')
+def code(l):
+    t = l.strip()
+    if t.startswith('//'): return ''
+    i = l.find('//')
+    return l if i < 0 else l[:i]
+n, bad = 0, []
+for p in sys.argv[1:]:
+    ls = open(p).read().split('\n')
+    for i, raw in enumerate(ls):
+        l = code(raw)
+        m = COND.search(l)
+        if not m: continue
+        n += 1
+        b = l.find('{', m.end())
+        if b < 0: bad.append('%s:%d (no { on the line)' % (p.split('/')[-1], i + 1)); continue
+        rest = l[b + 1:].strip()
+        if not rest:
+            j = i + 1
+            while j < len(ls) and code(ls[j]).strip() == '': j += 1
+            rest = code(ls[j]).strip() if j < len(ls) else ''
+        if not INNER.match(rest): bad.append('%s:%d' % (p.split('/')[-1], i + 1))
+print(n)
+for b in bad: print(b)
+THPY
+TH_GOUT=$(python3 $TH_GCHK "$DIR/../std/thread.kr" "$DIR/../std/fiber.kr" "$DIR/../std/sync.kr" 2>&1)
+TH_GN=$(printf '%s\n' "$TH_GOUT" | head -1); TH_GBAD=$(printf '%s\n' "$TH_GOUT" | tail -n +2 | tr '\n' ' ')
+TH_CLINE=$(grep -n 'return _kr_thr_win_ncpu(_kr_thr_topo_online)' $TH_D/gate_ctl.kr | head -1 | cut -d: -f1)
+TH_COUT=$(python3 $TH_GCHK $TH_D/gate_ctl.kr 2>&1 | tail -n +2)
+TH_BAD=""
+[ "$TH_GCTL" = 0 ] || TH_BAD="$TH_BAD control copy not made (thr_cpu_count's Windows arm not found once);"
+case "$TH_GN" in ''|*[!0-9]*) TH_BAD="$TH_BAD checker did not run: $(printf '%s' "$TH_GOUT" | head -c 120);" ;; 0) TH_BAD="$TH_BAD no get_target_os() == 2 arm found;" ;; esac
+[ -z "$TH_GBAD" ] || TH_BAD="$TH_BAD arms without the inner get_arch_id() != 15 arm: $TH_GBAD;"
+printf '%s\n' "$TH_COUT" | grep -qx "gate_ctl.kr:$TH_CLINE" || TH_BAD="$TH_BAD control: the ungated thr_cpu_count arm (gate_ctl.kr:$TH_CLINE) was not reported (got '$(printf '%s' "$TH_COUT" | tr '\n' ' ' | head -c 80)');"
+if [ -z "$TH_BAD" ]; then th_pass $TH_R "$TH_GN get_target_os() == 2 arms in thread.kr/fiber.kr/sync.kr, each opens the get_arch_id() != 15 arm; the copy with thr_cpu_count's arm ungated is reported at that line"
+else th_fail $TH_R "$TH_BAD"; fi
+# threads_win32_i386_builds_and_runs_serial: tests/threads/w32_i386.kr (the
+# no-provider row: cpu 1, UNKNOWN, ENOSYS, all ones, spawn 0, thr_exit ends the
+# process -> 42) and tests/threads/pool_hello.kr (serial pool, counter=6000)
+# build as i386 PE32 and run. When the runner is Wine, w32_i386.exe runs once
+# more with WINEDEBUG=warn+module and any "No implementation" line on its
+# stderr fails the row (an import Wine stubs would otherwise pass silently;
+# the shared helper for this arrives with the thread imports).
+TH_R=threads_win32_i386_builds_and_runs_serial; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$TH_R"
+else
+    TH_BAD=""
+    for TH_P in w32_i386 pool_hello; do
+        rm -f $TH_D/$TH_P.exe "$T10_D/th_$TH_P.exe"
+        TH_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$KRC_RAW_CC" --arch=x86 --target=windows --emit=pe "$DIR/threads/$TH_P.kr" -o $TH_D/$TH_P.exe 2>&1)
+        if [ ! -s $TH_D/$TH_P.exe ]; then TH_BAD="$TH_BAD $TH_P build: $(printf '%s\n' "$TH_E" | grep -m1 'error' | cut -c1-160);"; continue; fi
+        python3 -c 'import struct,sys; d=open(sys.argv[1],"rb").read(); o=struct.unpack_from("<I",d,0x3c)[0]; sys.exit(0 if d[o:o+4]==b"PE\0\0" and struct.unpack_from("<H",d,o+24)[0]==0x10b else 1)' $TH_D/$TH_P.exe || TH_BAD="$TH_BAD $TH_P: not a PE32 (optional-header magic is not 0x10b);"
+        cp $TH_D/$TH_P.exe "$T10_D/th_$TH_P.exe"
+    done
+    if [ -f "$T10_D/th_w32_i386.exe" ]; then
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" th_w32_i386.exe; T10_RC=$?
+        [ "$T10_RC" = 42 ] || TH_BAD="$TH_BAD w32_i386 exited $T10_RC, want 42 (9: thr_exit returned; 1-6: the numbered check of tests/threads/w32_i386.kr); wine output tail: $(t10_errtail);"
+        case "$WINE_RUNNER_IS" in
+            wine*)
+                (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout 300 "$T10_WINE" th_w32_i386.exe > "$T10_D/win.out" 2> "$T10_D/win.mod"); TH_RC=$?
+                # The scan means something only if this start ran the program (a refused start has no stub line either).
+                [ "$TH_RC" = 42 ] || TH_BAD="$TH_BAD the stub-scan run of w32_i386 exited $TH_RC, want 42: $(tail -c 120 "$T10_D/win.mod" | tr '\n' '|');"
+                grep -q 'No implementation' "$T10_D/win.mod" && TH_BAD="$TH_BAD stub import under Wine: $(grep -m1 'No implementation' "$T10_D/win.mod" | cut -c1-140);" ;;
+        esac
+    fi
+    if [ -f "$T10_D/th_pool_hello.exe" ]; then
+        t10_wine "$T10_D/win.out" "$T10_D/win.err" th_pool_hello.exe; T10_RC=$?
+        TH_GOT=$(tr -d '\r' < "$T10_D/win.out")
+        if [ "$T10_RC" != 0 ] || ! printf '%s\n' "$TH_GOT" | grep -q '^counter=6000  expected=6000$' || ! printf '%s\n' "$TH_GOT" | grep -qx PASS; then
+            TH_BAD="$TH_BAD pool_hello rc=$T10_RC, got '$(printf '%s' "$TH_GOT" | tr '\n' ' ' | head -c 80)';"
+        fi
+    fi
+    rm -f "$T10_D/th_w32_i386.exe" "$T10_D/th_pool_hello.exe" "$T10_D/win.mod"
+    if [ -z "$TH_BAD" ]; then t10_ok "$TH_R" "i386 PE32 (id 15): thread.kr builds; the queries take the no-provider row (cpu 1, UNKNOWN, ENOSYS, all ones), spawn 0, thr_exit ends the process (42); pool_hello serial counter=6000; no stub import$(t10_note)"
+    else t10_bad "$TH_R" "$TH_BAD"; fi
+fi
+
+rm -rf $TH_D
+
+# --- FT-K1 (P2-K): the Windows thread imports and the api-set synch descriptor ---
+# format_pe.kr's table gains ten kernel32 imports (CreateThread, ExitThread, SwitchToThread, TlsAlloc, TlsGetValue,
+# TlsSetValue, ConvertThreadToFiber, CreateFiber, SwitchToFiber, DeleteFiber: slots 31..40) and a fourth DLL,
+# api-ms-win-core-synch-l1-2-0.dll (WaitOnAddress, WakeByAddressSingle, WakeByAddressAll: slots 67..69), whose
+# import DESCRIPTOR is written only when the image calls one of its three imports -- Windows 8+ only, so a program
+# that never parks must not depend on it. std/win32_threads.kr declares the 13 as _kr_w32_<Export>.
+# tests/helpers/pe_outside_idata_diff.py reads an image's import descriptors (--imports) and its import references
+# (--refs: x86_64 rip-relative operands through llvm-objdump, arm64 adrp+ldr pairs from the bytes, each resolved to
+# DLL!name through the image's own descriptors -- an arm64 offset that misses its slot shows as `?`).
+PK_D=$SUITE_TMP/krc_pk_$$; rm -rf "$PK_D"; mkdir -p "$PK_D"
+PK_H="$DIR/helpers/pe_outside_idata_diff.py"
+PK_K32="CreateThread ExitThread SwitchToThread TlsAlloc TlsGetValue TlsSetValue ConvertThreadToFiber CreateFiber SwitchToFiber DeleteFiber"
+PK_SY="WaitOnAddress WakeByAddressSingle WakeByAddressAll"
+PK_SYD=api-ms-win-core-synch-l1-2-0.dll
+PK_NEED=$(peu_missing python3 llvm-objdump)
+pk_dlls() { python3 -I "$PK_H" --imports "$1" 2> /dev/null | cut -d: -f1 | tr '\n' ' ' | sed 's/ $//'; }
+pk_names() { python3 -I "$PK_H" --imports "$1" 2> /dev/null | awk -v d="$2:" '$1 == d { $1 = ""; sub(/^ /, ""); print }'; }
+pk_refs() { python3 -I "$PK_H" --refs "$1" 2> /dev/null; }
+# pk_build <out> <arch> <fixture> [flags]: a Windows PE of tests/fixtures/<fixture>.kr with the compiler under test
+pk_build() { local o="$1" a="$2" f="$3"; shift 3; rm -f "$o"; krc_raw --arch="$a" --target=windows --emit=pe "$@" "$DIR/fixtures/$f.kr" -o "$o" > "$PK_D/err" 2>&1 && [ -s "$o" ]; }
+pk_berr() { grep -m1 error "$PK_D/err" | cut -c1-140; }
+# pk_imports_why <image>: empty when the image imports all 13 by name and references each, with no unresolved reference
+pk_imports_why() {
+    local f="$1" w="" k s r n
+    k=" $(pk_names "$f" kernel32.dll) "; s=$(pk_names "$f" "$PK_SYD"); r=$(pk_refs "$f")
+    for n in $PK_K32; do case "$k" in *" $n "*) ;; *) w="$w kernel32.dll lacks $n;" ;; esac; done
+    [ "$s" = "$PK_SY" ] || w="$w $PK_SYD imports '$s', want '$PK_SY';"
+    for n in $PK_K32 $PK_SY; do printf '%s\n' "$r" | grep -q "!$n\$" || w="$w no reference to $n;"; done
+    printf '%s\n' "$r" | grep -q ' ?' && w="$w an import reference resolves to no slot ($(printf '%s\n' "$r" | grep -m1 ' ?'));"
+    printf '%s' "$w"
+}
+for PK_A in x86_64 arm64; do
+    for PK_M in ir legacy; do
+        PK_N=win32_thread_imports_bound_${PK_A}_$PK_M; TOTAL=$((TOTAL + 1))
+        if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+        PK_W=""
+        for PK_F in w32_thread_imports w32_thread_imports_plain; do
+            if ! pk_build "$PK_D/o.exe" $PK_A $PK_F $( [ $PK_M = legacy ] && echo --legacy ); then PK_W="$PK_W $PK_F does not build: $(pk_berr);"; continue; fi
+            PK_X=$(pk_imports_why "$PK_D/o.exe"); [ -z "$PK_X" ] || PK_W="$PK_W $PK_F:$PK_X"
+        done
+        if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (the 13 imported by name -- 10 from kernel32.dll, 3 from $PK_SYD -- and each referenced, _kr_w32_ and unprefixed spellings)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+    done
+done
+# Both Windows slices of a fat build carry them.
+PK_N=win32_thread_imports_bound_fat; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+else
+    PK_W=""; rm -f "$PK_D/o.krbo" "$PK_D/x.exe" "$PK_D/a.exe"
+    if ! krc_raw --targets=win-x64,win-arm64 "$DIR/fixtures/w32_thread_imports.kr" -o "$PK_D/o.krbo" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/o.krbo" ] \
+       || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 3 "$PK_D/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 4 "$PK_D/a.exe"; then
+        PK_W="build / slices: $(pk_berr)"
+    else
+        PK_X=$(pk_imports_why "$PK_D/x.exe"); [ -z "$PK_X" ] || PK_W="$PK_W win-x64:$PK_X"
+        PK_X=$(pk_imports_why "$PK_D/a.exe"); [ -z "$PK_X" ] || PK_W="$PK_W win-arm64:$PK_X"
+    fi
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (win-x64 and win-arm64 slices: the 13 imported and referenced)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+fi
+# The synch descriptor is there exactly when the image calls one of its imports, with or without --minimal-imports.
+# On --legacy a call in the OTHER Windows arch's arm is still emitted and routed through the IAT (#430), so it counts:
+# the descriptor is present with that reference (K-Q1). On every image, a reference to a synch import implies the
+# descriptor (else the call would jump through an unbound slot). pk_synch_why <compiler> <arch> -> empty when sound.
+pk_synch_why() {
+    local cc="$1" a="$2" w="" leg f fl want d r dead
+    dead=w32_synch_dead_x64; [ "$a" = arm64 ] && dead=w32_synch_dead_a64
+    for leg in "hello|pe_imports||kernel32.dll ws2_32.dll bcrypt.dll|0" \
+               "caller|w32_synch_caller||kernel32.dll ws2_32.dll bcrypt.dll $PK_SYD|1" \
+               "caller-minimal|w32_synch_caller|--minimal-imports|kernel32.dll $PK_SYD|1" \
+               "dead-arm-ir|$dead||kernel32.dll ws2_32.dll bcrypt.dll|0" \
+               "dead-arm-legacy|$dead|--legacy|kernel32.dll ws2_32.dll bcrypt.dll $PK_SYD|1"; do
+        IFS='|' read -r leg f fl want r <<< "$leg"
+        rm -f "$PK_D/s.exe"
+        if ! "$cc" --arch="$a" --target=windows --emit=pe $fl "$DIR/fixtures/$f.kr" -o "$PK_D/s.exe" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/s.exe" ]; then w="$w $leg: does not build ($(pk_berr));"; continue; fi
+        d=$(pk_dlls "$PK_D/s.exe"); n=$(pk_refs "$PK_D/s.exe" | grep -c "$PK_SYD!")
+        [ "$d" = "$want" ] || w="$w $leg: DLLs '$d', want '$want';"
+        if [ "$r" = 1 ]; then [ "$n" -ge 1 ] || w="$w $leg: no reference to a synch import;"
+        else [ "$n" = 0 ] || w="$w $leg: $n references to synch imports;"; fi
+        if [ "$n" -ge 1 ]; then case " $d " in *" $PK_SYD "*) ;; *) w="$w $leg: $n synch references but no $PK_SYD descriptor (an unbound slot);" ;; esac; fi
+    done
+    printf '%s' "$w"
+}
+for PK_A in x86_64 arm64; do
+    PK_N=win32_synch_descriptor_only_when_used_$PK_A; TOTAL=$((TOTAL + 1))
+    if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+    PK_W=$(pk_synch_why "$KRC_RAW_CC" $PK_A)
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (hello: no synch DLL; a WaitOnAddress caller: present, also --minimal-imports; the other arch's arm: not listed on IR, listed with its reference on --legacy; every synch reference has the descriptor)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+done
+# The flag is per image: a --minimal-imports IR fat build where only the x86_64 arm calls WaitOnAddress.
+PK_N=win32_synch_descriptor_only_when_used_fat; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+else
+    rm -f "$PK_D/o.krbo" "$PK_D/x.exe" "$PK_D/a.exe"
+    if ! krc_raw --targets=win-x64,win-arm64 --minimal-imports "$DIR/fixtures/w32_synch_fat.kr" -o "$PK_D/o.krbo" > "$PK_D/err" 2>&1 || [ ! -s "$PK_D/o.krbo" ] \
+       || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 3 "$PK_D/x.exe" || ! python3 "$DIR/helpers/krbo_slice.py" "$PK_D/o.krbo" 4 "$PK_D/a.exe"; then
+        FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (build / slices: $(pk_berr))"
+    else
+        PK_O=$(python3 -I "$DIR/helpers/krbo_slices.py" "$PK_D/o.krbo" "$PK_D/sl" 2> /dev/null | awk '{print $1}' | tr '\n' ' ')
+        PK_GX=$(pk_dlls "$PK_D/x.exe"); PK_GA=$(pk_dlls "$PK_D/a.exe")
+        if [ "$PK_GX" = "kernel32.dll $PK_SYD" ] && [ "$PK_GA" = "kernel32.dll" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (slice order ${PK_O% }; win-x64 '$PK_GX', win-arm64 '$PK_GA')"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (slice order ${PK_O% }; win-x64 '$PK_GX' want 'kernel32.dll $PK_SYD'; win-arm64 '$PK_GA' want 'kernel32.dll')"; fi
+    fi
+fi
+# Compiler mutants: pk_mut_krc <name> <old> <new> builds $PK_D/krc_<name> from the Makefile's SRCS (concatenated as
+# compiler_builds_itself_every_target_and_mode does) with <old> replaced EXACTLY ONCE by <new> (\n escapes allowed).
+# Returns 1 when <old> is not there exactly once (the row FAILs: the mutant never ran), 2 when it does not build,
+# 3 when python3 (which makes the replacement) is missing or fails. pk_mut_bad <row> <name> <rc> reports 1-3.
+PK_SRCS=$(awk '/^SRCS[ \t]*=/ { f = 1; sub(/^SRCS[ \t]*=/, "") } f { c = ($0 ~ /\\$/); sub(/\\$/, ""); print; if (!c) exit }' "$DIR/../Makefile")
+pk_mut_krc() {
+    local n="$1"
+    ( cd "$DIR/.." && cat $PK_SRCS ) | grep -v '^import "' > "$PK_D/m_$n.kr"
+    command -v python3 > /dev/null 2>&1 || return 3
+    python3 -I - "$PK_D/m_$n.kr" "$2" "$3" <<'PKPY'
+import sys
+p = sys.argv[1]
+o = sys.argv[2].replace('\\n', '\n')
+w = sys.argv[3].replace('\\n', '\n')
+s = open(p).read()
+if s.count(o) != 1:
+    sys.exit(1)
+open(p, 'w').write(s.replace(o, w))
+PKPY
+    case $? in 0) ;; 1) return 1 ;; *) return 3 ;; esac
+    rm -f "$PK_D/krc_$n"
+    ( ulimit -v 4000000; timeout -k 5 120 "$KRC_RAW_CC" --arch=$RUN_ARCH "$PK_D/m_$n.kr" -o "$PK_D/krc_$n" ) > "$PK_D/m_$n.log" 2>&1 && [ -s "$PK_D/krc_$n" ] || return 2
+    chmod +x "$PK_D/krc_$n"; rm -f "$PK_D/m_$n.kr"
+}
+pk_mut_bad() {
+    FAIL=$((FAIL + 1))
+    case $3 in
+        1) echo "  $1: FAIL (the mutation site is not in the compiler sources exactly once -- the mutant never ran)" ;;
+        2) echo "  $1: FAIL (the mutant compiler does not build: $(grep -m1 error "$PK_D/m_$2.log" | cut -c1-120))" ;;
+        *) echo "  $1: FAIL (python3 could not make the mutation (rc $3) -- the mutant never ran)" ;;
+    esac
+}
+# The flag mutants: set at every reset (hello gains the DLL) / never set (a caller lacks it). pk_synch_why must
+# catch each.
+for PK_V in "always|    pe_used_synch = 0\n}|    pe_used_synch = 1\n}|hello gains the synch DLL" \
+            "never|    if slot >= IAT_SYNCH_FIRST && slot < IAT_SYNCH_TERM { pe_used_synch = 1 }\n||a caller lacks the synch DLL"; do
+    IFS='|' read -r PK_K PK_O PK_W2 PK_T <<< "$PK_V"
+    PK_N=win32_synch_flag_mutant_${PK_K}_red; TOTAL=$((TOTAL + 1))
+    if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"; continue; fi
+    pk_mut_krc flag_$PK_K "$PK_O" "$PK_W2"; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" flag_$PK_K $PK_RC
+    else
+        PK_W=$(pk_synch_why "$PK_D/krc_flag_$PK_K" x86_64)
+        if [ -n "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (with the flag $PK_K set the check FAILs:$(printf '%s' "$PK_W" | cut -c1-140))"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (with the flag $PK_K set, $PK_T, yet win32_synch_descriptor_only_when_used's check passes)"; fi
+    fi
+    rm -f "$PK_D/krc_flag_$PK_K" "$PK_D/m_flag_$PK_K.kr"
+done
+# The layout self-check stops the compiler, by name, on a broken table: a named terminator, the synch run's FIRST
+# off by one, a hole in the synch run. These need python3 only (no llvm-objdump).
+PK_LAYMSG="error: internal: PE .idata: the import table's DLL runs do not tile it (pe_idata_layout_ok)"
+for PK_V in 'named_term|    if slot == 69 { return "WakeByAddressAll" }\n|    if slot == 69 { return "WakeByAddressAll" }\n    if slot == 70 { return "KrMutantTerm" }\n' \
+            'synch_first|static uint64 IAT_SYNCH_FIRST = 67\n|static uint64 IAT_SYNCH_FIRST = 68\n' \
+            'hole|    if slot == 67 { return "WaitOnAddress" }\n|'; do
+    IFS='|' read -r PK_K PK_O PK_W2 <<< "$PK_V"
+    PK_N=win32_idata_layout_mutant_${PK_K}_red; TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row "$PK_N" "needs python3 (the mutation is made with it)"; continue; fi
+    pk_mut_krc lay_$PK_K "$PK_O" "$PK_W2"; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" lay_$PK_K $PK_RC
+    else
+        rm -f "$PK_D/l.exe"
+        "$PK_D/krc_lay_$PK_K" --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_imports.kr" -o "$PK_D/l.exe" > "$PK_D/l.out" 2> "$PK_D/l.err"; PK_RC=$?
+        if [ $PK_RC != 0 ] && grep -qxF "$PK_LAYMSG" "$PK_D/l.err" && [ ! -s "$PK_D/l.exe" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (rc $PK_RC, '$PK_LAYMSG', no image)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (rc $PK_RC, image $( [ -s "$PK_D/l.exe" ] && echo written || echo absent ), stderr '$(head -c 160 "$PK_D/l.err" | tr '\n' ' ')')"; fi
+    fi
+    rm -f "$PK_D/krc_lay_$PK_K" "$PK_D/m_lay_$PK_K.kr" "$PK_D/l.exe"
+done
+# The arm64 IAT-slot alignment guard (FT-K1 review K2). resolve_a64_win_iat_fixups scales the ldr/str offset by 8
+# (imm12 = page_off >> 3), so a slot that is not 8-aligned would load the wrong qword; it refuses one, naming the
+# slot. Mutant: the .idata layout's rounding and its own emit-time check both removed (the IAT back at 668). An
+# arm64 build (IR and --legacy) must stop with the resolver's message and write no image; x86_64 (a disp32, not
+# scaled) is unaffected, so the guard is the resolver's, not the layout's.
+PK_N=win32_iat_misaligned_mutant_red; TOTAL=$((TOTAL + 1))
+PK_IATMSG='^error: internal: PE \.idata: IAT slot [0-9]+ is not 8-byte aligned, and an arm64 ldr/str offset is scaled by 8 \(resolve_a64_win_iat_fixups\)$'
+if ! command -v python3 > /dev/null 2>&1; then skip_row "$PK_N" "needs python3 (the mutation is made with it)"
+else
+    pk_mut_krc iat '    uint64 ilt_off = (5 * 20 + 7) / 8 * 8               // 104\n    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8        // 672\n    // Documentation of the invariant; the guard that fires on any cause is in\n    // resolve_a64_win_iat_fixups (codegen_aarch64.kr), where the offset is scaled.\n    if (iat_off & 7) != 0 { pe_idata_fail("the IAT is not 8-byte aligned (arm64 ldr offsets are scaled by 8)") }\n' \
+        '    uint64 ilt_off = 5 * 20\n    uint64 iat_off = ilt_off + IAT_SLOT_COUNT * 8\n'; PK_RC=$?
+    if [ $PK_RC != 0 ]; then pk_mut_bad "$PK_N" iat $PK_RC
+    else
+        PK_W=""; PK_MSG=""
+        for PK_M in ir legacy; do
+            rm -f "$PK_D/i.exe"
+            "$PK_D/krc_iat" --arch=arm64 --target=windows --emit=pe $( [ $PK_M = legacy ] && echo --legacy ) "$DIR/fixtures/pe_imports.kr" -o "$PK_D/i.exe" > /dev/null 2> "$PK_D/i.err"; PK_RC=$?
+            { [ $PK_RC != 0 ] && grep -qE "$PK_IATMSG" "$PK_D/i.err" && [ ! -s "$PK_D/i.exe" ]; } \
+                || PK_W="$PK_W arm64 $PK_M: rc $PK_RC, image $( [ -s "$PK_D/i.exe" ] && echo written || echo none ), stderr '$(head -c 140 "$PK_D/i.err" | tr '\n' ' ')';"
+            [ -n "$PK_MSG" ] || PK_MSG=$(grep -m1 -E "$PK_IATMSG" "$PK_D/i.err")
+        done
+        rm -f "$PK_D/i.exe"
+        "$PK_D/krc_iat" --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/pe_imports.kr" -o "$PK_D/i.exe" > /dev/null 2> "$PK_D/i.err" && [ -s "$PK_D/i.exe" ] \
+            || PK_W="$PK_W x86_64 did not build with the misaligned IAT: '$(head -c 140 "$PK_D/i.err" | tr '\n' ' ')';"
+        if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (IAT at 668: arm64 IR and --legacy stop with '$PK_MSG', no image; x86_64 builds)"
+        else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+    fi
+    rm -f "$PK_D/krc_iat" "$PK_D/m_iat.kr" "$PK_D/i.exe"
+fi
+# pe_outside_idata_diff.py is gate G-PE's checker (the suite has one compiler, so the BASE/BRANCH comparison is a
+# gate): an image against itself is SAME; a byte flipped at the entry point, an import renamed (WriteFile ->
+# WriteFilf) and one hint/name entry grown by a byte (the rest of the page shifted) each DIFFER.
+PK_N=pe_outside_idata_diff_selftest; TOTAL=$((TOTAL + 1))
+if [ -n "$PK_NEED" ]; then skip_row "$PK_N" "needs $PK_NEED"
+elif ! pk_build "$PK_D/d0.exe" x86_64 pe_imports; then FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL (pe_imports.kr does not build: $(pk_berr))"
+else
+    PK_W=""
+    python3 -I "$PK_H" "$PK_D/d0.exe" "$PK_D/d0.exe" > "$PK_D/d.out" 2>&1 || PK_W="$PK_W an image against itself: $(head -c 120 "$PK_D/d.out");"
+    python3 -I - "$PK_D/d0.exe" "$PK_D" <<'PKPY' || PK_W="$PK_W the doctored copies could not be made;"
+import struct, sys
+src, d = sys.argv[1], sys.argv[2]
+b = bytearray(open(src, 'rb').read())
+lfa = struct.unpack_from('<I', b, 60)[0]
+opt = lfa + 24
+nsec = struct.unpack_from('<H', b, lfa + 6)[0]
+optsz = struct.unpack_from('<H', b, lfa + 20)[0]
+secs = [struct.unpack_from('<8sIIII', b, opt + optsz + 40 * i) for i in range(nsec)]
+def off(r):
+    for n, vs, va, raw, ptr in secs:
+        if va <= r < va + max(vs, raw):
+            return r - va + ptr
+ep = off(struct.unpack_from('<I', b, opt + 16)[0])
+x = bytearray(b); x[ep] ^= 0xFF; open(d + '/d1.exe', 'wb').write(x)
+idata = [s for s in secs if s[0].rstrip(b'\0') == b'.idata'][0]
+lo, hi = idata[4], idata[4] + idata[3]
+k = b.index(b'\0\0WriteFile\0', lo, hi)
+g = bytearray(b); g[k:hi] = b'\0' + b[k:hi - 1]; open(d + '/d3.exe', 'wb').write(g)
+PKPY
+    python3 -I "$DIR/helpers/pe_patch_import_name.py" "$PK_D/d0.exe" "$PK_D/d2.exe" WriteFile WriteFilf || PK_W="$PK_W the rename could not be made;"
+    for PK_K in "d1|a byte flipped at the entry point" "d2|WriteFile renamed WriteFilf" "d3|a hint/name entry grown by a byte"; do
+        if python3 -I "$PK_H" "$PK_D/d0.exe" "$PK_D/${PK_K%%|*}.exe" > "$PK_D/d.out" 2>&1; then PK_W="$PK_W ${PK_K#*|}: reported SAME;"
+        elif ! grep -q '^DIFFER: ' "$PK_D/d.out"; then PK_W="$PK_W ${PK_K#*|}: no DIFFER line ($(head -c 100 "$PK_D/d.out"));"; fi
+    done
+    if [ -z "$PK_W" ]; then PASS=$((PASS + 1)); echo "  $PK_N: PASS (SAME against itself; DIFFER on a flipped code byte, a renamed import and a shifted hint entry)"
+    else FAIL=$((FAIL + 1)); echo "  $PK_N: FAIL ($PK_W)"; fi
+fi
+# The imports RUN (x86_64; natively under G-WIN, else Wine). Every Wine leg runs with WINEDEBUG=warn+module and
+# th_wine_bound fails it on a "No implementation" line in the program's stderr: Wine stubs an import no DLL exports
+# and still loads the program, so "it ran" alone proves nothing. Natively the loader refuses a missing import.
+# pk_wine <timeout s> <out> <err> <program in $T10_D>: as t10_wine (the same prefix, winedbg off, the ShellExecuteEx
+# and status-53 retries), bounded by <timeout>; natively NATIVE_TIMEOUT=<timeout>, so native_exec.sh kills the remote
+# process and reports 124 (the local timeout is then only a backstop).
+th_wine_bound() { ! grep -aq 'No implementation' "$1"; }
+pk_wine() {
+    local t="$1" o="$2" e="$3" lt="$1" try rc r53=0; shift 3
+    [ "$WINE_RUNNER_IS" = native ] && lt=$((t + 30))
+    for try in 1 2 3; do
+        (cd "$T10_D" && NATIVE_TIMEOUT="$t" WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout -k 5 "$lt" "$T10_WINE" "$@" < /dev/null > "$o" 2> "$e"); rc=$?
+        [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
+        if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
+            r53=1; wine_prefix_rebuild T10; continue
+        fi
+        return $rc
+    done
+    return $rc
+}
+# pk_variant <fixture> <out.kr> <old> <new>: a copy of tests/fixtures/<fixture>.kr with <old> replaced by <new>
+# (\n escapes allowed; fails when <old> is absent) and its std import made absolute
+pk_variant() {
+    python3 -I - "$DIR/fixtures/$1.kr" "$2" "$DIR/../std/win32.kr" "$3" "$4" <<'PKPY'
+import sys
+src, dst, std, old, new = sys.argv[1:6]
+s = open(src).read().replace('"../../std/win32.kr"', '"%s"' % std)
+old = old.replace('\\n', '\n'); new = new.replace('\\n', '\n')
+if s.count(old) < 1:
+    sys.exit(1)
+open(dst, 'w').write(s.replace(old, new))
+PKPY
+}
+# pk_wine_row <row> <fixture-or-path.kr> <timeout> <want stdout line> <text>
+pk_wine_row() {
+    local row="$1" f="$2" t="$3" want="$4" text="$5" src rc got
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    src="$DIR/fixtures/$f.kr"; case "$f" in /*) src="$f" ;; esac
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$src" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1 || [ ! -s "$T10_D/pk.exe" ]; then t10_bad "$row" "build: $(pk_berr)"; return; fi
+    pk_wine "$t" "$T10_D/win.out" "$T10_D/win.err" pk.exe; rc=$?
+    got=$(tr -d '\r' < "$T10_D/win.out")
+    if [ "$rc" = 0 ] && printf '%s\n' "$got" | grep -qxF "$want" && th_wine_bound "$T10_D/win.err"; then t10_ok "$row" "$text"
+    else t10_bad "$row" "rc=$rc$([ "$rc" = 124 ] && printf ' (timed out after %s s)' "$t"), got '$(printf '%s' "$got" | tr '\n' ' ' | head -c 80)', want '$want'$(th_wine_bound "$T10_D/win.err" || printf '; an import was stubbed: %s' "$(grep -a -m1 'No implementation' "$T10_D/win.err" | cut -c1-120)")"; fi
+    rm -f "$T10_D/pk.exe"
+}
+pk_wine_row win32_thread_create_join_wine w32_create_join 60 "rc=1122334455667788" \
+    "CreateThread; the thread sleeps 500 ms, writes 0x1122334455667788 and ExitThreads; WaitForSingleObject + CloseHandle; rc=1122334455667788; no stub import"
+# Its mutant: the read moved above the wait sees the still-sleeping thread's 0 (a 500 ms margin, so a descheduled main cannot reach the read late), so the value check catches it.
+PK_N=win32_thread_create_join_mutant_red_wine; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+elif ! pk_variant w32_create_join "$PK_D/cj_mut.kr" '    v = load64(rcw)   // @@pk-read\n' '' \
+     || ! python3 -I -c 'import sys; p=sys.argv[1]; s=open(p).read(); a="    if (WaitForSingleObject(h, 0xFFFFFFFF) & 0xFFFFFFFF) != 0 { exit(3) }\n"; assert s.count(a)==1; open(p,"w").write(s.replace(a, "    v = load64(rcw)\n"+a))' "$PK_D/cj_mut.kr"; then
+    t10_bad "$PK_N" "the mutant source could not be made (the marked read or the wait is not in tests/fixtures/w32_create_join.kr)"
+else
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$PK_D/cj_mut.kr" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1; then t10_bad "$PK_N" "build: $(pk_berr)"
+    else
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" pk.exe; PK_RC=$?
+        PK_G=$(tr -d '\r' < "$T10_D/win.out")
+        if [ "$PK_RC" = 0 ] && printf '%s\n' "$PK_G" | grep -qx 'rc=0000000000000000'; then t10_ok "$PK_N" "read before the wait: rc=0000000000000000, which win32_thread_create_join_wine's check rejects"
+        else t10_bad "$PK_N" "rc=$PK_RC, got '$(printf '%s' "$PK_G" | tr '\n' ' ' | head -c 80)', want rc=0000000000000000 (the thread is still asleep)"; fi
+    fi
+    rm -f "$T10_D/pk.exe"
+fi
+pk_wine_row win32_waitonaddress_pingpong_wine w32_pingpong 60 "handoffs=10000" \
+    "10000 hand-offs between main and a CreateThread worker through WaitOnAddress (size 4) / WakeByAddressSingle; no stub import"
+# Its mutant: without the wakes both sides sleep forever; bounded at 20 s it must not finish.
+PK_N=win32_waitonaddress_pingpong_mutant_red_wine; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+elif ! pk_variant w32_pingpong "$PK_D/pp_mut.kr" '        _kr_w32_WakeByAddressSingle(turn)   // @@pk-wake\n' ''; then
+    t10_bad "$PK_N" "the mutant source could not be made (no marked wake in tests/fixtures/w32_pingpong.kr)"
+else
+    rm -f "$T10_D/pk.exe"
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$PK_D/pp_mut.kr" -o "$T10_D/pk.exe" > "$PK_D/err" 2>&1; then t10_bad "$PK_N" "build: $(pk_berr)"
+    else
+        pk_wine 20 "$T10_D/win.out" "$T10_D/win.err" pk.exe; PK_RC=$?
+        if [ "$PK_RC" != 0 ] && ! tr -d '\r' < "$T10_D/win.out" | grep -qx 'handoffs=10000'; then t10_ok "$PK_N" "without the wakes it does not finish within 20 s (rc $PK_RC)"
+        else t10_bad "$PK_N" "without the wakes it still finished (rc $PK_RC): the hand-off does not depend on WakeByAddressSingle"; fi
+    fi
+    rm -f "$T10_D/pk.exe"
+fi
+pk_wine_row win32_fiber_switch_wine w32_fiber 60 "fiber=f1f2f3" \
+    "ConvertThreadToFiber, CreateFiber, 3 x SwitchToFiber there and back, DeleteFiber: fiber=f1f2f3; no stub import"
+# th_wine_bound itself sees a stub. pe_patch_import_name.py renames GetCurrentThread to GetCurrentThreadX after the
+# build. Silent leg: the call is never reached, so under Wine the program loads, prints hello and exits 0 -- and only
+# th_wine_bound's grep FAILs it. Called leg: Wine aborts the reached call (rc 1, "unimplemented function").
+# Natively the loader refuses both images: STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139), whose low byte native_exec
+# reports as 57; NATIVE_TIMEOUT=20, and 124 FAILs naming a possible loader hard-error popup.
+PK_N=th_wine_bound_catches_stub; TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na "$PK_N"
+else
+    PK_W=""
+    for PK_F in w32_stub_hello w32_stub_called; do
+        krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/$PK_F.kr" -o "$T10_D/$PK_F.exe" > "$PK_D/err" 2>&1 || PK_W="$PK_W $PK_F does not build: $(pk_berr);"
+    done
+    if [ -z "$PK_W" ]; then
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_hello.exe; PK_RC=$?
+        { [ "$PK_RC" = 0 ] && tr -d '\r' < "$T10_D/win.out" | grep -qx hello && th_wine_bound "$T10_D/win.err"; } || PK_W="$PK_W unpatched: rc=$PK_RC or no hello or a stub line;"
+        for PK_F in w32_stub_hello w32_stub_called; do
+            python3 -I "$DIR/helpers/pe_patch_import_name.py" "$T10_D/$PK_F.exe" "$T10_D/${PK_F}_p.exe" GetCurrentThread GetCurrentThreadX || PK_W="$PK_W the patch of $PK_F failed;"
+        done
+    fi
+    if [ -z "$PK_W" ] && [ "$WINE_RUNNER_IS" = native ]; then
+        for PK_F in w32_stub_hello w32_stub_called; do
+            pk_wine 20 "$T10_D/win.out" "$T10_D/win.err" ${PK_F}_p.exe; PK_RC=$?
+            if [ "$PK_RC" = 124 ]; then PK_W="$PK_W ${PK_F}_p: timed out after 20 s (the loader may have raised a hard-error popup instead of failing the start);"
+            elif [ "$PK_RC" != 57 ] || tr -d '\r' < "$T10_D/win.out" | grep -qx hello; then PK_W="$PK_W ${PK_F}_p: rc=$PK_RC, want 57 (STATUS_ENTRYPOINT_NOT_FOUND) and no hello;"; fi
+        done
+        PK_T="natively both patched images are refused at load (status 57, no hello); the unpatched one runs"
+    elif [ -z "$PK_W" ]; then
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_hello_p.exe; PK_RC=$?
+        { [ "$PK_RC" = 0 ] && tr -d '\r' < "$T10_D/win.out" | grep -qx hello; } || PK_W="$PK_W silent leg: rc=$PK_RC, want 0 with hello (Wine loads a stubbed import);"
+        th_wine_bound "$T10_D/win.err" && PK_W="$PK_W silent leg: th_wine_bound did not see the stub;"
+        pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" w32_stub_called_p.exe; PK_RC=$?
+        { [ "$PK_RC" = 1 ] && grep -aq 'unimplemented function kernel32.dll.GetCurrentThreadX' "$T10_D/win.err"; } || PK_W="$PK_W called leg: rc=$PK_RC, want 1 with 'unimplemented function kernel32.dll.GetCurrentThreadX';"
+        PK_T="silent leg: rc 0 and hello, caught only by th_wine_bound; called leg: rc 1, unimplemented function; the unpatched one passes"
+    fi
+    if [ -z "$PK_W" ]; then t10_ok "$PK_N" "$PK_T"; else t10_bad "$PK_N" "$PK_W"; fi
+    rm -f "$T10_D"/w32_stub_*.exe
+fi
+rm -rf "$PK_D"
+
+# --- FT-L2 (P2-L): provider W, the threads library on Windows x64 / arm64 ------------------------------------------
+# std/thread.kr and std/fiber.kr run on Windows x64 (get_arch_id 3) and arm64 (4): CreateThread threads entered
+# through a thunk (x64) that moves the parameter from rcx to rdi, one TLS index for thr_self (encoded at the main
+# TCB's +96: 0 = none, then every op is the no-provider one), WaitOnAddress parking, the pool, affinity by handle,
+# thr_spawn_on, and OS fibers. Programs in tests/threads/w32_*.kr (one result line, exit 42), the reused stress
+# programs and pool_cycles.kr. Every Wine row runs x64 through pk_wine (the T10 prefix, warn+module, the 53-retry,
+# NATIVE_TIMEOUT) and th_wine_bound; natively each is a G-WIN row. A mutant builds against a copy of std/ and
+# tests/threads with one exact-once edit (pl_mutant; row 54 makes a second one in its copy). The Linux rows (the
+# unit's enc/dec mutants, the rr literal, the cost budget, the arm shape rows, the decoder's selftest,
+# strip_win_arms_selftest) build and run on this host.
+PL_D=$SUITE_TMP/ft_p2l; rm -rf "$PL_D"; mkdir -p "$PL_D"
+PL_SHAPE="$DIR/helpers/win_entry_shape.py"
+PL_STRIP="$DIR/helpers/strip_win_arms.py"
+PL_RR=ABCACACAC   # row 34's pinned literal, taken from Linux (rows 36-37 pin it there)
+PL_OK=""          # the rows of this block that passed so far (pl_run, pl_stress)
+# pl_pre ROW...: 0 when every ROW passed earlier in this block; else 1 and PL_PREW names the first that did not. A
+# control whose red result ("not 42") would also hold for a program that never works needs its green row first.
+pl_pre() { local r; for r in "$@"; do case " $PL_OK " in *" $r "*) ;; *) PL_PREW="$r did not pass in this run, so a failing control proves nothing"; return 1 ;; esac; done; return 0; }
+pl_berr() { grep -m1 error "$PL_D/err" | cut -c1-140; }
+# pl_mutant NAME FILE OLD NEW: a copy of std/ and tests/threads at $PL_D/m_NAME with OLD replaced by NEW in FILE
+# (python escapes; exactly once). 1 (PL_MWHY says why) when OLD does not occur exactly once, or when an edited line
+# whose code (a trailing // comment dropped) ends in the token `return` is followed by a next non-blank line that is
+# not `}`: that parses as `return <next line>` or not at all (#589), so such a mutant would test something else.
+pl_mutant() {
+    rm -rf "$PL_D/m_$1"; mkdir -p "$PL_D/m_$1/std" "$PL_D/m_$1/tests"
+    cp "$DIR"/../std/*.kr "$PL_D/m_$1/std/"; cp -r "$DIR/threads" "$PL_D/m_$1/tests/"
+    if [ ! -f "$PL_D/m_$1/$2" ]; then PL_MWHY="$2 is not in the copy"; return 1; fi
+    PL_MWHY=$(python3 -I - "$PL_D/m_$1/$2" "$3" "$4" <<'PLPY'
+import re, sys
+p, a, b = sys.argv[1], sys.argv[2].encode().decode('unicode_escape'), sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+n = s.count(a)
+if n != 1:
+    print('the edit site occurs %d times in %s (want exactly 1)' % (n, p.split('/m_', 1)[1]))
+    sys.exit(1)
+lo = s.count('\n', 0, s.index(a))
+t = s.replace(a, b)
+L = t.split('\n')
+for k in range(lo, min(lo + b.count('\n') + 1, len(L))):
+    if re.search(r'(^|[\s;{])return$', L[k].split('//', 1)[0].rstrip()):
+        j = k + 1
+        while j < len(L) and L[j].strip() == '':
+            j += 1
+        if j >= len(L) or not L[j].strip().startswith('}'):
+            print('#589: edited line %d ends in a bare return, and the next code line is not }' % (k + 1))
+            sys.exit(1)
+open(p, 'w').write(t)
+PLPY
+)
+}
+# pl_exec TREE SRC SECS [ARGS...]: TREE/tests/threads/SRC.kr (TREE empty: this tree) built for Windows x64 and run
+# through pk_wine with SECS as the bound. Sets PL_RC (the status), PL_OUT (stdout, no CRs) and PL_STUBW (empty, or
+# Wine's line for a stubbed import); 1 when it does not build.
+pl_exec() {
+    local tree="${1:-$DIR/..}" src="$2" secs="$3"; shift 3
+    rm -f "$T10_D/pl.exe"
+    PL_RC=build; PL_OUT=""; PL_STUBW=""
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$tree/tests/threads/$src.kr" -o "$T10_D/pl.exe" > "$PL_D/err" 2>&1 || [ ! -s "$T10_D/pl.exe" ]; then return 1; fi
+    pk_wine "$secs" "$T10_D/pl.out" "$T10_D/pl.err" pl.exe "$@"; PL_RC=$?
+    PL_OUT=$(tr -d '\r' < "$T10_D/pl.out")
+    th_wine_bound "$T10_D/pl.err" || PL_STUBW=$(grep -a -m1 'No implementation' "$T10_D/pl.err" | cut -c1-120)
+    rm -f "$T10_D/pl.exe"
+    return 0
+}
+pl_got() { printf '%s' "$PL_OUT" | tr '\n' ' ' | head -c 100; }
+pl_why() { printf 'rc=%s%s, got '"'"'%s'"'"'%s' "$PL_RC" "$([ "$PL_RC" = 124 ] && printf ' (the bound killed it)')" "$(pl_got)" "${PL_STUBW:+; an import was stubbed: $PL_STUBW}"; }
+# pl_run ROW SRC RC WANT SECS TEXT [ARGS...]: status RC, a stdout line matching the ERE WANT (none when WANT is
+# empty), no stubbed import
+pl_run() {
+    local row="$1" src="$2" rc="$3" want="$4" secs="$5" text="$6"; shift 6
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    if ! pl_exec "" "$src" "$secs" "$@"; then t10_bad "$row" "build: $(pl_berr)"; return; fi
+    if [ "$PL_RC" = "$rc" ] && { [ -z "$want" ] || printf '%s\n' "$PL_OUT" | grep -qxE -- "$want"; } && [ -z "$PL_STUBW" ]; then t10_ok "$row" "$text"; PL_OK="$PL_OK $row"
+    else t10_bad "$row" "$(pl_why), want status $rc${want:+ and a line '$want'}"; fi
+}
+# pl_mut ROW NAME FILE OLD NEW SRC SECS [ARGS...]: the row's mutant made and SRC run from it; 0 when it ran
+# (PL_RC / PL_OUT / PL_STUBW set), else the row is counted and FAILed and 1 is returned
+pl_mut() {
+    local row="$1" name="$2" file="$3" old="$4" new="$5" src="$6" secs="$7"; shift 7
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return 1; fi
+    if ! pl_mutant "$name" "$file" "$old" "$new"; then t10_bad "$row" "the mutant could not be made: $PL_MWHY"; return 1; fi
+    if ! pl_exec "$PL_D/m_$name" "$src" "$secs" "$@"; then t10_bad "$row" "the mutant does not build: $(pl_berr)"; rm -rf "$PL_D/m_$name"; return 1; fi
+    rm -rf "$PL_D/m_$name"
+    return 0
+}
+
+# Rows 1-2: the thread argument, all 64 bits, through the x64 thunk; without its `mov rdi, rcx` the KR entry reads a
+# wrong cell (wrong values, or a crash).
+pl_run threads_win_arg_value_wine w32_arg 42 'arg=ok' 20 \
+    "8 threads, arg 0x5A5A000000000000 + i, each returns arg * 3 + 1: thr_join gave all 64 bits back"
+if pl_mut threads_win_arg_value_thunk_mutant_red_wine thunk std/thread.kr '"mov rdi, rcx"; ' '' w32_arg 20; then
+    if [ "$PL_RC" != 42 ]; then t10_ok threads_win_arg_value_thunk_mutant_red_wine "the thunk without mov rdi, rcx: $(pl_why), which threads_win_arg_value_wine rejects"
+    else t10_bad threads_win_arg_value_thunk_mutant_red_wine "the thunk without mov rdi, rcx still gave every value back ($(pl_why))"; fi
+fi
+# Rows 3-4: the pool runs its jobs on >= 2 threads; without the W admit arm it runs them inline (tp_n 0).
+pl_run threads_win_pool_wine w32_pool 42 'pool=ok counter=6000 distinct=[0-9]+' 30 \
+    "6 workers x 10 rounds: counter=6000, tp_n > 0, the jobs ran on >= 2 distinct thr_self values"
+if pl_mut threads_win_pool_admit_mutant_red_wine admit std/thread.kr '_kr_tp_init_w(n); return' 'return' w32_pool 30; then
+    if [ "$PL_RC" = 2 ]; then t10_ok threads_win_pool_admit_mutant_red_wine "without the W admit: status 2 (tp_n 0, every job inline), which threads_win_pool_wine rejects"
+    else t10_bad threads_win_pool_admit_mutant_red_wine "without the W admit: $(pl_why), want status 2 (tp_n 0)"; fi
+fi
+# Rows 5-7: the sync.kr stress programs (argv[1] = N), 4 threads each, and their unsynchronised controls. Wine counts
+# (T0c): N = 20000, stress_once 5000 (its 4 x N once-cells cost ~1 ms each under Wine).
+pl_stress() {   # ROW PROGRAMS...
+    local row="$1" p n w="" t=""; shift
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    for p in "$@"; do
+        n=20000; [ "$p" = once ] && n=5000
+        if ! pl_exec "" "stress_$p" 60 $n; then w="$w stress_$p does not build: $(pl_berr);"; continue; fi
+        if [ "$PL_RC" = 42 ] && [ -z "$PL_STUBW" ]; then t="$t $p x$n: 42;"; else w="$w stress_$p: $(pl_why), want 42 (codes in tests/threads/stress_$p.kr);"; fi
+    done
+    if [ -z "$w" ]; then t10_ok "$row" "4 threads each:$t"; PL_OK="$PL_OK $row"; else t10_bad "$row" "$w"; fi
+}
+pl_stress threads_win_mutex_cond_wine mutex cond spin
+pl_stress threads_win_sem_barrier_once_wine sem barrier once
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_nolock_controls_wine
+elif ! pl_pre threads_win_mutex_cond_wine threads_win_sem_barrier_once_wine; then t10_bad threads_win_nolock_controls_wine "$PL_PREW"
+else
+    PL_W=""; PL_T=""
+    rm -rf "$PL_D/nl"; mkdir -p "$PL_D/nl/tests/threads"; cp -r "$DIR/../std" "$PL_D/nl/std"
+    for PL_P in spin mutex cond sem barrier once; do
+        PL_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$PL_P.kr")
+        if [ "$PL_CN" -lt 1 ]; then PL_W="$PL_W stress_$PL_P.kr has no '// LOCK' lines;"; continue; fi
+        sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
+        PL_N=20000; [ $PL_P = once ] && PL_N=5000
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do
+            pl_exec "$PL_D/nl" "stress_$PL_P" 20 $PL_N || { PL_W="$PL_W the $PL_P control does not build: $(pl_berr);"; break; }
+            PL_K=$((PL_K + 1))
+        done
+        if [ "$PL_RC" = build ]; then :
+        elif [ "$PL_RC" != 42 ]; then PL_T="$PL_T $PL_P: status $PL_RC on run $PL_K;"
+        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5;"; fi
+    done
+    rm -rf "$PL_D/nl"
+    if [ -z "$PL_W" ]; then t10_ok threads_win_nolock_controls_wine "each stress program without its lock lines gives a wrong result or the bound within 5 runs:$PL_T"
+    else t10_bad threads_win_nolock_controls_wine "$PL_W"; fi
+fi
+# Rows 8-9: thr_park compares the low 32 bits (WaitOnAddress size 4); with size 8 every park returns at once.
+pl_run threads_win_park_low32_wine w32_park 42 'park=ok n=[0-3]' 20 \
+    "the word 0x0000000100000005: main slept >= 150 ms in at most 3 parks until the worker set the low half to 6 and woke it"
+if pl_mut threads_win_park_size8_mutant_red_wine park8 std/thread.kr '_kr_w32_WaitOnAddress(addr, cmp, 4, 0xFFFFFFFF)' '_kr_w32_WaitOnAddress(addr, cmp, 8, 0xFFFFFFFF)' w32_park 20; then
+    if [ "$PL_RC" = 5 ] && printf '%s\n' "$PL_OUT" | grep -qx 'park=spin n=10000'; then t10_ok threads_win_park_size8_mutant_red_wine "WaitOnAddress size 8: every park returned at once, park=spin n=10000, status 5 -- threads_win_park_low32_wine rejects it"
+    else t10_bad threads_win_park_size8_mutant_red_wine "WaitOnAddress size 8: $(pl_why), want status 5 and park=spin n=10000"; fi
+fi
+# Rows 10-11: 1000 spawn / join cycles, a caller stack passed every other cycle (accepted, not used); without the
+# join's WaitForSingleObject the result is read too early or the block freed under the thread.
+pl_run threads_win_join_reuse_wine w32_join_reuse 42 'join_reuse=ok n=1000' 60 \
+    "1000 spawn/join cycles: every result back, every thread saw its identity, the caller's stack untouched"
+if pl_mutant joinnowait std/thread.kr '    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_WaitForSingleObject(load64(h + 8), 0xFFFFFFFF) } }   // #556: not id 15\n' ''; then
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na threads_win_join_nowait_mutant_red_wine
+    else
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_joinnowait" w32_join_reuse 60 || break; PL_K=$((PL_K + 1)); done
+        if [ "$PL_RC" = build ]; then t10_bad threads_win_join_nowait_mutant_red_wine "the mutant does not build: $(pl_berr)"
+        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_join_nowait_mutant_red_wine "join without WaitForSingleObject: status $PL_RC on run $PL_K (a wrong result or a crash)"
+        else t10_bad threads_win_join_nowait_mutant_red_wine "join without WaitForSingleObject passed 5 runs of 5"; fi
+    fi
+else TOTAL=$((TOTAL + 1)); t10_bad threads_win_join_nowait_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
+rm -rf "$PL_D/m_joinnowait"
+# Rows 12-13: 100 x pool init / submit / wait / shutdown; without shutdown's joins, the arrays are freed under
+# parked workers (a crash) or a job runs after shutdown.
+pl_run threads_win_shutdown_cycles_wine pool_cycles 42 '' 60 \
+    "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown"
+if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_join(load64(_kr_tp_h + i * 8))\n        i = i + 1\n    }\n' ''; then
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
+    elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
+    else
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 || break; PL_K=$((PL_K + 1)); done
+        if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
+        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: status $PL_RC on run $PL_K (the canary or a crash)"
+        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins passed 5 runs of 5"; fi
+    fi
+else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
+rm -rf "$PL_D/m_nojoin"
+# Row 14: KR emits no stack probes, so a thread may touch only its committed stack. The worker's 6 x u8[4096] frame:
+# from the x64 disassembly, its prologue's `sub rsp, imm` (imm >= 0x5000, the only such sub in the image) and, as its
+# first store, the `rep stos` of the first-declared array at the lowest `lea ...(%rsp)` of the six. Green leg: the
+# default 2 MiB commit runs it. Control leg, native only: a 1-page commit must fault (status 5, 0xC0000005's low byte)
+# before big=ok; Wine commits whole stacks, so it cannot fault there.
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_big_frame
+elif [ -n "$(peu_missing llvm-objdump)" ]; then skip_row threads_win_big_frame "needs llvm-objdump"
+elif ! krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/threads/w32_big_frame.kr" -o "$PL_D/big.exe" > "$PL_D/err" 2>&1; then t10_bad threads_win_big_frame "build: $(pl_berr)"
+else
+    PL_W=$(llvm-objdump -d "$PL_D/big.exe" 2>&1 | python3 -I -c '
+import re, sys
+L = sys.stdin.read().splitlines()
+subs = [k for k, l in enumerate(L) if re.search(r"\bsubq\s+\$0x([0-9a-f]+), %rsp", l) and int(re.search(r"\$0x([0-9a-f]+)", l).group(1), 16) >= 0x5000]
+if len(subs) != 1:
+    print("%d subs of rsp >= 0x5000 (want 1)" % len(subs)); sys.exit()
+leas, first = {}, None
+for l in L[subs[0] + 1:]:
+    if re.search(r"\bretq\b", l):
+        break
+    m = re.search(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\), %(\w+)", l)
+    if m:
+        leas[m.group(2)] = int(m.group(1), 16)
+    if first is None and (re.search(r"\bstos", l) or re.search(r"\bmov\w*\s+[^,]+, -?(0x[0-9a-f]+)?\(", l)):
+        first = l
+body = []
+for l in L[subs[0] + 1:]:
+    if re.search(r"\bretq\b", l):
+        break
+    body.append(l)
+alll = [int(x, 16) for x in re.findall(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\)", "\n".join(body))]   # the worker only, up to its retq
+if first is None or not re.search(r"rep\s+stosb", first):
+    print("the first store below the pushes is not a rep stos: %s" % (first or "none").strip()); sys.exit()
+lo = min(alll) if alll else None
+src = None
+for l in L[subs[0] + 1:]:
+    m = re.search(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\), %\w+", l)
+    if m:
+        src = int(m.group(1), 16)
+    if re.search(r"rep\s+stosb", l):
+        break
+if src != lo:
+    print("the first rep stos fills 0x%x(%%rsp), the lowest lea is 0x%x" % (src or 0, lo or 0))
+')
+    if [ -n "$PL_W" ]; then t10_bad threads_win_big_frame "frame asserts: $PL_W"
+    else
+        cp "$PL_D/big.exe" "$T10_D/big.exe"
+        pk_wine 30 "$T10_D/pl.out" "$T10_D/pl.err" big.exe; PL_RC=$?; PL_OUT=$(tr -d '\r' < "$T10_D/pl.out"); PL_STUBW=""
+        th_wine_bound "$T10_D/pl.err" || PL_STUBW=$(grep -a -m1 'No implementation' "$T10_D/pl.err" | cut -c1-120)
+        if [ "$PL_RC" != 42 ] || ! printf '%s\n' "$PL_OUT" | grep -qx 'big=ok' || [ -n "$PL_STUBW" ]; then t10_bad threads_win_big_frame "green leg: $(pl_why), want 42 and big=ok"
+        elif [ "$WINE_RUNNER_IS" = native ]; then
+            pk_wine 30 "$T10_D/pl.out" "$T10_D/pl.err" big.exe control; PL_RC=$?; PL_OUT=$(tr -d '\r' < "$T10_D/pl.out")
+            if [ "$PL_RC" = 5 ] && ! printf '%s\n' "$PL_OUT" | grep -qx 'big=ok'; then t10_ok threads_win_big_frame "green leg + frame and first-store asserts; the 1-page control faulted (status 5) before big=ok"
+            else t10_bad threads_win_big_frame "control leg (1-page commit): status $PL_RC, got '$(pl_got)', want status 5 without big=ok"; fi
+        else
+            t10_ok threads_win_big_frame "green leg + frame and first-store asserts; the 1-page control is native-only by design (Wine commits whole stacks) and is judged in the native run"   # tripwire: not a skip -- the control is native-only by design (Wine cannot fault it); the native run holds its evidence
+        fi
+        rm -f "$T10_D/big.exe"
+    fi
+fi
+# Rows 15-16: thr_self is the thread's handle (its TLS slot), main's static TCB on main; without the entry's
+# TlsSetValue every worker reads 0.
+pl_run threads_win_self_wine w32_self 42 'self=ok' 20 \
+    "thr_self() = each worker's handle; on main, the main TCB before and after"
+if pl_mut threads_win_self_no_tlsset_mutant_red_wine notls std/thread.kr '    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_TlsSetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()), h) } }   // #556: not id 15\n' '' w32_self 20; then
+    if [ "$PL_RC" = 4 ]; then t10_ok threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: status 4 (a worker's thr_self is not its handle)"
+    else t10_bad threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: $(pl_why), want status 4"; fi
+fi
+# Rows 17-18: no TLS index (all taken first) -> provider W stays off, every answer is today's no-provider one, and
+# the encoded index reads 0 (a declared guard: green before provider W too). Its proof: thr_init storing the raw
+# TlsAlloc result (0xFFFFFFFF, not 0) turns the provider on, and thr_spawn starts a thread.
+pl_run threads_win_tls_unavailable_wine w32_tls_exhaust 42 'w=0' 20 \
+    "TlsAlloc exhausted first (at <= 1088): thr_spawn 0, the pool inline (counter=6000), thr_self = the main TCB, park returns, w=0"
+if pl_mut threads_win_tls_no_enc_mutant_red_wine noenc std/thread.kr 'store64(h + 96, _kr_thr_win_idx_enc(t))' 'store64(h + 96, t)' w32_tls_exhaust 20; then
+    if [ "$PL_RC" = 2 ]; then t10_ok threads_win_tls_no_enc_mutant_red_wine "the raw TlsAlloc result kept: status 2 (thr_spawn started a thread), which threads_win_tls_unavailable_wine rejects"
+    else t10_bad threads_win_tls_no_enc_mutant_red_wine "the raw TlsAlloc result kept: $(pl_why), want status 2"; fi
+fi
+# Rows 19-20: the TLS index encoding's unit checks (tests/threads/w32_topo_unit.kr 110-113, run by the existing
+# threads_w32_topo_helpers_unit_* rows), and a mutant of each helper (Linux x86_64).
+for PL_V in "enc|threads_w32_idx_enc_mutant_red|    if t == 0xFFFFFFFF { return 0 }\n    return t + 1\n|    return t\n|110" \
+            "dec|threads_w32_idx_dec_mutant_red|fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v - 1 }|fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v }|113"; do
+    IFS='|' read -r PL_M PL_R PL_O PL_N PL_X <<< "$PL_V"
+    TOTAL=$((TOTAL + 1))
+    if ! or_runner x86_64 "$PL_R"; then continue; fi
+    if ! pl_mutant "u$PL_M" std/thread.kr "$PL_O" "$PL_N"; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the mutant could not be made: $PL_MWHY)"; continue; fi
+    rm -f "$PL_D/u"
+    if ! krc_raw --arch=x86_64 --target=linux "$PL_D/m_u$PL_M/tests/threads/w32_topo_unit.kr" -o "$PL_D/u" > "$PL_D/err" 2>&1; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the unit does not build against the mutant: $(pl_berr))"
+    else
+        chmod +x "$PL_D/u"; ( ulimit -c 0; timeout -k 2 20 $OR_R "$PL_D/u" > /dev/null 2>&1 ); PL_RC=$?
+        if [ "$PL_RC" = "$PL_X" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (the $PL_M mutant: the unit exits $PL_RC, its check $PL_X)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the $PL_M mutant: the unit exits $PL_RC, want $PL_X)"; fi
+    fi
+    rm -rf "$PL_D/m_u$PL_M" "$PL_D/u"
+done
+# Rows 21-26 (#440): a return from main and exit() end the PROCESS with other threads alive; thr_exit and
+# ExitThread end only the caller, and the process ends with the last thread's code. The variants swap exit for
+# ExitThread (a marked line): the process must then outlive the bound (124).
+pl_run threads_win_exit_main_returns_wine w32_exit_main 42 'exit_main=returning' 10 \
+    "main returned 42 while a worker parked and another spun on thr_yield: the process ended, status 42"
+if pl_mut threads_win_exit_main_exitthread_variant_red_wine exitmain tests/threads/w32_exit_main.kr '    return 42   // @@exit-main\n' '    _kr_w32_ExitThread(42)   // @@exit-main\n    return 42\n' w32_exit_main 10; then
+    if [ "$PL_RC" = 124 ]; then t10_ok threads_win_exit_main_exitthread_variant_red_wine "main ending in ExitThread(42): the workers kept the process alive until the 10 s bound (124)"
+    else t10_bad threads_win_exit_main_exitthread_variant_red_wine "main ending in ExitThread(42): $(pl_why), want 124 (still alive at the bound)"; fi
+fi
+pl_run threads_win_exit_from_worker_wine w32_exit_worker 7 '' 10 \
+    "a worker's exit(7) while main parks for ever: the process ended, status 7"
+if pl_mut threads_win_exit_from_worker_exitthread_variant_red_wine exitworker tests/threads/w32_exit_worker.kr '    exit(7)   // @@exit-worker\n' '    _kr_w32_ExitThread(7)   // @@exit-worker\n' w32_exit_worker 10; then
+    if [ "$PL_RC" = 124 ]; then t10_ok threads_win_exit_from_worker_exitthread_variant_red_wine "the worker ending in ExitThread(7): main parked on until the 10 s bound (124)"
+    else t10_bad threads_win_exit_from_worker_exitthread_variant_red_wine "the worker ending in ExitThread(7): $(pl_why), want 124"; fi
+fi
+pl_run threads_win_thr_exit_main_wine w32_thr_exit 9 '' 10 \
+    "main thr_exit(1), a worker 300 ms later thr_exit(9): only threads ended, the process with the last one's 9"
+if pl_mut threads_win_thr_exit_exitprocess_mutant_red_wine threxit std/thread.kr '            _kr_w32_ExitThread(rc & 0xFFFFFFFF)\n            loop { }\n' '            exit(rc)\n            loop { }\n' w32_thr_exit 10; then
+    if [ "$PL_RC" = 1 ]; then t10_ok threads_win_thr_exit_exitprocess_mutant_red_wine "thr_exit's W arm calling exit (ExitProcess): main's thr_exit(1) ended the process, status 1"
+    else t10_bad threads_win_thr_exit_exitprocess_mutant_red_wine "thr_exit's W arm calling exit: $(pl_why), want status 1"; fi
+fi
+# Rows 50-51: thr_join gives back all 64 bits of a thr_exit(rc) (the result lives in the handle, at +32; only the
+# process exit code is 32 bits). The mutant stores rc's low 32 bits there.
+pl_run threads_win_thr_exit_64_wine w32_exit64 42 'exit64=ok' 20 \
+    "4 threads end in thr_exit(0xC0FFEE0012345678 + i): thr_join gave all 64 bits back"
+if pl_mut threads_win_thr_exit_64_mask_mutant_red_wine exit64 std/thread.kr '            if t != 0 { atomic_store(t + 32, rc) }\n' '            if t != 0 { atomic_store(t + 32, rc & 0xFFFFFFFF) }\n' w32_exit64 20; then
+    if [ "$PL_RC" = 3 ]; then t10_ok threads_win_thr_exit_64_mask_mutant_red_wine "thr_exit's W arm keeping rc's low 32 bits: a wrong result (status 3)"
+    else t10_bad threads_win_thr_exit_64_mask_mutant_red_wine "thr_exit's W arm keeping rc's low 32 bits: $(pl_why), want status 3"; fi
+fi
+# Rows 27-28: affinity by handle. While the thread lives, its HANDLE is used (WaitForSingleObject(h, 0) =
+# WAIT_TIMEOUT); once it has exited, THR_EINVAL. The mutant acts on GetCurrentThread() instead: main's mask moves.
+pl_run threads_win_affinity_handle_wine w32_rows 42 'handle=ok cpus=[0-9]+' 60 \
+    "a parked worker pinned to each mapped CPU through its handle (get = exactly {c}), main's mask unchanged; after its exit both calls are THR_EINVAL" handle
+if pl_mut threads_win_affinity_handle_mutant_red_wine handle std/thread.kr '    return load64(h + 8)   // WAIT_TIMEOUT: alive, its HANDLE\n' '    return th   // WAIT_TIMEOUT: alive, its HANDLE\n' w32_rows 60 handle; then
+    if [ "$PL_RC" = 73 ]; then t10_ok threads_win_affinity_handle_mutant_red_wine "a handle acting on GetCurrentThread(): main's own mask changed (status 73)"
+    else t10_bad threads_win_affinity_handle_mutant_red_wine "a handle acting on GetCurrentThread(): $(pl_why), want status 73"; fi
+fi
+# Rows 52-54: a thread's affinity calls on its own handle act on GetCurrentThread(), so they work before
+# _kr_thr_spawn_w has stored the HANDLE at +8 (the thread can run first). Made deterministic by a copy that never
+# stores it: there the calls must still succeed (row 53), and fail once the own-handle line is gone too (row 54).
+pl_run threads_win_affinity_own_handle_wine w32_rows 42 'own=ok' 30 \
+    "a worker's first act: get and set affinity on thr_self(), both 0" own
+if pl_mut threads_win_affinity_own_handle_nostore_wine nostore std/thread.kr '    store64(h + 8, t)\n' '' w32_rows 30 own; then
+    if [ "$PL_RC" = 42 ] && printf '%s\n' "$PL_OUT" | grep -qx 'own=ok'; then t10_ok threads_win_affinity_own_handle_nostore_wine "the HANDLE never stored at +8: the calls on thr_self() still succeed (GetCurrentThread)"; PL_OK="$PL_OK threads_win_affinity_own_handle_nostore_wine"
+    else t10_bad threads_win_affinity_own_handle_nostore_wine "the HANDLE never stored at +8: $(pl_why), want 42 and own=ok"; fi
+fi
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_affinity_own_handle_noself_mutant_red_wine
+elif ! pl_pre threads_win_affinity_own_handle_nostore_wine; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "$PL_PREW"
+elif ! pl_mutant noself std/thread.kr '    store64(h + 8, t)\n' ''; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant could not be made: $PL_MWHY"
+elif ! PL_MWHY=$(python3 -I - "$PL_D/m_noself/std/thread.kr" <<'PLPY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+a = '    if h == thr_self() { return th }'
+if s.count(a) != 1:
+    print('the own-handle line occurs %d times (want exactly 1)' % s.count(a))
+    sys.exit(1)
+open(p, 'w').write(''.join(l for l in s.splitlines(True) if not l.startswith(a)))
+PLPY
+); then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant could not be made: $PL_MWHY"
+elif ! pl_exec "$PL_D/m_noself" w32_rows 30 own; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant does not build: $(pl_berr)"
+elif [ "$PL_RC" = 81 ]; then t10_ok threads_win_affinity_own_handle_noself_mutant_red_wine "no HANDLE at +8 and no own-handle line: get on thr_self() is THR_EINVAL (status 81)"
+else t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "no HANDLE at +8 and no own-handle line: $(pl_why), want status 81"; fi
+rm -rf "$PL_D/m_noself"
+# Row 30 (row 29 is threads_spawn_on_windows_wine, mode spawnon, in the #439 block): without the entry's apply the
+# status stays PENDING.
+if pl_mut threads_win_spawn_on_noapply_mutant_red_wine noapply std/thread.kr '    if load64(h + 72) != 0 { _kr_thr_win_apply_copy(h) }\n' '' w32_rows 60 spawnon; then
+    if [ "$PL_RC" = 41 ]; then t10_ok threads_win_spawn_on_noapply_mutant_red_wine "the entry without its +72 apply: the status was still PENDING when the function ran (status 41)"
+    else t10_bad threads_win_spawn_on_noapply_mutant_red_wine "the entry without its +72 apply: $(pl_why), want status 41"; fi
+fi
+# Rows 31-41: std/fiber.kr on Windows fibers (tests/threads/w32_fiber.kr's modes).
+pl_run threads_win_fiber_pingpong_wine w32_fiber 42 'fiber=pingpong ok' 20 \
+    "fibers A and B and main: 1000 fib_switch rounds each way, the log abab..., fib_rc 11 and 13" pingpong
+pl_run threads_win_fiber_finishes_scheduler_survives_wine w32_fiber 42 'fiber=finish ok' 20 \
+    "a fiber that returns 17: fib_run came back, fib_rc 17, its record reused after fib_free" finish
+if pl_mut threads_win_fiber_entry_returns_mutant_red_wine fibret std/fiber.kr '    fib_exit(_kr_fib_entry(r))\n    loop { }\n' '    _kr_fib_entry(r)\n' w32_fiber 20 finish; then
+    if [ "$PL_RC" != 42 ] || ! printf '%s\n' "$PL_OUT" | grep -qx 'fiber=finish ok'; then t10_ok threads_win_fiber_entry_returns_mutant_red_wine "the fiber entry returning into Windows: $(pl_why) -- threads_win_fiber_finishes_scheduler_survives_wine rejects it"
+    else t10_bad threads_win_fiber_entry_returns_mutant_red_wine "the fiber entry returning into Windows still printed fiber=finish ok with 42"; fi
+fi
+pl_run threads_win_fiber_round_robin_wine w32_fiber 42 "rr=$PL_RR" 20 \
+    "A, B, C log and yield 4 steps, B exits after its first: rr=$PL_RR, the Linux literal" rr
+for PL_V in "threads_win_fiber_rr_record0_mutant_red_wine|rr0|    if r == 0 { r = _kr_fib_tab }\n|    r = _kr_fib_tab\n|fib_exit always picks record 0" \
+            "threads_win_fiber_rr_wrong_cell_mutant_red_wine|rrcell|CreateFiber(bytes, st, r + 56)|CreateFiber(bytes, st, _kr_fib_rec(1) + 56)|every CreateFiber gets record 1's cell"; do
+    IFS='|' read -r PL_R PL_M PL_O PL_N PL_X <<< "$PL_V"
+    if pl_mut "$PL_R" "$PL_M" std/fiber.kr "$PL_O" "$PL_N" w32_fiber 20 rr; then
+        # a finished run (42) with another log: the mutant changes the order, it does not just break the program
+        PL_G=$(printf '%s\n' "$PL_OUT" | grep -xE 'rr=[A-C]+' | head -1)
+        if [ "$PL_RC" = 42 ] && [ -n "$PL_G" ] && [ "$PL_G" != "rr=$PL_RR" ]; then t10_ok "$PL_R" "$PL_X: $(pl_why), not rr=$PL_RR"
+        else t10_bad "$PL_R" "$PL_X: $(pl_why), want status 42 and an rr= log other than rr=$PL_RR"; fi
+    fi
+done
+# Rows 36-37: the same rr mode on Linux pins the literal (a declared guard: green before provider W); its proof
+# is row 35's mutant, which must change the Linux log too.
+for PL_A in x86_64 arm64; do
+    PL_R=threads_fiber_round_robin_log_linux_$PL_A; TOTAL=$((TOTAL + 1))
+    if ! or_runner $PL_A "$PL_R"; then continue; fi
+    PL_W=""; PL_G=""; PL_GM=""
+    if ! krc_raw --arch=$PL_A --target=linux "$DIR/threads/w32_fiber.kr" -o "$PL_D/fl" > "$PL_D/err" 2>&1; then PL_W="build: $(pl_berr)"
+    else chmod +x "$PL_D/fl"; PL_G=$(timeout -k 2 20 $OR_R "$PL_D/fl" rr 2>&1); PL_RC=$?
+        [ "$PL_RC" = 42 ] && [ "$PL_G" = "rr=$PL_RR" ] || PL_W="rc=$PL_RC, got '$PL_G', want rr=$PL_RR"
+    fi
+    if [ -z "$PL_W" ]; then
+        if ! pl_mutant rrl std/fiber.kr '    if r == 0 { r = _kr_fib_tab }\n' '    r = _kr_fib_tab\n'; then PL_W="the proof mutant could not be made: $PL_MWHY"
+        elif ! krc_raw --arch=$PL_A --target=linux "$PL_D/m_rrl/tests/threads/w32_fiber.kr" -o "$PL_D/flm" > "$PL_D/err" 2>&1; then PL_W="the proof mutant does not build: $(pl_berr)"
+        else chmod +x "$PL_D/flm"; PL_GM=$(timeout -k 2 20 $OR_R "$PL_D/flm" rr 2>&1); [ "$PL_GM" != "rr=$PL_RR" ] || PL_W="the record-0 mutant still logs rr=$PL_RR"; fi
+        rm -rf "$PL_D/m_rrl"
+    fi
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (rr=$PL_RR; the record-0 mutant logs '$(printf '%s' "$PL_GM" | head -c 40)')"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_W)"; fi
+    rm -f "$PL_D/fl" "$PL_D/flm"
+done
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_fiber_explicit_exit_wine
+elif ! pl_exec "" w32_fiber 20 explicit; then t10_bad threads_win_fiber_explicit_exit_wine "build: $(pl_berr)"
+elif [ "$PL_RC" = 42 ] && printf '%s\n' "$PL_OUT" | grep -qx 'fiber=explicit ok' && ! printf '%s\n' "$PL_OUT" | grep -qx 'after-exit' && [ -z "$PL_STUBW" ]; then
+    t10_ok threads_win_fiber_explicit_exit_wine "fib_exit(77) mid-function: fib_rc 77, and the line after it never ran (no after-exit, the flag clear)"
+else t10_bad threads_win_fiber_explicit_exit_wine "$(pl_why), want 42 with fiber=explicit ok and no after-exit"; fi
+if pl_mut threads_win_fiber_explicit_exit_mutant_red_wine fibexit std/fiber.kr '    if r == me { loop { } }\n    _kr_fib_go(r)\n' '    if r == me { loop { } }\n    if me != 0 { return }\n    _kr_fib_go(r)\n' w32_fiber 20 explicit; then
+    PL_W=""; PL_WR=$PL_RC
+    printf '%s\n' "$PL_OUT" | grep -qx 'after-exit' || PL_W="the Windows build printed no after-exit ($(pl_why))"
+    if ! pl_mutant fibexitl std/fiber.kr '    if r == me { loop { } }\n    _kr_fib_go(r)\n' '    if r == me { loop { } }\n    if me != 0 { return }\n    _kr_fib_go(r)\n' \
+       || ! krc_raw --arch=x86_64 --target=linux "$PL_D/m_fibexitl/tests/threads/w32_fiber.kr" -o "$PL_D/fe" > "$PL_D/err" 2>&1; then PL_W="$PL_W; the Linux build failed: $PL_MWHY $(pl_berr)"
+    elif ! arch_runner x86_64; then PL_W="$PL_W; the Linux leg cannot run here: $ARCH_NORUN"
+    else chmod +x "$PL_D/fe"; PL_GL=$( ( ulimit -c 0; timeout -k 2 20 $ARCH_RUNNER "$PL_D/fe" explicit ) 2>/dev/null); PL_LR=$?
+        printf '%s\n' "$PL_GL" | grep -qx 'after-exit' || PL_W="$PL_W; the Linux build printed no after-exit (rc $PL_LR)"; fi
+    rm -rf "$PL_D/m_fibexitl" "$PL_D/fe"
+    if [ -z "$PL_W" ]; then t10_ok threads_win_fiber_explicit_exit_mutant_red_wine "fib_exit returning into the fiber: after-exit printed on Windows (status $PL_WR) and on Linux (rc $PL_LR)"
+    else t10_bad threads_win_fiber_explicit_exit_mutant_red_wine "$PL_W"; fi
+fi
+pl_run threads_win_fiber_create_fails_wine w32_fiber 42 'fiber=cfail ok' 20 \
+    "fib_create with stack_bytes 0xFFFFFFFFFFFF0000 returned 0; the next fib_create got the same record and ran" cfail
+if pl_mut threads_win_fiber_create_fails_mutant_red_wine cfail std/fiber.kr '                    if p == 0 { return 0 }\n' '                    store64(r + 16, 1)\n                    if p == 0 { return 0 }\n' w32_fiber 20 cfail; then
+    if [ "$PL_RC" = 3 ]; then t10_ok threads_win_fiber_create_fails_mutant_red_wine "the record marked runnable before the CreateFiber check: the next create got another record (status 3)"
+    else t10_bad threads_win_fiber_create_fails_mutant_red_wine "the record marked before the check: $(pl_why), want status 3"; fi
+fi
+# Rows 42-44: Windows arm64 builds (never run: no arm64 Windows runner) and the entries' shape on both arches:
+# tests/helpers/win_entry_shape.py on tests/threads/w32_shape.kr's images (see its header: the entry calls, the
+# tails `call; [add rsp, 0x20;]` then a dead end (`jmp .`, or a folded arm's jump to it), no path that returns before
+# them, and arm64's CreateThread start operand).
+pl_shape() {   # TREE ARCH -> PL_SO (the decoder's output), status of the decoder; 3 when it does not build
+    rm -f "$PL_D/shape.exe"
+    krc_raw --arch=$2 --target=windows --emit=pe "$1/tests/threads/w32_shape.kr" -o "$PL_D/shape.exe" > "$PL_D/err" 2>&1 || { PL_SO="build: $(pl_berr)"; return 3; }
+    PL_SO=$(python3 -I "$PL_SHAPE" "$PL_D/shape.exe" 2>&1)
+}
+PL_NEED=$(peu_missing python3 llvm-objdump)
+TOTAL=$((TOTAL + 1))
+if [ -n "$PL_NEED" ]; then skip_row threads_win_arm64_builds "needs $PL_NEED"
+else
+    PL_W=""
+    for PL_A in x86_64 arm64; do pl_shape "$DIR/.." $PL_A || PL_W="$PL_W $PL_A: $(printf '%s\n' "$PL_SO" | grep -E '^FAIL|^build|^shape' | tr '\n' ' ');"; done
+    for PL_F in w32_arg w32_fiber; do
+        krc_raw --arch=arm64 --target=windows --emit=pe "$DIR/threads/$PL_F.kr" -o "$PL_D/a.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/a.exe" ] || PL_W="$PL_W $PL_F does not build for arm64: $(pl_berr);"
+    done
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_arm64_builds: PASS (w32_shape x64 + arm64: the entries end call / [add rsp, 0x20] / a dead end (jmp ., or a jump to it), no path returns first, arm64's CreateThread starts the entry; w32_arg and w32_fiber build for arm64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_arm64_builds ($PL_W)"; fi
+fi
+for PL_V in "threads_win_arm64_noexit_mutant_red|noexit|    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_ExitThread(rc & 0xFFFFFFFF) } }   // #556: not id 15\n    loop { }\n||(1)|x86_64 arm64|the thread entry without its ExitThread and loop" \
+            "threads_win_arm64_thunk_mutant_red|thunk64|    u64 st = fn_addr(\"_kr_thr_win_entry\")\n|    u64 st = fn_addr(\"_kr_thr_win_start\")\n|(6)|arm64|the arm64 start pointing at the empty thunk"; do
+    IFS='|' read -r PL_R PL_M PL_O PL_N PL_X PL_AS PL_T <<< "$PL_V"
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PL_NEED" ]; then skip_row "$PL_R" "needs $PL_NEED"; continue; fi
+    if ! pl_mutant "$PL_M" std/thread.kr "$PL_O" "$PL_N"; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the mutant could not be made: $PL_MWHY)"; continue; fi
+    PL_W=""; PL_G=""
+    for PL_A in $PL_AS; do
+        pl_shape "$PL_D/m_$PL_M" $PL_A; PL_RC=$?
+        if [ $PL_RC = 1 ] && printf '%s\n' "$PL_SO" | grep -q "^FAIL: $PL_X"; then PL_G="$PL_G $PL_A: $(printf '%s\n' "$PL_SO" | grep -m1 "^FAIL: $PL_X" | cut -c7-110);"
+        else PL_W="$PL_W $PL_A: decoder status $PL_RC, want a FAIL of check $PL_X ($(printf '%s\n' "$PL_SO" | tail -1));"; fi
+    done
+    rm -rf "$PL_D/m_$PL_M"
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS ($PL_T: threads_win_arm64_builds' decoder fails it --$PL_G)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_W)"; fi
+done
+# Row 44b (a declared guard; proof: its mutant legs): the decoder's own --selftest on synthetic arm64 lists (a
+# dead end must be an unconditional branch to itself after the call in the same function, a chain may pass only
+# through unconditional jumps of that function, at or above its start; rule (6)(b) does not apply after a
+# `b .+4`, which falls through). Each leg drops one of those rules from a copy of the decoder, and the copy's
+# selftest must fail.
+TOTAL=$((TOTAL + 1))
+PL_W=""
+PL_G=$(python3 -I -B "$PL_SHAPE" --selftest 2>&1) || PL_W="$PL_W --selftest: $(printf '%s\n' "$PL_G" | grep -m3 '^FAIL' | tr '\n' ' ');"
+for PL_V in 'the b .+4 exception| and ins[j - 1][1] != 0x14000001:|:' \
+            'the dead end after the call|return lo < addr|return True' \
+            'the same-function range| or not (start <= addr < hi):|:' \
+            'the unconditional-only rule|kinds[k][0] != '"'"'jmp'"'"' or |' \
+            'the lower bound of the range|start <= addr < hi|addr < hi'; do
+    IFS='|' read -r PL_N PL_O PL_X <<< "$PL_V"
+    rm -rf "$PL_D/sh"; mkdir -p "$PL_D/sh"
+    if ! python3 -I - "$PL_SHAPE" "$PL_D/sh/w.py" "$PL_O" "$PL_X" <<'PLPY'
+import sys
+s = open(sys.argv[1]).read()
+if s.count(sys.argv[3]) != 1:
+    sys.exit(1)
+open(sys.argv[2], 'w').write(s.replace(sys.argv[3], sys.argv[4]))
+PLPY
+    then PL_W="$PL_W without $PL_N: the edit site is not in the decoder exactly once;"; continue; fi
+    python3 -I -B "$PL_D/sh/w.py" --selftest > "$PL_D/sh/o" 2>&1 && PL_W="$PL_W without $PL_N: the selftest still passed;"
+done
+rm -rf "$PL_D/sh"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_entry_shape_selftest: PASS ($(tail -1 <<< "$PL_G"); without the b .+4 exception, the dead end after the call, the same-function range, the unconditional-only rule or the lower bound of the range, it fails)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_entry_shape_selftest ($PL_W)"; fi
+# Row 45 (a declared guard): --legacy stays refused for the library on Windows (ctx.kr's @naked, reported first
+# because thread.kr imports it), and a program holding only the thunk's shape is refused at its own line; both
+# build under IR (the proof that the refusal is not a generic failure).
+TOTAL=$((TOTAL + 1))
+printf '%s\n' '// the provider W thunk shape alone' '@naked' 'fn start() {' \
+    '    if get_arch_id() == 3 { asm { "mov rdi, rcx"; "mov rax, [rcx]"; "jmp rax" } }' '}' \
+    'fn main() { exit(fn_addr("start") & 0) }' > "$PL_D/thunk6.kr"
+PL_W=""
+for PL_A in x86_64 arm64; do
+    rm -f "$PL_D/l.exe"
+    PL_G=$(krc_raw --legacy --arch=$PL_A --target=windows --emit=pe "$DIR/threads/w32_arg.kr" -o "$PL_D/l.exe" 2>&1)
+    printf '%s\n' "$PL_G" | grep -qE 'std/ctx\.kr:[0-9]+:[0-9]+: error: legacy @naked on Windows requires the legacy-naked fix: its lowering cannot be described by an unwind record \(#143\); build without --legacy' && [ ! -e "$PL_D/l.exe" ] \
+        || PL_W="$PL_W w32_arg $PL_A --legacy: '$(printf '%s\n' "$PL_G" | grep -m1 error | cut -c1-120)' (or an image was written);"
+    krc_raw --arch=$PL_A --target=windows --emit=pe "$DIR/threads/w32_arg.kr" -o "$PL_D/l.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/l.exe" ] || PL_W="$PL_W w32_arg $PL_A IR: $(pl_berr);"
+done
+rm -f "$PL_D/l.exe"
+PL_G=$(krc_raw --legacy --arch=x86_64 --target=windows --emit=pe "$PL_D/thunk6.kr" -o "$PL_D/l.exe" 2>&1)
+printf '%s\n' "$PL_G" | grep -qE 'thunk6\.kr:3:[0-9]+: error: legacy @naked on Windows' && [ ! -e "$PL_D/l.exe" ] || PL_W="$PL_W the thunk shape --legacy: '$(printf '%s\n' "$PL_G" | grep -m1 error | cut -c1-120)';"
+krc_raw --arch=x86_64 --target=windows --emit=pe "$PL_D/thunk6.kr" -o "$PL_D/l.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/l.exe" ] || PL_W="$PL_W the thunk shape IR: $(pl_berr);"
+rm -f "$PL_D/l.exe" "$PL_D/thunk6.kr"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_legacy_refused: PASS (--legacy on Windows: w32_arg refused at std/ctx.kr's @naked (#143), x64 and arm64; the thunk shape refused at its own line 3; all of them build under IR)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_legacy_refused ($PL_W)"; fi
+# Rows 46a/b/c: the Linux cost of the Windows arms. Each program built with this tree's std and with
+# strip_win_arms.py of it (every inner `get_arch_id() != 15` arm, and an outer arm left empty, removed); the
+# difference (the arm cost) must stay <= the ceiling pinned at FT-L2's base: the base's arm cost + 96 bytes. The
+# ceilings are not re-pinned: G-COST proved strip(base) == strip(tip), so arm(tip) - arm(base) is the growth.
+pl_cost() {   # TREE ARCH [LOWER] -> PL_CW (empty when every program is within its ceiling - LOWER), PL_CT (the numbers)
+    local p c x y
+    PL_CW=""; PL_CT=""
+    rm -rf "$PL_D/cs"; mkdir -p "$PL_D/cs/tests"
+    if ! python3 -I "$PL_STRIP" --tree "$1/std" "$PL_D/cs/std" 2> "$PL_D/err"; then PL_CW="strip refused: $(head -1 "$PL_D/err")"; return; fi
+    cp -r "$1/tests/threads" "$PL_D/cs/tests/"
+    for p in pool_hello:96 stress_mutex:96 stress_cond:96 spawn_on:104 w32_fiber:96; do
+        c=$((${p#*:} - ${3:-0})); p=${p%%:*}
+        rm -f "$PL_D/c1" "$PL_D/c2"
+        krc_raw --arch=$2 --target=linux "$1/tests/threads/$p.kr" -o "$PL_D/c1" > "$PL_D/err" 2>&1 || { PL_CW="$PL_CW $p does not build: $(pl_berr);"; continue; }
+        krc_raw --arch=$2 --target=linux "$PL_D/cs/tests/threads/$p.kr" -o "$PL_D/c2" > "$PL_D/err" 2>&1 || { PL_CW="$PL_CW $p (stripped) does not build: $(pl_berr);"; continue; }
+        x=$(stat -c %s "$PL_D/c1"); y=$(stat -c %s "$PL_D/c2")
+        PL_CT="$PL_CT $p $((x - y))/$c;"
+        [ $((x - y)) -le "$c" ] || PL_CW="$PL_CW $p: arm cost $((x - y)) B > ceiling $c B;"
+    done
+    rm -rf "$PL_D/cs" "$PL_D/c1" "$PL_D/c2"
+}
+for PL_A in x86_64 arm64; do
+    PL_R=threads_linux_cost_budget_$PL_A; TOTAL=$((TOTAL + 1))
+    pl_cost "$DIR/.." $PL_A
+    if [ -z "$PL_CW" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (arm cost / ceiling in bytes:$PL_CT)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_CW)"; fi
+done
+# Row 47: (a) every function of thread.kr / fiber.kr / sync.kr holding a `get_target_os() == 2`,
+# `get_arch_id() == 3` or `get_arch_id() == 4` line is on the allow-list below (design section 5's provider
+# functions, #439's topology ones, the thunks and the W-only helpers), and none of the tiny helpers
+# inlined today holds one; (b) _kr_tp_init_w's lines after its admit line equal thread_pool_init's after its admit
+# arm and guard (no drift between the two pool inits).
+PL_ALLOW="thr_init thr_spawn thr_join thr_exit thr_yield thr_self thr_cpu_count thr_park thr_wake _kr_thr_alloc _kr_thr_dealloc _kr_thr_now
+thr_set_affinity thr_get_affinity thr_current_cpu thr_spawn_on thr_affinity_status thread_pool_init _kr_thr_win_lasterr _kr_thr_win_glpi
+_kr_thr_win_alloc _kr_thr_win_free _kr_thr_topo_init _kr_thr_win_set_affinity _kr_thr_win_get_affinity _kr_thr_win_current_cpu
+_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target
+_kr_fib_start fib_create _kr_fib_go fib_free _kr_fib_win_start _kr_thr_cpuid thr_core_count thr_core_mask thr_core_type thr_hybrid"
+pl_shape_row() {   # STD-DIR -> PL_AW (a), PL_BW (b): empty when they hold
+    python3 -I - "$1" "$PL_ALLOW" <<'PLPY'
+import re, sys
+d, allow = sys.argv[1], set(sys.argv[2].split())
+deny = {'_kr_thr_x86', '_kr_thr_a64', '_kr_thr_provider_l', '_kr_thr_provider_b0', '_kr_thr_sys', '_kr_thr_set_self',
+        '_kr_thr_futex_wait_private', '_kr_thr_futex_wake_private', '_kr_thr_futex_wait_shared'}
+arm = re.compile(r'get_target_os\(\)\s*==\s*2|get_arch_id\(\)\s*==\s*[34]\b')
+a, funcs = [], {}
+for f in ('thread.kr', 'fiber.kr', 'sync.kr'):
+    cur = None
+    for l in open('%s/%s' % (d, f)):
+        m = re.match(r'fn\s+(\w+)', l)
+        if m:
+            cur = m.group(1)
+            funcs[cur] = []
+        if cur and (not funcs[cur] or funcs[cur][-1] != '}'):   # a function's lines end at its column-0 }
+            funcs[cur].append(l.rstrip('\n'))
+        code = l.split('//', 1)[0]
+        if cur and arm.search(code):
+            if cur in deny or cur.startswith('_kr_thr_futex_'):
+                a.append('%s holds an arm (a tiny helper inlined today)' % cur)
+            elif cur not in allow:
+                a.append('%s holds an arm and is not on the allow-list' % cur)
+print('A:' + '; '.join(sorted(set(a))))
+w = funcs.get('_kr_tp_init_w')
+t = funcs.get('thread_pool_init')
+if not w or not t:
+    print('B:_kr_tp_init_w or thread_pool_init is missing')
+else:
+    wi = [i for i, l in enumerate(w) if '_kr_thr_win_idx() == 0' in l]
+    ti = [i for i, l in enumerate(t) if '_kr_thr_provider_l() == 0 { return }' in l]
+    if len(wi) != 1 or len(ti) != 1:
+        print('B:the admit lines are not found exactly once')
+    elif w[wi[0] + 1:] != t[ti[0] + 1:]:
+        k = next((i for i, (x, y) in enumerate(zip(w[wi[0] + 1:], t[ti[0] + 1:])) if x != y), None)
+        print('B:the tails differ%s' % ('' if k is None else ' at line %d after the admit: %r vs %r' % (k + 1, w[wi[0] + 1 + k].strip(), t[ti[0] + 1 + k].strip())))
+    else:
+        print('B:')
+PLPY
+}
+TOTAL=$((TOTAL + 1))
+PL_G=$(pl_shape_row "$DIR/../std"); PL_AW=$(printf '%s\n' "$PL_G" | sed -n 's/^A://p'); PL_BW=$(printf '%s\n' "$PL_G" | sed -n 's/^B://p')
+if [ -z "$PL_AW" ] && [ -z "$PL_BW" ] && [ -n "$PL_G" ]; then PASS=$((PASS + 1)); echo "  threads_win_arms_only_in_provider_functions: PASS (every Windows / arch-3 / arch-4 arm sits in an allow-listed function, none in the inlined helpers; _kr_tp_init_w's tail = thread_pool_init's)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_arms_only_in_provider_functions (${PL_AW:+(a) $PL_AW }${PL_BW:+(b) $PL_BW}$([ -n "$PL_G" ] || printf 'the check did not print'))"; fi
+# Row 46c: one W arm in _kr_thr_x86 (inlined today) must be caught by the budget or by row 47 (a). The budget
+# leg alone is proved live by the same tree with every ceiling lowered by 97 (below any arm cost): it must report
+# a program over budget, whatever row 47 says; its line is printed with the others.
+TOTAL=$((TOTAL + 1))
+if ! pl_mutant x86arm std/thread.kr 'fn _kr_thr_x86() -> u64 {\n' 'fn _kr_thr_x86() -> u64 {\n    if get_target_os() == 2 { if get_arch_id() != 15 { return 0 } }   // #556: not id 15\n'; then
+    FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (the mutant could not be made: $PL_MWHY)"
+else
+    pl_cost "$PL_D/m_x86arm" x86_64 97; PL_LW=$PL_CW
+    pl_cost "$PL_D/m_x86arm" x86_64; PL_G=$(pl_shape_row "$PL_D/m_x86arm/std" | sed -n 's/^A://p')
+    if [ -z "$PL_LW" ] || printf '%s' "$PL_LW" | grep -q 'build\|refused'; then FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (the budget leg with every ceiling lowered by 97 did not report a program over budget: ${PL_LW:-nothing})"
+    elif [ -n "$PL_CW" ] || [ -n "$PL_G" ]; then PASS=$((PASS + 1)); echo "  threads_linux_cost_budget_mutant_red: PASS (an arm in _kr_thr_x86: budget ${PL_CW:-held ($PL_CT)}; budget with every ceiling - 97:$PL_LW row 47 (a): ${PL_G:-held})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (an arm in _kr_thr_x86 passed both the budget ($PL_CT) and row 47 (a))"; fi
+fi
+rm -rf "$PL_D/m_x86arm"
+# Row 48: 100 + 1000 spawn / join cycles between the A and B markers (correctness; natively,
+# tests/windows/native_handles.sh reads the process's HandleCount at A and B and judges this row: delta <= 32).
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_handles_wine
+elif ! pl_exec "" w32_handles 60; then t10_bad threads_win_handles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" = 42 ] && [ "$(printf '%s\n' "$PL_OUT" | grep -xE 'A|B' | tr -d '\n')" = AB ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_handles_wine "1100 spawn/join cycles, the A and B markers, 42 (the handle count is judged natively by native_handles.sh)"
+else t10_bad threads_win_handles_wine "$(pl_why), want 42 with the A and B markers"; fi
+# Row 49 (a declared guard; proof: its refusal legs): strip_win_arms.py itself. (a) its built-in snippets (each rule,
+# and each refusal, by name); the refusals again through the command line (exit 2, the reason on stderr); (b) on this
+# tree's thread.kr / fiber.kr / sync.kr it removes exactly as many inner arms as there are `get_arch_id() != 15`
+# openings on code lines; (c) the stripped std builds pool_hello and w32_fiber for Linux x86_64; (d) every change
+# it made is the removal of one balanced arm (an inner one, or an outer one left empty), nothing else.
+TOTAL=$((TOTAL + 1))
+PL_W=""; PL_T=""
+PL_G=$(python3 -I "$PL_STRIP" --selftest 2>&1) || PL_W="$PL_W --selftest: $(printf '%s\n' "$PL_G" | grep -m2 '^FAIL' | tr '\n' ' ');"
+for PL_V in 'else|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { g() } else { h() } }\n}\n' \
+            'unbalanced|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { g() }\n}\n' \
+            'changes the pairing|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { print_str("}") } }\n}\n' \
+            'not nested|fn f() {\n    if get_arch_id() != 15 { g() }\n}\n'; do
+    printf "${PL_V#*|}" > "$PL_D/r.kr"
+    python3 -I "$PL_STRIP" "$PL_D/r.kr" "$PL_D/r2.kr" 2> "$PL_D/r.err"; PL_RC=$?
+    [ $PL_RC = 2 ] && grep -q "${PL_V%%|*}" "$PL_D/r.err" || PL_W="$PL_W the '${PL_V%%|*}' refusal: status $PL_RC ($(head -1 "$PL_D/r.err"));"
+done
+rm -f "$PL_D/r.kr" "$PL_D/r2.kr" "$PL_D/r.err"
+for PL_F in thread fiber sync; do
+    PL_C=$(python3 -I "$PL_STRIP" --count "$DIR/../std/$PL_F.kr" 2>&1)
+    PL_O=$(grep -v '^[[:space:]]*//' "$DIR/../std/$PL_F.kr" | sed 's#//.*##' | grep -o 'if get_arch_id() != 15 {' | wc -l)
+    PL_T="$PL_T $PL_F.kr $PL_C;"
+    [ "${PL_C%% *}" = "arms=$PL_O" ] || PL_W="$PL_W $PL_F.kr: the tool says '$PL_C', $PL_O openings on code lines;"
+    PL_X=$(python3 -I -B - "$DIR/../std/$PL_F.kr" "$PL_STRIP" <<'PLPY'   # -B: no helpers/__pycache__ in the checkout
+import difflib, importlib.util, re, sys
+spec = importlib.util.spec_from_file_location('sw', sys.argv[2]); sw = importlib.util.module_from_spec(spec); spec.loader.exec_module(sw)
+src = open(sys.argv[1]).read()
+out = sw.strip(src)[0]
+A, B = src.split('\n'), out.split('\n')
+OPEN = re.compile(r'if\s+get_arch_id\(\)\s*!=\s*15\s*\{|if\s+get_target_os\(\)\s*==\s*2\s*\{')
+def removable(a, b):
+    # b is a with zero or more balanced arm spans removed, each opening with one of the two arm heads
+    i = j = 0
+    while i < len(a):
+        if j < len(b) and a[i] == b[j]:
+            i += 1; j += 1; continue
+        m = OPEN.match(a, i)
+        if not m:
+            return False
+        d, k = 0, m.end() - 1
+        while k < len(a):
+            if a[k] == '{': d += 1
+            elif a[k] == '}':
+                d -= 1
+                if d == 0: break
+            k += 1
+        if d != 0:
+            return False
+        i = k + 1
+    return j == len(b)
+for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
+    if tag == 'equal':
+        continue
+    if tag == 'insert' or not removable('\n'.join(A[i1:i2]), '\n'.join(B[j1:j2])):
+        print('lines %d-%d: not just arm removals' % (i1 + 1, i2))
+        break
+PLPY
+)
+    [ -z "$PL_X" ] || PL_W="$PL_W $PL_F.kr extent: $PL_X;"
+done
+rm -rf "$PL_D/ss"; mkdir -p "$PL_D/ss/tests"
+if python3 -I "$PL_STRIP" --tree "$DIR/../std" "$PL_D/ss/std" 2> "$PL_D/err"; then
+    cp -r "$DIR/threads" "$PL_D/ss/tests/"
+    for PL_F in pool_hello w32_fiber; do
+        krc_raw --arch=x86_64 --target=linux "$PL_D/ss/tests/threads/$PL_F.kr" -o "$PL_D/ss/o" > "$PL_D/err" 2>&1 || PL_W="$PL_W the stripped std does not build $PL_F: $(pl_berr);"
+    done
+else PL_W="$PL_W --tree refused: $(head -1 "$PL_D/err");"; fi
+rm -rf "$PL_D/ss"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  strip_win_arms_selftest: PASS (snippets and the 4 command-line refusals;$PL_T every change a whole arm; pool_hello and w32_fiber build stripped)"
+else FAIL=$((FAIL + 1)); echo "FAIL: strip_win_arms_selftest ($PL_W)"; fi
+rm -rf "$PL_D"
+
+# --- #440: exit() ends the process (exit_group) ----------------------------
+# On Linux/Android, exit(), a return from main and a --debug trap must end the
+# whole PROCESS (exit_group), not only the calling thread (exit). Each program
+# in tests/exitgroup/ is concatenated after its arch's helper (blk_<arch>.kr),
+# which starts one more thread of the process with a raw clone; that thread
+# blocks on a futex for ever. A thread-only exit then leaves the process
+# running: the 10 s timeout (124) is the bug. x86_64 rows are controls (x86_64
+# always used exit_group). The passthrough rows pin that syscall_raw is never
+# remapped: its thread-only exit ends only main's thread, and the helper's
+# second thread then ends the process with 42 (a remap would give 5). The scan
+# rows count the exit words of one --debug program reaching every exit site:
+# no `movz x8, #93` / `li a7, 93` may remain, and exactly the listed number of
+# `movz x8, #94` / `li a7, 94`, each followed by its svc / ecall.
+EG_D=$SUITE_TMP/exitgroup; rm -rf $EG_D; mkdir -p $EG_D
+eg_build() {   # eg_build ARCH BE PROG [FLAGS] -> $EG_D/eg (0 when built)
+    local be=""; [ "$2" = legacy ] && be=--legacy
+    cat "$DIR/exitgroup/blk_$1.kr" "$DIR/exitgroup/$3.kr" > $EG_D/eg.kr
+    rm -f $EG_D/eg
+    EG_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 --target=linux $be $4 $EG_D/eg.kr -o $EG_D/eg 2>&1)
+    [ -f $EG_D/eg ] && chmod +x $EG_D/eg
+}
+for EG_V in "exit_code|exit_code||7|exit(7)" "main_return|main_return||9|return 9 from main" \
+            "debug_trap|debug_trap|--debug|1|a --debug bounds trap" "syscall_raw_passthrough|raw_passthrough||42|syscall_raw(thread exit) ends only main's thread"; do
+    IFS='|' read -r EG_N EG_P EG_F EG_W EG_WHAT <<< "$EG_V"
+    for EG_AB in "arm64 ir" "arm64 legacy" "riscv32 ir" "x86_64 ir" "x86_64 legacy"; do
+        read -r EG_A EG_B <<< "$EG_AB"
+        [ $EG_A = riscv32 ] && [ $EG_N = debug_trap ] && continue     # riscv32 has no --debug traps
+        EG_R=exit_group_${EG_N}_${EG_A}_${EG_B}; TOTAL=$((TOTAL + 1))
+        or_runner $EG_A "$EG_R" || continue
+        EG_PP=$EG_P; [ $EG_A = riscv32 ] && [ $EG_P = main_return ] && EG_PP=main_return_rv32
+        if ! eg_build $EG_A $EG_B $EG_PP "$EG_F"; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (does not build: $(printf '%s\n' "$EG_BERR" | grep -m1 -i error | cut -c1-140))"; continue; fi
+        EG_RC=$( (ulimit -c 0; timeout -k 2 10 $OR_R $EG_D/eg < /dev/null > /dev/null 2>&1; echo $?) )
+        if [ "$EG_RC" = "$EG_W" ]; then PASS=$((PASS + 1)); echo "  $EG_R: PASS ($EG_WHAT with a blocked thread alive -> status $EG_RC)"
+        elif [ "$EG_RC" = 124 ] || [ "$EG_RC" = 137 ]; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R ($EG_WHAT: the process outlived its main thread (timeout $EG_RC), want status $EG_W at once)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $EG_R ($EG_WHAT: status $EG_RC, want $EG_W)"; fi
+    done
+done
+for EG_V in "arm64 ir linux 8" "arm64 legacy linux 24" "arm64 ir android 8" "arm64 legacy android 24" "riscv32 ir linux 2"; do
+    read -r EG_A EG_B EG_T EG_N <<< "$EG_V"
+    EG_R=exit_group_sites_scan_${EG_A}_${EG_T}_${EG_B}; TOTAL=$((TOTAL + 1))
+    EG_P=scan; [ $EG_A = riscv32 ] && EG_P=scan_rv32
+    EG_BE=""; [ $EG_B = legacy ] && EG_BE=--legacy
+    EG_FL=--debug; [ $EG_A = riscv32 ] && EG_FL=""
+    rm -f $EG_D/sc
+    EG_BERR=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$EG_A --target=$EG_T $EG_BE $EG_FL "$DIR/exitgroup/$EG_P.kr" -o $EG_D/sc 2>&1)
+    if [ ! -s $EG_D/sc ]; then FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (does not build: $(printf '%s\n' "$EG_BERR" | grep -m1 -i error | cut -c1-140))"; continue; fi
+    EG_O=$(python3 - "$EG_A" $EG_D/sc <<'EGPY'
+import struct, sys
+arch, d = sys.argv[1], open(sys.argv[2], 'rb').read()
+old, new, trap = (0xD2800BA8, 0xD2800BC8, 0xD4000001) if arch == 'arm64' else (0x05D00893, 0x05E00893, 0x00000073)
+g = 4 if arch == 'arm64' else 2          # riscv32 is RV32IMC: 4-byte instructions on a 2-byte grain
+at = lambda o: struct.unpack_from('<I', d, o)[0]
+offs = range(0, len(d) - 3, g)
+nn = [o for o in offs if at(o) == new]
+nt = [o for o in nn if o + 8 <= len(d) and at(o + 4) == trap]
+print('%d %d %d' % (sum(1 for o in offs if at(o) == old), len(nn), len(nt)))
+EGPY
+)
+    read -r EG_OLD EG_NEW EG_NT <<< "$EG_O"
+    if [ "$EG_OLD" = 0 ] && [ "$EG_NEW" = "$EG_N" ] && [ "$EG_NT" = "$EG_N" ]; then PASS=$((PASS + 1)); echo "  $EG_R: PASS (--target=$EG_T: 0 thread-only exits, exactly $EG_N exit_group words, each followed by its trap)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $EG_R (--target=$EG_T: $EG_OLD thread-only exit words (want 0), $EG_NEW exit_group words (want $EG_N), $EG_NT of them followed by the trap)"; fi
+done
+rm -rf $EG_D
+
+# --- #164: a failing builtin returns -errno on macOS too --------------------
+# Darwin reports a failed syscall with the carry set and a POSITIVE errno; the
+# compiler negates it right after each of its own traps. These rows read the
+# EMITTED code of the probes in tests/macos_errno/ (decoded by
+# tests/helpers/macho_errno_fixup.py, whose header lists the fields); what the
+# same probes do on real macOS is cross-platform.yml's tests/macos_errno/run_macos.sh.
+ME_D=$SUITE_TMP/macos_errno; rm -rf $ME_D; mkdir -p $ME_D
+me_scan() {    # me_scan PROBE FLAGS... -> ME_O: the helper's line, or why there is none
+    local p=$1 e; shift
+    rm -f $ME_D/o
+    e=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC "$@" "$DIR/macos_errno/$p.kr" -o $ME_D/o 2>&1)
+    if [ ! -s $ME_D/o ]; then ME_O="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; return; fi
+    ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/o 2>&1)
+}
+me_row() {     # me_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$ME_NA" ]; then skip_row "$1" "$ME_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+ME_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 || ME_NA="needs python3 and llvm-objdump"
+
+# The arm64 --debug traps: Darwin takes the syscall number from x16, and the IR
+# divide / modulo traps loaded it into x8, so a trap repeated the last call
+# instead of ending the process. traps.kr has the four divide traps (u64 and
+# int64, / and %) and one bounds check; --legacy adds three checked additions.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_V in "ir|--emit=macho|5" "legacy|--legacy --emit=macho|8"; do
+        IFS='|' read -r ME_B ME_F ME_N <<< "$ME_V"
+        me_scan traps --arch=arm64 --debug $ME_F
+        case "$ME_O" in *" exit1_x16=$ME_N exit1_x8=0 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want exit1_x16=$ME_N exit1_x8=0;" ;; esac
+    done
+fi
+me_row macos_debug_divtrap_x16_arm64 "$ME_W" "every --debug trap loads its number into x16, IR and --legacy"
+
+# Control: nothing of this reaches Linux or Android.
+ME_W=""; ME_C=0
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android; do for ME_A in x86_64 arm64; do for ME_B in "" --legacy; do for ME_P in calls traps; do
+        ME_F=""; [ $ME_P = traps ] && ME_F=--debug
+        me_scan $ME_P --arch=$ME_A --target=$ME_T $ME_B $ME_F
+        case "$ME_O" in "traps=0 "*) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: no trap found;" ;;
+            "traps="*" fixed=0 "*" exit1_x16=0 "*) ME_C=$((ME_C + 1)) ;;
+            *) ME_W="$ME_W $ME_A $ME_T $ME_B $ME_P: $ME_O;" ;; esac
+    done; done; done; done
+fi
+me_row linux_no_errno_fixup "$ME_W" "$ME_C Linux and Android images: no fixup, no x16 trap"
+
+# The fixup itself, after EVERY trap the compiler emits for macOS: x86_64
+# `jae +3 ; neg rax`, arm64 `cneg x0, x0, hs`. calls.kr reaches the builtins
+# (exec, set_executable and time_ns emit their svc by another route than the
+# rest), traps.kr the --debug traps.
+for ME_V in "x86_64 ir" "x86_64 legacy" "arm64 ir" "arm64 legacy" "x86_64 obj" "arm64 obj"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_W=""; ME_S=""
+    ME_F=--emit=macho; [ $ME_B = legacy ] && ME_F="--legacy --emit=macho"; [ $ME_B = obj ] && ME_F="--target=macos -c"
+    if [ -z "$ME_NA" ]; then
+        for ME_P in "calls 31" "traps 5 --debug"; do
+            read -r ME_P ME_N ME_D2 <<< "$ME_P"
+            me_scan $ME_P --arch=$ME_A $ME_F $ME_D2
+            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -ge $ME_N ]; then
+                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}"
+            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N;"; fi
+        done
+    fi
+    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every trap is followed by its fixup:$ME_S"
+done
+
+# alloc tests the carry itself. The fixup comes first and must leave it alone:
+# trap, fixup, then jb / b.cs, with at most the x86_64 IR path's pop between.
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan calls --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in *" alloc=3 alloc_ok=3 "*) : ;; *) ME_W="$ME_W $ME_A $ME_B: $ME_O, want alloc=3 alloc_ok=3;" ;; esac
+        done
+    fi
+    me_row macos_errno_alloc_carry_order_$ME_A "$ME_W" "trap, fixup, carry test at all 3 allocs, IR and --legacy"
+done
+
+# A fat binary: both macOS slices carry the fixup, no other slice does.
+ME_W=""; ME_S=""
+if [ -z "$ME_NA" ]; then
+    rm -rf $ME_D/f.krbo $ME_D/sl
+    $KRC_RAW_CC --debug "$DIR/macos_errno/traps.kr" -o $ME_D/f.krbo > /dev/null 2>&1
+    python3 -I "$DIR/helpers/krbo_slices.py" $ME_D/f.krbo $ME_D/sl > /dev/null 2>&1
+    for ME_P in mac-x64 mac-arm64 linux-x64 linux-arm64 android-x64 android-arm64 win-x64 win-arm64; do
+        ME_O=$(python3 "$DIR/helpers/macho_errno_fixup.py" $ME_D/sl/$ME_P 2>&1)
+        case "$ME_P $ME_O" in mac-x64\ traps=5\ fixed=5\ *|mac-arm64\ traps=9\ fixed=9\ *|linux-x64\ traps=5\ fixed=0\ *|android-x64\ traps=5\ fixed=0\ *|linux-arm64\ traps=9\ fixed=0\ *|android-arm64\ traps=9\ fixed=0\ *|win-*\ fixed=0\ *) ME_S="$ME_S $ME_P" ;;
+            *) ME_W="$ME_W $ME_P: $ME_O;" ;; esac
+    done
+fi
+me_row macos_errno_fixup_fat_slices "$ME_W" "fixups in the two macOS slices only; slices:$ME_S"
+
+# A trap the programmer types in inline asm stays raw: 3 traps, 2 of them the
+# compiler's own (exit, and the end of main).
+for ME_A in x86_64 arm64; do
+    ME_W=""
+    if [ -z "$ME_NA" ]; then
+        for ME_B in "" --legacy; do
+            me_scan typed_$ME_A --arch=$ME_A --emit=macho $ME_B
+            case "$ME_O" in "traps=3 fixed=2 "*) : ;; *) ME_W="$ME_W $ME_B: $ME_O, want traps=3 fixed=2;" ;; esac
+        done
+    fi
+    me_row macos_errno_inline_asm_raw_$ME_A "$ME_W" "the typed trap has no fixup, the compiler's two do"
+done
+
+# #456: the arm64 IR --debug bounds check's b.lo landed ON the trap's svc, so
+# every IN-BOUNDS access repeated the last syscall. Structure: the branch over
+# each --debug trap lands right after it, on all three Unix targets.
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    for ME_T in linux android macos; do for ME_B in "" --legacy; do
+        me_scan traps --arch=arm64 --debug --target=$ME_T $ME_B
+        case "$ME_O" in "traps="*" exit1_jmp_bad=0") : ;; *) ME_W="$ME_W $ME_T $ME_B: $ME_O;" ;; esac
+    done; done
+fi
+me_row debug_trap_branch_target_arm64 "$ME_W" "the branch over every --debug trap lands after it: linux, android, macos, IR and --legacy"
+
+# Behaviour: inbounds.kr makes two 1-byte writes, each directly before an
+# in-bounds access (one store, one load). stdout must be exactly "xy", and
+# under qemu the -strace log must show those two writes and the exit, nothing
+# more. With an index past the end it must still exit 1, after the first write.
+for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
+    read -r ME_A ME_B <<< "$ME_V"; ME_R=debug_inbounds_access_no_syscall_${ME_A}_$ME_B
+    TOTAL=$((TOTAL + 1)); or_runner $ME_A $ME_R || continue
+    ME_F=""; [ $ME_B = legacy ] && ME_F=--legacy
+    rm -f $ME_D/ib; ME_W=""; ME_X="stdout only"
+    ME_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$ME_A --target=linux --debug $ME_F "$DIR/macos_errno/inbounds.kr" -o $ME_D/ib 2>&1)
+    if [ ! -s $ME_D/ib ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (does not build: $(grep -m1 -i error <<< "$ME_E" | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/ib
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "42:xy" ] || ME_W="$ME_W in bounds: status $ME_RC, stdout '$ME_O', want 42 and 'xy';"
+    if [ -n "$OR_R" ]; then
+        ME_N=$(timeout -k 2 10 $OR_R -strace $ME_D/ib < /dev/null 2>&1 > /dev/null | grep -cE '[a-z_0-9]+\(')
+        ME_X="$ME_N syscalls"; [ "$ME_N" = 3 ] || ME_W="$ME_W in bounds: $ME_N syscalls, want 3 (write, write, exit);"
+    fi
+    ME_O=$(timeout -k 2 10 $OR_R $ME_D/ib 1 2 3 4 < /dev/null 2> /dev/null); ME_RC=$?
+    [ "$ME_RC:$ME_O" = "1:x" ] || ME_W="$ME_W out of bounds: status $ME_RC, stdout '$ME_O', want 1 and 'x';"
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
+
+# krc reads its own environment (HOME, for the stdlib search path) from the
+# initial stack: macOS has no /proc, so there HOME was never found (#164).
+ME_W=$(grep -ac /proc/self/environ "$KRC_RAW_CC")
+TOTAL=$((TOTAL + 1))
+if [ "$ME_W" = 0 ]; then PASS=$((PASS + 1)); echo "  krc_no_proc_environ: PASS (the compiler does not name /proc/self/environ)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_no_proc_environ (the compiler still reads /proc/self/environ)"; fi
+
+# Nothing follows argv on Windows, so the walk must refuse before it reads a
+# slot. Both callers exclude Windows already: source only, no run can show it.
+TOTAL=$((TOTAL + 1))
+if sed -n '/^fn initial_env_value(/,/cli_argv_at/p' "$DIR/../src/main.kr" | grep -q '^    if get_target_os() == 2 { return 0 }$'; then
+    PASS=$((PASS + 1)); echo "  krc_env_windows_guard: PASS (initial_env_value returns before it reads argv)"
+else FAIL=$((FAIL + 1)); echo "FAIL: krc_env_windows_guard (initial_env_value is missing, or reads argv before its Windows check)"; fi
+
+# argv's slots are 4 bytes on a 32-bit krc and 8 on a 64-bit one. The witness
+# is the KRC_TEST__GUARD_ARENAS hook, which refuses any value but 1: the
+# variable must be found first or last in the environment, with and without
+# arguments, and its absence must be seen too.
+for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
+    IFS='|' read -r ME_A ME_Q <<< "$ME_V"; ME_R=krc_env_walk_$ME_A; TOTAL=$((TOTAL + 1))
+    if [ $ME_A = x86_64 ]; then
+        or_runner x86_64 $ME_R || continue
+        ME_Q=$OR_R
+    else
+        ME_Q=$(qemu_bin $ME_Q) || { skip_row $ME_R "no qemu-arm or qemu-i386"; continue; }
+    fi
+    ME_W=""; rm -f $ME_D/k
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$ME_A "$DIR/../src/main.kr" -o $ME_D/k > $ME_D/k.err 2>&1
+    if [ ! -s $ME_D/k ]; then FAIL=$((FAIL + 1)); echo "FAIL: $ME_R (krc does not build: $(grep -m1 -i error $ME_D/k.err | cut -c1-140))"; continue; fi
+    chmod +x $ME_D/k
+    for ME_E in "KRC_TEST__GUARD_ARENAS=2 A=1 B=" "A=1 B= KRC_TEST__GUARD_ARENAS=2"; do for ME_X in --version "--version x y z"; do
+        ME_O=$(env -i $ME_E $ME_Q $ME_D/k $ME_X 2>&1); ME_RC=$?
+        case "$ME_RC:$ME_O" in "1:krc: KRC_TEST__GUARD_ARENAS accepts only 1"*) : ;; *) ME_W="$ME_W [$ME_E] $ME_X: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    done; done
+    ME_O=$(env -i A=1 XKRC_TEST__GUARD_ARENAS=2 $ME_Q $ME_D/k --version 2>&1); ME_RC=$?
+    case "$ME_RC:$ME_O" in "0:krc "[0-9]*) : ;; *) ME_W="$ME_W not set: status $ME_RC, $(head -1 <<< "$ME_O" | cut -c1-80);" ;; esac
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (the variable is found first and last, with 1 and 4 arguments; a longer name does not match)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
+done
+rm -rf $ME_D
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
@@ -42124,7 +47895,7 @@ peu_wine_fault() {
     fi
     t10_wine "$T10_D/win.out" "$T10_D/win.err" peu_w.exe; rc=$?
     got=$(tr -d '\r' < "$T10_D/win.out")
-    (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_w.exe > /dev/null 2> "$T10_D/peu_w.trace")
+    (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_w.exe > /dev/null 2> "$T10_D/peu_w.trace")
     ch=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_w.trace" "$T10_D/peu_w.lst" "$walk" 2>&1 | tail -1)
     ck=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_w.exe" --listing "$T10_D/peu_w.lst" 2>&1)
     if [ "$(grep -c ': PASS' <<< "$ck")" = 9 ]; then ck="checker C0-C6 + C3b + C4b PASS"
@@ -42189,7 +47960,10 @@ done
 #    exits 2 (input error) on a log whose runner header says wine, has none, or
 #    repeats the native header after a row, and not on a log with the native
 #    header; (d) run_tests.sh prints the runner header at exactly one site, in
-#    its preamble, and no other file under tests/ but native_judge.py spells it.
+#    its preamble, and no other file under tests/ but native_judge.py spells it;
+#    (e) the header's `wine --version` passes the never-created prefix
+#    WINEPREFIX="$SUITE_TMP/wine/pfx/.version", and with Wine as the runner the
+#    header names a version: it does not read `wine ()` (a refused start).
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_unwind_chain_formats "no python3"
 else
@@ -42255,9 +48029,9 @@ fi
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row wine_fault_text_not_native_accepted "no python3"
 else
-    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" <<'WFNEOF' 2>&1
+    WFN_O=$(python3 -B - "$DIR" "$SUITE_TMP/wfn_$$" "$WINE_RUNNER_IS" <<'WFNEOF' 2>&1
 import os, re, shutil, subprocess, sys
-tests, d = sys.argv[1], sys.argv[2]
+tests, d, runner_is = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(d, exist_ok=True)
 sys.path.insert(0, os.path.join(tests, 'windows'))
 import native_judge
@@ -42320,9 +48094,16 @@ for root, dirs, files in os.walk(tests):
             others.append(os.path.relpath(p, tests))
 if others:
     bad.append('(d) also spelled in %s' % ', '.join(sorted(others)[:5]))
+vers = [i for i, l in enumerate(rt, 1) if re.match(r'^\s*WINE_RUNNER_IS="wine \(', l)]
+if len(vers) != 1 or 'WINEPREFIX="$SUITE_TMP/wine/pfx/.version" timeout 30 "$(wine_path)" --version' not in rt[vers[0] - 1]:
+    bad.append('(e) the header\'s wine --version (lines %s) does not pass WINEPREFIX="$SUITE_TMP/wine/pfx/.version"' % vers)
+if runner_is == 'wine ()':
+    bad.append('(e) the runner header reads "wine ()": the header\'s wine --version gave nothing')
 shutil.rmtree(d)
 print('FAIL: ' + '; '.join(bad) if bad else 'PASS (4 Wine-mode failure texts rejected by the fault rule, the native '
-      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site)')
+      'text accepted; judge exits 2 on wine/missing/repeated runner headers, not on the native one; one header site, '
+      'its --version in the never-created prefix pfx/.version%s)' % (
+          ', header %s' % runner_is if runner_is.startswith('wine (') else ''))
 WFNEOF
 )
     case "$WFN_O" in
@@ -43225,7 +49006,7 @@ else
         PEU_O=$(python3 -B "$PEU_CHK" --arch x86_64 "$T10_D/peu_x.exe" --listing "$T10_D/peu_x.lst" --rules C1 2>&1)
         [[ "$PEU_O" == "C1: FAIL no exception directory"* ]] || PEU_WHY="$PEU_WHY $PEU_B:C1 '$PEU_O';"
         if [ -n "$T10_WINE" ]; then
-            (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_x.exe > /dev/null 2> "$T10_D/peu_x.trace")
+            (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=+unwind timeout 300 "$T10_WINE" peu_x.exe > /dev/null 2> "$T10_D/peu_x.trace")
             PEU_CH=$(python3 -B "$DIR/helpers/wine_unwind_chain.py" --runner=$T10_RUNNER "$T10_D/peu_x.trace" "$T10_D/peu_x.lst" "$PEU_WALK" 2>&1 | tail -1)
             # Wine 10 faults on in ntdll until a stack overflow and writes
             # ~4.8 GB of trace per table-less image (#339): gone at once, so a
@@ -43291,9 +49072,6 @@ else
     fi
     t12_wine std_together_windows_wine "$T10_FX/std_together.kr" "OK" 0
     t12_wine net_user_names_windows_wine "$T10_FX/net_user_names.kr" "OK" 0
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 
 # --- arsh Stage 1b: files and environment in std (profiles spec S1, S2, S6) ---
@@ -43365,11 +49143,11 @@ else
        && $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/sys_lasterr.kr" -o "$T10_D/sys_lasterr.exe" >> "$T10_D/w.log" 2>&1; then
         printf 'held' > "$T10_D/held.txt"
         : > "$T10_D/hold.out"
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" w32_hold.exe held.txt 0 5 > "$T10_D/hold.out" 2> "$T10_D/hold.err") &
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" w32_hold.exe held.txt 0 5 > "$T10_D/hold.out" 2> "$T10_D/hold.err") &
         S1B_HP=$!
         S1B_I=0
         while [ "$S1B_I" -lt 600 ] && ! tr -d '\r' < "$T10_D/hold.out" | grep -q '^held$'; do sleep 0.1; S1B_I=$((S1B_I + 1)); done
-        (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" sys_lasterr.exe no-such-file.txt held.txt > "$T10_D/win.out" 2> "$T10_D/win.err"); T10_RC=$?
+        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 120 "$T10_WINE" sys_lasterr.exe no-such-file.txt held.txt > "$T10_D/win.out" 2> "$T10_D/win.err"); T10_RC=$?
         kill "$S1B_HP" 2>/dev/null; wait "$S1B_HP" 2>/dev/null
         S1B_GOT=$(tr -d '\r' < "$T10_D/win.out")
         if [ "$T10_RC" = "0" ] && [ "$S1B_GOT" = $'missing 2\nheld 16' ]; then
@@ -43379,11 +49157,6 @@ else
         fi
     else
         t10_bad sys_last_errno_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
-    fi
-    # The block above started a wineserver in $T10_D/pfx AFTER the Task 12
-    # block waited its own out: wait for this one too, before rm -rf "$T10_D".
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 
@@ -43496,9 +49269,6 @@ else
     else
         t10_bad sys_connect_timeout_refused_is_an_error_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
         TOTAL=$((TOTAL + 1)); t10_bad sys_connect_timeout_black_hole_times_out_windows_wine "build failed"
-    fi
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
     fi
 fi
 # --- sys_net_ifaces: the IPv4 interface list (arsh per-interface discovery) ---
@@ -43811,11 +49581,9 @@ else
     if [ -n "$NIF_M" ]; then t10_wine "$T10_D/win.out" "$T10_D/win.err" sys_ifaces.exe "$NIF_M"; tr -d '\r' < "$T10_D/win.out" > "$T10_D/nif-tr"; fi
     t10_wine "$T10_D/win.out" "$T10_D/win.err" sys_ifaces.exe 0; tr -d '\r' < "$T10_D/win.out" > "$T10_D/nif-z"
     nif_judge sys_net_ifaces_windows_wine_ "$T10_D/nif-full" "$NIF_RC" "$T10_D/nif-tr" "$T10_D/nif-z" "$NIF_M" windows
-    if [ -x "$(dirname "$T10_WINE")/wineserver" ]; then
-        WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -w > /dev/null 2>&1
-    fi
 fi
 unset KR_S2_V KR_S2_VV
+wine_prefix_done T10
 rm -rf "$T10_D"
 
 # --- An uninitialised static's zero fill is .bss, not compiler memory -------
@@ -44248,27 +50016,25 @@ lip_lines lip_diag_undeclared 1 3 "m.kr:2:14: error: use of undeclared identifie
      2 |   uint64 y = zz + 1
        |              ^~"
 
-# 115. HOME is read from the WHOLE of /proc/self/environ. Only the first 4096
-#      bytes were read, so a HOME entry straddling byte 4096 was cut (and
-#      str_len ran off the end of the buffer), and one past it was never seen:
-#      the $HOME stdlib directory silently dropped out of the search path.
-if [ -r /proc/self/environ ]; then
-    lip_h="$LIP_D/home"
-    mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
-    printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
-    printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
-    for lip_pad in 4085 5000; do
-        TOTAL=$((TOTAL + 1))
-        lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
-        if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
-           (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-fi
+# 115. HOME is found wherever it stands in the environment. Only the first 4096
+#      bytes were searched once, so a HOME entry straddling byte 4096 was cut
+#      (and str_len ran off the end of the buffer), and one past it was never
+#      seen: the $HOME stdlib directory silently dropped out of the search path.
+lip_h="$LIP_D/home"
+mkdir -p "$lip_h/fake/.local/share/kernrift/std" "$lip_h/w"
+printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/kernrift/std/zzleximp.kr"
+printf 'import "std/zzleximp.kr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.kr"
+for lip_pad in 4085 5000; do
+    TOTAL=$((TOTAL + 1))
+    lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
+    if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $KRC_FLAGS m.kr -o a.out > /dev/null 2>&1) &&
+       (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 # 116. A short read of a module is refused, not compiled truncated. sysfs
 #      reports st_size 4096 for a file whose read returns a few bytes, which is
@@ -44423,12 +50189,10 @@ rm -rf "$RXP_D"
 # the load.
 rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
     TOTAL=$((TOTAL + 1))
-    RWS_WINE="${KR_WINE-$(command -v wine 2>/dev/null || true)}"
-    if [ -n "${KR_WINE+set}" ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
-        FAIL=$((FAIL + 1)); echo "FAIL: $1 (KR_WINE='$KR_WINE' is not an executable regular file)"
-    elif [ -z "$RWS_WINE" ]; then
-        skip_row $1 "no wine; set KR_WINE=<path to wine>"
+    RWS_WINE=$(wine_path)
+    if [ -z "$RWS_WINE" ]; then wine_na $1
     else
+        wine_prefix_new RWS > /dev/null   # the row's Wine prefix (#535), outside any timeout
         RWS_D=$(mktemp -d "$SUITE_TMP/krc_rws.XXXXXX")
         RWS_WHY=""
         cat "$DIR/../src/runner.kr" "$DIR/../src/bcj.kr" > "$RWS_D/runner.kr"
@@ -44458,7 +50222,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             # a trap that runs during the call would write into it.)
             rws_fg() {     # <output file> <args>: under Wine, 120 s; its status
                 local o="$1"; shift
-                ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
+                ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
                 RWS_FG=$!
                 wait "$RWS_FG"
                 local rc=$?
@@ -44473,7 +50237,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
                 while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
                 kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
             }
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
+            ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             SUITE_ABORT_HOOK=rws_abort
             if ! rws_wait kr-held; then
@@ -44488,7 +50252,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             wait "$RWS_BG"; RWS_H=$?; RWS_BG=""
             [ "$RWS_H" = "0" ] || RWS_WHY="$RWS_WHY [the lock holder exited ${RWS_H:-?}, want 0 (9: it could not take slot 0's lock; 8: no kr-held; 7: never released)]"
             rm -f "$RWS_D"/kr-run-*
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" kr.exe first.exe > /dev/null 2>&1 ) &
+            ( cd "$RWS_D" && WINEPREFIX="$(wine_prefix_cur RWS)" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" kr.exe first.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             RWS_B=""
             if ! rws_wait kr-up; then
@@ -44508,6 +50272,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
             FAIL=$((FAIL + 1)); echo "FAIL: $1$RWS_WHY"
         fi
         rm -rf "$RWS_D"
+        wine_prefix_done RWS
     fi
 }
 rws_row runner_windows_slots_are_claimed ""
@@ -44528,12 +50293,10 @@ rws_row runner_windows_slots_are_claimed ""
 # the file and holds until .\kr-release exists; no kr-held within 60 s is an
 # inconclusive FAIL and the probe is not run.
 TOTAL=$((TOTAL + 1))
-LSH_WINE="${KR_WINE-$(command -v wine 2>/dev/null || true)}"
-if [ -n "${KR_WINE+set}" ] && { [ -z "$KR_WINE" ] || [ ! -f "$KR_WINE" ] || [ ! -x "$KR_WINE" ]; }; then
-    FAIL=$((FAIL + 1)); echo "FAIL: legacy_file_open_write_holds_the_file_wine (KR_WINE='$KR_WINE' is not an executable regular file)"
-elif [ -z "$LSH_WINE" ]; then
-    skip_row legacy_file_open_write_holds_the_file_wine "no wine; set KR_WINE=<path to wine>"
+LSH_WINE=$(wine_path)
+if [ -z "$LSH_WINE" ]; then wine_na legacy_file_open_write_holds_the_file_wine
 else
+    wine_prefix_new LSH > /dev/null   # the row's Wine prefix (#535), outside any timeout
     LSH_D=$(mktemp -d "$SUITE_TMP/krc_lsh.XXXXXX")
     LSH_WHY=""
     printf 'fn main() {\n    uint64 h = file_open(".\\\\kr-share.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\kr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\kr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$LSH_D/hold.kr"
@@ -44546,7 +50309,7 @@ else
         # timeout (as rws_abort above does); a running probe is TERMed.
         LSH_FG=""; LSH_BG=""   # cleared when reaped, as in rws_row
         lsh_fg() {     # probe.exe under Wine, 120 s; its status
-            ( cd "$LSH_D" && WINEDEBUG=-all exec timeout -k 5 120 "$LSH_WINE" probe.exe > /dev/null 2>&1 ) &
+            ( cd "$LSH_D" && WINEPREFIX="$(wine_prefix_cur LSH)" WINEDEBUG=-all exec timeout -k 5 120 "$LSH_WINE" probe.exe > /dev/null 2>&1 ) &
             LSH_FG=$!
             wait "$LSH_FG"
             local rc=$?
@@ -44561,7 +50324,7 @@ else
             while [ $t -lt 20 ] && kill -0 $LSH_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
             kill -0 $LSH_BG 2> /dev/null && kill -TERM $LSH_BG 2> /dev/null
         }
-        ( cd "$LSH_D" && WINEDEBUG=-all exec timeout -k 5 360 "$LSH_WINE" hold.exe > /dev/null 2>&1 ) &
+        ( cd "$LSH_D" && WINEPREFIX="$(wine_prefix_cur LSH)" WINEDEBUG=-all exec timeout -k 5 360 "$LSH_WINE" hold.exe > /dev/null 2>&1 ) &
         LSH_BG=$!
         SUITE_ABORT_HOOK=lsh_abort
         LSH_T=0
@@ -44585,6 +50348,7 @@ else
         FAIL=$((FAIL + 1)); echo "FAIL: legacy_file_open_write_holds_the_file_wine$LSH_WHY"
     fi
     rm -rf "$LSH_D"
+    wine_prefix_done LSH
 fi
 
 # --- A character literal holds exactly one character or one escape -----------
@@ -44964,12 +50728,14 @@ C1_WINE=$(wine_path)
 if [ -z "$C1_WINE" ]; then
     wine_na c1_defaults_run_wine
 else
+    wine_prefix_new C1 > /dev/null   # the row's Wine prefix (#535), outside any timeout
     c1_fresh
     c1_cc --arch=x86_64 --target=windows "$DIR/fixtures/c1/p.kr" -o "$C1_D/w/p.exe" > /dev/null 2> "$C1_D/err"
     if [ "$C1_PY" = 1 ]; then C1_K=$(python3 -B "$DIR/helpers/container_kind.py" "$C1_D/w/p.exe"); else C1_K=pe-exe-x86_64; fi
-    C1_RC=$( ( cd "$C1_D/w" && ulimit -c 0 && timeout -k 5 "$RUN_TEST_TIMEOUT" $C1_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
+    C1_RC=$( ( cd "$C1_D/w" && ulimit -c 0 && WINEPREFIX="$(wine_prefix_cur C1)" timeout -k 5 "$RUN_TEST_TIMEOUT" $C1_WINE ./p.exe < /dev/null > /dev/null 2>&1; echo $? ) 2> /dev/null )
     if [ "$C1_K" = pe-exe-x86_64 ] && [ "$C1_RC" = 42 ]; then c1_ok c1_defaults_run_wine "--arch=x86_64 --target=windows: a PE, exits 42"
     else c1_bad c1_defaults_run_wine "--arch=x86_64 --target=windows: $C1_K, exit $C1_RC, want pe-exe-x86_64 and 42"; fi
+    wine_prefix_done C1
 fi
 TOTAL=$((TOTAL + 1))
 if ! arch_runner arm64; then
@@ -45103,6 +50869,354 @@ if [ -z "$C1_WHY" ]; then c1_ok c1_help_mentions_rules "the five --target/--targ
 else c1_bad c1_help_mentions_rules "$C1_WHY"; fi
 rm -rf "$C1_D"
 
+# --- S2: messages and loud refusals (#502 #497 #469 #460 #552 #553 #554) -------
+# Every build here runs with XDG_CONFIG_HOME and HOME on its own command line,
+# pointed into this block's scratch directory, never the config of whoever runs
+# the suite. The refusal rows check that no key is made there; from
+# s2_apk_rows_sign_under_ci on, the suite's test key sits there
+# (kr_apk_test_key_put), because with CI set krc makes no key (#584).
+# Fixtures: tests/fixtures/s2/.
+SM_D=$(mktemp -d "$SUITE_TMP/s2.XXXXXX")
+SM_FX="$DIR/fixtures/s2"
+mkdir -p "$SM_D/xdg" "$SM_D/home"
+# sm_cc ARGS...: one build into $SM_D/o (removed first): SM_RC, $SM_D/err.
+# SM_K names another compiler for one leg: $KRC_RAW_CC where $KRC's own
+# --arch= would change the answer (`make test`'s $KRC adds one).
+sm_cc() {
+    rm -rf "$SM_D/o"
+    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" ${SM_K:-$KRC} "$@" -o "$SM_D/o" > /dev/null 2> "$SM_D/err"
+    SM_RC=$?
+}
+# sm_chk ARGS...: `krc check ARGS`: SM_RC, $SM_D/err.
+sm_chk() {
+    XDG_CONFIG_HOME="$SM_D/xdg" HOME="$SM_D/home" timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC check "$@" > /dev/null 2> "$SM_D/err"
+    SM_RC=$?
+}
+sm_args() { printf '%s ' "$@" | sed "s|$SM_FX/||g; s| \$||"; }
+# sm_ref WANT ARGS... -> "" when the build exits 1, writes no output, prints
+# no `tokens,` summary and its first stderr line is exactly WANT; else what
+# happened.
+sm_ref() {
+    local want=$1; shift
+    sm_cc "$@"
+    if [ $SM_RC = 1 ] && [ ! -e "$SM_D/o" ] && [ "$(head -1 "$SM_D/err")" = "$want" ] && ! grep -q 'tokens, ' "$SM_D/err"; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$([ -e "$SM_D/o" ] && echo 'output written' || echo 'no output')" "$(head -1 "$SM_D/err" | cut -c1-160)"
+}
+# sm_chkref WANT ARGS... -> "" when `krc check ARGS` exits 1 with WANT first.
+sm_chkref() {
+    local want=$1; shift
+    sm_chk "$@"
+    if [ $SM_RC = 1 ] && [ "$(head -1 "$SM_D/err")" = "$want" ]; then return; fi
+    printf ' [check %s]: exit %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$(head -1 "$SM_D/err" | cut -c1-160)"
+}
+# sm_ok ARGS... -> "" when the build exits 0 and writes a non-empty output.
+sm_ok() {
+    sm_cc "$@"
+    if [ $SM_RC = 0 ] && [ -s "$SM_D/o" ]; then return; fi
+    printf ' [%s]: exit %s, %s, stderr: %s;' "$(sm_args "$@")" $SM_RC "$([ -s "$SM_D/o" ] && echo 'output written' || echo 'no output')" "$(grep -m1 'error' "$SM_D/err" | cut -c1-160)"
+}
+# sm_row ROW BAD PASS-TEXT
+sm_row() {
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+sm_pair() { printf 'error: --arch=%s --target=%s is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)' $1 $2; }
+SM_ESP="error: --target=esp32 requires --arch=xtensa --freestanding"
+SM_XTFAT="error: fat binaries (--targets) have no xtensa slice; use --arch=xtensa without --targets"
+SM_G_C="error: -g conflicts with -c: debug information for relocatable objects (ELF .o, Mach-O .o, COFF .obj) is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g"
+
+# android_exe_message_names_arch (#502, pin; fixed in a250d14e): an Android
+# executable exists for x86_64 and arm64 only, and the message names the arch
+# that was asked for; riscv32 has no Android pair at all.
+SM_BAD=""
+for SM_A in x86 arm32; do
+    SM_BAD="$SM_BAD$(sm_ref "error: --target=android: no executable for $SM_A; use --emit=apk or --emit=so, or --arch=x86_64 or arm64" --arch=$SM_A --target=android "$SM_FX/hello.kr")"
+done
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 android)" --arch=riscv32 --target=android "$SM_FX/hello.kr")"
+sm_row android_exe_message_names_arch "$SM_BAD" "x86 and arm32 named in the refusal; riscv32 gets the pair message"
+
+# xtensa_obj_refused_up_front (#497): krc writes no xtensa object, and said so
+# only by accident -- `undefined function 'static'` (the file's first token,
+# from a __xt_pcbase fixup with no token), `xtensa fixup resolution not yet
+# implemented`, or an unrelated IR-op message -- and `krc check` said OK. The
+# refusal comes after the pair check, the esp32 check, the --targets= refusal
+# and R10, so each of those keeps its own message.
+SM_XO=" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead"
+SM_BAD=""; SM_N=0
+for SM_F in st nost str; do
+    for SM_C in "-c" "--emit=obj" "--freestanding -c" "--legacy -c"; do
+        SM_FL=-c; case "$SM_C" in --emit=obj) SM_FL=--emit=obj ;; esac
+        SM_BAD="$SM_BAD$(sm_ref "error: $SM_FL$SM_XO" --arch=xtensa $SM_C "$SM_FX/$SM_F.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "error: $SM_FL$SM_XO" --arch=xtensa $SM_C "$SM_FX/$SM_F.kr")"
+        SM_N=$((SM_N + 2))
+    done
+done
+SM_BAD="$SM_BAD$(sm_ref "$SM_XTFAT" --arch=xtensa --targets=linux-x64 -c "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$SM_ESP" --arch=xtensa --target=esp32 -c "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$SM_G_C" --arch=xtensa -c -g "$SM_FX/st.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair xtensa windows)" --arch=xtensa --target=windows -c "$SM_FX/st.kr")"
+sm_row xtensa_obj_refused_up_front "$SM_BAD" "$SM_N builds and checks refused with the flag as typed; --targets=, esp32, -g and the pair keep their messages"
+
+# xtensa_asm_refused_up_front (#553): there is no xtensa disassembler, so no
+# listing; the same accidental messages as above, now one refusal.
+SM_XA="error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)"
+SM_BAD=""
+for SM_F in st nost; do
+    for SM_C in "" "--freestanding"; do
+        SM_BAD="$SM_BAD$(sm_ref "$SM_XA" --arch=xtensa $SM_C --emit=asm "$SM_FX/$SM_F.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "$SM_XA" --arch=xtensa $SM_C --emit=asm "$SM_FX/$SM_F.kr")"
+    done
+done
+SM_BAD="$SM_BAD$(sm_ref "$SM_ESP" --arch=xtensa --freestanding --target=esp32 --emit=asm "$SM_FX/st.kr")"
+sm_row xtensa_asm_refused_up_front "$SM_BAD" "hosted and --freestanding, build and check; esp32 keeps its message"
+
+# lkm_arch_message (#552): a .ko is built for x86_64 only. The other arches are
+# still refused after code generation (codegen errors come first), now with a
+# message that names the arch: it was `krc: --emit=lkm currently supports
+# x86_64 only` (no error: prefix, arch not named), riscv32's NYI, and on xtensa
+# 'static' / an IR-op message -- xtensa is refused up front. The --targets=,
+# windows, macos and none LKM refusals still come first.
+sm_lkm() { printf 'error: --emit=lkm has no %s form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)' $1; }
+SM_BAD=""
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm64)" --arch=arm64 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm64)" --arch=arm64 --legacy --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm arm32)" --arch=arm32 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm x86)" --arch=x86 --emit=lkm "$SM_FX/lkm.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm riscv32)" --arch=riscv32 --emit=lkm "$SM_FX/lkm.kr")"
+for SM_F in st nost; do
+    SM_BAD="$SM_BAD$(sm_ref "$(sm_lkm xtensa)" --arch=xtensa --emit=lkm "$SM_FX/$SM_F.kr")"
+    SM_BAD="$SM_BAD$(sm_chkref "$(sm_lkm xtensa)" --arch=xtensa --emit=lkm "$SM_FX/$SM_F.kr")"
+done
+for SM_A in arm64 x86; do
+    SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --targets=: a loadable kernel module (.ko) is a single-target Linux/Android kernel module, not a fat binary; drop --targets= and build it with --arch=x86_64 --target=linux (or android)" --arch=$SM_A --targets=linux-x64 --emit=lkm "$SM_FX/lkm.kr")"
+    for SM_O in windows macos; do
+        SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --target=$SM_O: a loadable kernel module (.ko) is a Linux/Android kernel module, which $SM_O cannot load" --arch=$SM_A --target=$SM_O --emit=lkm "$SM_FX/lkm.kr")"
+    done
+    SM_BAD="$SM_BAD$(sm_ref "error: --emit=lkm conflicts with --target=none: a loadable kernel module has no kernel to load into" --arch=$SM_A --target=none --emit=lkm "$SM_FX/lkm.kr")"
+done
+SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --emit=lkm "$SM_FX/lkm.kr")"
+[ -s "$SM_D/o" ] && [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' ')" != 7f454c46 ] && SM_BAD="$SM_BAD x86_64 .ko is not an ELF;"
+sm_row lkm_arch_message "$SM_BAD" "arm64 (IR, --legacy), arm32, x86, riscv32 after codegen and xtensa up front name the arch; the target refusals win; x86_64 builds a .ko"
+
+# so_apk_refused_for_unloadable_targets (#469): a single-arch .so (or the
+# APK's libmain.so) built with --target=windows or macos carried that OS's
+# code paths in an ELF that neither that OS nor Linux/Android can run (the
+# x86_64 windows one segfaulted under ctypes). Refused, build and check, and
+# no signing key is made. The pair check, R8 and R10 come first.
+sm_soconf() {
+    if [ $1 = so ]; then printf 'error: --emit=so conflicts with --target=%s: an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=' $2
+    else printf 'error: --emit=apk conflicts with --target=%s: an APK installs only on Android. Use --target=android, or drop --target=' $2; fi
+}
+rm -rf "$SM_D/xdg" "$SM_D/home"; mkdir -p "$SM_D/xdg" "$SM_D/home"
+SM_BAD=""; SM_N=0
+for SM_V in x86_64:windows arm64:windows x86:windows x86_64:macos arm64:macos; do
+    for SM_M in so apk; do
+        SM_BAD="$SM_BAD$(sm_ref "$(sm_soconf $SM_M ${SM_V#*:})" --arch=${SM_V%%:*} --target=${SM_V#*:} --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "$(sm_soconf $SM_M ${SM_V#*:})" --arch=${SM_V%%:*} --target=${SM_V#*:} --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_N=$((SM_N + 2))
+    done
+done
+SM_X=$(cd "$SM_D" && find xdg home -mindepth 1 | tr '\n' ' ')
+[ -z "$SM_X" ] || SM_BAD="$SM_BAD a refused build left entries in the scratch config: $SM_X;"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair x86 macos)" --arch=x86 --target=macos --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(sm_ref "$(sm_pair riscv32 windows)" --arch=riscv32 --target=windows --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --emit=so: --targets= builds a fat .krbo binary whose slices are each their own OS's executable, so --emit=so would be ignored. Drop --targets= and build each file with --arch=, --target= and --emit=, or drop --emit=" --targets=linux-x64 --emit=so "$SM_FX/lib.kr")"
+# R8 before #469: a command line both refuse gets R8's message.
+SM_BAD="$SM_BAD$(SM_K=$KRC_RAW_CC; sm_ref "error: --targets= conflicts with --target=windows: --targets= builds a fat binary and every name in its list already chooses the OS (linux-x64, macos-arm64, win-x64, ...), so --target=windows would be ignored. Name the slices you want in --targets=, or drop --targets= for a single-target binary" --targets=linux-x64 --target=windows --emit=so "$SM_FX/lib.kr")"
+SM_BAD="$SM_BAD$(sm_ref "error: -g conflicts with --arch=x86_64: DWARF for x86_64 is not implemented yet, so -g would be silently dropped. Drop -g, or build an ELF with -g" --arch=x86_64 --target=windows --emit=so -g "$SM_FX/lib.kr")"
+sm_row so_apk_refused_for_unloadable_targets "$SM_BAD" "$SM_N builds and checks refused, no key made; the pair, R8 and R10 messages win"
+
+kr_apk_test_key_put "$SM_D/xdg"
+# s2_apk_rows_sign_under_ci (#584): with CI set (GitHub sets CI=true) krc makes no signing key, because a build
+# server would get a new identity on every run. This block's builds run with their own empty HOME and
+# XDG_CONFIG_HOME, so the rows below that build an APK passed only where CI was unset. One leg with CI=1: it
+# builds, signed with the suite's key in the block's own config, and no key is made.
+SM_BAD="$(CI=1 sm_ok --arch=x86_64 --target=android --emit=apk "$SM_FX/lib.kr")"
+grep -qF "note: signed with $SM_D/xdg/kernrift/apk-signing.key, certificate SHA-256 " "$SM_D/err" \
+    || SM_BAD="$SM_BAD not signed with $SM_D/xdg/kernrift/apk-signing.key: $(grep -m1 -e '^note: signed' -e '^error' "$SM_D/err" | cut -c1-160);"
+! grep -q 'created your APK signing key' "$SM_D/err" || SM_BAD="$SM_BAD a key was made;"
+sm_row s2_apk_rows_sign_under_ci "$SM_BAD" "CI=1: the APK is signed with the suite's key in the block's config; no key made"
+
+# so_apk_fat_and_none_still_build (#469, pin): a fat APK's slices are android
+# whatever --target= says (its lib/x86_64/libmain.so is the android build's,
+# byte for byte), and --target=none keeps building so and apk (plain.kr: no
+# println, which bare metal does not have). The none legs need no python3, so
+# they run on every host; only the libmain.so comparison is skipped without it.
+SM_BAD=""
+for SM_M in so apk; do SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=none --emit=$SM_M "$SM_FX/plain.kr")"; done
+sm_row so_apk_none_still_builds "$SM_BAD" "--target=none builds so and apk"
+SM_BAD=""
+if ! command -v python3 > /dev/null 2>&1; then
+    TOTAL=$((TOTAL + 1)); skip_row so_apk_fat_and_none_still_build "needs python3 (zipfile)"
+else
+    sm_somd5() { python3 -I -c 'import hashlib, sys, zipfile; print(hashlib.md5(zipfile.ZipFile(sys.argv[1]).read("lib/x86_64/libmain.so")).hexdigest())' "$1" 2> /dev/null; }
+    for SM_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=android $SM_FAT --emit=apk "$SM_FX/lib.kr")"
+        SM_REF=$(sm_somd5 "$SM_D/o")
+        [ -n "$SM_REF" ] || SM_BAD="$SM_BAD [$SM_FAT android]: no lib/x86_64/libmain.so;"
+        for SM_O in windows macos; do
+            SM_BAD="$SM_BAD$(sm_ok --arch=x86_64 --target=$SM_O $SM_FAT --emit=apk "$SM_FX/lib.kr")"
+            [ "$(sm_somd5 "$SM_D/o")" = "$SM_REF" ] || SM_BAD="$SM_BAD [$SM_FAT $SM_O]: lib/x86_64/libmain.so differs from the android build's;"
+        done
+    done
+    sm_row so_apk_fat_and_none_still_build "$SM_BAD" "3 fat flags x windows/macos: libmain.so equals the android build's"
+fi
+
+# so_apk_arch_message_names_flag (#469 N2): riscv32/xtensa have no .so writer.
+# The refusal used to come in compile(), after codegen, saying --emit=so for
+# an --emit=apk build too, and `krc check` let both through. It now names the
+# flag, at the command line. riscv32 with --target=none is a supported pair,
+# so it reaches this refusal. A fat APK ignores --arch=, so riscv32/xtensa
+# --apk-fat* keep building.
+SM_BAD=""
+for SM_A in riscv32 xtensa; do
+    for SM_M in so apk; do
+        SM_BAD="$SM_BAD$(sm_ref "error: --emit=$SM_M supports x86_64, arm64, arm32 and x86 only" --arch=$SM_A --emit=$SM_M "$SM_FX/lib.kr")"
+        SM_BAD="$SM_BAD$(sm_chkref "error: --emit=$SM_M supports x86_64, arm64, arm32 and x86 only" --arch=$SM_A --emit=$SM_M "$SM_FX/lib.kr")"
+    done
+    for SM_FAT in --apk-fat --apk-fat-arm32 --apk-fat-all; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_FAT --emit=apk "$SM_FX/lib.kr")"
+    done
+done
+SM_BAD="$SM_BAD$(sm_ref "error: --emit=so supports x86_64, arm64, arm32 and x86 only" --arch=riscv32 --target=none --emit=so "$SM_FX/lib.kr")"
+sm_row so_apk_arch_message_names_flag "$SM_BAD" "riscv32/xtensa so and apk refused by name, build and check; --apk-fat* still build"
+
+# so_apk_linux_android_still_build (#469, pin): linux, android and no
+# --target= build so (an ELF ET_DYN) and apk (a zip with AndroidManifest.xml)
+# on every arch with a .so writer.
+SM_BAD=""; SM_N=0
+for SM_A in x86_64 arm64 arm32 x86; do
+    for SM_T in --target=linux --target=android ""; do
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_T --emit=so "$SM_FX/lib.kr")"
+        if [ -s "$SM_D/o" ] && [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' '):$(od -An -tx1 -j16 -N1 "$SM_D/o" | tr -d ' ')" != 7f454c46:03 ]; then
+            SM_BAD="$SM_BAD [$SM_A $SM_T so]: not an ELF ET_DYN;"
+        fi
+        SM_BAD="$SM_BAD$(sm_ok --arch=$SM_A $SM_T --emit=apk "$SM_FX/lib.kr")"
+        if [ -s "$SM_D/o" ] && { [ "$(od -An -tx1 -N4 "$SM_D/o" | tr -d ' ')" != 504b0304 ] || ! grep -aq AndroidManifest.xml "$SM_D/o"; }; then
+            SM_BAD="$SM_BAD [$SM_A $SM_T apk]: not a zip holding AndroidManifest.xml;"
+        fi
+        SM_N=$((SM_N + 2))
+    done
+done
+sm_row so_apk_linux_android_still_build "$SM_BAD" "$SM_N builds: .so is ET_DYN, .apk holds AndroidManifest.xml"
+# ..._ctypes: the x86_64 linux .so, loaded by ctypes, prints and returns 1.
+TOTAL=$((TOTAL + 1))
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row so_apk_linux_android_still_build_ctypes "needs an x86_64 Linux host with python3"
+else
+    sm_cc --arch=x86_64 --target=linux --emit=so "$SM_FX/lib.kr"
+    SM_O=$(timeout -k 2 10 python3 -I -c 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).f())' "$SM_D/o" 2>&1); SM_RC=$?
+    if [ $SM_RC = 0 ] && [ "$SM_O" = "hi
+1" ]; then PASS=$((PASS + 1)); echo "  so_apk_linux_android_still_build_ctypes: PASS (f() printed hi and returned 1)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: so_apk_linux_android_still_build_ctypes (exit $SM_RC, output '$(printf '%s' "$SM_O" | tr '\n' '|' | cut -c1-120)', want 'hi|1')"; fi
+fi
+
+# undefined_call_located_all_arches (#460): one reporter for every backend --
+# x86 and arm32 printed `error: x86: undefined function call` with no
+# location and no name. The did-you-mean needs a retained helper (dym.kr).
+SM_BAD=""
+SM_W1="$SM_FX/dym.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?"
+SM_W2="     4 |     uint32 y = helpr(x)"
+SM_W3="       |                ^~~~~"
+for SM_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "riscv32 --freestanding" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r SM_A SM_F <<< "$SM_C"
+    SM_X=$(sm_ref "$SM_W1" --arch=$SM_A $SM_F "$SM_FX/dym.kr")
+    if [ -z "$SM_X" ] && { [ "$(sed -n 2p "$SM_D/err")" != "$SM_W2" ] || [ "$(sed -n 3p "$SM_D/err")" != "$SM_W3" ]; }; then
+        SM_X=" [$SM_C]: no caret span under the call;"
+    fi
+    SM_BAD="$SM_BAD$SM_X"
+done
+sm_row undefined_call_located_all_arches "$SM_BAD" "10 configs: dym.kr:4:16 'helpr', did you mean 'helper', with the span"
+
+# fn_addr_undefined_named_all_arches (#460): every fn_addr() reporter names
+# the function (x86/arm32 said `fn_addr target not found`, xtensa `fn_addr
+# references an undefined function`).
+SM_BAD=""
+for SM_C in "x86 --target=linux" "x86 --target=windows" "arm32" "riscv32" "xtensa --freestanding" "x86_64" "x86_64 --legacy" "arm64" "arm64 --legacy"; do
+    read -r SM_A SM_F <<< "$SM_C"
+    SM_BAD="$SM_BAD$(sm_ref "error: fn_addr: undefined function 'nosuch'" --arch=$SM_A $SM_F "$SM_FX/fa.kr")"
+done
+sm_row fn_addr_undefined_named_all_arches "$SM_BAD" "9 configs: error: fn_addr: undefined function 'nosuch'"
+
+# asm_listing_extern_call_32bit (#460, #554): --emit=asm of a call to a
+# declared extern. The 32-bit backends routed it as a relocation only for -c,
+# so the listing stopped at "undefined function" (x86/arm32 unlocated,
+# riscv32 located at the call). The listing now holds the bytes the -c object
+# holds for that call.
+SM_BAD=""; SM_X86OB=""
+if ! command -v python3 > /dev/null 2>&1; then
+    TOTAL=$((TOTAL + 1)); skip_row asm_listing_extern_call_32bit "needs python3 (ELF reader)"
+else
+    # sm_call obj OBJ ARCH -> "OFF BYTES": the call to the extern in the ELF32
+    # object OBJ (its first .rel.text/.rela.text entry; x86: the e8 one byte
+    # before the rel32), at its .text offset, hex, spaced.
+    # sm_call list LISTING ARCH OFF -> the bytes the --emit=asm listing shows
+    # for the instruction(s) at OFF: x86 lists the opcode byte and decodes the
+    # rel32 (`e8  call rel32 0x<rel32>`), arm32/riscv32 list each 32-bit word.
+    # OFF `x86-unresolved` finds x86's `call rel32 0xfffffffc` line.
+    sm_call() {
+        python3 -I - "$@" <<'SMPYEOF'
+import re, struct, sys
+mode, path, arch = sys.argv[1:4]
+le = lambda w: ' '.join('%02x' % b for b in struct.pack('<I', w))
+if mode == 'obj':
+    d = open(path, 'rb').read()
+    shoff, = struct.unpack_from('<I', d, 0x20); shentsize, shnum, shstrndx = struct.unpack_from('<HHH', d, 0x2E)
+    sh = [struct.unpack_from('<IIIIIIIIII', d, shoff + i * shentsize) for i in range(shnum)]
+    strs = sh[shstrndx][4]
+    name = lambda s: d[strs + s[0]:d.index(b'\0', strs + s[0])].decode()
+    text = [s for s in sh if name(s) == '.text'][0]
+    rel = [s for s in sh if name(s) in ('.rel.text', '.rela.text')][0]
+    off, = struct.unpack_from('<I', d, rel[4])
+    back, n = {'x86': (1, 5), 'arm32': (0, 4), 'riscv32': (0, 8)}[arch]
+    print('%d %s' % (off - back, ' '.join('%02x' % b for b in d[text[4] + off - back:text[4] + off - back + n])))
+    sys.exit(0)
+lines = {}
+for l in open(path):
+    m = re.match(r'  ([0-9a-f]{6,8}): ([0-9a-f]+)  (.*)$', l.rstrip('\n'))
+    if m: lines[int(m.group(1), 16)] = (m.group(2), m.group(3))
+want = sys.argv[4]
+if arch == 'x86':
+    if want == 'x86-unresolved':
+        hits = [o for o, (h, s) in lines.items() if h == 'e8' and s == 'call rel32 0xfffffffc']
+        if not hits: sys.exit(0)
+        want = str(hits[0])
+    h, s = lines.get(int(want), ('', ''))
+    m = re.match(r'call rel32 0x([0-9a-f]{8})$', s)
+    if h == 'e8' and m: print('e8 ' + le(int(m.group(1), 16)))
+else:
+    o = int(want); ws = [lines.get(o, ('', ''))[0]] + ([lines.get(o + 4, ('', ''))[0]] if arch == 'riscv32' else [])
+    if all(len(w) == 8 for w in ws): print(' '.join(le(int(w, 16)) for w in ws))
+SMPYEOF
+    }
+    for SM_AF in "x86 --target=linux" "arm32" "riscv32" "riscv32 --freestanding"; do
+        read -r SM_A SM_F <<< "$SM_AF"
+        sm_cc --arch=$SM_A $SM_F -c "$SM_FX/ext.kr"
+        if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ]; then SM_BAD="$SM_BAD [$SM_AF -c]: exit $SM_RC;"; continue; fi
+        read -r SM_OFF SM_OB <<< "$(sm_call obj "$SM_D/o" $SM_A)"
+        [ $SM_A = x86 ] && SM_X86OB=$SM_OB
+        sm_cc --arch=$SM_A $SM_F --emit=asm "$SM_FX/ext.kr"
+        if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
+            SM_BAD="$SM_BAD [$SM_AF --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"; continue
+        fi
+        SM_LB=$(sm_call list "$SM_D/o" $SM_A "$SM_OFF")
+        [ -n "$SM_OB" ] && [ "$SM_LB" = "$SM_OB" ] || SM_BAD="$SM_BAD [$SM_AF]: the listing shows '$SM_LB' at offset $SM_OFF, the -c object '$SM_OB';"
+    done
+    # x86 windows: no -c there (#459); its listing's unresolved call is the
+    # literal e8 fc ff ff ff, the same bytes as the x86 linux object's.
+    sm_cc --arch=x86 --target=windows --emit=asm "$SM_FX/ext.kr"
+    if [ $SM_RC != 0 ] || [ ! -s "$SM_D/o" ] || grep -q 'undefined function' "$SM_D/err"; then
+        SM_BAD="$SM_BAD [x86 --target=windows --emit=asm]: exit $SM_RC, $(grep -m1 error "$SM_D/err" | cut -c1-120);"
+    else
+        SM_LB=$(sm_call list "$SM_D/o" x86 x86-unresolved)
+        [ "$SM_LB" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 --target=windows]: no 'e8 fc ff ff ff' call in the listing ('$SM_LB');"
+        [ "$SM_X86OB" = "e8 fc ff ff ff" ] || SM_BAD="$SM_BAD [x86 linux -c]: call bytes '$SM_X86OB', want 'e8 fc ff ff ff';"
+    fi
+    sm_row asm_listing_extern_call_32bit "$SM_BAD" "x86 linux/windows, arm32, riscv32 (hosted, --freestanding): the listing holds the -c call bytes"
+fi
+rm -rf "$SM_D"
+
 # --- suite_tmp_nothing_outside_root (#250, #261) ------------------------------
 # The last scratch check of the run: nothing this run wrote is left OUTSIDE
 # its SUITE_TMP. Looks for entries directly in /tmp and in the scratch root
@@ -45178,6 +51292,77 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
+# --- Wine prefixes at the summary (#535) ---------------------------------------
+# wine_starts_all_private: every start of the run (the helper's start log)
+# was in a private clone under $SUITE_TMP/wine/pfx registered by
+# wine_prefix_new, or the header's never-created pfx/.version, and none came
+# after its prefix's wine_prefix_done; with Wine as the runner the header's
+# start is the one first line; Wine ran (a clone or the template exists) with
+# no start logged is a FAIL (a helper that logs nothing).
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_starts_all_private
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_starts_all_private "the native runner starts no Wine"
+else
+    WSP_RAN=""; { [ -s "$SUITE_TMP/wine/prefixes" ] || [ -d "$SUITE_TMP/wine/tmpl/ready" ]; } && WSP_RAN=1
+    touch "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes"
+    WSP_O=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$(realpath -m -- "$SUITE_TMP/wine/pfx")" "$WINE_RUNNER_IS" "$WSP_RAN")
+    [ ! -e "$SUITE_TMP/wine/pfx/.version" ] || WSP_O="FAIL: the header's --version created $SUITE_TMP/wine/pfx/.version; ${WSP_O#FAIL: }"
+    case "$WSP_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  wine_starts_all_private: $WSP_O" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_starts_all_private (${WSP_O#FAIL: })" | cut -c1-700 ;;
+    esac
+fi
+# wine_rows_never_use_home: (1) a program run in a clone with HOME an empty
+# private directory exits with its code and leaves that HOME empty; (2) every
+# symlink of the clone and of the template stays in the prefix, or is a
+# dosdevices/* entry leading under none of the suite's HOME, the passwd home
+# and the template build's fake home; (3) the fake home is still empty
+# (winemenubuilder off: wineboot writes .config and .local there otherwise).
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_rows_never_use_home
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_rows_never_use_home "the native runner starts no Wine"
+else
+    WNH_D=$(mktemp -d "$SUITE_TMP/wnh.XXXXXX"); WNH_WHY=""; mkdir -p "$WNH_D/home"
+    printf 'fn main() { exit(7) }\n' > "$WNH_D/p.kr"
+    if ! $KRC --arch=x86_64 --target=windows --emit=pe "$WNH_D/p.kr" -o "$WNH_D/p.exe" > "$WNH_D/b.log" 2>&1; then
+        WNH_WHY=" [build: $(grep -m1 error "$WNH_D/b.log" | cut -c1-100)]"
+    elif ! WNH_P=$(wine_prefix_new WNH); then
+        WNH_WHY=" [no Wine prefix: wine_prefix_new failed]"
+    else
+        (cd "$WNH_D" && HOME="$WNH_D/home" WINEPREFIX="$(wine_prefix_cur WNH)" WINEDEBUG=-all timeout 120 "$(wine_path)" p.exe < /dev/null > /dev/null 2>&1); WNH_RC=$?
+        [ "$WNH_RC" = 7 ] || WNH_WHY="$WNH_WHY [the program exited $WNH_RC, want 7]"
+        [ -z "$(ls -A "$WNH_D/home")" ] || WNH_WHY="$WNH_WHY [the private HOME holds $(ls -A "$WNH_D/home" | tr '\n' ' ')]"
+        for WNH_X in "$WNH_P" "$SUITE_TMP/wine/tmpl/ready"; do
+            WNH_L=$(wine_links_ok "$WNH_X" "$HOME" 2> /dev/null) || WNH_WHY="$WNH_WHY [$WNH_L]"
+        done
+        wine_prefix_done WNH
+    fi
+    [ -z "$(ls -A "$SUITE_TMP/wine/home")" ] || WNH_WHY="$WNH_WHY [the template's fake home holds $(ls -A "$SUITE_TMP/wine/home" | tr '\n' ' ')]"
+    rm -rf "$WNH_D"
+    if [ -z "$WNH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_rows_never_use_home: PASS (a program in a clone exits 7 and leaves its HOME empty; clone and template symlinks: dosdevices/c: and z: only, none into a home; the fake home is empty)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_rows_never_use_home$WNH_WHY"; fi
+fi
+# wine_template_untouched: the template every clone hardlinks its PE files to
+# is as it was built (tmpl/manifest: the file set, each file's inode, size,
+# mtime and mode, and the sha256 of the PE files), so no row wrote a template
+# file in place through a clone.
+TOTAL=$((TOTAL + 1))
+if [ -z "$(wine_path)" ]; then wine_na wine_template_untouched
+elif [ "$WINE_RUNNER_IS" = native ]; then skip_row wine_template_untouched "the native runner starts no Wine"
+elif [ ! -d "$SUITE_TMP/wine/tmpl/ready" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: wine_template_untouched (no template was built: $(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null || echo 'no group called wine_prefix_new'))"
+elif WTU_O=$(wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest"); then
+    PASS=$((PASS + 1)); echo "  wine_template_untouched: PASS ($(($(wc -l < "$SUITE_TMP/wine/tmpl/manifest") - 1)) files and the PE files' sha256 as built)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: wine_template_untouched (the template changed: $WTU_O)"
+fi
+
+# The APK rows sign with the suite's own key (helpers/apk_test_key.sh): the key of whoever runs this was neither made
+# nor changed. Last, because any row may build an APK.
+TOTAL=$((TOTAL + 1))
+if [ "$(ls -li "$AL_USER_KEY" 2> /dev/null)" = "$AL_USER_WAS" ]; then PASS=$((PASS + 1)); echo "  apk_user_key_untouched: PASS"
+else FAIL=$((FAIL + 1)); echo "  apk_user_key_untouched: FAIL ($AL_USER_KEY was '$AL_USER_WAS', is '$(ls -li "$AL_USER_KEY" 2> /dev/null)')"; fi
+
 # --- Documentation pin 5, PART B (see Part A above) --------------------------
 # README.md advertises this suite's test count. Compare it against the total
 # only now, when $TOTAL is final and already includes this row (Part A did the
@@ -45200,6 +51385,19 @@ fi
 # full run -- a tool row whose probe variable was blanked mid-file, a new
 # precondition -- is a FAIL, so a full run cannot shed rows into SKIP.
 SKIP_ALLOW=''
+# A native run (KR_WINE is tests/windows/native_exec.sh) starts no Wine: the four rows
+# about Wine itself SKIP there, and native_judge.py accepts that SKIP only with this
+# reason (class wine-only, tests/windows/native_reclass.lst). Under Wine they never skip.
+[ "$WINE_RUNNER_IS" != native ] || SKIP_ALLOW="wine_group_stop_kills_orphans|the native runner starts no Wine
+wine_starts_all_private|the native runner starts no Wine
+wine_rows_never_use_home|the native runner starts no Wine
+wine_template_untouched|the native runner starts no Wine"
+# Where the Wine helper starts no program (wine_box_probe, #585: bwrap does not
+# work and there is a GPU device), the rows that need it to start one SKIP.
+[ -z "$WINE_BOX_WHY" ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
+}wine_helper_starts_and_logs|the Wine helper starts no program on this host
+wine_runner_kills_group|the Wine helper starts no program on this host
+wine_prefix_new_unit|the Wine helper starts no program on this host"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue

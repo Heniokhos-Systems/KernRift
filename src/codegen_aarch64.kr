@@ -399,7 +399,7 @@ fn emit_a64_cmp(uint64 rn, uint64 rm) {
 // unconditionally, so an allocation failure segfaulted inside alloc.
 //
 // Call with the raw result in x0 and NOTHING flag-writing emitted since the
-// SVC. Non-`S` MOVZ/MOVK/STR/ADD leave NZCV alone, but the macOS arm is a
+// SVC. Non-`S` MOVZ/MOVK/STR/ADD/CNEG leave NZCV alone, but the macOS arm is a
 // bare B.CS so this is emitted first regardless. Emit the success block, then
 // close with emit_a64_alloc_fail_tail(), which appends `b .done` /
 // `.fail: mov x0, #0` and patches both displacements — so the success block
@@ -418,9 +418,9 @@ fn emit_a64_alloc_fail_bcond(uint64 scratch) -> uint64 {
         return af_w
     }
     if target_os == 1 {
-        // macOS: `svc #0x80` reports failure with the C flag set and a
-        // POSITIVE errno in x0, so the Linux errno-range compare would read
-        // failure as success and store the header to address 12. B.CS .fail
+        // macOS: a failed `svc` sets the C flag. emit_a64_svc_word's fixup has
+        // already turned x0 into -errno, and CNEG does not write NZCV, so the
+        // carry is still the kernel's own answer. B.CS .fail
         uint64 af_m = out_len
         emit_a64(0x54000002)
         return af_m
@@ -487,9 +487,14 @@ fn emit_a64_cset(uint64 rd, uint64 cond) {
 //
 // `word` rather than a bare SVC #0 because the encodings genuinely differ and
 // must be preserved byte-for-byte: emit_a64_svc picks SVC #0x80 on macOS,
-// while several direct sites emit SVC #0 unconditionally (harmless on Darwin
-// arm64, where XNU takes the syscall number from x16 and ignores the SVC
-// immediate). Normalising them is a macOS behaviour change and is NOT done here.
+// while several direct sites emit SVC #0 unconditionally. That works on Darwin
+// arm64: XNU takes the number from x16 and ignores the immediate (checked on
+// macos-26: execve, chmod and exit through `svc #0`, #164). Cosmetic, #447.
+//
+// On macOS the trap is followed by `cneg x0, x0, hs` (#164): Darwin reports a
+// failure with C set and a POSITIVE errno, and every consumer expects Linux's
+// -errno. CNEG leaves NZCV alone. It is emitted HERE, not in emit_a64_svc,
+// because the direct sites need it too. See emit_x86_darwin_errno_fixup.
 //
 // Inline `asm { "svc #N" }` never reaches this function: the asm string
 // matcher (codegen.kr) assembles the word itself, so it still emits an SVC
@@ -502,6 +507,7 @@ fn emit_a64_svc_word(uint64 word, uint64 what) {
         bare_metal_trap_refused(a64svc, what)
     }
     emit_a64(word)
+    if target_os == 1 { emit_a64(0xDA803400) }              // cneg x0, x0, hs
 }
 
 // SVC #0 (supervisor call, Linux syscall) / SVC #0x80 (macOS)
@@ -647,8 +653,12 @@ fn emit_a64_blr(uint64 rn) {
 
 // Record an IAT fixup: patch_off = output offset of MOVZ instruction, slot = IAT slot index
 fn a64_win_fixup_add(uint64 patch_off, uint64 slot) {
-    if a64_win_iat_fixup_count >= 4096 {
-        cap_overflow("too many Windows import fixups", 4096, 0)
+    // #424: record the slot for --minimal-imports, as x86_64's win_fixup_add does
+    // (codegen.kr) -- without it an arm64 image dropped the ws2_32 / bcrypt
+    // import descriptors of slots it calls through.
+    pe_note_iat_slot(slot)
+    if a64_win_iat_fixup_count >= 16384 {
+        cap_overflow("too many Windows import fixups", 16384, 0)
         fatal_exit()
     }
     uint64 entry = a64_win_iat_fixups + a64_win_iat_fixup_count * 8
@@ -700,7 +710,7 @@ fn resolve_a64_win_iat_fixups(uint64 text_start, uint64 iat_rva) {
         uint64 wslot = slot
         // ADRP is at wpatch (file offset), its RVA = 0x1000 + (wpatch - text_start)
         uint64 adrp_rva = 0x1000 + wpatch - text_start
-        uint64 target_rva = iat_rva + wslot * 8
+        uint64 target_rva = a64_win_iat_slot_rva(iat_rva, wslot)   // refuses a slot that is not 8-aligned
         // ADRP: page delta = (target_rva >> 12) - (adrp_rva >> 12)
         uint64 target_page = target_rva >> 12
         uint64 adrp_page = adrp_rva >> 12
@@ -2011,7 +2021,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000000 | 3)  // b.lo +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("array bounds check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("array bounds check (--debug)") }
                 uint64 bc_off_a = out_len - bc_br_a
                 patch_u32(bc_br_a, 0x54000000 | (a64_check_b19(bc_off_a) << 5) | 3)
             }
@@ -2152,7 +2162,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000007)  // b.vc +0 (placeholder, cond=7=VC)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("+ overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("+ overflow check (--debug)") }
                 uint64 bvc_add_off = out_len - bvc_add
                 patch_u32(bvc_add, 0x54000007 | (a64_check_b19(bvc_add_off) << 5))
             } else {
@@ -2168,7 +2178,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x54000007)  // b.vc +0 (placeholder, cond=7=VC)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("- overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("- overflow check (--debug)") }
                 uint64 bvc_sub_off = out_len - bvc_sub
                 patch_u32(bvc_sub, 0x54000007 | (a64_check_b19(bvc_sub_off) << 5))
             } else {
@@ -2187,7 +2197,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB4000000 | 10)  // cbz x10, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("* overflow check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("* overflow check (--debug)") }
                 uint64 cbz_mul_off = out_len - cbz_mul
                 patch_u32(cbz_mul, 0xB4000000 | (a64_check_b19(cbz_mul_off) << 5) | 10)
             } else {
@@ -2207,7 +2217,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 9)  // cbnz x9, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("/ divide-by-zero check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("/ divide-by-zero check (--debug)") }
                 uint64 cbnz_div_off = out_len - cbnz_div
                 patch_u32(cbnz_div, 0xB5000000 | (a64_check_b19(cbnz_div_off) << 5) | 9)
             }
@@ -2224,7 +2234,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 9)  // cbnz x9, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("% divide-by-zero check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("% divide-by-zero check (--debug)") }
                 uint64 cbnz_mod_off = out_len - cbnz_mod
                 patch_u32(cbnz_mod, 0xB5000000 | (a64_check_b19(cbnz_mod_off) << 5) | 9)
             }
@@ -2682,7 +2692,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64_win_call_iat(0)
             } else {
                 // x0 already has exit code
-                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }
+                if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }
                 emit_a64_svc("exit")
             }
             return
@@ -4235,7 +4245,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load8 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load8 null check (--debug)") }
                 uint64 cbnz_l8_off = out_len - cbnz_l8
                 patch_u32(cbnz_l8, 0xB5000000 | (a64_check_b19(cbnz_l8_off) << 5) | 0)
             }
@@ -4252,7 +4262,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load16 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load16 null check (--debug)") }
                 uint64 cbnz_l16_off = out_len - cbnz_l16
                 patch_u32(cbnz_l16, 0xB5000000 | (a64_check_b19(cbnz_l16_off) << 5) | 0)
             }
@@ -4269,7 +4279,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load32 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load32 null check (--debug)") }
                 uint64 cbnz_l32_off = out_len - cbnz_l32
                 patch_u32(cbnz_l32, 0xB5000000 | (a64_check_b19(cbnz_l32_off) << 5) | 0)
             }
@@ -4286,7 +4296,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("load64 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("load64 null check (--debug)") }
                 uint64 cbnz_l64_off = out_len - cbnz_l64
                 patch_u32(cbnz_l64, 0xB5000000 | (a64_check_b19(cbnz_l64_off) << 5) | 0)
             }
@@ -4312,7 +4322,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store8 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store8 null check (--debug)") }
                 uint64 cbnz_s8_off = out_len - cbnz_s8
                 patch_u32(cbnz_s8, 0xB5000000 | (a64_check_b19(cbnz_s8_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store8)
@@ -4337,7 +4347,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store16 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store16 null check (--debug)") }
                 uint64 cbnz_s16_off = out_len - cbnz_s16
                 patch_u32(cbnz_s16, 0xB5000000 | (a64_check_b19(cbnz_s16_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store16)
@@ -4362,7 +4372,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store32 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store32 null check (--debug)") }
                 uint64 cbnz_s32_off = out_len - cbnz_s32
                 patch_u32(cbnz_s32, 0xB5000000 | (a64_check_b19(cbnz_s32_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store32)
@@ -4387,7 +4397,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0xB5000000 | 0)  // cbnz x0, +0 (placeholder)
                 emit_a64_mov_imm(0, 1)
                 if target_os == 2 { emit_a64_win_call_iat(0) }
-                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("store64 null check (--debug)") }
+                else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("store64 null check (--debug)") }
                 uint64 cbnz_s64_off = out_len - cbnz_s64
                 patch_u32(cbnz_s64, 0xB5000000 | (a64_check_b19(cbnz_s64_off) << 5) | 0)
                 emit_a64_load_x0(pk0_store64)
@@ -6472,7 +6482,7 @@ fn gen_stmt_a64(uint64 node) {
                     emit_a64(0x54000000 | 3)  // b.lo +0 (placeholder)
                     emit_a64_mov_imm(0, 1)
                     if target_os == 2 { emit_a64_win_call_iat(0) }
-                    else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }; emit_a64_svc("array bounds check (--debug)") }
+                    else { if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }; emit_a64_svc("array bounds check (--debug)") }
                     uint64 bca_off_a = out_len - bca_br_a
                     patch_u32(bca_br_a, 0x54000000 | (a64_check_b19(bca_off_a) << 5) | 3)
                 }
@@ -7433,7 +7443,7 @@ fn gen_function_a64(uint64 fn_node) {
         if target_os == 2 {
             emit_a64_win_call_iat(0)
         } else {
-            if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(93) }
+            if target_os == 1 { emit_a64_syscall_nr(1) } else { emit_a64_syscall_nr(A64_LINUX_EXIT_GROUP) }
             emit_a64_svc("main() epilogue auto-exit")
         }
     }
@@ -7591,22 +7601,13 @@ fn resolve_fixups_a64() {
             uint64 disp = target_off - wpo
             // Patch BL instruction: BL rel26
             patch_u32(wpo, 0x94000000 | a64_check_b26(disp))
+        } else if dead_arm_fn(wtt) != 0 {
+            patch_u32(patch_off, 0xD4200000)    // BL -> BRK #0: see resolve_fixups
         } else {
-            // Undefined function — mirror the x86 resolver. Without this the
-            // BL keeps its placeholder (BL #0 = branch to self) and the binary
-            // hangs at runtime instead of failing to compile.
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            // Undefined function (fixup_resolve_name, codegen.kr). Without
+            // this the BL keeps its placeholder (BL #0 = branch to self) and
+            // the binary hangs at runtime instead of failing to compile.
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }
@@ -7754,7 +7755,7 @@ fn resolve_fnaddr_fixups_a64() {
             unsafe { *(add_addr as uint32) -> old_add }
             uint64 wadd = old_add
             patch_u32(wpo + 4, (wadd & 0xFFC003FF) | ((target_va & 0xFFF) << 10))
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1
@@ -7959,4 +7960,31 @@ fn a64_leg_cs_unwind() {
         }
         r = r + 1
     }
+}
+
+// The process exit on Linux / Android arm64: exit_group (94), which ends every thread of the process (#440). 93
+// (`exit`) ends only the calling thread -- the process then lives on while another thread runs. Every exit(), main()
+// epilogue and --debug trap of both arm64 backends uses this; syscall_raw never maps its number (std/thread.kr's
+// thread exit passes 93 on purpose).
+const u64 A64_LINUX_EXIT_GROUP = 94
+
+// The RVA of IAT slot `slot` for resolve_a64_win_iat_fixups. The second
+// instruction there takes the slot's page offset scaled by 8 (imm12 =
+// page_off >> 3), so a slot that is not 8-aligned would silently load the
+// wrong qword: refuse it where the truncation happens, whatever moved the
+// IAT (the .idata layout, a second page, ...). FT-K1 review K2; row
+// win32_iat_misaligned_mutant_red.
+fn a64_win_iat_slot_rva(uint64 iat_rva, uint64 slot) -> uint64 {
+    uint64 rva = iat_rva + slot * 8
+    if (rva & 7) != 0 {
+        uint64 mis_m = "error: internal: PE .idata: IAT slot "
+        write(2, mis_m, str_len(mis_m))
+        uint8[24] mis_b
+        uint64 mis_l = fmt_uint(mis_b, slot)
+        write(2, mis_b, mis_l)
+        uint64 mis_t = " is not 8-byte aligned, and an arm64 ldr/str offset is scaled by 8 (resolve_a64_win_iat_fixups)\n"
+        write(2, mis_t, str_len(mis_t))
+        fatal_exit()
+    }
+    return rva
 }

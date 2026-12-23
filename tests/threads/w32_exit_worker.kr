@@ -1,0 +1,19 @@
+// FT-L2 (P2-L) row threads_win_exit_from_worker_wine (#440; and its ExitThread
+// variant): a worker calls exit(7) while main parks on a word nobody changes:
+// exit ends the PROCESS, status 7. The variant replaces the marked exit with
+// _kr_w32_ExitThread(7): main parks for ever and the row's bound kills it
+// (124). 2 = the spawn returned 0.
+import "../../std/thread.kr"
+
+static u64[1] never_set
+
+fn quitter(u64 x) {
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 100000000 { thr_yield() }
+    exit(7)   // @@exit-worker
+}
+
+fn main() {
+    if thr_spawn(fn_addr("quitter"), 0, 0, 0) == 0 { exit(2) }
+    loop { thr_park(never_set, 0) }
+}

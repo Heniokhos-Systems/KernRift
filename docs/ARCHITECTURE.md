@@ -16,12 +16,16 @@ src/
 ├── ir.kr              IR (not SSA) + x86_64 emitter, liveness, graph-colour RA
 │                      with Briggs/George coalescer, LICM, CF/DCE/CSE
 ├── ir_aarch64.kr      AArch64 emitter from the same IR
-├── ir_riscv.kr        RV32IMC emitter from the same IR (+ C-compression peephole)
+├── ir_arm32.kr        ARM32 (ARMv7-A A32 EABI5 + VFPv3-D16) emitter from the same IR
+├── ir_x86.kr          x86 (IA-32 / i686 + SSE2) emitter from the same IR
+├── ir_riscv.kr        RV32IMAFD emitter from the same IR (+ C-compression peephole)
 ├── ir_xtensa.kr       Xtensa LX6 emitter from the same IR (literal pools, CALL0
 │                      frames, ESP32 IRAM/DRAM layout guards)
 ├── codegen.kr         Legacy direct x86_64 codegen (SysV ABI)
 ├── codegen_aarch64.kr Legacy direct AArch64 codegen (AAPCS64)
-├── codegen_riscv.kr   RV32IMC disassembler for --emit=asm
+├── codegen_arm32.kr   ARM32 ELF32 / .o / .so / A32 disassembler helpers
+├── codegen_x86.kr     x86 ELF32 / .o / .so / Win32 PE32 / IA-32 disassembler helpers
+├── codegen_riscv.kr   RV32IMAFD disassembler / ELF32 helpers for --emit=asm and -c
 ├── codegen_xtensa.kr  Xtensa disassembly / encoding helpers
 ├── format_macho.kr    macOS Mach-O header emission
 ├── format_pe.kr       Windows PE/COFF headers + import table
@@ -59,38 +63,42 @@ The `--legacy` flag bypasses steps 5–8 and uses the direct AST-walking codegen
 
 Steps 1–8 are entirely target-independent: one lexer, one parser, one checker,
 one optimizer, one register allocator. Step 9 is where the single IR fans out
-to **five** machine-code emitters, and step 11 to the container writers.
+to **seven** machine-code emitters (six IR backends + `--legacy`), and step 11
+to the container writers.
 
 ```
                         AST → IR (not SSA) → opt → liveness → regalloc
                                           │
-        ┌─────────────┬───────────────────┼───────────────┬─────────────┐
-        ▼             ▼                   ▼               ▼             ▼
-    ir.kr         ir_aarch64.kr      ir_riscv.kr    ir_xtensa.kr   (--legacy)
-    x86_64          AArch64            RV32IMC       Xtensa LX6    codegen*.kr
-        │             │                   │               │
-        ▼             ▼                   ▼               ▼
-   ELF/Mach-O/PE  ELF/Mach-O/PE     ELF32 / raw blob   raw blob / esp-image
+    ┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐
+    ▼          ▼          ▼          ▼          ▼          ▼          ▼
+  ir.kr   ir_aarch64  ir_arm32    ir_x86    ir_riscv  ir_xtensa  (--legacy)
+ x86_64    AArch64    ARMv7-A     IA-32     RV32IMAFD Xtensa LX6 codegen*.kr
+    │          │          │          │          │          │
+    ▼          ▼          ▼          ▼          ▼          ▼
+ELF/Mach-O/PE ...    ELF32/.so/  ELF32/.so/ ELF32/raw  raw/esp-image
+                     APK/zImage  PE32/MB1
 ```
 
 The register allocator is parameterized per target rather than duplicated:
-`IR_NUM_REGS` and the colour map differ (x86_64 GPRs, AArch64 x0–x28, RISC-V
-s0–s11, Xtensa a0–a15), but the graph-colouring algorithm, liveness, and
-coalescer are shared code.
+`IR_NUM_REGS` and the colour map differ (x86_64 GPRs, AArch64 x0–x28, ARM32
+r4–r10, x86 ebx/esi/edi, RISC-V s0–s11, Xtensa a0–a15), but the graph-colouring
+algorithm, liveness, and coalescer are shared code.
 
 Two properties are *not* uniform across emitters, and the compiler enforces the
 difference with hard errors rather than silent fallbacks:
 
-- **Word size** is 4 bytes on riscv32/xtensa and 8 bytes elsewhere. 64-bit
-  integer types are rejected at their declaration site on the 32-bit targets.
-- **Opcode coverage** is a subset on the embedded emitters. An IR opcode a
-  backend has not implemented aborts the compile
-  (`error: <arch>: IR op <N> not yet implemented`) — for example `IR_ALLOC`
-  (op 70) is implemented only on the hosted RISC-V path, which is why structs
-  and `alloc()` are unavailable on freestanding riscv32 and on xtensa.
+- **Word size** is 4 bytes on `arm32`/`x86`/`riscv32`/`xtensa` and 8 bytes
+  elsewhere. 64-bit integer types (`u64`/`i64`) are legalized target-independently
+  into `(lo, hi)` 32-bit register pairs via `ir_legalize_i64()`, and hardware
+  `f64` is supported on `arm32` (VFPv3-D16), `x86` (SSE2), and `riscv32` (RV32D);
+  `f64` on `xtensa` and `f16` on all four 32-bit targets are refused at compile time.
+- **Freestanding vs hosted:** local structs and struct arrays up to 4 KiB lower
+  to stack `IR_STACK_ADDR` when `--freestanding` is active on all four 32-bit
+  targets. Explicit `alloc()` and OS syscalls require a hosted OS and are
+  refused under `--freestanding` / `--target=none`.
 
-The full matrix of what each embedded backend supports is in the
-[README](../README.md#embedded-targets-riscv32--xtensa--esp32).
+The full matrix of what each 32-bit and embedded backend supports is in the
+[README](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32).
 
 ## IR vs legacy in the shipped binaries
 

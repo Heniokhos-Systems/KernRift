@@ -1,0 +1,6 @@
+fn helper(uint32 a) -> uint32 { uint32 b = a + 1
+    return b }
+fn main() { uint32 x = helper(2)
+    uint32 y = helpr(x)
+    if y == 7 { x = 1 }
+    loop { } }

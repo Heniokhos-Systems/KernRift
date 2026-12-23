@@ -1,0 +1,61 @@
+// KernRift Standard Library -- the Win32 imports of the threads library
+// (Windows only; declarations, no code, no statics)
+//
+// std/thread.kr imports this file, not std/win32.kr: win32.kr also holds the
+// Winsock lifecycle and its statics, and the compiler keeps every static of an
+// imported file in the image, so importing it would put those bytes into every
+// Linux, Android, macOS and --target=none image of a program that uses threads.
+// Importing this file costs a non-Windows image nothing (an extern nobody calls
+// emits nothing). std/win32.kr imports it, so every name below is declared
+// there too, exactly as before; the two files are the only ones in std/ that
+// declare Win32 externs, all under the reserved prefix `_kr_w32_<Export>`.
+// The externs are only ever CALLED from `get_target_os() == 2` (Windows) arms
+// (std/thread.kr, std/fiber.kr).
+
+// arsh Stage 1b (spec S1): the reason a file builtin failed. Read it
+// IMMEDIATELY after the failing call (sys_last_errno, std/sys.kr).
+extern fn _kr_w32_GetLastError() -> u64
+// #439 / FT-K1 (kr-w32-affinity-imports): core types, thread-group affinity, the
+// CPU count. Return rules, per function:
+//   GetCurrentThread -> a HANDLE: the pseudo-handle -2, all 64 bits -- NOT masked.
+//   GetLogicalProcessorInformationEx, SetThreadGroupAffinity,
+//   GetThreadGroupAffinity -> a BOOL: mask `& 0xFFFFFFFF` before testing it.
+//   GetCurrentProcessorNumberEx -> void: its result is the PROCESSOR_NUMBER it
+//   writes (+0 Group u16, +2 Number u8).
+//   GetActiveProcessorCount -> a DWORD: mask `& 0xFFFFFFFF`.
+extern fn _kr_w32_GetCurrentThread() -> u64
+extern fn _kr_w32_GetLogicalProcessorInformationEx(u64 relationship, u64 buf, u64 lenptr) -> u64
+extern fn _kr_w32_SetThreadGroupAffinity(u64 thread, u64 ga, u64 prev) -> u64
+extern fn _kr_w32_GetThreadGroupAffinity(u64 thread, u64 ga) -> u64
+extern fn _kr_w32_GetCurrentProcessorNumberEx(u64 pn) -> u64
+extern fn _kr_w32_GetActiveProcessorCount(u64 group) -> u64
+// FT-K1 (P2-K): threads, TLS, fibers and park / wake, for provider W (P2-L).
+// Return rules, per function:
+//   CreateThread -> a HANDLE, all 64 bits -- NOT masked (0 = failure).
+//   ExitThread -> does not return.
+//   SwitchToThread, TlsSetValue -> a BOOL: mask `& 0xFFFFFFFF` before testing it.
+//   TlsAlloc -> a DWORD: mask `& 0xFFFFFFFF` (0xFFFFFFFF = TLS_OUT_OF_INDEXES).
+//   TlsGetValue -> an LPVOID, NOT masked. It clears the last error on success.
+//   ConvertThreadToFiber, CreateFiber -> an LPVOID (the fiber), NOT masked (0 = failure).
+//   SwitchToFiber, DeleteFiber, WakeByAddressSingle, WakeByAddressAll -> void.
+//   WaitOnAddress -> a BOOL: mask `& 0xFFFFFFFF`. It and the two wakes come from
+//   api-ms-win-core-synch-l1-2-0.dll (Windows 8+): an image imports that DLL
+//   when, and only when, it calls one of the three.
+//   WaitForSingleObject -> a DWORD: mask `& 0xFFFFFFFF` (0 WAIT_OBJECT_0, 0x102
+//   WAIT_TIMEOUT, 0xFFFFFFFF WAIT_FAILED).
+//   CloseHandle -> a BOOL: mask `& 0xFFFFFFFF`.
+extern fn _kr_w32_CreateThread(u64 sa, u64 stack, u64 start, u64 param, u64 flags, u64 tidp) -> u64
+extern fn _kr_w32_ExitThread(u64 code) -> u64
+extern fn _kr_w32_SwitchToThread() -> u64
+extern fn _kr_w32_TlsAlloc() -> u64
+extern fn _kr_w32_TlsGetValue(u64 idx) -> u64
+extern fn _kr_w32_TlsSetValue(u64 idx, u64 v) -> u64
+extern fn _kr_w32_ConvertThreadToFiber(u64 param) -> u64
+extern fn _kr_w32_CreateFiber(u64 stack, u64 start, u64 param) -> u64
+extern fn _kr_w32_SwitchToFiber(u64 fiber) -> u64
+extern fn _kr_w32_DeleteFiber(u64 fiber) -> u64
+extern fn _kr_w32_WaitOnAddress(u64 addr, u64 cmp, u64 size, u64 ms) -> u64
+extern fn _kr_w32_WakeByAddressSingle(u64 addr) -> u64
+extern fn _kr_w32_WakeByAddressAll(u64 addr) -> u64
+extern fn _kr_w32_WaitForSingleObject(u64 h, u64 ms) -> u64
+extern fn _kr_w32_CloseHandle(u64 h) -> u64

@@ -1,0 +1,16 @@
+// #424 --minimal-imports: BCryptGenRandom (the routed import std/sys.kr's sys_random uses on Windows, declared
+// here directly so --legacy builds too -- legacy keeps std's non-Windows arms) keeps bcrypt.dll.
+// 16 bytes, not all zero -> exit 7; the call failed -> 1; all zero -> 2.
+extern fn _kr_w32_BCryptGenRandom(u64 alg, u64 buf, u64 len, u64 flags) -> u64
+fn main() {
+    u8[16] b
+    if (_kr_w32_BCryptGenRandom(0, b, 16, 2) & 0xFFFFFFFF) != 0 { exit(1) }
+    u64 i = 0
+    u64 nz = 0
+    while i < 16 {
+        if load8(b + i) != 0 { nz = 1 }
+        i = i + 1
+    }
+    if nz == 0 { exit(2) }
+    exit(7)
+}

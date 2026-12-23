@@ -302,7 +302,7 @@ fn set_target_arch(uint64 v) { target_arch = v }
 // every parse_module (single-arch and each compile_fat slice alike).
 @export
 fn target_word_size() -> uint64 {
-    if target_arch == 2 { return 4 }
+    if target_arch == 2 || target_arch == 3 || target_arch == 4 || target_arch == 5 { return 4 }
     return 8
 }
 
@@ -430,6 +430,11 @@ static uint64 fn_ret_float_count = 0
 // [name_tok(4), signed(4)] × 512
 static uint64 fn_ret_signed_table = 0
 static uint64 fn_ret_signed_count = 0
+
+// 32-bit target i64 signature table: [name_tok u32, ret_i64 u32, param_mask u64] x 4096.
+// Lazily allocated only when target_word_size() == 4; zero cost on 64-bit targets.
+static uint64 fn_i64_sig_table = 0
+static uint64 fn_i64_sig_count = 0
 
 // Function return-type struct table: maps fn name_tok → struct index
 // [name_tok(4), struct_idx(4)] × 512
@@ -696,9 +701,9 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     str_fixup_count = 0
     str_fixup_cap = 4096
     a64_var_base = 32
-    win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     win_iat_fixup_count = 0
-    a64_win_iat_fixups = cg_alloc_or_die(4096 * 8, "a compiler table")
+    a64_win_iat_fixups = cg_alloc_or_die(16384 * 8, "a compiler table")
     a64_win_iat_fixup_count = 0
     a64_digit_buf = cg_alloc_or_die(32, "a compiler table")
     type_alias_table = cg_alloc_or_die(64 * 8, "a compiler table")
@@ -713,6 +718,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_ret_float_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_signed_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_float_count = 0
+    fn_i64_sig_count = 0
     fn_ret_struct_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_struct_count = 0
     line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
@@ -881,6 +887,19 @@ fn emit_x86_syscall_insn(uint64 what) {
     }
     emit_byte(0x0F)
     emit_byte(0x05)
+    if target_os == 1 && what != 0 { emit_x86_darwin_errno_fixup() }
+}
+
+// Darwin reports a failed syscall with CF set and a POSITIVE errno in rax;
+// every consumer (std's is_errno, `fd > 0xFFFFFFFF` tests, user code) expects
+// Linux's -errno. So each trap the compiler injects for macOS is followed by
+// `jae +3 ; neg rax` (#164). The errno NUMBERS stay Darwin's. A trap typed in
+// inline asm (what == 0) stays raw.
+// CF survives: on success nothing runs; on failure rax is non-zero, so `neg`
+// sets CF again. alloc's `jc` (emit_x86_alloc_fail_jcc) relies on that.
+fn emit_x86_darwin_errno_fixup() {
+    emit_byte(0x73); emit_byte(0x03)                        // jae +3 (CF = 0)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
 // ---------------------------------------------------------------------------
@@ -907,15 +926,15 @@ fn emit_x86_syscall_insn(uint64 what) {
 // THREE failure conventions, deliberately NOT unified:
 //
 //   Linux/Android  rax in [-4095, -1]        cmp rax,-4096 ; ja
-//   macOS          CF set, POSITIVE errno    jc
+//   macOS          CF set (rax = -errno)     jc
 //   Windows        VirtualAlloc returns NULL test rax,rax ; jz
 //
-// Darwin is the one that cannot share the Linux test: its BSD syscall ABI
-// reports failure with the carry flag and a POSITIVE errno, so `mmap` failure
-// leaves rax = 12 and the errno-range compare reads that as SUCCESS — the
-// header store would then write to address 12. Nothing that writes EFLAGS may
-// be emitted between the SYSCALL and this call; POP does not touch EFLAGS, so
-// the IR path's stack rebalance may legally precede it.
+// Darwin's BSD syscall ABI reports failure with the carry flag and a POSITIVE
+// errno. emit_x86_darwin_errno_fixup, right after the SYSCALL, has already made
+// that -errno and leaves CF as the kernel set it, so the carry is still the
+// direct test here. Nothing else that writes EFLAGS may be emitted between the
+// SYSCALL and this call; POP does not touch EFLAGS, so the IR path's stack
+// rebalance may legally precede it.
 fn emit_x86_alloc_fail_jcc() -> uint64 {
     if target_os == 2 {
         emit_byte(0x48); emit_byte(0x85); emit_byte(0xC0)   // test rax, rax
@@ -1253,6 +1272,13 @@ fn emit_u16_le(uint64 val) {
     uint8 b1 = (val >> 8) & 0xFF
     emit_byte(b0)
     emit_byte(b1)
+}
+
+fn patch_u8(uint64 offset, uint64 val) {
+    if offset + 1 > out_len { codegen_flush_zeros() }
+    uint64 p = out_buf + offset
+    uint8 b0 = val & 0xFF
+    unsafe { *(p as uint8) = b0 }
 }
 
 fn patch_u32(uint64 offset, uint64 val) {
@@ -3402,6 +3428,35 @@ fn type_alias_register(uint64 name_tok, uint64 target_size) {
     type_alias_count = type_alias_count + 1
 }
 
+// The token kind a type written at name_tok has in the end: its own, or for an
+// alias that of the target, through aliases of aliases. 1 for any other name,
+// `addr`/`byte` as for uint64/uint8.
+@export
+fn type_alias_kind(uint64 name_tok) -> uint64 {
+    uint64 t = name_tok
+    uint64 step = 0
+    while step <= type_alias_count {
+        uint64 k = tok_kind_at_raw(t)
+        if k != 1 { return k }
+        if p_tok_is(t, "addr", 4) != 0 { return 83 }
+        if p_tok_is(t, "byte", 4) != 0 { return 80 }
+        uint64 next = 0
+        uint64 i = 0
+        while i < type_alias_count && next == 0 {
+            uint32 stored_tok = 0
+            uint64 entry = type_alias_table + i * 8
+            unsafe { *(entry as uint32) -> stored_tok }
+            uint64 ws = stored_tok
+            if tok_text_eq(ws, t) != 0 { next = ws + 2 }     // type NAME = TARGET
+            i = i + 1
+        }
+        if next == 0 { return 1 }
+        t = next
+        step = step + 1
+    }
+    return 1
+}
+
 @export
 fn type_alias_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
@@ -4263,11 +4318,11 @@ fn extern_fn_lookup(uint64 name_tok) -> uint64 {
 // A call to `name_tok` that a Windows build binds through the PE import table
 // rather than a linker: returns its IAT slot, or PE_IMPORT_NO_SLOT.
 //
-// All FOUR conditions, and each one is load-bearing:
-//   target_os == 2 -- the OS gate. NOT cg_emit_mode == <pe>: compile_fat
-//     builds its two PE slices with target_os = 2 and never calls
-//     set_emit_mode, so a "mode is pe" gate would leave every fat build's
-//     Windows slices on the refusal path.
+// All FIVE conditions, and each one is load-bearing:
+//   target_os == 2 -- the OS gate, NOT cg_emit_mode == <pe>: compile_fat
+//     builds its two PE slices without ever calling set_emit_mode.
+//   target_arch <= 1 (x86_64, arm64) -- 32-bit x86's PE32 writer has its own
+//     small table and routes nothing: there the name is an undefined extern.
 //   the build is an EXECUTABLE (emit_mode_is_executable(cg_emit_mode)) --
 //     the converse exclusion, which compile_fat passes because cg_emit_mode
 //     stays 0 (elfexe) there. --target=windows --emit=obj runs the legacy
@@ -4296,7 +4351,7 @@ fn is_routed_win_import(uint64 name_tok) -> uint64 {
 // THIS, so there is still exactly one routing decision.
 @export
 fn routed_win_import_by_name(uint64 name_ptr, uint64 name_len) -> uint64 {
-    if target_os != 2 { return PE_IMPORT_NO_SLOT }
+    if target_os != 2 || target_arch > 1 { return PE_IMPORT_NO_SLOT }
     if emit_mode_is_executable(cg_emit_mode) == 0 { return PE_IMPORT_NO_SLOT }
     // Declared `extern fn` -- the by-name form of extern_fn_lookup.
     uint64 rw_declared = 0
@@ -4316,7 +4371,8 @@ fn routed_win_import_by_name(uint64 name_ptr, uint64 name_len) -> uint64 {
 // fn_addr("X") found no KernRift function named X. If X is a routed Windows
 // import, say so: the name IS declared (`extern fn`), it just has no address
 // in this image -- the loader binds it in the IAT. Otherwise the plain
-// "undefined function" error. Shared by the x86_64 and arm64 resolvers.
+// "undefined function" error. Shared by every backend's fn_addr resolver
+// (#460: x86, arm32 and xtensa printed no name; riscv32 had a copy).
 @export
 fn fnaddr_undefined_error(uint64 name_ptr, uint64 name_len) {
     if routed_win_import_by_name(name_ptr, name_len) != PE_IMPORT_NO_SLOT {
@@ -4409,40 +4465,6 @@ fn decl_struct_abi_tok(uint64 fn_node) -> uint64 {
     uint64 wdrt = drt
     if wdrt != 0 && struct_lookup(wdrt) != 0xFFFFFFFF { return wdrt }
     return 0
-}
-
-// #307: a riscv32 object (`-c` / `--emit=obj`, IR backend) passes structs by
-// KernRift's own convention (a pointer to a copy), not the ILP32 C ABI. Refuse
-// the functions C reaches on purpose -- an `extern fn` and an `@export` fn --
-// when one takes or returns a struct, instead of miscompiling the C side.
-// Planned for v2.11.2 (full ILP32 struct lowering).
-fn refuse_rv32_obj_struct_abi(uint64 mod_node) {
-    uint32 rc = ast_child(mod_node)
-    uint64 wrc = rc
-    while wrc != 0 {
-        if ast_kind(wrc) == 2 {
-            uint32 rfl = ast_data4(wrc)
-            if (rfl & 12) != 0 {
-                uint64 rtok = decl_struct_abi_tok(wrc)
-                if rtok != 0 {
-                    uint32 rname = ast_data1(wrc)
-                    uint64 wrname = rname
-                    diag_loc_head(rtok, 0)
-                    uint64 rm1 = "fn '"
-                    if (rfl & 8) != 0 { rm1 = "extern fn '" }
-                    write(2, rm1, str_len(rm1))
-                    write(2, cg_source + tok_text_start(wrname), tok_text_len(wrname))
-                    uint64 rm2 = "' takes or returns a struct by value; riscv32 objects do not follow the\n  ILP32 C ABI for struct arguments and returns yet (#307, planned for v2.11.2).\n  Pass a pointer to the struct instead.\n"
-                    if (rfl & 8) == 0 { rm2 = "' is @export and takes or returns a struct by value; riscv32 objects do not\n  follow the ILP32 C ABI for struct arguments and returns yet (#307, planned for\n  v2.11.2). Pass a pointer to the struct instead.\n" }
-                    write(2, rm2, str_len(rm2))
-                    diag_span_of(rtok)
-                    fatal_exit()
-                }
-            }
-        }
-        uint32 rnx = ast_next(wrc)
-        wrc = rnx
-    }
 }
 
 // Record an extern call site for later relocation emission.
@@ -4822,6 +4844,59 @@ fn fn_ret_signed_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// Register a function's 64-bit integer param bitmask + return flag (32-bit targets only).
+fn fn_i64_sig_register(uint64 name_tok, uint64 param_mask, uint64 ret_is_i64) {
+    if target_word_size() != 4 { return }
+    if param_mask == 0 && ret_is_i64 == 0 { return }
+    if fn_i64_sig_table == 0 {
+        fn_i64_sig_table = cg_alloc(4096 * 16)
+    }
+    if fn_i64_sig_count >= 4096 { return }
+    uint64 entry = fn_i64_sig_table + fn_i64_sig_count * 16
+    uint32 nt = name_tok
+    uint32 ri = ret_is_i64
+    unsafe { *(entry as uint32) = nt }
+    unsafe { *((entry + 4) as uint32) = ri }
+    unsafe { *((entry + 8) as uint64) = param_mask }
+    fn_i64_sig_count = fn_i64_sig_count + 1
+}
+
+fn fn_ret_i64_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint32 ri = 0
+            unsafe { *((entry + 4) as uint32) -> ri }
+            return ri
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fn_param_i64_mask_lookup(uint64 name_tok) -> uint64 {
+    if fn_i64_sig_count == 0 { return 0 }
+    uint64 i = 0
+    while i < fn_i64_sig_count {
+        uint64 entry = fn_i64_sig_table + i * 16
+        uint32 nt = 0
+        unsafe { *(entry as uint32) -> nt }
+        uint64 wnt = nt
+        if tok_text_eq(wnt, name_tok) != 0 {
+            uint64 pm = 0
+            unsafe { *((entry + 8) as uint64) -> pm }
+            return pm
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 // Register a function's struct return type
 fn fn_ret_struct_register(uint64 name_tok, uint64 struct_idx) {
     if fn_ret_struct_count >= 512 {
@@ -5043,6 +5118,8 @@ fn asm_reg_try(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 1 { return a64_reg_code(name_tok) }
     if arch == 2 { return rv_reg_try(name_tok) }
     if arch == 3 { return xt_reg_try(name_tok) }
+    if arch == 4 { return a32_reg_try(name_tok) }
+    if arch == 5 { return x86_32_reg_try(name_tok) }
     return x86_reg_try(name_tok)
 }
 
@@ -5052,6 +5129,8 @@ fn asm_sp_code(uint64 arch) -> uint64 {
     if arch == 0 { return 4 }
     if arch == 2 { return 2 }
     if arch == 3 { return 1 }
+    if arch == 4 { return 13 }
+    if arch == 5 { return 4 }
     return 0xFFFF
 }
 
@@ -5065,7 +5144,7 @@ fn asm_name_is_fp(uint64 name_tok, uint64 arch) -> uint64 {
     uint64 c1 = asm_name_byte(ts, 1)
     uint64 d1 = 0
     if c1 >= 48 && c1 <= 57 { d1 = 1 }
-    if arch == 0 {
+    if arch == 0 || arch == 5 {
         if tlen >= 3 && (c0 == 120 || c0 == 121 || c0 == 122) && c1 == 109 && asm_name_byte(ts, 2) == 109 { return 1 }   // xmm ymm zmm
         if c0 == 115 && c1 == 116 { return 1 }     // st, st0..
         if c0 == 109 && c1 == 109 { return 1 }     // mm0..
@@ -5075,6 +5154,11 @@ fn asm_name_is_fp(uint64 name_tok, uint64 arch) -> uint64 {
     if arch == 1 {
         if d1 == 0 { return 0 }
         if c0 == 118 || c0 == 100 || c0 == 113 || c0 == 115 || c0 == 104 || c0 == 98 { return 1 }   // v d q s h b
+        return 0
+    }
+    if arch == 4 {
+        if d1 == 0 { return 0 }
+        if c0 == 115 || c0 == 100 || c0 == 113 { return 1 }   // s0-s31 d0-d31 q0-q15 (VFP/NEON)
         return 0
     }
     // riscv32 f0-f31, ft*, fs*, fa*; xtensa f0-f15
@@ -5117,6 +5201,10 @@ fn asm_reg_fatal(uint64 tok, uint64 pre, uint64 post) {
 fn asm_reg_unknown(uint64 tok, uint64 arch) {
     uint64 pre = "unknown inline-asm constraint register "
     uint64 want = " (want rax rcx rdx rbx rbp rsi rdi r8-r15"
+    if arch == 0 {
+        pre = "unknown inline-asm constraint register "
+        want = " (want rax rcx rdx rbx rbp rsi rdi r8-r15"
+    }
     if arch == 1 {
         pre = "unknown arm64 inline-asm constraint register "
         want = " (want x0-x30"
@@ -5129,6 +5217,17 @@ fn asm_reg_unknown(uint64 tok, uint64 arch) {
         pre = "unknown xtensa inline-asm constraint register "
         want = " (want a0 or a2-a15"
     }
+    // #503: arm32 and x86 used to fall through to the x86_64 list above
+    // (on x86 even 'rax' was refused with a list that held rax). ebp and
+    // pc/r15 are refused by asm_check_constraints before this (#550/#551).
+    if arch == 4 {
+        pre = "unknown arm32 inline-asm constraint register "
+        want = " (want r0-r12, r14 or fp/ip/lr"
+    }
+    if arch == 5 {
+        pre = "unknown x86 inline-asm constraint register "
+        want = " (want eax ecx edx ebx esi edi"
+    }
     uint64 hint = ")"
     if tok_matches(tok, "memory", 6) != 0 || tok_matches(tok, "cc", 2) != 0 {
         hint = "; drop it: an asm block is already ordered with the memory accesses around it, and flags are never live across one)"
@@ -5136,6 +5235,17 @@ fn asm_reg_unknown(uint64 tok, uint64 arch) {
         hint = "; only integer registers can be constraints)"
     } else if arch == 0 {
         if asm_x86_subreg(tok) != 0 { hint = "; there are no 32-, 16- or 8-bit names)" }
+    } else if arch == 5 {
+        // A 64-bit name, or a sub-register of r8-r15 (r8d, r10w, r8b), before
+        // the 16/8-bit test: asm_x86_subreg also matches r8d.
+        uint64 r0 = asm_name_byte(tok_text_start(tok), 0)
+        uint64 r1 = 0
+        if tok_text_len(tok) >= 2 { r1 = asm_name_byte(tok_text_start(tok), 1) }
+        if x86_reg_try(tok) != 0xFFFF || (r0 == 114 && r1 >= 48 && r1 <= 57) {
+            hint = "; --arch=x86 is 32-bit: rax-r15 and their sub-registers (r8d, r8w, r8b) do not exist)"
+        } else if asm_x86_subreg(tok) != 0 {
+            hint = "; there are no 16- or 8-bit names)"
+        }
     } else if arch == 1 {
         uint64 c0 = asm_name_byte(tok_text_start(tok), 0)
         if tok_matches(tok, "lr", 2) != 0 {
@@ -5176,6 +5286,16 @@ fn asm_check_constraints(uint64 node, uint64 arch) {
         }
         if (code != 0xFFFF && code == asm_sp_code(arch)) || (arch == 1 && (tok_matches(wrt, "sp", 2) != 0 || tok_matches(wrt, "wsp", 3) != 0)) {
             asm_reg_fatal(wrt, "the stack pointer (", ") cannot be an inline-asm in()/out()/clobbers() register")
+        }
+        // #550: x86 addresses every local through ebp, so a block that writes
+        // it breaks each later local read (x86_64 addresses them off rsp, so
+        // rbp stays a register there).
+        if arch == 5 && code == 5 {
+            asm_reg_fatal(wrt, "the frame pointer (", ") cannot be an inline-asm in()/out()/clobbers() register on x86: the compiler reads this function's locals through it")
+        }
+        // #551: writing pc (r15) is a jump.
+        if arch == 4 && code == 15 {
+            asm_reg_fatal(wrt, "the program counter (", ") cannot be an inline-asm in()/out()/clobbers() register on arm32: writing it is a jump")
         }
         if code == 0xFFFF { asm_reg_unknown(wrt, arch) }
         uint32 nx = ast_next(wc)
@@ -5446,8 +5566,8 @@ fn emit_mov_rdx_rax() {
 
 fn win_fixup_add(uint64 patch_off, uint64 slot) {
     pe_note_iat_slot(slot)
-    if win_iat_fixup_count >= 4096 {
-        cap_overflow("too many Windows import fixups", 4096, 0)
+    if win_iat_fixup_count >= 16384 {
+        cap_overflow("too many Windows import fixups", 16384, 0)
         fatal_exit()
     }
     uint64 entry = win_iat_fixups + win_iat_fixup_count * 8
@@ -13103,6 +13223,11 @@ fn asm_emit_x86(uint64 str_tok) {
         }
     }
 
+    // FT-K10: `mov r64, [r64]` / `mov [r64], r64` -- base register only. Before
+    // the register-to-register form, so that parser never sees a bracket; after
+    // the `[rsp+d]` load above, which keeps working.
+    if asm_match(sptr, 0, "mov ", 4) != 0 && asm_x86_mem_mov(sptr, slen) != 0 { return }
+
     // `mov dst, src` -- REX.W 89 /r, which is MOV r/m64, r64, so the ModRM reg
     // field is the SOURCE and rm is the destination. REX.R extends the source,
     // REX.B the destination; getting those two the wrong way round silently
@@ -14266,6 +14391,8 @@ fn asm_emit_a64(uint64 str_tok) {
     if asm_match(sptr, 0, "wfi", 3) != 0 && slen == 3 { emit_a64(0xD503207F); return }
     if asm_match(sptr, 0, "wfe", 3) != 0 && slen == 3 { emit_a64(0xD503205F); return }
     if asm_match(sptr, 0, "sev", 3) != 0 && slen == 3 { emit_a64(0xD503209F); return }
+    // YIELD (HINT #1): the spin-loop hint, the arm64 counterpart of x86 `pause` (#333)
+    if asm_match(sptr, 0, "yield", 5) != 0 && slen == 5 { emit_a64(0xD503203F); return }
     if asm_match(sptr, 0, "isb", 3) != 0 && slen == 3 { emit_a64(0xD5033FDF); return }
     if asm_match(sptr, 0, "dsb sy", 6) != 0 && asm_rest_blank(sptr, slen, 6) != 0 { emit_a64(0xD5033F9F); return }
     if asm_match(sptr, 0, "dmb sy", 6) != 0 && asm_rest_blank(sptr, slen, 6) != 0 { emit_a64(0xD5033FBF); return }
@@ -17197,6 +17324,26 @@ fn find_main_offset() -> uint64 {
     return 0xFFFFFFFF
 }
 
+// A call fixup whose callee is no function of the image: the one located
+// report of every backend's call resolver (#460) -- `<file>:<l>:<c>: error:
+// undefined function '<name>'`, a did-you-mean over the retained functions,
+// the caret span, exit 1. x86 and arm32 used to print fixed text with no
+// location and no name.
+fn fixup_resolve_name(uint64 wtt) {
+    diag_loc_head(wtt, 0)
+    write(2, "undefined function '", 20)
+    uint64 ts = tok_text_start(wtt)
+    uint64 tl = tok_text_len(wtt)
+    write(2, cg_source + ts, tl)
+    write(2, "'", 1)
+    diag_sugg_reset()
+    diag_sugg_scan(wtt, fn_table, fn_count)
+    diag_sugg_print()
+    write(2, "\n", 1)
+    diag_span_of(wtt)
+    fatal_exit()
+}
+
 // Resolve call fixups
 @export
 fn resolve_fixups() {
@@ -17215,19 +17362,12 @@ fn resolve_fixups() {
             uint64 wpo = patch_off
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
+        } else if dead_arm_fn(wtt) != 0 {
+            // E8 rel32 -> ud2; ud2; nop: a call of the next instruction is one that unwind data cannot describe
+            uint64 dead = out_buf + patch_off - 1
+            if load8(dead) == 0xE8 { store32(dead, 0x0B0F0B0F); store8(dead + 4, 0x90) }
         } else {
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }
@@ -17293,7 +17433,7 @@ fn resolve_fnaddr_fixups() {
             // LEA uses RIP-relative: disp = target - (patch_off + 4)
             uint64 disp = target_off - wpo - 4
             patch_u32(wpo, disp)
-        } else {
+        } else if fnaddr_is_dead(wst) == 0 {
             fnaddr_undefined_error(cg_source + name_start, name_len)
         }
         i = i + 1
@@ -17467,9 +17607,8 @@ fn dce_add(uint64 name_tok) -> uint64 {
     return 0
 }
 
-// Add a function name by string (for fn_addr string literals)
-// str_tok is a string literal token — content is between quotes
-fn dce_add_by_str(uint64 str_tok) {
+// The name token of the program's function that a string literal token names, 0xFFFFFFFF when there is none.
+fn dce_fn_by_str(uint64 str_tok) -> uint64 {
     uint64 sstart = tok_text_start(str_tok)
     uint64 slen = tok_text_len(str_tok)
     // Skip quotes: "name" -> name
@@ -17498,13 +17637,38 @@ fn dce_add_by_str(uint64 str_tok) {
                 ci = ci + 1
             }
             if eq != 0 {
-                dce_add(wfn)
-                return
+                return wfn
             }
         }
         i = i + 1
     }
-    // Not found in function map — might be a builtin, ignore
+    return 0xFFFFFFFF
+}
+
+// Add a function name by string (for fn_addr string literals)
+// str_tok is a string literal token — content is between quotes
+fn dce_add_by_str(uint64 str_tok) {
+    uint64 wfn = dce_fn_by_str(str_tok)
+    // No function of the program: the string, quotes and all, so that fnaddr_is_dead knows that an arm that runs uses it
+    if wfn != 0xFFFFFFFF { dce_add(wfn) } else { dce_add(str_tok) }
+}
+
+// Is the function not compiled because only an arm that never runs here (const_os_cond) uses it? --legacy still emits
+// such an arm (#430); there a call becomes a trap and an address stays unresolved. The IR backend emits no such arm, so
+// what it cannot resolve is an error.
+@export
+fn dead_arm_fn(uint64 name_tok) -> uint64 {
+    if emit_ir_mode != 0 { return 0 }
+    if dce_is_live(name_tok) != 0 { return 0 }
+    return 1
+}
+
+// The same for fn_addr("name"), also when no function of the program has that name.
+@export
+fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
+    uint64 wfn = dce_fn_by_str(str_tok)
+    if wfn == 0xFFFFFFFF { return dead_arm_fn(str_tok) }
+    return dead_arm_fn(wfn)
 }
 
 // Register a function in the DCE function map. Grows by doubling — this used
@@ -17591,6 +17755,13 @@ fn target_arch_id() -> uint64 {
         if target_arch == 1 { arch_id = 10 }
         if target_arch == 2 { arch_id = 11 }
         if target_arch == 3 { arch_id = 12 }
+        if target_arch == 4 { arch_id = 13 }
+        if target_arch == 5 { arch_id = 15 }
+    } else if target_arch == 5 {
+        arch_id = 15
+    } else if target_arch == 4 {
+        arch_id = 13
+        if target_os == 3 { arch_id = 14 }
     } else if target_arch == 1 {
         arch_id = 2
         if target_os == 2 { arch_id = 4 }
@@ -17606,7 +17777,7 @@ fn target_arch_id() -> uint64 {
 
 // The compile-time value of a zero-argument get_target_os()/get_arch_id()
 // Call node, or 0xFFFFFFFFFFFFFFFF if `node` is not such a call (every real
-// value is 0..12, so the sentinel cannot collide). Returns exactly what the IR
+// value is 0..15, so the sentinel cannot collide). Returns exactly what the IR
 // lowering emits for the call: target_os verbatim, and target_arch_id() --
 // the same function the lowering calls. A @builtin_override of either name
 // makes the lowering skip the builtin and call the user's fn, so the value is
@@ -17989,13 +18160,26 @@ fn emit_mode_is_executable(uint64 mode) -> uint64 {
 // re-derived here: callers that always build an executable (compile_fat's
 // eight ELF/Mach-O/PE/Android slices -- there is no --emit= in fat mode)
 // pass 1 directly instead of a meaningless mode number.
+// #423: does this macOS executable BIND its externs? Only arm64 with the IR
+// backend does: main.kr emits a GOT stub per extern (so_emit_extern_stub) and
+// format_macho.kr binds each slot from libSystem through LC_DYLD_CHAINED_FIXUPS.
+// x86_64 (IR and --legacy) and arm64 --legacy emit no stub and no import, so a
+// called extern there calls nothing. The ONE predicate for both uses: main.kr's
+// stub decision and refuse_unresolved_externs' skip.
+@export
+fn macho_binds_externs() -> uint64 {
+    if cg_emit_mode == 1 && target_os == 1 && target_arch == 1 && emit_ir_mode != 0 { return 1 }
+    return 0
+}
+
 fn refuse_unresolved_externs(uint64 check) {
     if check == 0 { return }
     // A compile_fat slice that --targets did not select is generated and
     // discarded; its externs resolve nothing that ships (main.kr).
     if fat_slice_ships() == 0 { return }
-    // Shared library (.so), APK, and macOS arm64 Mach-O resolve extern fn via GOT + dyld/GLOB_DAT
-    if cg_emit_mode == 12 || cg_emit_mode == 13 || (cg_emit_mode == 1 && target_os == 1) { return }
+    // Shared library (.so) and APK resolve extern fn via GOT + GLOB_DAT; a macOS
+    // executable only where it binds them (macho_binds_externs: arm64, IR).
+    if cg_emit_mode == 12 || cg_emit_mode == 13 || macho_binds_externs() != 0 { return }
     uint64 i = 0
     while i < extern_fn_count {
         uint64 entry = extern_fn_table + i * 8
@@ -18017,6 +18201,12 @@ fn refuse_unresolved_externs(uint64 check) {
             write(2, cg_source + ts, tl)
             uint64 em2 = "' is never defined and this emit mode produces\n  an executable; nothing will resolve it at run time. Provide a definition, or\n  use --emit=obj.\n"
             write(2, em2, str_len(em2))
+            // #423: why a macOS executable cannot bind it (the arm64 IR one would)
+            if cg_emit_mode == 1 && target_os == 1 {
+                uint64 em3 = "  macOS x86_64 executables bind no imports; use --emit=obj and link with the system linker.\n"
+                if target_arch == 1 { em3 = "  macOS arm64 binds externs from libSystem with the IR backend only; drop --legacy.\n" }
+                write(2, em3, str_len(em3))
+            }
             diag_span_of(wnt)
             fatal_exit()
         }
@@ -18980,12 +19170,19 @@ fn _lkm_modinfo_kv_lit(uint64 buf, uint64 off,
 //   offsetof(init)        = 0x138 (= 312)
 //   offsetof(exit)        = 0x4a8 (= 1192)
 // These are hardcoded for now; A.1.5 wires kernel-version probing.
+// #552: a .ko is built for x86_64 only. Refused here, after code generation
+// (so a codegen error still comes first), for arm64, arm32 and x86; from
+// main.kr for riscv32; up front (main.kr) for xtensa.
+fn lkm_arch_refuse(uint64 arch) {
+    c1_w("error: --emit=lkm has no ")
+    c1_w(arch_flag_name(arch))
+    c1_w(" form: a loadable kernel module (.ko) is built for x86_64 only. Use --arch=x86_64 --target=linux (or android)\n")
+    fatal_exit()
+}
+
 @export
 fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
-    if arch != 0 {
-        write(2, "krc: --emit=lkm currently supports x86_64 only\n", 47)
-        fatal_exit()
-    }
+    if arch != 0 { lkm_arch_refuse(arch) }
 
     uint64 init_fn_tok = module_info_init_fn_tok()
     uint64 exit_fn_tok = module_info_exit_fn_tok()
@@ -22893,8 +23090,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1972 (asm listing) and
-// main.kr:5925 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1931 (asm listing) and
+// main.kr:6159 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -23223,7 +23420,7 @@ fn leg_cs_backstop(uint64 node, uint64 arch) {
 // prefix test any more (`bic` used to pass as a "b*" branch, #251).
 // Unknown mnemonics count as writing their first register.
 // ---------------------------------------------------------------------------
-fn asm_wc_none() -> uint64 { return "|b|bl|br|blr|cbz|cbnz|tbz|tbnz|ret|eret|nop|wfi|wfe|sev|isb|dsb|dmb|dc|ic|tlbi|at|sys|hint|msr|smc|hvc|brk|svc|hlt|cmp|cmn|tst|ccmp|ccmn|prfm|prfum|str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|stllr|stllrb|stllrh|braa|brab|braaz|brabz|blraa|blrab|blraaz|blrabz|retaa|retab|eretaa|eretab|cfp|cpp|dvp|setf8|setf16|" }
+fn asm_wc_none() -> uint64 { return "|b|bl|br|blr|cbz|cbnz|tbz|tbnz|ret|eret|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|at|sys|hint|msr|smc|hvc|brk|svc|hlt|cmp|cmn|tst|ccmp|ccmn|prfm|prfum|str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|stllr|stllrb|stllrh|braa|brab|braaz|brabz|blraa|blrab|blraaz|blrabz|retaa|retab|eretaa|eretab|cfp|cpp|dvp|setf8|setf16|" }
 fn asm_wc_first() -> uint64 { return "|mov|movz|movk|movn|mvn|mrs|and|ands|orr|orn|eor|eon|bic|bics|bfi|bfxil|bfm|sbfm|ubfm|sbfx|ubfx|lsl|lsr|asr|ror|add|adds|sub|subs|neg|negs|adc|adcs|sbc|sbcs|mul|madd|msub|smull|umull|smulh|umulh|sdiv|udiv|csel|csinc|csinv|csneg|cset|csetm|cinc|adr|adrp|ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldurb|ldurh|ldursb|ldursh|ldursw|ldar|ldarb|ldarh|ldxr|ldxrb|ldxrh|ldaxr|ldaxrb|ldaxrh|ldapr|cas|casa|casl|casal|clz|cls|rbit|rev|rev16|rev32|sysl|crc32cb|crc32cx|" }
 fn asm_wc_both() -> uint64 { return "|ldp|ldnp|ldpsw|ldxp|ldaxp|" }
 fn asm_wc_status() -> uint64 { return "|stxr|stxrb|stxrh|stlxr|stlxrb|stlxrh|stxp|stlxp|" }
@@ -23561,6 +23758,8 @@ fn asm_arch_name(uint64 arch) -> uint64 {
     if arch == 0 { return "x86_64" }
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
+    if arch == 4 { return "arm32" }
+    if arch == 5 { return "x86" }
     return "xtensa"
 }
 
@@ -23746,7 +23945,7 @@ fn asm_unsupported(uint64 sptr, uint64 slen, uint64 what, uint64 hint) {
 // of that function; tests/helpers/asm_write_class_cover.py fails when the two
 // differ. Used only to word the refusal of an accepted mnemonic's unsupported
 // operation or option.
-fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|crc32cb|crc32cx|" }
+fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|crc32cb|crc32cx|" }
 
 // Reached only when no accepted form matched (asm_emit_a64, just before its
 // `unrecognized` error): an accepted mnemonic with an unsupported operation or
@@ -23840,6 +24039,106 @@ fn asm_x86_num_fatal() {
     write(2, m, str_len(m))
     diag_span_of(asm_cur_tok)
     fatal_exit()
+}
+
+// A located refusal of an x86_64 form: `x86_64 asm '<text>': <why>`.
+fn asm_x86_form_fatal(uint64 sptr, uint64 slen, uint64 why) {
+    diag_loc_head(asm_cur_tok, 0)
+    write(2, "x86_64 asm '", 12)
+    write(2, sptr, slen)
+    write(2, "': ", 3)
+    write(2, why, str_len(why))
+    write(2, "\n", 1)
+    diag_span_of(asm_cur_tok)
+    fatal_exit()
+}
+
+// FT-K10 (spec K10, #342): `mov r64, [r64]` (REX.W 8B /r) and `mov [r64], r64`
+// (REX.W 89 /r), a base register and nothing else between the brackets.
+// Returns 0 when the text is not this shape (no bracketed operand, or one on
+// both sides), so the caller's other `mov` forms and its `unrecognized` error
+// still apply; every malformed bracketed form is refused here, located.
+//
+// THREE BASE REGISTERS NEED THE ENCODER'S HELP. ModRM rm = 100 means "a SIB
+// byte follows", so rsp and r12 as a base take SIB 0x24 (base 100, no index);
+// mod = 00 with rm = 101 means RIP-relative, so rbp and r13 take mod = 01 with
+// an explicit disp8 of 0. Every other base is ModRM 00 reg base.
+fn asm_x86_mem_mov(uint64 sptr, uint64 slen) -> uint64 {
+    uint64 c = 4
+    while c < slen && load8(sptr + c) != 44 { c = c + 1 }
+    if c >= slen { return 0 }
+    uint64 l0 = 4
+    uint64 l1 = c
+    while l1 > l0 && asm_blank(load8(sptr + l1 - 1)) != 0 { l1 = l1 - 1 }
+    uint64 r0 = c + 1
+    while r0 < slen && asm_blank(load8(sptr + r0)) != 0 { r0 = r0 + 1 }
+    uint64 lmem = 0
+    if l1 > l0 && load8(sptr + l0) == 91 { lmem = 1 }
+    uint64 rmem = 0
+    if r0 < slen && load8(sptr + r0) == 91 { rmem = 1 }
+    if lmem == rmem { return 0 }
+    // the memory operand [m0, m1) between the brackets, and the register token
+    uint64 m0 = 0
+    uint64 m1 = 0
+    uint64 t0 = 0
+    uint64 t1 = 0
+    if lmem != 0 {
+        m0 = l0 + 1
+        m1 = m0
+        while m1 < l1 && load8(sptr + m1) != 93 { m1 = m1 + 1 }
+        if m1 >= l1 || m1 + 1 != l1 { asm_x86_form_fatal(sptr, slen, "a memory operand is written [reg], with nothing after the closing bracket") }
+        t0 = r0
+        t1 = t0
+        while t1 < slen && asm_blank(load8(sptr + t1)) == 0 { t1 = t1 + 1 }
+        uint64 tr = t1
+        while tr < slen && asm_blank(load8(sptr + tr)) != 0 { tr = tr + 1 }
+        if tr < slen { asm_trailing_fatal(sptr, slen, tr) }
+    } else {
+        t0 = l0
+        t1 = l1
+        m0 = r0 + 1
+        m1 = m0
+        while m1 < slen && load8(sptr + m1) != 93 { m1 = m1 + 1 }
+        if m1 >= slen { asm_x86_form_fatal(sptr, slen, "a memory operand is written [reg], and this one has no closing bracket") }
+        uint64 tr = m1 + 1
+        while tr < slen && asm_blank(load8(sptr + tr)) != 0 { tr = tr + 1 }
+        if tr < slen { asm_trailing_fatal(sptr, slen, tr) }
+    }
+    // a displacement or an index: refused (the [rsp+d] LOAD was taken above)
+    uint64 k = m0
+    while k < m1 {
+        uint64 ch = load8(sptr + k)
+        if ch == 43 || ch == 45 || ch == 42 || asm_blank(ch) != 0 {
+            asm_x86_form_fatal(sptr, slen, "a memory operand with a displacement or an index is not supported by the inline assembler; only [reg] is, and mov reg, [rsp+d] as a load")
+        }
+        k = k + 1
+    }
+    uint64 b = asm_x86_reg(sptr, m0, m1 - m0)
+    if b == 0xFFFF { asm_x86_form_fatal(sptr, slen, "the base of a memory operand must be a 64-bit general-purpose register, rax ... r15") }
+    uint64 r = asm_x86_reg(sptr, t0, t1 - t0)
+    if r == 0xFFFF {
+        uint64 c0 = load8(sptr + t0)
+        if lmem != 0 && (c0 >= 48 && c0 <= 57) {
+            asm_x86_form_fatal(sptr, slen, "storing an immediate to memory is not supported by the inline assembler; load it into a register first")
+        }
+        asm_x86_form_fatal(sptr, slen, "only 64-bit data registers (rax ... r15) are supported with a memory operand; a 32/16/8-bit load or store is not encoded by the inline assembler")
+    }
+    uint64 rex = 0x48
+    if r >= 8 { rex = rex | 0x04 }
+    if b >= 8 { rex = rex | 0x01 }
+    emit_byte(rex)
+    if lmem != 0 { emit_byte(0x89) } else { emit_byte(0x8B) }
+    uint64 bl = b & 7
+    if bl == 4 {
+        emit_byte(((r & 7) << 3) | 4)
+        emit_byte(0x24)
+    } else if bl == 5 {
+        emit_byte(0x40 | ((r & 7) << 3) | 5)
+        emit_byte(0)
+    } else {
+        emit_byte(((r & 7) << 3) | bl)
+    }
+    return 1
 }
 
 fn asm_x86_unsupported(uint64 sptr, uint64 slen, uint64 what) {

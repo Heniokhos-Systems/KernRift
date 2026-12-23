@@ -1,0 +1,42 @@
+// A type parameter hides an alias of the same name from its list to the end of the function (#451).
+import "../../../std/io.kr"
+type V = f32
+type T = f64
+type W = uint64
+fn big<V>(V a, V b) -> uint32 { if a > b { return 1 } return 0 }
+@export fn bige<V>(V a, V b) -> uint32 { if a > b { return 1 } return 0 }
+fn max_t<T>(T a, T b) -> T {
+    if a > b { return a }
+    return b
+}
+@export fn max_e<U, T>(U u, T a, T b) -> T {
+    if a > b { return a }
+    return b
+}
+fn wide<W>(W a) -> uint32 { return a >> 31 }
+@export fn wide_e<W>(W a) -> uint32 { return a >> 31 }
+static W gw                              // the function above has ended
+fn same<X>(X a) -> X { return a }
+fn lines<L>(
+    L
+    a, L b) -> uint32 { if a > b { return 1 } return 0 }
+// Not hidden here: no list, or another function's.
+fn after(V a) -> uint32 { return a > 2.0f }
+@export fn after_t(T a) -> T { return a * 2.0 }
+fn after_w(W a) -> uint32 { return a >> 32 }
+fn other<X>(W a, X k) -> uint32 { return a >> 32 }
+
+fn main() -> uint32 {
+    uint32 i = 0xFFFFFFF0  uint32 j = 3
+    print(big(i, j)) print(bige(i, j)) print_str(" ")
+    print(max_t(3, 42)) print_str(" ") print(max_t(i, j)) print_str(" ") print(max_e(0, i, j)) print_str(" ")
+    print(wide(i)) print(wide_e(i)) print(lines(i, j)) print_str(" ")
+    uint64 w = 0x500000000
+    print(wide(w)) print(wide_e(w)) print_str(" ")
+    print(after(3.5f)) print(after_t(3.5) == 7.0) print(after_w(w)) print(other(w, 1))
+    gw = w
+    print_str(" ") print(gw >> 32) print(same(w) >> 32)
+    println_str("")
+    return 42
+}
+type L = f64

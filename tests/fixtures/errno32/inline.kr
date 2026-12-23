@@ -1,0 +1,26 @@
+// An inlined call converts its arguments and its result as a real call does (#451).
+import "../../../std/io.kr"
+type Fd = uint32
+fn eqs(uint32 a, uint32 b) -> uint32 { return a == b }
+fn eq(uint32 fd) -> uint32 { return fd == 0xFFFFFFFE }
+fn half(uint64 a) -> uint64 { return a / 2 }
+fn less(uint64 a, uint64 b) -> uint32 { return a < b }
+fn mix(uint64 a, uint64 b) -> uint64 { return a ^ (b << 1) }
+fn param(Fd a) -> uint64 { return a }
+fn result(uint32 c) -> Fd { return 0 - c }
+fn body(uint32 c) -> uint32 { return c && (0 - 2) }
+
+fn one(uint64 k) -> uint32 { uint32 i = 0  while i < k { i = i + 1 }  return i }
+fn p(uint64 v) { print(v >> 32) print_str(":") print(v & 0xFFFFFFFF) print_str(" ") }
+fn main() -> uint32 {
+    uint64 r = file_open("/nonexistent/q", 0)
+    uint32 u = r  uint32 e = one(1)  uint32 m = 0 - e
+    print(eqs(r, u)) print(eq(r)) print(less(m, 0 - 1)) print_str(" ")
+    p(half(-2)) p(mix(-e, ~e))
+    uint64 w = param(0 - 2)  p(w)
+    w = result(2)  p(w)
+    w = body(1)  p(w)
+    w = param(e && (0 - 2))  p(w)
+    println_str("")
+    return 42
+}

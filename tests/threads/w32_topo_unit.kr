@@ -1,0 +1,323 @@
+// FT-L1 #439 step 7 row threads_w32_topo_helpers_unit_<arch> (a Linux row, so
+// no "win_" / "_win" in its name: not part of the Windows corpus): the pure
+// helpers of the Windows arms, run on Linux: the record walk and dense numbering
+// (_kr_thr_win_map, the (group, bit) word of each CPU, the CPU count from the
+// online set), the EfficiencyClass classification, mask <-> GROUP_AFFINITY
+// (_kr_thr_win_to_group / _from_group), PROCESSOR_NUMBER -> CPU and the
+// GetLastError map. The fixture: core A (class 1, group 0, bits 0-1), core B
+// (class 0, group 0, bits 2-3), a 24-byte cache record (Relationship 2), core C
+// (class 0, group 1, bit 5) -> CPUs 0-4, PERF 0-1, EFF 2-4; then a record with
+// Size 0 (the walk stops there). Then one fixture per guard of the walk, each
+// failing without it (rows threads_w32_walk_mutant_*): a 48-byte cache record
+// whose bytes at +30 / +32 look like a group (the Relationship filter, 24), a
+// core record whose GroupCount is larger than its Size holds (the group bound,
+// 25), a record running past len (the end stop, 26), and 17 records of 64 CPUs
+// each (the 1024-CPU cap: n = 1024, 27, and the words after the 1024 entries of
+// loc and the 16 of the online set untouched, 28).
+// The CPU count and the "any CPU mapped" test read the online set a word at a
+// time (_kr_thr_pop64, 70-76). The two-call read (_kr_thr_win_read) runs
+// against a fake GetLogicalProcessorInformationEx, GetLastError, alloc and
+// dealloc (f_*), passed in by fn_addr: grow once (to 196 bytes: a block of
+// 200 + 8192, the scratch 8-aligned), grow on every call (gives
+// up after three sized calls, nothing left allocated), an error other than
+// 122, a size of 0, a failed allocation, and a grow followed by another error
+// (80-99). Provider W's TLS index encoding (_kr_thr_win_idx_enc / _dec, FT-L2):
+// enc(0) = 1, enc(5) = 6, enc(TLS_OUT_OF_INDEXES) = 0, dec(enc(0)) = 0 (110-113).
+// Exit 42 = pass; other values name the failing check.
+import "../../std/thread.kr"
+
+static u8[512] buf
+static u8[1024] wb
+static u64[1032] bigloc
+static u64[24] bigon
+static u64[1032] bigvals
+static u64[1024] loc
+static u64[16] on
+static u64[1024] vals
+static u8[1024] typ
+static u64[16] m
+static u64[2] ga
+
+// the fakes of the two-call read
+static u64 f_mode = 0
+static u64 f_calls = 0
+static u64 f_allocs = 0
+static u64 f_frees = 0
+static u64 f_err = 0
+static u64 f_buf2 = 0              // the buffer the second call got
+static u64 f_len2 = 0              // and the length it was offered
+static u64 f_last_n = 0            // the size of the last allocation
+static u8[65536] f_pool
+static u64 f_pool_off = 0
+static u64[1] rlen
+static u64[1] rcap
+
+fn die(u64 code) {
+    // exit_group itself (#440); no thread is alive here, kept for uniformity
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0) }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
+
+// a RelationProcessorCore record with one GROUP_AFFINITY at off; returns its size
+fn core(u64 off, u64 cls, u64 group, u64 mask) -> u64 {
+    store32(buf + off, 0)
+    store32(buf + off + 4, 48)
+    store8(buf + off + 9, cls)
+    store16(buf + off + 30, 1)
+    store64(buf + off + 32, mask)
+    store16(buf + off + 40, group)
+    return 48
+}
+
+// any SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record at wb + off, one group
+fn rec(u64 off, u64 rel, u64 size, u64 cls, u64 gc, u64 group, u64 mask) {
+    store32(wb + off, rel)
+    store32(wb + off + 4, size)
+    store8(wb + off + 9, cls)
+    store16(wb + off + 30, gc)
+    store64(wb + off + 32, mask)
+    store16(wb + off + 40, group)
+}
+
+// the four guards of _kr_thr_win_map, one fixture each
+fn walk_guards() {
+    // Relationship filter: a 48-byte cache record that would pass every other
+    // test (GroupCount 1, mask 0xF0) between two cores of one CPU each
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 1, 0, 0x1)
+    rec(48, 2, 48, 0, 1, 0, 0xF0)
+    rec(96, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 144, loc, on, vals), 2, 24)
+    // group bound: GroupCount 2 in a 48-byte record; the "second group" would
+    // be the next record's header (Mask = its Size << 32: one more CPU)
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 2, 0, 0x1)
+    rec(48, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 96, loc, on, vals), 2, 25)
+    // end stop: the second record's Size (48) runs 8 bytes past len, its mask
+    // (at +32) inside it
+    memset(wb, 0, 1024)
+    rec(0, 0, 48, 0, 1, 0, 0x1)
+    rec(48, 0, 48, 0, 1, 0, 0x2)
+    eq(_kr_thr_win_map(wb, 88, loc, on, vals), 1, 26)
+    // the cap: 17 x 64 CPUs in 17 groups -> 1024 mapped, nothing written past
+    memset(wb, 0, 1024)
+    u64 i = 0
+    while i < 17 {
+        rec(i * 48, 0, 48, 0, 1, i, 0xFFFFFFFFFFFFFFFF)
+        i = i + 1
+    }
+    i = 1024
+    while i < 1032 {
+        store64(bigloc + i * 8, 0x5A5A5A5A5A5A5A5A)
+        store64(bigvals + i * 8, 0x5A5A5A5A5A5A5A5A)
+        i = i + 1
+    }
+    i = 16
+    while i < 24 {
+        store64(bigon + i * 8, 0x5A5A5A5A5A5A5A5A)
+        i = i + 1
+    }
+    eq(_kr_thr_win_map(wb, 17 * 48, bigloc, bigon, bigvals), 1024, 27)
+    i = 1024
+    while i < 1032 {
+        eq(load64(bigloc + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        eq(load64(bigvals + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        i = i + 1
+    }
+    i = 16
+    while i < 24 {
+        eq(load64(bigon + i * 8), 0x5A5A5A5A5A5A5A5A, 28)
+        i = i + 1
+    }
+}
+
+fn f_glpi(u64 b, u64 lenp) -> u64 {
+    f_calls = f_calls + 1
+    if f_calls == 2 {
+        f_buf2 = b
+        f_len2 = load64(lenp) & 0xFFFFFFFF
+    }
+    if f_mode == 1 {                    // grow once: 100, then 196, then the records
+        if f_calls == 1 { store64(lenp, 100); f_err = 122; return 0 }
+        if f_calls == 2 { store64(lenp, 196); f_err = 122; return 0 }
+        store32(b, 0)
+        store32(b + 4, 48)
+        store16(b + 30, 1)
+        store64(b + 32, 0x3)
+        store64(lenp, 48)
+        return 1
+    }
+    if f_mode == 2 {                    // grows on every call (gives up: 6 calls)
+        if f_calls > 6 { return 1 }
+        store64(lenp, 100 * f_calls)
+        f_err = 122
+        return 0
+    }
+    if f_mode == 3 { store64(lenp, 100); f_err = 5; return 0 }
+    if f_mode == 4 { store64(lenp, 0); f_err = 122; return 0 }
+    if f_mode == 5 { store64(lenp, 100); f_err = 122; return 0 }
+    if f_mode == 6 {                    // grow, then ERROR_ACCESS_DENIED
+        store64(lenp, 100)
+        f_err = 122
+        if f_calls == 2 { f_err = 5 }
+        return 0
+    }
+    return 0
+}
+
+fn f_lasterr() -> u64 { return f_err }
+
+fn f_alloc(u64 n) -> u64 {
+    if f_mode == 5 { return 0 }
+    f_allocs = f_allocs + 1
+    f_last_n = n
+    u64 p = f_pool + f_pool_off
+    f_pool_off = f_pool_off + ((n + 15) / 16) * 16
+    return p
+}
+
+fn f_free(u64 p) { f_frees = f_frees + 1 }
+
+fn read_mode(u64 mode) -> u64 {
+    f_mode = mode
+    f_calls = 0
+    f_allocs = 0
+    f_frees = 0
+    f_err = 0
+    f_buf2 = 0
+    f_len2 = 0
+    f_last_n = 0
+    f_pool_off = 0
+    return _kr_thr_win_read(fn_addr("f_glpi"), fn_addr("f_lasterr"), fn_addr("f_alloc"), fn_addr("f_free"), rlen, rcap)
+}
+
+fn word_scans() {
+    eq(_kr_thr_pop64(0), 0, 70)
+    eq(_kr_thr_pop64(0xFFFFFFFFFFFFFFFF), 64, 71)
+    eq(_kr_thr_pop64(0x8000000000000001), 2, 72)
+    eq(_kr_thr_pop64(0x5555555555555555), 32, 73)
+    memset(m, 0xFF, 128)
+    eq(_kr_thr_win_ncpu(m), 1024, 74)
+    memset(m, 0, 128)
+    eq(_kr_thr_win_any(m), 0, 75)
+    store64(m + 15 * 8, 0x8000000000000000)    // CPU 1023 alone
+    eq(_kr_thr_win_any(m), 1, 76)
+}
+
+fn two_call_read() {
+    // grow once: the records arrive on the third call, in the second block
+    u64 b = read_mode(1)
+    if b == 0 { die(80) }
+    eq(f_calls, 3, 81)
+    eq(f_allocs, 2, 82)
+    eq(f_frees, 1, 83)
+    eq(load64(rlen) & 0xFFFFFFFF, 48, 84)
+    // the second block: 196 rounded up to 200, plus 8 KiB of scratch behind
+    // the records, which starts 8-aligned
+    eq(f_last_n, 200 + 8192, 100)
+    eq(load64(rcap), 200, 85)
+    eq((b + load64(rcap)) % 8, 0, 101)
+    eq(f_len2, 100, 86)
+    if f_buf2 == 0 || f_buf2 == b { die(87) }
+    // grows on every call: a first call and three sized calls, then 0, every
+    // block freed
+    eq(read_mode(2), 0, 88)
+    eq(f_calls, 4, 89)
+    eq(f_allocs, 3, 90)
+    eq(f_frees, 3, 91)
+    // any error but 122: no allocation
+    eq(read_mode(3), 0, 92)
+    eq(f_calls + f_allocs, 1, 93)
+    // ERROR_INSUFFICIENT_BUFFER with a size of 0: no allocation
+    eq(read_mode(4), 0, 94)
+    eq(f_calls + f_allocs, 1, 95)
+    // the allocation fails: 0, one call, nothing to free
+    eq(read_mode(5), 0, 96)
+    eq(f_calls * 16 + f_frees, 16, 97)
+    // a grow, then ERROR_ACCESS_DENIED: the block is freed
+    eq(read_mode(6), 0, 98)
+    eq(f_allocs * 16 + f_frees, 17, 99)
+}
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn main() {
+    memset(buf, 0, 512)
+    u64 o = 0
+    o = o + core(o, 1, 0, 0x3)
+    o = o + core(o, 0, 0, 0xC)
+    store32(buf + o, 2)                 // a 24-byte cache record
+    store32(buf + o + 4, 24)
+    o = o + 24
+    o = o + core(o, 0, 1, 0x20)
+    u64 n = _kr_thr_win_map(buf, o, loc, on, vals)
+    eq(n, 5, 10)
+    eq(load64(on), 0x1F, 11)
+    eq(load64(loc + 3 * 8), 0x30000, 12)        // group 0, bit 3
+    eq(load64(loc + 4 * 8), 0x50001, 13)        // group 1, bit 5
+    eq(_kr_thr_win_loc(0x1234, 0x3F), 0x3F1234, 14)
+    eq(_kr_thr_win_ncpu(on), 5, 15)
+    eq(load64(vals), 1, 16)
+    eq(load64(vals + 4 * 8), 0, 17)
+    // a Size-0 record after them: the walk stops, same 5 CPUs
+    store32(buf + o, 0)
+    store32(buf + o + 4, 0)
+    eq(_kr_thr_win_map(buf, o + 48, loc, on, vals), 5, 18)
+    memset(m, 0, 128)
+    store64(m + 15 * 8, 0x8000000000000000)    // CPU 1023 alone
+    eq(_kr_thr_win_ncpu(m), 1, 19)
+    memset(typ, 0, 1024)
+    _kr_thr_classify_levels(typ, on, vals)
+    eq(load8(typ), THR_CORE_PERF, 20)
+    eq(load8(typ + 1), THR_CORE_PERF, 21)
+    eq(load8(typ + 2), THR_CORE_EFF, 22)
+    eq(load8(typ + 4), THR_CORE_EFF, 23)
+    // mask -> group affinity
+    one(2)
+    store64(m, load64(m) | 1)
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), 0, 30)
+    eq(load64(ga), 0x5, 31)
+    eq(load64(ga + 8), 0, 32)
+    one(4)
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), 0, 33)
+    eq(load64(ga), 0x20, 34)
+    eq(load64(ga + 8), 1, 35)
+    store64(m, 0x11)                    // CPUs 0 and 4: two groups
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), THR_EINVAL, 36)
+    one(5)                              // beyond the mapped CPUs
+    eq(_kr_thr_win_to_group(m, 128, n, loc, ga), THR_EINVAL, 37)
+    // group affinity -> mask
+    store64(ga, 0xFFFFFFFFFFFFFFFF)
+    store64(ga + 8, 0)
+    memset(m, 0xAB, 128)
+    _kr_thr_win_from_group(ga, n, loc, m, 128)
+    eq(load64(m), 0xF, 40)
+    eq(load64(m + 8), 0, 41)
+    store64(ga + 8, 1)
+    _kr_thr_win_from_group(ga, n, loc, m, 8)
+    eq(load64(m), 0x10, 42)
+    // processor number -> CPU
+    eq(_kr_thr_win_cpu_of(1, 5, n, loc), 4, 50)
+    eq(_kr_thr_win_cpu_of(0, 2, n, loc), 2, 51)
+    eq(_kr_thr_win_cpu_of(1, 0, n, loc), 0xFFFFFFFFFFFFFFFF, 52)
+    walk_guards()
+    word_scans()
+    two_call_read()
+    // GetLastError -> THR_E*
+    eq(_kr_thr_win_errno(87), THR_EINVAL, 60)
+    eq(_kr_thr_win_errno(5), THR_EPERM, 61)
+    eq(_kr_thr_win_errno(50), THR_ENOSYS, 62)
+    eq(_kr_thr_win_errno(6), THR_EINVAL, 63)
+    // provider W's TLS index encoding (FT-L2): 0 = none
+    eq(_kr_thr_win_idx_enc(0), 1, 110)
+    eq(_kr_thr_win_idx_enc(5), 6, 111)
+    eq(_kr_thr_win_idx_enc(0xFFFFFFFF), 0, 112)
+    eq(_kr_thr_win_idx_dec(_kr_thr_win_idx_enc(0)), 0, 113)
+    die(42)
+}

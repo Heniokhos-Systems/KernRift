@@ -1,0 +1,1741 @@
+// KernRift self-hosted compiler -- ARM32 (ARMv7-A A32, EABI5) IR backend
+//
+// Reads the shared IR (ir.kr) and emits little-endian ARMv7-A A32 machine
+// code for target_arch == 4 (--arch=arm32). Mirrors src/ir_riscv.kr.
+//
+// Register convention (AAPCS32 / EABI5):
+//   r0-r3   : argument / return registers (caller-saved)
+//   r4-r6, r8-r11 : 7 allocatable callee-saved registers (colours 0..6)
+//   r7      : scratch A32_T1 + Linux EABI5 syscall number register
+//   r12(ip) : scratch A32_T0
+//   r13(sp) : stack pointer (8-byte aligned)
+//   r14(lr) : link register
+//   r15(pc) : program counter (reads as current_insn + 8 in A32)
+
+static uint64 A32_R0  = 0
+static uint64 A32_R1  = 1
+static uint64 A32_R2  = 2
+static uint64 A32_R3  = 3
+static uint64 A32_T1  = 7     // scratch + Linux EABI5 syscall nr
+static uint64 A32_T0  = 12    // ip scratch
+static uint64 A32_SP  = 13
+static uint64 A32_LR  = 14
+static uint64 A32_PC  = 15
+
+static uint64 A32_COND_EQ = 0
+static uint64 A32_COND_NE = 1
+static uint64 A32_COND_HS = 2   // unsigned >=
+static uint64 A32_COND_LO = 3   // unsigned <
+static uint64 A32_COND_HI = 8   // unsigned >
+static uint64 A32_COND_LS = 9   // unsigned <=
+static uint64 A32_COND_GE = 10  // signed >=
+static uint64 A32_COND_LT = 11  // signed <
+static uint64 A32_COND_GT = 12  // signed >
+static uint64 A32_COND_LE = 13  // signed <=
+static uint64 A32_COND_AL = 14
+
+static uint64 A32_OVERFLOW_RESERVE = 64  // outgoing args 4..19 (16 * 4 bytes)
+static uint64 A32_SCRATCH_SIZE     = 32
+static uint64 ir_a32_scratch_off   = 0
+
+// Linux ARM EABI5 syscall numbers
+static uint64 A32_LINUX_EXIT_GROUP = 248
+
+fn a32_err(uint64 msg) {
+    write(2, msg, str_len(msg))
+    fatal_exit()
+}
+
+fn a32_nyi_op(uint64 op) {
+    write(2, "error: arm32: unimplemented IR opcode ", 38)
+    uint8[32] nb
+    uint64 nl = fmt_uint(nb, op)
+    write(2, nb, nl)
+    write(2, "\n", 1)
+    fatal_exit()
+}
+
+// ---------------------------------------------------------------------------
+// Register allocator setup (7 callee-saved GPRs: r4,r5,r6,r8,r9,r10,r11)
+// ---------------------------------------------------------------------------
+
+fn a32_reg_for_color(uint64 color) -> uint64 {
+    if color == 0 { return 4 }
+    if color == 1 { return 5 }
+    if color == 2 { return 6 }
+    if color == 3 { return 8 }
+    if color == 4 { return 9 }
+    if color == 5 { return 10 }
+    return 11
+}
+
+fn ir_regalloc_init_arm32() {
+    IR_NUM_REGS = 7
+    ir_phys_regs_ensure()
+    uint64 i = 0
+    while i < 7 {
+        uint64 slot = ir_phys_regs + i * 8
+        uint64 r = a32_reg_for_color(i)
+        unsafe { *(slot as uint64) = r }
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base A32 (ARMv7-A) instruction encoders
+// ---------------------------------------------------------------------------
+
+fn a32_movw_word(uint64 rd, uint64 imm16) -> uint64 {
+    uint64 v = imm16 & 0xFFFF
+    return 0xE3000000 | (((v >> 12) & 0xF) << 16) | ((rd & 0xF) << 12) | (v & 0xFFF)
+}
+
+fn a32_movt_word(uint64 rd, uint64 imm16) -> uint64 {
+    uint64 v = imm16 & 0xFFFF
+    return 0xE3400000 | (((v >> 12) & 0xF) << 16) | ((rd & 0xF) << 12) | (v & 0xFFF)
+}
+
+fn a32_movw(uint64 rd, uint64 imm16) { emit_u32_le(a32_movw_word(rd, imm16)) }
+fn a32_movt(uint64 rd, uint64 imm16) { emit_u32_le(a32_movt_word(rd, imm16)) }
+
+fn a32_li(uint64 rd, uint64 val) {
+    uint64 v = val & 0xFFFFFFFF
+    a32_movw(rd, v & 0xFFFF)
+    uint64 hi = (v >> 16) & 0xFFFF
+    if hi != 0 {
+        a32_movt(rd, hi)
+    }
+}
+
+fn a32_mov(uint64 rd, uint64 rm) {
+    if rd == rm { return }
+    emit_u32_le(0xE1A00000 | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_mov_cond_imm8(uint64 cond, uint64 rd, uint64 imm8) {
+    emit_u32_le(((cond & 0xF) << 28) | 0x03A00000 | ((rd & 0xF) << 12) | (imm8 & 0xFF))
+}
+
+fn a32_add_reg(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE0800000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_sub_reg(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE0400000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_and_reg(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE0000000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_orr_reg(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE1800000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_eor_reg(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE0200000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (rm & 0xF))
+}
+
+fn a32_lsl_reg(uint64 rd, uint64 rm, uint64 rs) {
+    emit_u32_le(0xE1A00010 | ((rd & 0xF) << 12) | ((rs & 0xF) << 8) | (rm & 0xF))
+}
+
+fn a32_lsr_reg(uint64 rd, uint64 rm, uint64 rs) {
+    emit_u32_le(0xE1A00030 | ((rd & 0xF) << 12) | ((rs & 0xF) << 8) | (rm & 0xF))
+}
+
+fn a32_asr_reg(uint64 rd, uint64 rm, uint64 rs) {
+    emit_u32_le(0xE1A00050 | ((rd & 0xF) << 12) | ((rs & 0xF) << 8) | (rm & 0xF))
+}
+
+fn a32_ror_reg(uint64 rd, uint64 rm, uint64 rs) {
+    emit_u32_le(0xE1A00070 | ((rd & 0xF) << 12) | ((rs & 0xF) << 8) | (rm & 0xF))
+}
+
+fn a32_lsl_imm(uint64 rd, uint64 rm, uint64 sh) {
+    uint64 s = sh & 31
+    if s == 0 { a32_mov(rd, rm); return }
+    emit_u32_le(0xE1A00000 | ((rd & 0xF) << 12) | (s << 7) | (rm & 0xF))
+}
+
+fn a32_lsr_imm(uint64 rd, uint64 rm, uint64 sh) {
+    uint64 s = sh & 31
+    if s == 0 { a32_mov(rd, rm); return }
+    emit_u32_le(0xE1A00020 | ((rd & 0xF) << 12) | (s << 7) | (rm & 0xF))
+}
+
+fn a32_asr_imm(uint64 rd, uint64 rm, uint64 sh) {
+    uint64 s = sh & 31
+    if s == 0 { a32_mov(rd, rm); return }
+    emit_u32_le(0xE1A00040 | ((rd & 0xF) << 12) | (s << 7) | (rm & 0xF))
+}
+
+fn a32_mul(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE0000090 | ((rd & 0xF) << 16) | ((rm & 0xF) << 8) | (rn & 0xF))
+}
+
+fn a32_mls(uint64 rd, uint64 rn, uint64 rm, uint64 ra) {
+    emit_u32_le(0xE0600090 | ((rd & 0xF) << 16) | ((ra & 0xF) << 12) | ((rm & 0xF) << 8) | (rn & 0xF))
+}
+
+fn a32_sdiv(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE710F010 | ((rd & 0xF) << 16) | ((rm & 0xF) << 8) | (rn & 0xF))
+}
+
+fn a32_udiv(uint64 rd, uint64 rn, uint64 rm) {
+    emit_u32_le(0xE730F010 | ((rd & 0xF) << 16) | ((rm & 0xF) << 8) | (rn & 0xF))
+}
+
+fn a32_cmp_reg(uint64 rn, uint64 rm) {
+    emit_u32_le(0xE1500000 | ((rn & 0xF) << 16) | (rm & 0xF))
+}
+
+fn a32_cmp_imm8(uint64 rn, uint64 imm8) {
+    emit_u32_le(0xE3500000 | ((rn & 0xF) << 16) | (imm8 & 0xFF))
+}
+
+fn a32_add_imm8(uint64 rd, uint64 rn, uint64 imm8) {
+    emit_u32_le(0xE2800000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (imm8 & 0xFF))
+}
+
+fn a32_sub_imm8(uint64 rd, uint64 rn, uint64 imm8) {
+    emit_u32_le(0xE2400000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | (imm8 & 0xFF))
+}
+
+fn a32_b_word(uint64 cond, uint64 disp) -> uint64 {
+    // A32 B/B<cond>: target = pc + 8 + (sign_ext(imm24) << 2)
+    uint64 rel = (disp - 8) >> 2
+    return ((cond & 0xF) << 28) | 0x0A000000 | (rel & 0x00FFFFFF)
+}
+
+fn a32_bl_word(uint64 disp) -> uint64 {
+    uint64 rel = (disp - 8) >> 2
+    return 0xEB000000 | (rel & 0x00FFFFFF)
+}
+
+fn a32_b(uint64 disp) { emit_u32_le(a32_b_word(A32_COND_AL, disp)) }
+fn a32_bcond(uint64 cond, uint64 disp) { emit_u32_le(a32_b_word(cond, disp)) }
+fn a32_bl(uint64 disp) { emit_u32_le(a32_bl_word(disp)) }
+fn a32_blx(uint64 rm) { emit_u32_le(0xE12FFF30 | (rm & 0xF)) }
+fn a32_bx(uint64 rm) { emit_u32_le(0xE12FFF10 | (rm & 0xF)) }
+fn a32_svc0() { emit_u32_le(0xEF000000) }
+
+// Loads / stores with unsigned 12-bit offset
+fn a32_ldr_u12(uint64 rt, uint64 rn, uint64 off) {
+    emit_u32_le(0xE5900000 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12) | (off & 0xFFF))
+}
+
+fn a32_str_u12(uint64 rt, uint64 rn, uint64 off) {
+    emit_u32_le(0xE5800000 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12) | (off & 0xFFF))
+}
+
+fn a32_ldrb_u12(uint64 rt, uint64 rn, uint64 off) {
+    emit_u32_le(0xE5D00000 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12) | (off & 0xFFF))
+}
+
+fn a32_strb_u12(uint64 rt, uint64 rn, uint64 off) {
+    emit_u32_le(0xE5C00000 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12) | (off & 0xFFF))
+}
+
+fn a32_ldrh_0(uint64 rt, uint64 rn) {
+    emit_u32_le(0xE1D000B0 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12))
+}
+
+fn a32_strh_0(uint64 rt, uint64 rn) {
+    emit_u32_le(0xE1C000B0 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12))
+}
+
+fn a32_ldrsb_0(uint64 rt, uint64 rn) {
+    emit_u32_le(0xE1D000D0 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12))
+}
+
+fn a32_ldrsh_0(uint64 rt, uint64 rn) {
+    emit_u32_le(0xE1D000F0 | ((rn & 0xF) << 16) | ((rt & 0xF) << 12))
+}
+
+// Arbitrary-offset SP helpers (uses A32_T0 = r12 when offset > 4095 or > 255)
+fn a32_sp_sub(uint64 n) {
+    if n == 0 { return }
+    if n <= 255 {
+        a32_sub_imm8(A32_SP, A32_SP, n)
+        return
+    }
+    a32_li(A32_T0, n)
+    a32_sub_reg(A32_SP, A32_SP, A32_T0)
+}
+
+fn a32_sp_add(uint64 n) {
+    if n == 0 { return }
+    if n <= 255 {
+        a32_add_imm8(A32_SP, A32_SP, n)
+        return
+    }
+    a32_li(A32_T0, n)
+    a32_add_reg(A32_SP, A32_SP, A32_T0)
+}
+
+fn a32_add_sp_off(uint64 rd, uint64 off) {
+    if off == 0 { a32_mov(rd, A32_SP); return }
+    if off <= 255 {
+        a32_add_imm8(rd, A32_SP, off)
+        return
+    }
+    a32_li(rd, off)
+    a32_add_reg(rd, A32_SP, rd)
+}
+
+fn a32_ldr_sp(uint64 rt, uint64 off) {
+    if off <= 4095 {
+        a32_ldr_u12(rt, A32_SP, off)
+        return
+    }
+    a32_li(rt, off)
+    a32_add_reg(rt, A32_SP, rt)
+    a32_ldr_u12(rt, rt, 0)
+}
+
+fn a32_str_sp(uint64 rt, uint64 off) {
+    if off <= 4095 {
+        a32_str_u12(rt, A32_SP, off)
+        return
+    }
+    uint64 scratch = A32_T0
+    if rt == A32_T0 { scratch = A32_T1 }
+    a32_li(scratch, off)
+    a32_add_reg(scratch, A32_SP, scratch)
+    a32_str_u12(rt, scratch, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Spill slot helpers
+// ---------------------------------------------------------------------------
+
+fn a32_spill_offset(uint64 vreg) -> uint64 {
+    return A32_OVERFLOW_RESERVE + (vreg - 1) * 4
+}
+
+fn a32_resolve_src(uint64 vreg, uint64 scratch) -> uint64 {
+    uint64 r = ir_get_phys_reg(vreg)
+    if r != 0xFFFFFFFF { return r }
+    a32_ldr_sp(scratch, a32_spill_offset(vreg))
+    return scratch
+}
+
+fn a32_store_spill(uint64 reg, uint64 vreg) {
+    a32_str_sp(reg, a32_spill_offset(vreg))
+}
+
+// ---------------------------------------------------------------------------
+// PC-relative address materialization (12 bytes, position-independent):
+//   site+0: movw rd, #(delta & 0xFFFF)
+//   site+4: movt rd, #((delta >> 16) & 0xFFFF)
+//   site+8: add  rd, pc, rd        ; pc = site + 16, so delta = target - (site + 16)
+// table_sel: 0 = str_fixups, 1 = static_fixups, 2 = fnaddr_fixups
+// ---------------------------------------------------------------------------
+
+fn a32_emit_pcrel_triple(uint64 rd, uint64 table_sel, uint64 payload) {
+    uint64 site = out_len
+    a32_movw(rd, 0)
+    a32_movt(rd, 0)
+    a32_add_reg(rd, A32_PC, rd)
+    if table_sel == 0 {
+        str_fixups_ensure()
+        uint64 ep = str_fixups + str_fixup_count * 8
+        uint32 s32 = site
+        uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        str_fixup_count = str_fixup_count + 1
+    } else if table_sel == 1 {
+        static_fixups_ensure()
+        uint64 ep = static_fixups + static_fixup_count * 8
+        uint32 s32 = site
+        uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        static_fixup_count = static_fixup_count + 1
+    } else {
+        fnaddr_fixups_ensure()
+        uint64 ep = fnaddr_fixup_table + fnaddr_fixup_count * 8
+        uint32 s32 = site
+        uint32 p32 = payload
+        unsafe { *(ep as uint32) = s32 }
+        unsafe { *((ep + 4) as uint32) = p32 }
+        fnaddr_fixup_count = fnaddr_fixup_count + 1
+    }
+}
+
+fn a32_patch_pcrel_triple(uint64 site, uint64 target) {
+    uint32 old_movw = 0
+    unsafe { *((out_buf + site) as uint32) -> old_movw }
+    uint64 rd = (old_movw >> 12) & 0xF
+    uint64 delta = (target - (site + 16)) & 0xFFFFFFFF
+    patch_u32(site, a32_movw_word(rd, delta & 0xFFFF))
+    patch_u32(site + 4, a32_movt_word(rd, (delta >> 16) & 0xFFFF))
+}
+
+// ---------------------------------------------------------------------------
+// ARM32 Linux EABI5 syscall number mapping (from abstract x86_64 numbers)
+// ---------------------------------------------------------------------------
+
+fn ir_arm32_syscall_nr(uint64 abstract_nr) -> uint64 {
+    if abstract_nr == 231 { return A32_LINUX_EXIT_GROUP } // exit_group (248)
+    if abstract_nr == 60  { return 1 }                    // exit
+    if abstract_nr == 0   { return 3 }                    // read
+    if abstract_nr == 1   { return 4 }                    // write
+    if abstract_nr == 2   { return 322 }                  // open -> openat
+    if abstract_nr == 3   { return 6 }                    // close
+    if abstract_nr == 8   { return 19 }                   // lseek
+    if abstract_nr == 9   { return 192 }                  // mmap -> mmap2
+    if abstract_nr == 11  { return 91 }                   // munmap
+    if abstract_nr == 59  { return 11 }                   // execve
+    if abstract_nr == 228 { return 263 }                  // clock_gettime
+    if abstract_nr == 15  { return 333 }                  // chmod -> fchmodat
+    if abstract_nr == 90  { return 333 }                  // fchmod -> fchmodat
+    if abstract_nr == 257 { return 322 }                  // openat
+    return abstract_nr
+}
+
+// ---------------------------------------------------------------------------
+// Inline asm hex-word passthrough ("0xXXXXXXXX")
+// ---------------------------------------------------------------------------
+
+fn a32_reg_try(uint64 name_tok) -> uint64 {
+    if tok_matches(name_tok, "r0", 2) != 0 { return 0 }
+    if tok_matches(name_tok, "r1", 2) != 0 { return 1 }
+    if tok_matches(name_tok, "r2", 2) != 0 { return 2 }
+    if tok_matches(name_tok, "r3", 2) != 0 { return 3 }
+    if tok_matches(name_tok, "r4", 2) != 0 { return 4 }
+    if tok_matches(name_tok, "r5", 2) != 0 { return 5 }
+    if tok_matches(name_tok, "r6", 2) != 0 { return 6 }
+    if tok_matches(name_tok, "r7", 2) != 0 { return 7 }
+    if tok_matches(name_tok, "r8", 2) != 0 { return 8 }
+    if tok_matches(name_tok, "r9", 2) != 0 { return 9 }
+    if tok_matches(name_tok, "r10", 3) != 0 { return 10 }
+    if tok_matches(name_tok, "r11", 3) != 0 || tok_matches(name_tok, "fp", 2) != 0 { return 11 }
+    if tok_matches(name_tok, "r12", 3) != 0 || tok_matches(name_tok, "ip", 2) != 0 { return 12 }
+    if tok_matches(name_tok, "r13", 3) != 0 || tok_matches(name_tok, "sp", 2) != 0 { return 13 }
+    if tok_matches(name_tok, "r14", 3) != 0 || tok_matches(name_tok, "lr", 2) != 0 { return 14 }
+    if tok_matches(name_tok, "r15", 3) != 0 || tok_matches(name_tok, "pc", 2) != 0 { return 15 }
+    return 0xFFFF
+}
+
+fn asm_emit_a32(uint64 str_tok) {
+    uint64 ts = tok_text_start(str_tok)
+    uint64 tl = tok_text_len(str_tok)
+    if tl < 4 { return }
+    uint64 p = ts + 1
+    uint64 end = ts + tl - 1
+    while p < end {
+        uint8 ch = 0
+        unsafe { *((cg_source + p) as uint8) -> ch }
+        if ch == 32 || ch == 9 { p = p + 1; continue }
+        if p + 2 <= end && ch == 48 {
+            uint8 ch1 = 0
+            unsafe { *((cg_source + p + 1) as uint8) -> ch1 }
+            if ch1 == 120 || ch1 == 88 {
+                p = p + 2
+                uint64 val = 0
+                while p < end {
+                    uint8 d = 0
+                    unsafe { *((cg_source + p) as uint8) -> d }
+                    if d >= 48 && d <= 57 { val = (val << 4) | (d - 48); p = p + 1 }
+                    else if d >= 97 && d <= 102 { val = (val << 4) | (d - 87); p = p + 1 }
+                    else if d >= 65 && d <= 70 { val = (val << 4) | (d - 55); p = p + 1 }
+                    else { break }
+                }
+                emit_u32_le(val)
+                continue
+            }
+        }
+        p = p + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-instruction IR emitter
+// ---------------------------------------------------------------------------
+
+fn ir_emit_arm32_insn(uint64 ii) {
+    uint64 op = ir_insn_opcode(ii)
+    if op == 0 { return }
+    uint64 dest_v = ir_insn_dest(ii)
+    uint64 s1_v = ir_insn_src1(ii)
+    uint64 s2_v = ir_insn_src2(ii)
+    uint64 imm = ir_insn_imm(ii)
+
+    uint64 ir_src_tok = ir_insn_src_tok_at(ii)
+    if ir_src_tok != 0 { line_table_record(ir_src_tok) }
+
+    uint64 dst_r = 0xFFFFFFFF
+    if op != 31 && op != 94 { dst_r = ir_get_phys_reg(dest_v) }
+
+    // ----- IR_CONST (1) -----
+    if op == 1 {
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, imm & 0xFFFFFFFF)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- Reg-reg ALU: ADD(2) SUB(3) AND(7) OR(8) XOR(9) SHL(10) SHR(11) SAR(134) -----
+    if op == 2 || op == 3 || op == 7 || op == 8 || op == 9 || op == 10 || op == 11 || op == 134 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if op == 2   { a32_add_reg(d, a_reg, b_reg) }
+        if op == 3   { a32_sub_reg(d, a_reg, b_reg) }
+        if op == 7   { a32_and_reg(d, a_reg, b_reg) }
+        if op == 8   { a32_orr_reg(d, a_reg, b_reg) }
+        if op == 9   { a32_eor_reg(d, a_reg, b_reg) }
+        if op == 10  { a32_lsl_reg(d, a_reg, b_reg) }
+        if op == 11  { a32_lsr_reg(d, a_reg, b_reg) }
+        if op == 134 { a32_asr_reg(d, a_reg, b_reg) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- MUL(4) UDIV(5) UMOD(6) SDIV(132) SMOD(133) -----
+    if op == 4 || op == 5 || op == 6 || op == 132 || op == 133 || op == 149 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if op == 4 {
+            a32_mul(d, a_reg, b_reg)
+        } else if op == 149 {
+            // UMULL RdLo(r0), RdHi(d), Rn(a), Rm(b)
+            emit_u32_le(0xE0800090 | ((d & 15) << 16) | (A32_R0 << 12) | ((b_reg & 15) << 8) | (a_reg & 15))
+        } else if op == 5 {
+            a32_udiv(d, a_reg, b_reg)
+        } else if op == 132 {
+            a32_sdiv(d, a_reg, b_reg)
+        } else if op == 6 {
+            // umod: q = udiv(a, b); d = a - q * b (mls)
+            a32_udiv(A32_R0, a_reg, b_reg)
+            a32_mls(d, A32_R0, b_reg, a_reg)
+        } else {
+            // smod: q = sdiv(a, b); d = a - q * b (mls)
+            a32_sdiv(A32_R0, a_reg, b_reg)
+            a32_mls(d, A32_R0, b_reg, a_reg)
+        }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- ADD_IMM(135) SUB_IMM(136) -----
+    if op == 135 || op == 136 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        uint64 v = imm & 0xFFFFFFFF
+        if v <= 255 {
+            if op == 135 { a32_add_imm8(d, a_reg, v) }
+            else { a32_sub_imm8(d, a_reg, v) }
+        } else {
+            a32_li(A32_T1, v)
+            if op == 135 { a32_add_reg(d, a_reg, A32_T1) }
+            else { a32_sub_reg(d, a_reg, A32_T1) }
+        }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- AND_IMM(140) OR_IMM(141) XOR_IMM(142) -----
+    if op == 140 || op == 141 || op == 142 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(A32_T1, imm & 0xFFFFFFFF)
+        if op == 140 { a32_and_reg(d, a_reg, A32_T1) }
+        if op == 141 { a32_orr_reg(d, a_reg, A32_T1) }
+        if op == 142 { a32_eor_reg(d, a_reg, A32_T1) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- SHL_IMM(143) SHR_IMM(144) SAR_IMM(145) -----
+    if op == 143 || op == 144 || op == 145 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if op == 143 { a32_lsl_imm(d, a_reg, imm) }
+        if op == 144 { a32_lsr_imm(d, a_reg, imm) }
+        if op == 145 { a32_asr_imm(d, a_reg, imm) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- Unary NEG(12) NOT(13) -----
+    if op == 12 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xE2600000 | ((a_reg & 0xF) << 16) | ((d & 0xF) << 12)) // rsb d, a, #0
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+    if op == 13 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xE1E00000 | ((d & 0xF) << 12) | (a_reg & 0xF)) // mvn d, a
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- Comparisons: 14..19 (EQ,NE,ULT,ULE,UGT,UGE), 120..123 (SLT,SLE,SGT,SGE) -----
+    uint64 is_cmp = 0
+    if op >= 14 && op <= 19 { is_cmp = 1 }
+    if op >= 120 && op <= 123 { is_cmp = 1 }
+    if is_cmp != 0 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_cmp_reg(a_reg, b_reg)
+        uint64 cond = A32_COND_EQ
+        if op == 15  { cond = A32_COND_NE }
+        if op == 16  { cond = A32_COND_LO }
+        if op == 17  { cond = A32_COND_LS }
+        if op == 18  { cond = A32_COND_HI }
+        if op == 19  { cond = A32_COND_HS }
+        if op == 120 { cond = A32_COND_LT }
+        if op == 121 { cond = A32_COND_LE }
+        if op == 122 { cond = A32_COND_GT }
+        if op == 123 { cond = A32_COND_GE }
+        a32_mov_cond_imm8(A32_COND_AL, d, 0)
+        a32_mov_cond_imm8(cond, d, 1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- VFPv3 f32 arithmetic: FADD(20) FSUB(21) FMUL(22) FDIV(23) -----
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        emit_u32_le(0xEE000A90 | ((b_reg & 0xF) << 12)) // vmov s1, b_reg
+        if op == 20 { emit_u32_le(0xEE300A20) }         // vadd.f32 s0, s0, s1
+        if op == 21 { emit_u32_le(0xEE300A60) }         // vsub.f32 s0, s0, s1
+        if op == 22 { emit_u32_le(0xEE200A20) }         // vmul.f32 s0, s0, s1
+        if op == 23 { emit_u32_le(0xEE800A20) }         // vdiv.f32 s0, s0, s1
+        emit_u32_le(0xEE100A10 | ((d & 0xF) << 12))     // vmov d, s0
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- VFPv3 f32 comparisons: EQ(24) LT(25) NE(99) LE(100) GT(101) GE(102) -----
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 b_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        emit_u32_le(0xEE000A90 | ((b_reg & 0xF) << 12)) // vmov s1, b_reg
+        emit_u32_le(0xEEB40A60)                         // vcmp.f32 s0, s1
+        emit_u32_le(0xEEF1FA10)                         // vmrs APSR_nzcv, fpscr
+        uint64 cond = A32_COND_EQ
+        if op == 99  { cond = A32_COND_NE }
+        if op == 25  { cond = 4 }                       // MI (ordered <)
+        if op == 100 { cond = A32_COND_LS }             // LS (ordered <=)
+        if op == 101 { cond = A32_COND_GT }             // GT (ordered >)
+        if op == 102 { cond = A32_COND_GE }             // GE (ordered >=)
+        a32_mov_cond_imm8(A32_COND_AL, d, 0)
+        a32_mov_cond_imm8(cond, d, 1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- F32TOF64(103) / F64TOF32(104): 32-bit float representation passthrough -----
+    if op == 103 || op == 104 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, a_reg)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- VFPv3 f32 conversions & sqrt: ITOF(26)/ITOF32(107), FTOI(27)/FTOI32(108), FSQRT32(118) -----
+    if op == 26 || op == 27 || op == 107 || op == 108 || op == 118 {
+        uint64 a_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        emit_u32_le(0xEE000A10 | ((a_reg & 0xF) << 12)) // vmov s0, a_reg
+        if op == 26 || op == 107 { emit_u32_le(0xEEB80AC0) } // vcvt.f32.s32 s0, s0
+        if op == 27 || op == 108 { emit_u32_le(0xEEBD0AC0) } // vcvt.s32.f32 s0, s0
+        if op == 118 { emit_u32_le(0xEEB10AC0) }             // vsqrt.f32 s0, s0
+        emit_u32_le(0xEE100A10 | ((d & 0xF) << 12))          // vmov d, s0
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_LOAD (30) & IR_VLOAD (95) -----
+    if op == 30 || op == 95 {
+        uint64 width = imm
+        if op == 30 && width == 0 && s2_v != 0 { width = s2_v }
+        if width == 8 { a32_err("error: arm32: 64-bit load not supported\n") }
+        uint64 addr_reg = a32_resolve_src(s1_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if width == 1 { a32_ldrb_u12(d, addr_reg, 0) }
+        else if width == 2 { a32_ldrh_0(d, addr_reg) }
+        else if width == (1 | IR_LOAD_SX) { a32_ldrsb_0(d, addr_reg) }
+        else if width == (2 | IR_LOAD_SX) { a32_ldrsh_0(d, addr_reg) }
+        else { a32_ldr_u12(d, addr_reg, 0) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_STORE (31) & IR_VSTORE (94) -----
+    if op == 31 || op == 94 {
+        uint64 width = dest_v
+        if width == 8 { a32_err("error: arm32: 64-bit store not supported\n") }
+        uint64 addr_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 val_reg = a32_resolve_src(s2_v, A32_T1)
+        if width == 1 { a32_strb_u12(val_reg, addr_reg, 0) }
+        else if width == 2 { a32_strh_0(val_reg, addr_reg) }
+        else { a32_str_u12(val_reg, addr_reg, 0) }
+        return
+    }
+
+    // ----- IR_STACK_ADDR (32) -----
+    if op == 32 {
+        uint64 base_off = A32_OVERFLOW_RESERVE + ir_spill_count * 4 + imm
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_add_sp_off(d, base_off)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_COPY (61) -----
+    if op == 61 {
+        if s1_v != 0 {
+            uint64 src_reg = a32_resolve_src(s1_v, A32_T0)
+            if dst_r != 0xFFFFFFFF {
+                a32_mov(dst_r, src_reg)
+            } else {
+                if src_reg != A32_T0 { a32_mov(A32_T0, src_reg) }
+                a32_store_spill(A32_T0, dest_v)
+            }
+        } else if imm < 4 {
+            uint64 pr = imm
+            if dst_r != 0xFFFFFFFF {
+                a32_mov(dst_r, pr)
+            } else {
+                a32_store_spill(pr, dest_v)
+            }
+        } else if imm >= 100 {
+            uint64 phys_src = imm - 100
+            if dst_r != 0xFFFFFFFF {
+                a32_mov(dst_r, phys_src)
+            } else {
+                a32_store_spill(phys_src, dest_v)
+            }
+        } else {
+            // Overflow param (4..99) from caller's frame at [SP + ir_frame_size + (imm-4)*4]
+            uint64 overflow_off = ir_frame_size + (imm - 4) * 4
+            uint64 d = dst_r
+            if d == 0xFFFFFFFF { d = A32_T0 }
+            a32_ldr_sp(d, overflow_off)
+            if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        }
+        return
+    }
+
+    // ----- IR_RET (42) -----
+    if op == 42 {
+        uint64 ret_r = a32_resolve_src(s1_v, A32_T0)
+        if ret_r != A32_R0 { a32_mov(A32_R0, ret_r) }
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        a32_b(8) // placeholder, patched to epilogue
+        return
+    }
+
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (r0, r1[, r2]) -----
+    if op == 82 || op == 83 {
+        uint64 r0_src = a32_resolve_src(s1_v, A32_R0)
+        if r0_src != A32_R0 { a32_mov(A32_R0, r0_src) }
+        uint64 r1_src = a32_resolve_src(s2_v, A32_R1)
+        if r1_src != A32_R1 { a32_mov(A32_R1, r1_src) }
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r2_src = a32_resolve_src(imm, A32_R2)
+            if r2_src != A32_R2 { a32_mov(A32_R2, r2_src) }
+        }
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        a32_b(8)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in r1/r2 -----
+    if op == 80 || op == 81 {
+        uint64 src_r = A32_R1
+        if op == 81 { src_r = A32_R2 }
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, src_r) }
+        else if dest_v != 0 { a32_store_spill(src_r, dest_v) }
+        return
+    }
+
+    // ----- IR_RET_VOID (43) -----
+    if op == 43 {
+        a32_li(A32_R0, 0)
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        a32_b(8) // placeholder, patched to epilogue
+        return
+    }
+
+    // ----- IR_ARG (51): r0-r3 for 0..3, stack [SP+(imm-4)*4] for 4..99, phys for >=100 -----
+    if op == 51 {
+        if imm < 4 {
+            uint64 src_reg = a32_resolve_src(s1_v, A32_T0)
+            a32_mov(imm, src_reg)
+        } else if imm >= 100 {
+            uint64 phys_target = imm - 100
+            uint64 src_reg = a32_resolve_src(s1_v, phys_target)
+            if src_reg != phys_target { a32_mov(phys_target, src_reg) }
+        } else {
+            uint64 oi = imm - 4
+            if oi >= 16 { a32_err("error: arm32: overflow args > 16\n") }
+            uint64 src_reg = a32_resolve_src(s1_v, A32_T0)
+            a32_str_u12(src_reg, A32_SP, oi * 4)
+        }
+        return
+    }
+
+    // ----- IR_CALL (50) -----
+    if op == 50 {
+        uint64 call_patch = out_len
+        uint64 ext_idx_a32 = extern_fn_lookup(imm)
+        if ext_idx_a32 != 0xFFFFFFFF && (cg_emit_mode == 3 || cg_emit_mode == 5) {
+            // Relocatable .o: ARM REL R_ARM_CALL (28) addend = -8 -> 0xEBFFFFFE
+            // (--emit=asm too, #554: the listing shows the object's bytes)
+            emit_u32_le(0xEBFFFFFE)
+            extern_call_record(call_patch, ext_idx_a32)
+            ir_overflow_arg_count = 0
+            if dst_r != 0xFFFFFFFF {
+                if dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+            } else {
+                a32_store_spill(A32_R0, dest_v)
+            }
+            return
+        }
+        a32_bl(8) // placeholder, patched by resolve_fixups_arm32
+        fixup_table_ensure()
+        uint64 fentry = fixup_table + fixup_count * 8
+        uint32 fo = call_patch
+        uint32 ct = imm
+        unsafe { *(fentry as uint32) = fo }
+        unsafe { *((fentry + 4) as uint32) = ct }
+        fixup_count = fixup_count + 1
+        ir_overflow_arg_count = 0
+        if dst_r != 0xFFFFFFFF {
+            if dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+        } else {
+            a32_store_spill(A32_R0, dest_v)
+        }
+        return
+    }
+
+    // ----- IR_CALL_IND (87) -----
+    if op == 87 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        a32_blx(ptr_r)
+        if dst_r != 0xFFFFFFFF {
+            if dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+        } else {
+            a32_store_spill(A32_R0, dest_v)
+        }
+        return
+    }
+
+    // ----- IR_STR_CONST (79) -----
+    if op == 79 {
+        uint64 rd = dst_r
+        if rd == 0xFFFFFFFF { rd = A32_T0 }
+        a32_emit_pcrel_triple(rd, 0, imm)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(rd, dest_v) }
+        return
+    }
+
+    // ----- IR_STATIC_ADDR (84) -----
+    if op == 84 {
+        uint64 rd = dst_r
+        if rd == 0xFFFFFFFF { rd = A32_T0 }
+        a32_emit_pcrel_triple(rd, 1, imm)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(rd, dest_v) }
+        return
+    }
+
+    // ----- IR_STATIC_LOAD (77) -----
+    if op == 77 {
+        a32_emit_pcrel_triple(A32_T1, 1, imm)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_ldr_u12(d, A32_T1, 0)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_STATIC_STORE (78) -----
+    if op == 78 {
+        uint64 val_reg = a32_resolve_src(s1_v, A32_T0)
+        a32_emit_pcrel_triple(A32_T1, 1, imm)
+        a32_str_u12(val_reg, A32_T1, 0)
+        return
+    }
+
+    // ----- IR_FN_ADDR (86) -----
+    if op == 86 {
+        uint64 rd = dst_r
+        if rd == 0xFFFFFFFF { rd = A32_T0 }
+        a32_emit_pcrel_triple(rd, 2, imm)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(rd, dest_v) }
+        return
+    }
+
+    // ----- IR_STRLEN (73) -----
+    if op == 73 {
+        uint64 sl_str = a32_resolve_src(s1_v, A32_T0)
+        a32_mov(A32_R0, sl_str)
+        a32_mov(A32_R1, sl_str)
+        uint64 loop_start = out_len
+        a32_ldrb_u12(A32_R2, A32_R0, 0)
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 beq_site = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_b(loop_start - out_len)
+        patch_u32(beq_site, a32_b_word(A32_COND_EQ, out_len - beq_site))
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_sub_reg(d, A32_R0, A32_R1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_STR_EQ (75): NUL-terminated string equality -----
+    if op == 75 {
+        uint64 se_a = a32_resolve_src(s1_v, A32_T0)
+        uint64 se_b = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, se_a)
+        a32_mov(A32_R1, se_b)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        uint64 se_loop = out_len
+        a32_ldrb_u12(A32_R2, A32_R0, 0)
+        a32_ldrb_u12(A32_R3, A32_R1, 0)
+        a32_cmp_reg(A32_R2, A32_R3)
+        uint64 se_ne = out_len
+        a32_bcond(A32_COND_NE, 8)
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 se_eq = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_add_imm8(A32_R1, A32_R1, 1)
+        a32_b(se_loop - out_len)
+        patch_u32(se_ne, a32_b_word(A32_COND_NE, out_len - se_ne))
+        a32_li(d, 0)
+        uint64 se_done = out_len
+        a32_b(8)
+        patch_u32(se_eq, a32_b_word(A32_COND_EQ, out_len - se_eq))
+        a32_li(d, 1)
+        patch_u32(se_done, a32_b_word(A32_COND_AL, out_len - se_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMCMP (88): fixed-length byte compare (imm = literal byte len) -----
+    if op == 88 {
+        uint64 mc_a = a32_resolve_src(s1_v, A32_T0)
+        uint64 mc_b = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, mc_a)
+        a32_mov(A32_R1, mc_b)
+        a32_li(A32_R2, imm)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 1)
+        uint64 cmp_loop = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 cmp_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_ldrb_u12(A32_R3, A32_R0, 0)
+        a32_ldrb_u12(A32_T1, A32_R1, 0)
+        a32_cmp_reg(A32_R3, A32_T1)
+        uint64 cmp_ne = out_len
+        a32_bcond(A32_COND_NE, 8)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_add_imm8(A32_R1, A32_R1, 1)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_b(cmp_loop - out_len)
+        patch_u32(cmp_ne, a32_b_word(A32_COND_NE, out_len - cmp_ne))
+        a32_li(d, 0)
+        patch_u32(cmp_done, a32_b_word(A32_COND_EQ, out_len - cmp_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(d, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_UINT (74): format unsigned u32 (s2) into buf (s1), return len -----
+    if op == 74 {
+        uint64 fu_buf = a32_resolve_src(s1_v, A32_T0)
+        uint64 fu_val = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, fu_buf)            // r0 = out buf cursor
+        a32_mov(A32_R1, fu_val)            // r1 = remaining val
+        a32_li(A32_R2, 0)                  // r2 = digit count
+        a32_add_sp_off(A32_R3, ir_a32_scratch_off) // r3 = scratch base
+        a32_li(A32_T1, 10)                 // r7 = 10
+        uint64 fu_loop = out_len
+        a32_udiv(A32_T0, A32_R1, A32_T1)   // r12 = val / 10
+        a32_mls(A32_T1, A32_T0, A32_T1, A32_R1) // r7 = val % 10
+        a32_add_imm8(A32_T1, A32_T1, 48)   // r7 += '0'
+        a32_add_reg(A32_R1, A32_R3, A32_R2) // r1 = scratch + count
+        a32_strb_u12(A32_T1, A32_R1, 0)
+        a32_add_imm8(A32_R2, A32_R2, 1)
+        a32_mov(A32_R1, A32_T0)            // val = quotient
+        a32_li(A32_T1, 10)                 // restore r7 = 10
+        a32_cmp_imm8(A32_R1, 0)
+        a32_bcond(A32_COND_NE, fu_loop - out_len)
+        // Save digit count in r7 (T1), copy reversed digits to buf
+        a32_mov(A32_T1, A32_R2)
+        uint64 fu_copy = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 fu_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_add_reg(A32_R1, A32_R3, A32_R2)
+        a32_ldrb_u12(A32_T0, A32_R1, 0)
+        a32_strb_u12(A32_T0, A32_R0, 0)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_b(fu_copy - out_len)
+        patch_u32(fu_done, a32_b_word(A32_COND_EQ, out_len - fu_done))
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, A32_T1)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMCPY (72): byte copy loop (s1=dst, s2=src, imm=len_vreg) -----
+    if op == 72 {
+        uint64 mc_dst = a32_resolve_src(s1_v, A32_T0)
+        uint64 mc_src = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, mc_dst)
+        a32_mov(A32_R1, mc_src)
+        uint64 mc_len_v = imm
+        if mc_len_v > 0 && mc_len_v < ir_vreg_next {
+            uint64 mc_len = a32_resolve_src(mc_len_v, A32_T0)
+            a32_mov(A32_R2, mc_len)
+        } else {
+            a32_li(A32_R2, 0)
+        }
+        a32_mov(A32_R3, A32_R0)
+        uint64 mc_loop = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 mc_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_ldrb_u12(A32_T0, A32_R1, 0)
+        a32_strb_u12(A32_T0, A32_R0, 0)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_add_imm8(A32_R1, A32_R1, 1)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_b(mc_loop - out_len)
+        patch_u32(mc_done, a32_b_word(A32_COND_EQ, out_len - mc_done))
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, A32_R3) }
+        else if dest_v != 0 { a32_store_spill(A32_R3, dest_v) }
+        return
+    }
+
+    // ----- IR_MEMSET (76): byte fill loop (s1=dst, s2=val, imm=len_vreg) -----
+    if op == 76 {
+        uint64 ms_dst = a32_resolve_src(s1_v, A32_T0)
+        uint64 ms_val = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, ms_dst)
+        a32_mov(A32_R1, ms_val)
+        uint64 ms_len_v = imm
+        if ms_len_v > 0 && ms_len_v < ir_vreg_next {
+            uint64 ms_len = a32_resolve_src(ms_len_v, A32_T0)
+            a32_mov(A32_R2, ms_len)
+        } else {
+            a32_li(A32_R2, 0)
+        }
+        a32_mov(A32_R3, A32_R0)
+        uint64 ms_loop = out_len
+        a32_cmp_imm8(A32_R2, 0)
+        uint64 ms_done = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_strb_u12(A32_R1, A32_R0, 0)
+        a32_add_imm8(A32_R0, A32_R0, 1)
+        a32_sub_imm8(A32_R2, A32_R2, 1)
+        a32_b(ms_loop - out_len)
+        patch_u32(ms_done, a32_b_word(A32_COND_EQ, out_len - ms_done))
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, A32_R3) }
+        else if dest_v != 0 { a32_store_spill(A32_R3, dest_v) }
+        return
+    }
+
+    // ----- IR_ALLOC (70): hosted mmap2 (r7=192) -----
+    if op == 70 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        uint64 size_reg = 0
+        if s1_v != 0 { size_reg = a32_resolve_src(s1_v, A32_T0) }
+        else { a32_li(A32_T0, imm); size_reg = A32_T0 }
+        // Save r4, r5 around 6-arg mmap2 syscall; stash size in r12 (T0)
+        a32_mov(A32_T0, size_reg)
+        emit_u32_le(0xE92D0030)            // push {r4, r5}
+        a32_li(A32_R0, 0)                  // r0 = NULL
+        a32_add_imm8(A32_R1, A32_T0, 8)    // r1 = size + 8
+        a32_li(A32_R2, 3)                  // r2 = PROT_READ|PROT_WRITE
+        a32_li(A32_R3, 0x22)               // r3 = MAP_PRIVATE|MAP_ANONYMOUS
+        a32_li(4, 0xFFFFFFFF)              // r4 = fd = -1
+        a32_li(5, 0)                       // r5 = pgoff = 0
+        a32_li(A32_T1, 192)                // r7 = SYS_mmap2
+        a32_svc0()
+        emit_u32_le(0xE8BD0030)            // pop {r4, r5}
+        a32_li(A32_T1, 0xFFFFF001)
+        a32_cmp_reg(A32_R0, A32_T1)
+        uint64 bhs_site = out_len
+        a32_bcond(A32_COND_HS, 8)
+        a32_str_u12(A32_T0, A32_R0, 0)     // *(ptr) = size
+        a32_add_imm8(A32_R0, A32_R0, 8)    // ptr += 8
+        uint64 bdone_site = out_len
+        a32_b(8)
+        patch_u32(bhs_site, a32_b_word(A32_COND_HS, out_len - bhs_site))
+        a32_li(A32_R0, 0)
+        patch_u32(bdone_site, a32_b_word(A32_COND_AL, out_len - bdone_site))
+        if dst_r != 0xFFFFFFFF && dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_R0, dest_v) }
+        return
+    }
+
+    // ----- IR_DEALLOC (71): hosted munmap (r7=91) -----
+    if op == 71 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        uint64 ptr_reg = a32_resolve_src(s1_v, A32_T0)
+        a32_cmp_imm8(ptr_reg, 0)
+        uint64 beq_site = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_sub_imm8(A32_R0, ptr_reg, 8)
+        a32_ldr_u12(A32_R1, A32_R0, 0)
+        a32_add_imm8(A32_R1, A32_R1, 8)
+        a32_li(A32_T1, 91)                 // r7 = SYS_munmap
+        a32_svc0()
+        patch_u32(beq_site, a32_b_word(A32_COND_EQ, out_len - beq_site))
+        return
+    }
+
+    // ----- Atomics (ARMv7-A ldrex/strex + dmb ish) -----
+    // IR_DMB (130): dmb() -> DMB ISH, the barrier the atomics below already
+    // use (#544: std/heap_bump.kr's init ends in one).
+    if op == 130 {
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        return
+    }
+
+    // IR_ATOMIC_STORE (90): *(s1) = s2
+    if op == 90 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 val_r = a32_resolve_src(s2_v, A32_T1)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        a32_str_u12(val_r, ptr_r, 0)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        return
+    }
+
+    // IR_ATOMIC_LOAD (91): d = *(s1)
+    if op == 91 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_ldr_u12(d, ptr_r, 0)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // IR_ATOMIC_ADD(92) SUB(109) AND(110) OR(111) XOR(112): returns OLD value
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 val_r = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, ptr_r)                  // r0 = ptr
+        a32_mov(A32_R1, val_r)                  // r1 = val
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 rmw_retry = out_len
+        emit_u32_le(0xE1902F9F)                 // ldrex r2, [r0]
+        if op == 92  { a32_add_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 109 { a32_sub_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 110 { a32_and_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 111 { a32_orr_reg(A32_R3, A32_R2, A32_R1) }
+        if op == 112 { a32_eor_reg(A32_R3, A32_R2, A32_R1) }
+        emit_u32_le(0xE180CF93)                 // strex r12, r3, [r0]
+        a32_cmp_imm8(A32_T0, 0)
+        a32_bcond(A32_COND_NE, rmw_retry - out_len)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_mov(d, A32_R2)                      // return old value
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // IR_ATOMIC_CAS (93): ptr=s1, expected=s2, desired=imm(vreg) -> 1 if swapped else 0
+    if op == 93 {
+        uint64 ptr_r = a32_resolve_src(s1_v, A32_T0)
+        a32_mov(A32_R0, ptr_r)                  // r0 = ptr
+        uint64 exp_r = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R1, exp_r)                  // r1 = expected
+        if imm > 0 && imm < ir_vreg_next {
+            uint64 des_r = a32_resolve_src(imm, A32_T0)
+            a32_mov(A32_R2, des_r)              // r2 = desired
+        } else {
+            a32_li(A32_R2, 0)
+        }
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 cas_retry = out_len
+        emit_u32_le(0xE1903F9F)                 // ldrex r3, [r0]
+        a32_cmp_reg(A32_R3, A32_R1)
+        uint64 cas_fail = out_len
+        a32_bcond(A32_COND_NE, 8)
+        emit_u32_le(0xE180CF92)                 // strex r12, r2, [r0]
+        a32_cmp_imm8(A32_T0, 0)
+        a32_bcond(A32_COND_NE, cas_retry - out_len)
+        emit_u32_le(0xF57FF05B)                 // dmb ish
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 1)
+        uint64 cas_done = out_len
+        a32_b(8)
+        patch_u32(cas_fail, a32_b_word(A32_COND_NE, out_len - cas_fail))
+        a32_li(d, 0)
+        patch_u32(cas_done, a32_b_word(A32_COND_AL, out_len - cas_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_FMT_BOOL (124): write "true"/"false" into s1, return len 4/5 -----
+    if op == 124 {
+        uint64 fb_buf = a32_resolve_src(s1_v, A32_T0)
+        uint64 fb_val = a32_resolve_src(s2_v, A32_T1)
+        a32_mov(A32_R0, fb_buf)
+        a32_cmp_imm8(fb_val, 0)
+        uint64 fb_false = out_len
+        a32_bcond(A32_COND_EQ, 8)
+        a32_li(A32_R1, 0x65757274)              // "true"
+        a32_str_u12(A32_R1, A32_R0, 0)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_li(d, 4)
+        uint64 fb_done = out_len
+        a32_b(8)
+        patch_u32(fb_false, a32_b_word(A32_COND_EQ, out_len - fb_false))
+        a32_li(A32_R1, 0x736C6166)              // "fals"
+        a32_str_u12(A32_R1, A32_R0, 0)
+        a32_li(A32_R1, 101)                     // 'e'
+        a32_strb_u12(A32_R1, A32_R0, 4)
+        a32_li(d, 5)
+        patch_u32(fb_done, a32_b_word(A32_COND_AL, out_len - fb_done))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_TIME_NS (119): clock_gettime(CLOCK_MONOTONIC=1, &ts) -> full 64-bit ns (lo -> dest, hi -> r1) -----
+    if op == 119 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        a32_li(A32_R0, 1)                       // CLOCK_MONOTONIC
+        a32_add_sp_off(A32_R1, ir_a32_scratch_off)
+        a32_li(A32_T1, 263)                     // SYS_clock_gettime (ARM32 EABI5)
+        a32_svc0()
+        a32_add_sp_off(A32_R2, ir_a32_scratch_off)
+        a32_ldr_u12(A32_R0, A32_R2, 0)          // tv_sec (32-bit)
+        a32_ldr_u12(A32_R2, A32_R2, 4)          // tv_nsec (32-bit)
+        a32_li(A32_T1, 1000000000)
+        // umull r3(lo), r1(hi), r0(tv_sec), r12(1e9)
+        emit_u32_le(0xE0800090 | (A32_R1 << 16) | (A32_R3 << 12) | (A32_T1 << 8) | A32_R0)
+        emit_u32_le(0xE0933002)                 // adds r3, r3, r2 (lo += tv_nsec, sets C)
+        emit_u32_le(0xE2A11000)                 // adc  r1, r1, #0 (hi += C)
+        if dst_r != 0xFFFFFFFF { a32_mov(dst_r, A32_R3) }
+        else { a32_store_spill(A32_R3, dest_v) }
+        return
+    }
+
+    // ----- IR_ROR (137) -----
+    if op == 137 {
+        uint64 x_reg = a32_resolve_src(s1_v, A32_T0)
+        uint64 n_reg = a32_resolve_src(s2_v, A32_T1)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        a32_ror_reg(d, x_reg, n_reg)
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    // ----- IR_ASM_BLOCK (96) -----
+    if op == 96 {
+        uint64 asm_node = s1_v
+        uint32 single_tok = ast_data1(asm_node)
+        uint64 ws = single_tok
+        if ws != 0 { asm_emit_a32(ws) }
+        uint32 child_str = ast_child(asm_node)
+        uint64 wcs = child_str
+        while wcs != 0 {
+            uint32 stk = ast_data1(wcs)
+            asm_emit_a32(stk)
+            uint32 nxt = ast_next(wcs)
+            wcs = nxt
+        }
+        return
+    }
+
+    // ----- IR_SYSCALL (52): hosted ARM32 Linux EABI5 syscall -----
+    if op == 52 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        // open(2) -> openat(322): shift args r0..r2 -> r1..r3, r0 = AT_FDCWD (-100)
+        if imm == 2 {
+            a32_mov(A32_R3, A32_R2)
+            a32_mov(A32_R2, A32_R1)
+            a32_mov(A32_R1, A32_R0)
+            a32_li(A32_R0, 0xFFFFFF9C)
+        }
+        uint64 real_nr = ir_arm32_syscall_nr(imm)
+        a32_li(A32_T1, real_nr)            // r7 = syscall number
+        a32_svc0()
+        if dst_r != 0xFFFFFFFF && dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_R0, dest_v) }
+        return
+    }
+
+    // ----- IR_SYSCALL_RAW (85): src1 = syscall nr, args 1..4 in r0..r3, 5 and 6 at [sp] and [sp+4] -----
+    if op == 85 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        uint64 nr_r = a32_resolve_src(s1_v, A32_T0)
+        a32_mov(A32_T1, nr_r)              // r7 = nr
+        // #463: arguments 5 and 6 travel in r4 and r5, which the allocator
+        // owns; IR_ARG left them at [sp] and [sp+4]. Their values wait in r12
+        // (scratch, free once nr is in r7) and lr (saved by the prologue),
+        // which the kernel preserves, and not on the stack: the child of a
+        // clone returns here with another sp. A @naked function has no
+        // prologue, so its own lr waits in s0 (staging only, never allocated).
+        if ir_frame_size == 0 { emit_u32_le(0xEE00EA10) }   // vmov s0, lr
+        a32_mov(A32_T0, 4)
+        a32_mov(A32_LR, 5)
+        a32_ldr_u12(4, A32_SP, 0)
+        a32_ldr_u12(5, A32_SP, 4)
+        a32_svc0()
+        a32_mov(4, A32_T0)
+        a32_mov(5, A32_LR)
+        if ir_frame_size == 0 { emit_u32_le(0xEE10EA10) }   // vmov lr, s0
+        if dst_r != 0xFFFFFFFF && dst_r != A32_R0 { a32_mov(dst_r, A32_R0) }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_R0, dest_v) }
+        return
+    }
+
+    // ----- IR_SET_EXEC (115): chmod(path, 0755) via Linux ARM EABI SYS_chmod (15) -----
+    if op == 115 {
+        if freestanding != 0 { a32_nyi_op(op); return }
+        uint64 path_r = a32_resolve_src(s1_v, A32_R0)
+        if path_r != A32_R0 { a32_mov(A32_R0, path_r) }
+        a32_movw(A32_R1, 493) // 0755
+        a32_movw(7, 15)       // SYS_chmod on ARM32 Linux EABI
+        a32_svc0()
+        return
+    }
+
+    // ----- Hardware VFPv3-D16 f64 staging ops (150..154) -----
+    if op == 150 {
+        // IR_F64_PACK: vmov d<imm>, r_lo(s1), r_hi(s2)
+        uint64 lo_r = a32_resolve_src(s1_v, A32_T0)
+        uint64 hi_r = a32_resolve_src(s2_v, A32_T1)
+        emit_u32_le(0xEC400B10 | ((hi_r & 15) << 16) | ((lo_r & 15) << 12) | (imm & 15))
+        return
+    }
+    if op == 151 || op == 152 {
+        // IR_F64_UNPACK_LO (151) / UNPACK_HI (152): vmov rt, rt2, d<imm>
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        uint64 dump = A32_R0
+        if d == A32_R0 { dump = A32_T1 }
+        if op == 151 {
+            emit_u32_le(0xEC500B10 | ((dump & 15) << 16) | ((d & 15) << 12) | (imm & 15))
+        } else {
+            emit_u32_le(0xEC500B10 | ((d & 15) << 16) | ((dump & 15) << 12) | (imm & 15))
+        }
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+    if op == 153 {
+        // IR_F64_OP: VFPv3-D16 op on d0/d1 (no GPR dest)
+        if imm == 20 { emit_u32_le(0xEE300B01); return } // vadd.f64 d0, d0, d1
+        if imm == 21 { emit_u32_le(0xEE300B41); return } // vsub.f64 d0, d0, d1
+        if imm == 22 { emit_u32_le(0xEE200B01); return } // vmul.f64 d0, d0, d1
+        if imm == 23 { emit_u32_le(0xEE800B01); return } // vdiv.f64 d0, d0, d1
+        if imm == 97 { emit_u32_le(0xEEB10BC0); return } // vsqrt.f64 d0, d0
+        if imm == 26 || imm == 260 || imm == 103 {
+            uint64 sr = a32_resolve_src(s1_v, A32_T0)
+            emit_u32_le(0xEE000A10 | ((sr & 15) << 12))  // vmov s0, sr
+            if imm == 26  { emit_u32_le(0xEEB80BC0) }    // vcvt.f64.s32 d0, s0
+            if imm == 260 { emit_u32_le(0xEEB80B40) }    // vcvt.f64.u32 d0, s0
+            if imm == 103 { emit_u32_le(0xEEB70AC0) }    // vcvt.f64.f32 d0, s0
+            return
+        }
+        return
+    }
+    if op == 154 {
+        // IR_F64_CMP / FTOI (27) / F64TOF32 (104): result in GPR dest
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = A32_T0 }
+        if imm == 27 {
+            emit_u32_le(0xEEBD0BC0)                      // vcvt.s32.f64 s0, d0
+            emit_u32_le(0xEE100A10 | ((d & 15) << 12))   // vmov d, s0
+            if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+            return
+        }
+        if imm == 104 {
+            emit_u32_le(0xEEB70BC0)                      // vcvt.f32.f64 s0, d0
+            emit_u32_le(0xEE100A10 | ((d & 15) << 12))   // vmov d, s0
+            if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+            return
+        }
+        emit_u32_le(0xEEB40B41) // vcmp.f64 d0, d1
+        emit_u32_le(0xEEF1FA10) // vmrs APSR_nzcv, FPSCR
+        a32_movw(d, 0)
+        uint64 cc = 0x0
+        if imm == 24  { cc = 0x0 } // EQ
+        if imm == 99  { cc = 0x1 } // NE
+        if imm == 25  { cc = 0x4 } // MI (<)
+        if imm == 100 { cc = 0x9 } // LS (<=)
+        if imm == 101 { cc = 0xC } // GT (>)
+        if imm == 102 { cc = 0xA } // GE (>=)
+        emit_u32_le((cc << 28) | 0x03A00001 | ((d & 15) << 12))
+        if dst_r == 0xFFFFFFFF { a32_store_spill(A32_T0, dest_v) }
+        return
+    }
+
+    a32_nyi_op(op)
+}
+
+// ---------------------------------------------------------------------------
+// Function-level emitter
+// ---------------------------------------------------------------------------
+
+fn ir_arm32_gen(uint64 fn_node) {
+    uint32 ann_flags = ast_data4(fn_node)
+    uint64 is_naked = ann_flags & 2
+
+    // 1. Lower AST to IR + optimize + liveness
+    ir_lower_function(fn_node)
+    if ir_opt_level > 0 { ir_optimize() }
+    ir_compute_liveness()
+
+    // 2. Register allocation (7 callee-saved GPRs: r4,r5,r6,r8,r9,r10,r11)
+    uint64 saved_num_regs = IR_NUM_REGS
+    IR_NUM_REGS = 7
+    ir_regalloc_init_arm32()
+    ir_graph_color()
+
+    // 3. Spill count & frame sizing (8-byte aligned SP)
+    ir_spill_count = 0
+    if ir_vreg_next > 1 { ir_spill_count = ir_vreg_next - 1 }
+    ir_snapshot_debug_vars()
+
+    uint64 spill_size = ir_spill_count * 4
+    uint64 used_mask = ir_used_color_mask()
+    if ir_fn_has_asm_block() != 0 { used_mask = used_mask | 0x7F }
+    uint64 nsaved = 0
+    uint64 mc = 0
+    while mc < 7 {
+        if ((used_mask >> mc) & 1) != 0 { nsaved = nsaved + 1 }
+        mc = mc + 1
+    }
+    ir_a32_scratch_off = A32_OVERFLOW_RESERVE + spill_size + ir_stack_array_bytes
+    uint64 cs_base = ir_a32_scratch_off + A32_SCRATCH_SIZE
+    uint64 total_frame = cs_base + nsaved * 4 + 8   // +8 for r7 (A32_T1, AAPCS callee-saved) + lr
+    if (total_frame & 7) != 0 { total_frame = total_frame + 8 - (total_frame & 7) }
+    if is_naked != 0 { total_frame = 0 }
+    ir_frame_size = total_frame
+
+    // 4. Prologue
+    if is_naked == 0 {
+        a32_sp_sub(total_frame)
+        a32_str_sp(A32_LR, total_frame - 4)
+        a32_str_sp(A32_T1, total_frame - 8)
+        uint64 sc = 0
+        uint64 sslot = 0
+        while sc < 7 {
+            if ((used_mask >> sc) & 1) != 0 {
+                a32_str_sp(a32_reg_for_color(sc), cs_base + sslot * 4)
+                sslot = sslot + 1
+            }
+            sc = sc + 1
+        }
+        // Hosted main() entry trampoline: capture argc/argv/envp from process stack (ILP32, 4-byte slots)
+        uint32 fn_name_tok_tr = ast_data1(fn_node)
+        uint64 wnt_tr = fn_name_tok_tr
+        if tok_matches(wnt_tr, "main", 4) != 0 && freestanding == 0 {
+            uint64 argc_off = static_lookup_by_name("cli_argc", 8)
+            if argc_off != 0xFFFFFFFF {
+                a32_ldr_sp(A32_R0, total_frame)
+                a32_emit_pcrel_triple(A32_T1, 1, argc_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
+            uint64 argv_off = static_lookup_by_name("cli_argv", 8)
+            if argv_off != 0xFFFFFFFF {
+                a32_add_sp_off(A32_R0, total_frame + 4)
+                a32_emit_pcrel_triple(A32_T1, 1, argv_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
+            uint64 envp_off = static_lookup_by_name("cli_envp", 8)
+            if envp_off != 0xFFFFFFFF {
+                a32_add_sp_off(A32_R0, total_frame + 4)
+                a32_ldr_sp(A32_R1, total_frame)
+                a32_add_imm8(A32_R1, A32_R1, 1)
+                a32_lsl_imm(A32_R1, A32_R1, 2)
+                a32_add_reg(A32_R0, A32_R0, A32_R1)
+                a32_emit_pcrel_triple(A32_T1, 1, envp_off)
+                a32_str_u12(A32_R0, A32_T1, 0)
+            }
+        }
+    }
+
+    // 5. Allocate/reset per-function fixup tables
+    uint64 bo_need = ir_bb_count
+    if bo_need < 4096 { bo_need = 4096 }
+    if bo_need > ir_block_offsets_cap {
+        if ir_block_offsets != 0 { dealloc(ir_block_offsets) }
+        ir_block_offsets = cg_alloc(bo_need * 8)
+        ir_block_offsets_cap = bo_need
+    }
+    uint64 br_need = ir_bb_count * 4
+    if br_need < 2048 { br_need = 2048 }
+    if br_need > ir_br_fixups_cap {
+        if ir_br_fixups != 0 { dealloc(ir_br_fixups) }
+        ir_br_fixups = cg_alloc(br_need * 8)
+        ir_br_fixups_cap = br_need
+    }
+    uint64 ret_need = ir_bb_count
+    if ret_need < 1024 { ret_need = 1024 }
+    if ret_need > ir_ret_fixups_cap {
+        if ir_ret_fixups != 0 { dealloc(ir_ret_fixups) }
+        ir_ret_fixups = cg_alloc(ret_need * 4)
+        ir_ret_fixups_cap = ret_need
+    }
+    ir_br_fixup_count = 0
+    ir_ret_fixup_count = 0
+
+    // 6. Emit basic blocks
+    uint64 bi = 0
+    while bi < ir_bb_count {
+        uint64 boff_p = ir_block_offsets + bi * 8
+        uint64 cur_off = out_len
+        unsafe { *(boff_p as uint64) = cur_off }
+
+        uint64 ii = ir_bb_first_insn(bi)
+        while ii != 0xFFFFFFFF {
+            uint64 iop = ir_insn_opcode(ii)
+            if iop != 40 && iop != 41 {
+                ir_emit_arm32_insn(ii)
+            }
+            ii = ir_insn_next(ii)
+        }
+
+        // Block terminator
+        uint64 last = ir_bb_last_insn(bi)
+        if last != 0xFFFFFFFF {
+            uint64 last_op = ir_insn_opcode(last)
+            if last_op == 40 {
+                uint64 target = ir_insn_imm(last)
+                if target != bi + 1 {
+                    uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                    uint32 po = out_len
+                    uint32 tb = target
+                    unsafe { *(fp as uint32) = po }
+                    unsafe { *((fp + 4) as uint32) = tb }
+                    ir_br_fixup_count = ir_br_fixup_count + 1
+                    a32_b(8)
+                }
+            }
+            if last_op == 41 {
+                uint64 cond_v = ir_insn_src1(last)
+                uint64 cond_r = a32_resolve_src(cond_v, A32_T0)
+                uint64 target_true = ir_insn_imm(last)
+                a32_cmp_imm8(cond_r, 0)
+                uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                uint32 po = out_len
+                uint32 tb = target_true | 0x80000000
+                unsafe { *(fp as uint32) = po }
+                unsafe { *((fp + 4) as uint32) = tb }
+                ir_br_fixup_count = ir_br_fixup_count + 1
+                a32_bcond(A32_COND_NE, 8)
+                uint64 target_false = ir_bb_succ0(bi)
+                if target_false != 0xFFFFFFFF && target_false != bi + 1 {
+                    uint64 fp2 = ir_br_fixups + ir_br_fixup_count * 8
+                    uint32 po2 = out_len
+                    uint32 tb2 = target_false
+                    unsafe { *(fp2 as uint32) = po2 }
+                    unsafe { *((fp2 + 4) as uint32) = tb2 }
+                    ir_br_fixup_count = ir_br_fixup_count + 1
+                    a32_b(8)
+                }
+            }
+        }
+        bi = bi + 1
+    }
+
+    // 7. Patch branch fixups
+    uint64 fi = 0
+    while fi < ir_br_fixup_count {
+        uint64 fp = ir_br_fixups + fi * 8
+        uint32 patch_off = 0
+        uint32 target_bb_raw = 0
+        unsafe { *(fp as uint32) -> patch_off }
+        unsafe { *((fp + 4) as uint32) -> target_bb_raw }
+        uint64 wraw = target_bb_raw
+        uint64 is_cond = wraw & 0x80000000
+        uint64 wtb = wraw & 0x7FFFFFFF
+        uint64 target_off = 0
+        unsafe { *((ir_block_offsets + wtb * 8) as uint64) -> target_off }
+        uint64 disp = target_off - patch_off
+        if is_cond != 0 {
+            patch_u32(patch_off, a32_b_word(A32_COND_NE, disp))
+        } else {
+            patch_u32(patch_off, a32_b_word(A32_COND_AL, disp))
+        }
+        fi = fi + 1
+    }
+
+    // 8. Patch return fixups -> epilogue
+    uint64 epilogue_off = out_len
+    uint64 ri = 0
+    while ri < ir_ret_fixup_count {
+        uint32 rpatch = 0
+        unsafe { *((ir_ret_fixups + ri * 4) as uint32) -> rpatch }
+        patch_u32(rpatch, a32_b_word(A32_COND_AL, epilogue_off - rpatch))
+        ri = ri + 1
+    }
+
+    // 9. Epilogue (hosted main() auto-exits via SYS_exit_group = 248)
+    uint32 fn_name_tok_a32 = ast_data1(fn_node)
+    uint64 wnt_a32 = fn_name_tok_a32
+    if tok_matches(wnt_a32, "main", 4) != 0 && freestanding == 0 && is_naked == 0 {
+        a32_li(A32_T1, A32_LINUX_EXIT_GROUP)
+        a32_svc0()
+    }
+    if is_naked == 0 {
+        uint64 ec = 0
+        uint64 eslot = 0
+        while ec < 7 {
+            if ((used_mask >> ec) & 1) != 0 {
+                a32_ldr_sp(a32_reg_for_color(ec), cs_base + eslot * 4)
+                eslot = eslot + 1
+            }
+            ec = ec + 1
+        }
+        a32_ldr_sp(A32_T1, total_frame - 8)
+        a32_ldr_sp(A32_LR, total_frame - 4)
+        a32_sp_add(total_frame)
+        a32_bx(A32_LR)
+    }
+
+    IR_NUM_REGS = saved_num_regs
+}
+
+// ---------------------------------------------------------------------------
+// Module-level fixup resolvers
+// ---------------------------------------------------------------------------
+
+fn resolve_fixups_arm32() {
+    uint64 i = 0
+    while i < fixup_count {
+        uint64 ep = fixup_table + i * 8
+        uint32 patch_off = 0
+        uint32 callee_tok = 0
+        unsafe { *(ep as uint32) -> patch_off }
+        unsafe { *((ep + 4) as uint32) -> callee_tok }
+        uint64 target = fn_lookup(callee_tok)
+        uint64 wct = callee_tok
+        if target == 0xFFFFFFFF { fixup_resolve_name(wct) }   // #460: located, named
+        patch_u32(patch_off, a32_bl_word(target - patch_off))
+        i = i + 1
+    }
+}
+
+fn resolve_string_fixups_arm32(uint64 str_start) {
+    uint64 i = 0
+    while i < str_fixup_count {
+        uint64 ep = str_fixups + i * 8
+        uint32 site = 0
+        uint32 soff = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> soff }
+        a32_patch_pcrel_triple(site, str_start + soff)
+        i = i + 1
+    }
+}
+
+fn resolve_static_fixups_arm32(uint64 data_start) {
+    uint64 i = 0
+    while i < static_fixup_count {
+        uint64 ep = static_fixups + i * 8
+        uint32 site = 0
+        uint32 doff = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> doff }
+        a32_patch_pcrel_triple(site, data_start + doff)
+        i = i + 1
+    }
+}
+
+fn resolve_fnaddr_fixups_arm32() {
+    uint64 i = 0
+    while i < fnaddr_fixup_count {
+        uint64 ep = fnaddr_fixup_table + i * 8
+        uint32 site = 0
+        uint32 str_tok = 0
+        unsafe { *(ep as uint32) -> site }
+        unsafe { *((ep + 4) as uint32) -> str_tok }
+        uint64 ts = tok_text_start(str_tok) + 1
+        uint64 tl = tok_text_len(str_tok) - 2
+        uint64 target = 0xFFFFFFFF
+        uint64 fi = 0
+        while fi < fn_count {
+            uint64 fe2 = fn_table + fi * 8
+            uint32 fn_tok32 = 0
+            unsafe { *(fe2 as uint32) -> fn_tok32 }
+            uint64 fn_tok = fn_tok32
+            if tok_text_len(fn_tok) == tl {
+                uint64 fs = tok_text_start(fn_tok)
+                uint64 k = 0
+                uint64 eq = 1
+                while k < tl {
+                    uint8 a = 0; uint8 b = 0
+                    unsafe { *((cg_source + ts + k) as uint8) -> a }
+                    unsafe { *((cg_source + fs + k) as uint8) -> b }
+                    if a != b { eq = 0; break }
+                    k = k + 1
+                }
+                if eq != 0 {
+                    uint32 foff32 = 0
+                    unsafe { *((fe2 + 4) as uint32) -> foff32 }
+                    target = foff32
+                    break
+                }
+            }
+            fi = fi + 1
+        }
+        if target == 0xFFFFFFFF { fnaddr_undefined_error(cg_source + ts, tl) }   // #460: named
+        a32_patch_pcrel_triple(site, target)
+        i = i + 1
+    }
+}

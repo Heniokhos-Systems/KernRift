@@ -409,27 +409,25 @@ lip_lines lip_diag_undeclared 1 3 "m.@E@:2:14: error: use of undeclared identifi
      2 |   uint64 y = zz + 1
        |              ^~"
 
-# 115. HOME is read from the WHOLE of /proc/self/environ. Only the first 4096
-#      bytes were read, so a HOME entry straddling byte 4096 was cut (and
-#      str_len ran off the end of the buffer), and one past it was never seen:
-#      the $HOME stdlib directory silently dropped out of the search path.
-if [ -r /proc/self/environ ]; then
-    lip_h="$LIP_D/home"
-    mkdir -p "$lip_h/fake/.local/share/@SHARE@/std" "$lip_h/w"
-    printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/@SHARE@/std/zzleximp.@E@"
-    printf 'import "std/zzleximp.@E@"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.@E@"
-    for lip_pad in 4085 5000; do
-        TOTAL=$((TOTAL + 1))
-        lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
-        if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" @FL@ m.@E@ -o a.out > /dev/null 2>&1) &&
-           (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-fi
+# 115. HOME is found wherever it stands in the environment. Only the first 4096
+#      bytes were searched once, so a HOME entry straddling byte 4096 was cut
+#      (and str_len ran off the end of the buffer), and one past it was never
+#      seen: the $HOME stdlib directory silently dropped out of the search path.
+lip_h="$LIP_D/home"
+mkdir -p "$lip_h/fake/.local/share/@SHARE@/std" "$lip_h/w"
+printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/@SHARE@/std/zzleximp.@E@"
+printf 'import "std/zzleximp.@E@"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.@E@"
+for lip_pad in 4085 5000; do
+    TOTAL=$((TOTAL + 1))
+    lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
+    if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" @FL@ m.@E@ -o a.out > /dev/null 2>&1) &&
+       (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 # 116. A short read of a module is refused, not compiled truncated. sysfs
 #      reports st_size 4096 for a file whose read returns a few bytes, which is

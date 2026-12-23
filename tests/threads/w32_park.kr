@@ -1,0 +1,43 @@
+// FT-L2 (P2-L) row threads_win_park_low32_wine (and the size-8 mutant): the
+// word is 0x0000000100000005; main parks while its LOW 32 bits are 5 (at most
+// 10000 times); a worker sets the low half to 6 after 200 ms and wakes it.
+// thr_park compares 32 bits, so main sleeps until the wake: PASS needs the
+// loop to have lasted >= 150 ms and at most 3 park returns. Prints
+// `park=ok n=<n>`, exit 42. 2 = the worker did not start; 3 = the loop ended
+// in < 150 ms; 4 = more than 3 park returns; 5 = the 10000-park cap was hit
+// (`park=spin n=10000`: every park returned at once).
+import "../../std/thread.kr"
+
+static u64[1] word
+
+fn waker(u64 x) -> u64 {
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 200000000 { thr_yield() }
+    atomic_store(word, 0x0000000100000006)
+    thr_wake(word, 1)
+    return 0
+}
+
+fn main() {
+    atomic_store(word, 0x0000000100000005)
+    u64 h = thr_spawn(fn_addr("waker"), 0, 0, 0)
+    if h == 0 { exit(2) }
+    u64 t0 = time_ns()
+    u64 n = 0
+    while (atomic_load(word) & 0xFFFFFFFF) == 5 && n < 10000 {
+        thr_park(word, 5)
+        n = n + 1
+    }
+    u64 ms = (time_ns() - t0) / 1000000
+    thr_join(h)
+    if n >= 10000 {
+        println_str("park=spin n=10000")
+        exit(5)
+    }
+    if ms < 150 { exit(3) }
+    if n > 3 { exit(4) }
+    print_str("park=ok n=")
+    print(n)
+    println_str("")
+    exit(42)
+}

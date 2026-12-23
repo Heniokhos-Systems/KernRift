@@ -1,0 +1,35 @@
+// FT-L2 (P2-L) rows threads_win_handles_wine (correctness, under Wine) and
+// threads_win_handles_native (tests/windows/native_handles.sh, which reads the
+// process's HandleCount at each marker): 100 spawn / join cycles, then `A` and
+// a 3 s pause, then 1000 more cycles, then `B` and a 3 s pause, exit 42. Every
+// join closes its thread's HANDLE, so the count barely moves between A and B
+// (native_handles.sh's join-without-CloseHandle mutant leaks 1000). Public API
+// only. 2 = a spawn returned 0; 3 = a wrong result.
+import "../../std/thread.kr"
+
+fn body(u64 i) -> u64 { return i + 1 }
+
+fn cycles(u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 h = thr_spawn(fn_addr("body"), i, 0, 0)
+        if h == 0 { exit(2) }
+        if thr_join(h) != i + 1 { exit(3) }
+        i = i + 1
+    }
+}
+
+fn pause() {
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 3000000000 { thr_yield() }
+}
+
+fn main() {
+    cycles(100)
+    println_str("A")
+    pause()
+    cycles(1000)
+    println_str("B")
+    pause()
+    exit(42)
+}

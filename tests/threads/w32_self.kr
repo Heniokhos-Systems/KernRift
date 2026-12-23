@@ -1,0 +1,41 @@
+// FT-L2 (P2-L) row threads_win_self_wine (and the no-TlsSetValue mutant): in
+// each of 4 workers thr_self() is its own handle; on main it is the main TCB
+// (the 64-aligned block in std/thread.kr's static), before any spawn and after.
+// Prints `self=ok`, exit 42. 2 = a spawn returned 0; 3 = main's thr_self is
+// not the main TCB; 4 = a worker's thr_self is not its handle.
+import "../../std/thread.kr"
+
+static u64[4] seen
+
+fn body(u64 i) -> u64 {
+    store64(seen + i * 8, thr_self())
+    return 0
+}
+
+fn main() {
+    u64 m0 = thr_self()
+    if m0 != ((_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0) { exit(3) }
+    u64[4] hs
+    u64 i = 0
+    while i < 4 {
+        hs[i] = thr_spawn(fn_addr("body"), i, 0, 0)
+        if hs[i] == 0 { exit(2) }
+        i = i + 1
+    }
+    // Join every worker before any check: under Wine a process that exits
+    // while another thread is still ending reports that thread's ExitThread
+    // code instead of ours (measured: 0 instead of 4, about 1 run in 4).
+    i = 0
+    while i < 4 {
+        thr_join(hs[i])
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        if load64(seen + i * 8) != hs[i] { exit(4) }
+        i = i + 1
+    }
+    if thr_self() != m0 { exit(3) }
+    println_str("self=ok")
+    exit(42)
+}

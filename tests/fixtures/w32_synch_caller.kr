@@ -1,0 +1,10 @@
+// FT-K1 (P2-K): calls WaitOnAddress (behind a run-time-false static), so the image needs the
+// api-ms-win-core-synch-l1-2-0.dll descriptor -- with or without --minimal-imports. Exits 7.
+import "../../std/win32.kr"
+
+static u64 g = 0
+
+fn main() {
+    if g == 99 { _kr_w32_WaitOnAddress(0, 0, 4, 0) }
+    exit(7)
+}

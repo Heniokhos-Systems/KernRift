@@ -1,0 +1,79 @@
+// FT-L1 row threads_self_mode_b_arm64 (note section 3): TPIDR_EL0 is preset
+// before thr_init, as foreign TLS would leave it, so thr_self goes through the
+// gettid slot table. 300 threads in waves of 64 (slots emptied and reused) each
+// check thr_self; then main + 255 live threads fill the 256 slots, the next
+// spawn returns 0, and after one join a spawn succeeds again.
+// Exit 42 = pass; 2 not mode B; 3/5/7 spawn failed; 4/9 a thread saw a wrong
+// thr_self; 6 the 257th live thread was created; 8 main's thr_self wrong.
+import "../../std/thread.kr"
+static u64[1] bad
+static u64[1] release
+static u64[1] started
+
+// Test hook: compiled into this program only.
+fn _kr_thr_test_preset_tpidr(u64 v) {
+    if get_arch_id() == 2 { asm { "msr tpidr_el0, x0" } in(v -> x0) }
+}
+
+fn check_self(u64 x) -> u64 {
+    u64 me = thr_self()
+    if me == 0 || load64(me) != me || load64(me + 24) != x { atomic_add(bad, 1) }
+    return 0
+}
+
+fn hold(u64 x) -> u64 {
+    check_self(x)
+    atomic_add(started, 1)
+    while atomic_load(release) == 0 { thr_park(release, 0) }
+    return 0
+}
+
+fn main() {
+    _kr_thr_test_preset_tpidr(0x5A5A0000)
+    thr_init()
+    if _kr_thr_mode_b != 1 { exit(2) }
+    u64 hs = alloc(512 * 8)
+    // 300 threads in waves of 64: slots are emptied and reused across waves.
+    u64 k = 0
+    while k < 300 {
+        u64 w = 0
+        while w < 64 && k + w < 300 {
+            u64 h = thr_spawn(fn_addr("check_self"), k + w, 0, 65536)
+            if h == 0 { exit(3) }
+            store64(hs + w * 8, h)
+            w = w + 1
+        }
+        u64 j = 0
+        while j < w {
+            thr_join(load64(hs + j * 8))
+            j = j + 1
+        }
+        k = k + w
+    }
+    if atomic_load(bad) != 0 { exit(4) }
+    // Main holds one slot: 255 more fill the table, the 256th spawn fails.
+    u64 i = 0
+    while i < 255 {
+        u64 h = thr_spawn(fn_addr("hold"), 1000 + i, 0, 65536)
+        if h == 0 { exit(5) }
+        store64(hs + i * 8, h)
+        i = i + 1
+    }
+    while atomic_load(started) != 255 { thr_yield() }
+    if thr_spawn(fn_addr("hold"), 9999, 0, 65536) != 0 { exit(6) }
+    // One more slot after one thread is joined.
+    atomic_store(release, 1)
+    thr_wake(release, 0xFFFFFFFFFFFFFFFF)
+    thr_join(load64(hs))
+    u64 h3 = thr_spawn(fn_addr("check_self"), 7, 0, 65536)
+    if h3 == 0 { exit(7) }
+    thr_join(h3)
+    i = 1
+    while i < 255 {
+        thr_join(load64(hs + i * 8))
+        i = i + 1
+    }
+    if thr_self() != _kr_thr_main_tcb { exit(8) }
+    if atomic_load(bad) != 0 { exit(9) }
+    exit(42)
+}

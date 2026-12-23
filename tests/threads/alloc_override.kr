@@ -1,0 +1,88 @@
+// FT-L1 rows threads_stack_free_to_override_allocator_{join,clone_fail}_<arch>
+// (checkpoint (c) Minor 1). The program overrides alloc/dealloc with an mmap
+// allocator that keeps ONE freed large block and hands it back to the next
+// large request -- as a user allocator may. A provider stack carries a
+// PROT_NONE guard page, so the library must make it accessible again before it
+// gives the block back: the program then writes every byte of the reused block.
+// argv[1] = "join": spawn with stack 0, join (the join path frees the stack).
+// argv[1] = "fail": RLIMIT_NPROC soft 0 (hard kept) makes clone fail (EAGAIN), so thr_spawn frees the
+// stack on its failure path (and returns 0).
+// argv[1] = "mpfail": the test-only hook _kr_thr_test_mprotect_fail makes the
+// guard page's re-protect fail (the real error path: a misaligned address,
+// EINVAL), so the library must NOT give the block back -- it leaks it; the next
+// large allocation is then a fresh block, never the one with the PROT_NONE page.
+// Exit 42 = the reused block was fully writable (mpfail: no block came back); 139 = the guard page was still
+// PROT_NONE; 2 = spawn/join; 3 = the block was not reused; 4 = clone did not fail;
+// 5 = mpfail: the block was handed back although its re-protect failed.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+static u64 cached = 0
+static u64 cached_sz = 0
+static u64[8] reused
+
+fn sys(u64 x86, u64 a64, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6) -> u64 {
+    if get_arch_id() == 2 { return syscall_raw(a64, a1, a2, a3, a4, a5, a6) }
+    return syscall_raw(x86, a1, a2, a3, a4, a5, a6)
+}
+
+@builtin_override
+fn alloc(u64 n) -> u64 {
+    if n >= 65536 && cached != 0 && cached_sz >= n {
+        u64 p = cached
+        cached = 0
+        store64(reused, p)
+        return p
+    }
+    u64 sz = (n + 16 + 4095) & 0xFFFFFFFFFFFFF000
+    u64 m = sys(9, 222, 0, sz, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
+    store64(m, sz)
+    return m + 16
+}
+
+@builtin_override
+fn dealloc(u64 p) {
+    u64 sz = load64(p - 16)
+    if sz >= 65536 + 4096 && cached == 0 {
+        cached = p
+        cached_sz = sz - 16
+        return
+    }
+    sys(11, 215, p - 16, sz, 0, 0, 0, 0)
+}
+
+fn body(u64 x) -> u64 { return x + 1 }
+
+fn main() {
+    u64 fail = 0
+    u64 mpfail = 0
+    if sys_argc() > 1 { if load8(sys_arg(1)) == 102 { fail = 1 } }
+    if sys_argc() > 1 { if load8(sys_arg(1)) == 109 { mpfail = 1 } }
+    u64 n = 0x40000
+    if mpfail != 0 {
+        _kr_thr_test_mprotect_fail = 1
+        u64 h0 = thr_spawn(fn_addr("body"), 1, 0, n)
+        if h0 == 0 { exit(2) }
+        if thr_join(h0) != 2 { exit(2) }
+        if cached != 0 { exit(5) }
+        u64 q = alloc(n)
+        if load64(reused) != 0 { exit(5) }
+        memset(q, 0x5A, n)
+        exit(42)
+    }
+    if fail != 0 {
+        u64[2] lim
+        sys(97, 163, 6, lim, 0, 0, 0, 0)          // getrlimit(RLIMIT_NPROC)
+        lim[0] = 0                                // soft 0, hard unchanged
+        sys(160, 164, 6, lim, 0, 0, 0, 0)          // setrlimit
+        if thr_spawn(fn_addr("body"), 1, 0, n) != 0 { exit(4) }
+    } else {
+        u64 h = thr_spawn(fn_addr("body"), 1, 0, n)
+        if h == 0 { exit(2) }
+        if thr_join(h) != 2 { exit(2) }
+    }
+    u64 p = alloc(n)
+    if load64(reused) != p { exit(3) }
+    memset(p, 0x5A, cached_sz)
+    exit(42)
+}

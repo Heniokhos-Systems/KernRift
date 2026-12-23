@@ -2,7 +2,225 @@
 
 All notable changes to `kernriftc` are documented in this file.
 
-## v2.11.1 (unreleased)
+## Unreleased (threads)
+
+Changes on the freestanding-threads branch; not part of v2.13.0 or of the v2.13.1 notes below.
+
+### Added
+
+**`std/ctx.kr`: execution contexts (freestanding threads, FT-L1).** `ctx_make(stack, bytes, fn, arg,
+on_exit)` builds a frame on a caller's stack whose first switch starts `fn(arg)` and hands its
+result to `on_exit`; `ctx_switch(save_slot, new_sp)` saves the running context's callee-saved
+registers (x86_64 `rbx` `rbp` `r12`-`r15`; arm64 `x19`-`x30` and `d8`-`d15`) and resumes another;
+`ctx_tramp` is the frame's first return. Linux, Android and `--target=none`, x86_64 and arm64, IR
+only. The core the fiber and thread modules are built on.
+
+**`std/fiber.kr`, `std/thread.kr`, `std/sync.kr`: the threads library core (FT-L1).** Fibers
+(`fib_create/yield/switch/exit/run`, caller stacks, no allocation). Threads: `thr_spawn/join/exit/
+yield/self/cpu_count/park/wake` -- on Linux and Android raw `clone` + futex threads (join waits on
+the CLONE_CHILD_CLEARTID tid word with a shared futex wait, so a stack is reused only after its
+thread has left it; identity through `gs` on x86_64 and `tpidr_el0` on arm64, with a gettid slot
+table when foreign TLS owns it); on `--target=none` cooperative fibers on the boot CPU
+(`thr_bare_config`; every SMP mode records reason 8 until the SMP providers land). Windows and macOS
+get the single-threaded fallback until their providers (Windows answers the #439 queries, below). MLRift's `thread_pool_*` API with its
+statics: `wid >= tp_n` runs inline, `thread_pool_init(0)` is valid, and `thread_pool_shutdown` waits
+for submitted jobs, then joins every worker before freeing anything (MLRift #343). A failed slot-array allocation leaves `tp_n = 0` (jobs run inline); a freed provider stack has its guard page made writable again first, so a user `@builtin_override` allocator may reuse it (if that fails, the stack is leaked rather than returned). Locks in caller
+memory: ticket spin, 3-state futex mutex, sequence condvar, semaphore, sense-reversing barrier,
+`once`. All IR-only, Linux/Android/bare x86_64 and arm64.
+
+**`std/thread.kr`: P-core/E-core queries and CPU affinity (#439).** `thr_hybrid`, `thr_core_type(cpu)`
+(`THR_CORE_UNKNOWN` / `PERF` / `EFF` / `UNIFORM`), `thr_core_count(kind)` and `thr_core_mask(kind, mask,
+bytes)` (`THR_CORE_ALL` = every online CPU), `thr_core_type_here`. On Linux and Android the core types
+come from sysfs: x86 the hybrid PMU lists (`cpu_core` / `cpu_atom`, both required), else the CPUID
+leaf-0x1A type of the running CPU; arm64 `cpu_capacity` (one value UNIFORM, the minimum EFF, the rest
+PERF), else MIDR (implementer and part number). The detection runs once, never moves the caller,
+and reads the online set from `/sys/devices/system/cpu/online`. Affinity: `thr_set_affinity(h, mask,
+bytes)` / `thr_get_affinity` (`h` 0 = the caller, else a live handle), `thr_current_cpu`, and
+`thr_spawn_on(fn, arg, stack, bytes, mask, mask_bytes)`, whose new thread applies its own COPY of the
+mask before its user function runs (the caller may reuse its buffer at once) and records the outcome
+for `thr_affinity_status(h)` (pending until the thread starts; read it before `thr_join`). Errors are
+Linux errno numbers, exactly `THR_EINVAL`, `THR_EPERM` and `THR_ENOSYS`. On `--target=none` (B0) there
+is one CPU, 0: affinity {0} only, `thr_spawn_on` {0} is a fiber; none of it needs more than ~2.6 KB
+of fiber stack. macOS reports UNKNOWN / `THR_ENOSYS` until its provider. IR only, x86_64 and arm64.
+
+**`std/thread.kr` on Windows: core types and the caller's affinity (#439).** The core types come
+from `GetLogicalProcessorInformationEx` (each core's EfficiencyClass: one value UNIFORM, the lowest
+EFF, the rest PERF), read with the two-call pattern: a first call for the size, then at most three
+sized calls if the records grow in between, each into one fresh allocation freed at once (no fixed
+size limit; CPUs past 1024 are not mapped). CPU numbers are dense, in record order, over every processor
+group. `thr_set_affinity(0, ...)` / `thr_get_affinity(0, ...)` move the calling thread through its
+group affinity (a mask over two groups, or any handle until the Windows thread provider, is
+`THR_EINVAL`; `GetLastError` 87/5/50 map to `THR_EINVAL`/`THR_EPERM`/`THR_ENOSYS`), `thr_current_cpu`
+uses `GetCurrentProcessorNumberEx`, `thr_core_type_here` reads CPUID on x86_64, and `thr_cpu_count()`
+is the mapped count (= `thr_core_count(THR_CORE_ALL)`, read from the online set's 16 words) although
+only one thread runs until the provider; `thr_spawn_on` returns 0. If the topology call fails, every answer is the no-provider one
+(`thr_cpu_count()` 1). Measured natively on a Core Ultra 9 275HX (one processor group): 24 CPUs, 8
+PERF + 16 EFF, each agreeing with CPUID on that CPU (24/24), `thr_hybrid` 1; under Wine on a uniform
+machine every CPU is UNIFORM. The Windows code has no static of its own and `std/thread.kr` imports
+the new declarations-only `std/win32_threads.kr` instead of `std/win32.kr` (whose Winsock statics
+the compiler would keep in every image), so a Linux, Android, macOS or `--target=none` image of a
+threads program carries no Windows data. Its code grows by the jump each Windows arm leaves behind
+when the compiler drops it (5 bytes on x86_64, 4 on arm64) plus a few bytes of register moves around
+the folded arms (x86_64 `hybrid_all.kr`: nine jumps, 45 bytes, and two moves, 9); measured (code = entry-point shift, x86_64 / arm64): `tests/threads/hybrid_all.kr`
++54 / +48 bytes, `topo.kr` +33 / +32, `affinity.kr` +26 / +20, `spawn_on.kr` +10 (x86_64),
+`noprov.kr` +5 / +4, `pool_hello.kr` and `stress_mutex.kr` byte-identical; the `--target=none`
+`bare_all.kr` image +56 / +48 bytes of file; the Android and macOS images of `hybrid_all.kr` keep
+their sizes. The Windows images carry the Windows code: `hybrid_all.kr` +6656 bytes (x86_64) and
++5120 (arm64), the #556 gate included. `std/win32.kr` imports `std/win32_threads.kr`, so its
+names are declared there as before. IR only, x86_64 and arm64.
+
+**`std/relax.kr`: `spin_relax()`**, the spin-loop hint (`pause` on x86_64, `yield` on arm64) in one
+leaf module, so every module of the threads library shares one body.
+
+**arm64 inline asm: `yield` (#333).** The spin-loop hint (`HINT #1`, `D503203F`) is an accepted
+mnemonic with the usual exact-parse rules (`"yield x"` is the located trailing-text error, #245); it
+was refused as "unrecognized asm instruction" and had to be written as raw hex.
+
+**x86_64 inline asm: `mov r64, [r64]` and `mov [r64], r64` (#342).** A base register and nothing
+else between the brackets, 64-bit data registers (`rsp` included, so a context switch can save and
+restore its stack pointer through memory); `[rsp]`/`[r12]` take the SIB byte and `[rbp]`/`[r13]`
+the explicit zero displacement the hardware needs. A displacement or index, a 32/16/8-bit data
+register, an immediate store and text after the operand are located errors (all were "unrecognized
+asm instruction"). On Windows `mov rbp, [r]` is still refused as a write of `rbp` (#143) and
+`mov [rbp], r` is allowed.
+
+**Windows: thirteen thread imports in the PE import table (FT-K1).** An x86_64 or ARM64 Windows
+executable binds ten more kernel32 imports through the IAT -- `CreateThread`, `ExitThread`,
+`SwitchToThread`, `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `ConvertThreadToFiber`, `CreateFiber`,
+`SwitchToFiber`, `DeleteFiber` -- and `WaitOnAddress`, `WakeByAddressSingle` and `WakeByAddressAll`
+from a fourth DLL, `api-ms-win-core-synch-l1-2-0.dll`. `std/win32_threads.kr` declares the 13 as
+`_kr_w32_<Export>` (plain `extern fn CreateThread(...)` works too). The synch DLL is listed only
+when the image calls one of its three imports, with or without `--minimal-imports`: that API set
+needs Windows 8, so a program that calls none of them keeps loading on Windows 7. On `--legacy` a
+call in an arm folded away by a compile-time OS branch still counts, because the arm is emitted
+(#430). Every PE keeps its size; the `.idata` bytes and the ws2_32/bcrypt call displacements change
+(the IAT moved to +672 in the page) and nothing else does. The page now holds 71 of at most 72
+slots: the next import family needs a second `.idata` page.
+
+**`std/thread.kr`, `std/fiber.kr` on Windows x64 and arm64: provider W (FT-L2).** Threads,
+fibers, parking and the pool now run on Windows, replacing the single-threaded Windows fallback and
+the handle / `thr_spawn_on` limits described above. `thr_spawn` starts a `CreateThread` thread
+(on x64 through a `@naked` thunk that moves the parameter from `rcx` to `rdi`; on arm64 the entry
+itself), which ends in `ExitThread`; `thr_join` waits on the thread's HANDLE and closes it;
+`thr_self` reads one TLS index allocated at `thr_init`; `thr_park` / `thr_wake` use
+`WaitOnAddress` / `WakeByAddress*` on the low 32 bits; `thr_yield` is `SwitchToThread`; the pool
+runs on worker threads. The affinity calls take a live handle (an exited one is `THR_EINVAL`), and
+`thr_spawn_on`'s thread applies its mask copy itself. Fibers are OS fibers (`ConvertThreadToFiber`,
+`CreateFiber`, `SwitchToFiber`, `DeleteFiber`) with the same round-robin scheduler. Limits:
+- a program that parks (any `std/sync.kr` primitive, or the pool) needs Windows 8 or later;
+- Windows allocates every stack: `stack_bytes` (2 MiB when 0) is committed and a caller-provided
+  stack is accepted and not used; with no stack probes, only the committed part is safe;
+- IR only (`--legacy` is refused at `std/ctx.kr`, #143);
+- `thr_join` returns all 64 bits of a result, returned or passed to `thr_exit(rc)`; the process exit
+  code is 32 bits: when the last thread ends through `thr_exit(rc)` the process ends with `rc`'s low
+  32 bits, and 259 (`STILL_ACTIVE`) there reads as "still running" to anything that asks Windows;
+- affinity calls on a thread's own handle act on the calling thread, also before `thr_spawn` has
+  returned in the parent;
+- with no TLS index (`TlsAlloc` failed) the whole process runs serially;
+- Windows arm64 is checked by building and by the decoded shape of the entry, not run (no arm64
+  Windows host in the suite).
+Every Windows change is an arm that other targets drop, so their behaviour is unchanged; their
+code grows by the folded arms (#558). Measured, tip minus base (Linux = file size; Android and
+macOS = the compiler's code size), x86_64 / arm64: `pool_hello.kr` +80 / +64 bytes,
+`stress_mutex.kr` +72 / +48, `stress_cond.kr` +72 / +56, `spawn_on.kr` +72 / +56, `w32_fiber.kr`
++32 / +24; Android the same; macOS the same on x86_64 and +56 / +56 / +48 / +56 / +24 on arm64. With
+the arms removed, every non-Windows image of every `tests/threads` program is byte-identical to the
+base's. i386 Windows (id 15): behaviour and import table unchanged; the folded arms cost code
+(`pool_hello.kr` +168 bytes, `stress_mutex.kr` +144, `w32_fiber.kr` +72; #558). The Windows images
+carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 51712 (arm64),
+`stress_mutex.kr` +12800 / +12288, `w32_fiber.kr` +512 / +512.
+
+### Fixed — standard library
+
+**`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
+or the CPU count did not build for `--arch=x86 --target=windows` (i386 PE32): the Windows arms
+called `_kr_w32_` functions, and the PE32 writer routes none ("extern fn '_kr_w32_GetLastError' is
+never defined"). Every Windows arm now also tests `get_arch_id() != 15`, so i386 Windows takes the
+no-provider row: `thr_spawn` returns 0 and the pool runs its jobs inline, `thr_cpu_count()` is 1,
+the core type is UNKNOWN, the affinity calls return `THR_ENOSYS` and `thr_current_cpu()` all ones;
+`thr_exit` ends the process there. Rows build and run a check program and `pool_hello.kr` under
+Wine, and check that every Windows arm of thread.kr, fiber.kr and sync.kr carries the test. The
+gate adds 192 / 152 bytes of `.text` to the Windows x64 / arm64 images of `hybrid_all.kr` (file
++512 / +0) and leaves every Linux, Android, macOS, bare-metal and 32-bit image byte-identical,
+except that a program calling `thr_exit` loses one dropped Windows arm: its Linux x86_64, arm64
+and x86 files are 8 bytes smaller, and its Linux arm32, Android and macOS files keep their size
+with different bytes. `thr_exit` on i386 Linux still returns (#559).
+
+**`dmb()` on arm32, x86 and riscv32 (#544).** The 32-bit backends had no lowering for it, so once
+`heap_bump_init` ended in a `dmb()` (#335, below) `std/heap_bump.kr` no longer compiled for arm32,
+x86 or riscv32, as it did before. `dmb()` is now `dmb ish` on arm32, `mfence` on x86 and
+`fence rw,rw` on riscv32 (the barriers their atomics already use); rows build heap_bump's hosted
+test for each and run it under qemu-user. `dsb()` and `isb()` are still not lowered on those
+backends.
+
+**`std/heap_bump.kr` is safe with several CPUs (#335).** `alloc` moved the cursor with a plain
+read-modify-write, so two CPUs could be handed the same block (measured with four CPUs under QEMU:
+about 10000 of 16384 blocks overlapped, on x86_64 and arm64). It now installs each block with a
+compare-and-swap on a snapshot of the cursor and retries when another CPU moved it; the single-CPU
+checks and halts are unchanged. With several CPUs halting, the first one's reason and request are
+kept. Call `heap_bump_init` on one CPU before starting the others. `heap_bump_next`,
+`heap_bump_total` and `heap_bump_fail_reason` are now one-element arrays (the atomics need an
+address). On arm64 with the MMU off the SMP claim is QEMU's, as the exclusives are not
+architecturally guaranteed on Device memory.
+
+### Changed — bare metal (refusals; rebuild flags if you used these values)
+
+**An x86_64 `--load-addr=` must be a multiple of 8 (#334).** Every static is 8-aligned relative to
+the image start (LANGUAGE.md §10), so an image placed off an 8-byte boundary put every static off
+its alignment — fatal for an arm64-style exclusive, a split lock for x86 `lock cmpxchg`. The
+multiboot stub embeds the address, so this is enforced for `--emit=image` and for
+`--emit=fatimage`'s `--load-addr=x86_64:`. It was accepted before (measured: `0x100004` put every
+static at an address ≡ 4 mod 8).
+
+**An x86_64 `--stack-top=` must be 16-byte aligned (#352)**, under `--emit=image` (multiboot stub),
+`--reset-vector` and `--emit=fatimage`'s `--stack-top=x86_64:`, as on arm64. The stub sets `rsp`
+to the value and `call`s the entry function, and the ABI requires `rsp` to be a multiple of 16 at a
+call; before this, x86_64 accepted any alignment and the entry function started misaligned. The
+check runs after the range and payload checks, so those keep their messages; the lowest accepted
+values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset vector).
+
+### Fixed — tools
+
+**The x86_64 `--emit=asm` listing decodes REX.W `mov` with REX.B or REX.X** (a base, index or
+register operand in `r8`–`r15`): `49 8b 04 24`, `mov rax, [r12]`, and the compiler's own `49 89 dd`,
+`mov r13, rbx`, were listed with a blank mnemonic.
+
+**`--emit=asm` listed some arm64 instructions wrongly or not at all (#353).** `wfe`, `sev` and
+`yield` had a blank mnemonic column. `adds`/`subs` were listed as `add`/`sub` — and with the zero
+register as destination, i.e. `cmn`/`cmp`, as `sub sp, …` or not at all; the register form also
+listed register 31 as `sp` (it is `xzr` there) and dropped the shift of its last operand, and the
+32-bit immediate form listed `wsp` as `wzr`. The bytes were always right; only the listing was wrong.
+
+### Documentation
+
+**Appendix A gives KernRift's real Windows x64 convention (#342).** Calls between KernRift
+functions use `rdi rsi rdx rcx r8 r9` with no shadow space under the IR backend and Win64
+(`rcx rdx r8 r9`, shadow space) under `--legacy`/`-c`; the table said Win64 for both. It now states
+the callback rule: a KernRift function Windows calls on x64 goes through a `@naked` thunk that moves
+`rcx` to `rdi`, and never returns to Windows.
+
+**LANGUAGE.md §10 states the static alignment rule (#334).** Every static begins 8-aligned on every
+backend and container (measured, and now checked by rows on each); struct fields are packed, so a
+`u64` field after a `u8` is not. The `--load-addr`/`--stack-top` messages and `--help` no longer say
+x86_64 images "boot at any address" or that the load address is "never embedded".
+
+**LANGUAGE.md §12 "Plain reads in loops" (#336).** Measured and now pinned by rows on x86_64 and
+arm64 (IR, `--O0`, `--legacy`): a plain read in a loop is performed on every iteration — nothing
+hoists a load. Repeated reads of one scalar static in a straight-line stretch may be merged, and a
+call the compiler inlines does not separate them. A plain-read spin terminates, but it orders
+nothing: shared words use `atomic_load`.
+
+**The std/ architecture table covers the threads library.** `scripts/std-arch-table.py` compiles
+`ctx`, `fiber`, `relax`, `sync` and `thread` as programs that take `fn_addr` of every function they
+define, not with `-c`: they are IR-only, and `-c` is legacy codegen, which assembles every
+`get_arch_id()` arm. All five compile for x86_64, arm64, arm32 and x86, not for riscv32.
+
+**LANGUAGE.md §14 lists every x86_64 inline-asm form (#333).** The list had 20 of the 57 accepted
+forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sysretq`, `clflush`,
+`mov <reg>, cs`, the `gs:` and `[rsp+d]` moves and the rest were accepted but undocumented. A row
+now checks the list against the assembler through a declared manifest.
+
+## v2.13.1 (unreleased)
 
 ### Added
 
@@ -11,10 +229,438 @@ All notable changes to `kernriftc` are documented in this file.
 `r8b`..`r15b` for the byte form; `ah`..`bh` (unencodable beside REX), 32/16-bit registers and memory operands
 are refused, located. arm64 `crc32cb wD, wN, wM` (`0x1AC05000`) and `crc32cx wD, wN, xM` (`0x9AC05C00`) are
 width-checked in every field. ApexRift needs them for its filesystem block checksums. Seven new suite rows
-(5100 tests): every form byte-compared against llvm-mc on the IR path and `--legacy` (27 x86, 16 arm64; the x86
-twin written from llvm-mc's bytes at run time by `tests/helpers/x86_asm_reference.py`; `a64_asm_reference.py`
+(5631 tests): every form byte-compared against llvm-mc on the IR path and `--legacy` (27 x86, 16 arm64; the x86
+twin written from llvm-mc's bytes at run time by `tests/helpers/x86_asm_llvm_twin.py`; `a64_asm_reference.py`
 now passes `-mattr=+crc`), the refusals, the wrong-architecture hint, and the standard check value
 CRC32C("123456789") = `0xE3069283` computed by each instruction pair through `in()`/`out()` on both arches.
+
+**Six kernel32 imports for threads (kr-w32-affinity-imports).** `GetCurrentThread`,
+`GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`, `GetThreadGroupAffinity`,
+`GetCurrentProcessorNumberEx` and `GetActiveProcessorCount` are built-in PE imports on x86_64 and arm64, IR and
+`--legacy` (callable as `extern fn <Export>`, and declared in std/win32.kr as `_kr_w32_<Export>`); the threads
+library's Windows arms (#439, FT-K1) use them. Hint/name entries are now 40 bytes, so an import name may have up to
+37 characters (`GetLogicalProcessorInformationEx` has 32), and every PE's import table is checked at emit time (each
+DLL's run of slots contiguous and closed by its terminator, and every `IAT_<Export>` constant naming its own slot).
+Every PE image therefore changes byte for byte against an older compiler's, with no change in behaviour: the whole
+.idata page, and every IAT reference in the code -- a kernel32 reference moves +48 bytes (the IAT region starts
+6 slots later), a ws2_32 / bcrypt reference +96 (those slots also shift by 6). `--minimal-imports` is unaffected:
+the six are kernel32 imports.
+
+### Fixed
+
+**A called Windows import on `--arch=x86` is refused at its declaration.** A 32-bit PE binds no `extern fn`, but an
+extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was treated as bound and ended in `error: x86:
+undefined function call` (or `fn_addr target not found`), with no location and no name. It now gets the usual
+diagnostic at the `extern fn` line, as any other undefined extern does.
+
+**Inline-asm registers on `--arch=x86` and `--arch=arm32` (#503, #550, #551).** An unknown constraint register on
+either arch was refused with the x86_64 list (`(want rax rcx rdx rbx rbp rsi rdi r8-r15)`, on x86 even for `rax`). Each
+now lists its own names, `(want eax ecx edx ebx esi edi` on x86 and `(want r0-r12, r14 or fp/ip/lr` on arm32, with a
+hint: a 64-bit name or an r8-r15 sub-register does not exist on 32-bit x86, `ax`/`al` are 16/8-bit names, `xmm0` and
+arm32's `s0`/`d1`/`q2` are not integer registers. x86 `ebp` and arm32 `pc`/`r15` were accepted, and the program then
+crashed: x86 reads a function's locals through `ebp`, and writing `pc` is a jump. Both are refused at the register:
+`the frame pointer ('ebp') cannot be an inline-asm in()/out()/clobbers() register on x86: ...` and `the program
+counter ('pc') cannot be ... on arm32: writing it is a jump`.
+
+**xtensa objects, listings and kernel modules are refused up front (#497, #553).** `--arch=xtensa -c` (or
+`--emit=obj`) and `--emit=asm` failed by accident: `undefined function 'static'` (the file's first token, when the
+file had a static, a string or an `fn_addr`), `xtensa fixup resolution not yet implemented`, or an IR-op message; and
+`krc check` said OK. krc has no xtensa object writer and no xtensa disassembler, and now says so before compiling:
+`error: -c has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF)
+or --target=esp32 (esp-image) instead` and `error: --emit=asm has no xtensa form: krc has no xtensa disassembler.
+...`. The `--targets=`, `--target=esp32`, `-g` and target-pair refusals keep their own messages.
+
+**The `--emit=lkm` refusal names the arch (#552).** A kernel module is built for x86_64 only. arm64, arm32 and x86 were
+refused with `krc: --emit=lkm currently supports x86_64 only` (no `error:`, arch not named), riscv32 and xtensa with
+not-implemented messages. All now get `error: --emit=lkm has no <arch> form: a loadable kernel module (.ko) is built
+for x86_64 only. Use --arch=x86_64 --target=linux (or android)` (xtensa before compiling, the others after it, so a
+code error still comes first).
+
+**A single-arch `.so` or `.apk` for macOS or Windows is refused (#469).** `--emit=so` and `--emit=apk` with
+`--target=windows` or `--target=macos` built an ELF shared library with that OS's code paths in it, which neither that
+OS nor Linux/Android can run (the x86_64 one crashed when Linux loaded it). They are now refused, also by `krc check`:
+`error: --emit=so conflicts with --target=windows: an ELF shared library (.so) loads only on Linux or Android. ...`
+(for apk: `an APK installs only on Android`). `--target=none` and fat APKs (`--apk-fat*`, whose slices are Android
+whatever `--target=` says) build as before. On riscv32 and xtensa, which have no `.so` writer, the refusal now names
+the flag that was typed (`error: --emit=apk supports x86_64, arm64, arm32 and x86 only`; it said `--emit=so` for an
+APK) and comes before compiling, so `krc check` reports it too.
+
+**Undefined functions are located on every arch (#460, #554).** On x86 and arm32 a call to an undefined function gave
+`error: x86: undefined function call` (or `arm32:`), with no location and no name. It now gets the same diagnostic as
+every other backend: `file.kr:4:16: error: undefined function 'helpr'; did you mean 'helper'?` with the source line.
+`fn_addr("name")` of an undefined function names it on every arch (`error: fn_addr: undefined function 'name'`;
+x86/arm32 said `fn_addr target not found`, xtensa gave no name). `--emit=asm` of a call to a declared `extern fn` on
+x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows the call as the `-c` object holds it.
+
+**Line citations outside IR_REFERENCE.md are checked (#445).** `scripts/gen-ir-reference-citations.py` also
+fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
+wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
+
+### Tests / infrastructure
+
+**Wine rows never use `~/.wine` (#535, #421).** Every Wine row of the suite ran in the caller's own
+`~/.wine` and could change it. Each Wine group now runs in a private prefix, cloned (PE files
+hardlinked, the rest copied) from one template that the run builds with `wineboot` under a fake `HOME`;
+a group gets it with `wine_prefix_new` and gives it back with `wine_prefix_done`, which stops its
+wineserver and removes it, and the EXIT trap and `suite_abort` stop every prefix of the run. The Wine
+helpers refuse (exit 126, Wine not started) an unset or relative `WINEPREFIX`, `~/.wine` or anything
+under it, and any prefix outside the run's root, with no exemption. With the refusal on and no group
+moved to the private prefixes, 224 Wine rows went red (222 of them on exit 126, among them
+`no_display_no_gpu_for_pe_programs`; `pe_unwind_no_unwind_switch` and
+`sys_net_ifaces_windows_wine_truncates_at_max` on what the refused start left), the known red
+`pe_unwind_host_rsi_across_kr` skipped because its control failed, and no Wine row passed on exit 126.
+New rows check the refusal, that every start of a run was in a private prefix
+(`wine_starts_all_private`), that no row reaches a home (`wine_rows_never_use_home`), and that the
+template is as built (`wine_template_untouched`). The helper also turns `winemenubuilder` off.
+
+**A child of the Windows program outlives a normal exit or timeout (#532).** The original symptom, a
+timed-out Windows program that kept running, was fixed by 00643fa7. What was left: a program the
+Windows program started itself survived it. The Python Wine runners (`check_windows.py`,
+`check_options.py`, `check_backup.py`) now run each program in its own process group, kill the group
+when it ends, and stop the prefix's wineserver (`-k`, then `-w`) at exit; a suite group's
+`wine_prefix_done` does the same. The failing row, `wine_group_stop_kills_orphans`, is the
+`cmd /c start /b loop.exe` repro with a bounded loop (`sleeper.exe`, 120 s).
+
+**The 32-bit suites leave nothing in `/tmp` (#534).** The two 32-bit scripts that start Wine removed
+their scratch directory while its wineserver was still saving the registry, so `*.reg` files and the
+prefix were left behind. They now make the prefix up front (`wineboot -i` under `timeout 300`) and stop
+it (`-k`, then `-w`) in their EXIT trap before the `rm -rf`; all eight 32-bit scripts export `TMPDIR`
+into their own scratch directory. Inside the main suite the F1, AL, WFE and ALI groups ran
+`wineserver -k` without `-w` and could race the same save; their prefixes now go through
+`wine_prefix_done`.
+
+**`suite_tmp_headroom_reads_quota` no longer flakes (#536).** It compared a live free-space reading
+against another one taken a moment later, so any other writer on `/tmp` could turn it red. It now
+replays the helper's own `statvfs` and `quotactl` calls, checks the arithmetic with injected buffers,
+and keeps a live comparison only inside a quiet window.
+
+**The suite's image decoders stop on a malformed image (#548).** `macho_imports` and `mo_text` looped
+over the header's ncmds with nothing else bounding the walk, so a load command of size 0, commands past
+the end of the file or a 2^32−1 section count hung them (seen with krc-2.11.0 on the macho_extern
+rows). The same class was in `pe_section` (65535 sections), `pe_slot_name` (an import table with no
+null descriptor before EOF), `macho_errno_fixup.py`, `s2_objcheck.py`, the `s1_layout_py` check and
+`tests/apk/check_backup.py` (an XML or table chunk of size 0). Every count read from the file is now
+checked against the file, and a malformed image is reported, never walked:
+- `macho_imports` prints `malformed` and `mo_text` nothing (a bad header, command, section count or
+  chained-fixups table);
+- `pe_slot_name` and `mi_dlls` print `<bad-eof>` (no null descriptor before EOF) or `<bad-cap>` (more
+  than 16 descriptors, or more than 64 thunks in one; a krc image has 3 DLLs and 57 IAT slots), and
+  `mi_names` returns 2 / 3 for the same two cases;
+- `pe_section` and `pei_check` accept at most 96 sections, with the table inside the file, and
+  `win_import_obj_keeps_relocations` needs its relocation table inside the object;
+- the Python decoders print a `PROBLEM:` line or `refused: …`.
+
+Three rows feed each decoder such images (`macho_helpers_bounded_on_malformed`,
+`pe_helpers_bounded_on_malformed`, `parser_py_helpers_bounded_on_malformed`); each row hung on at least
+one image before.
+
+**Exit statuses are not read through a filter (#547).** `tests/x86/run_x86_tests.sh` rows 14 and 17 took
+Wine's status from `$(wine … | tr -d '\r')`, which is Wine's only because the script sets `pipefail`. The
+rows never passed falsely: without `pipefail` they would always have failed. Wine now writes to a file and
+the status is read before `tr` runs. Of the four `tests/windows` scripts with the same shape, three get the
+same change and `native_perf.sh` reads `${PIPESTATUS[0]}`. `cross-platform.yml`'s dyld diagnostic no longer
+prints `head`'s status as the program's.
+
+**The S2 rows that build an APK pass with `CI` set (#584).** GitHub sets `CI=true`, and then krc makes no APK
+signing key (a build server would get a new identity on every run). The S2 block runs every build with its own
+empty `HOME` and `XDG_CONFIG_HOME`, so `so_apk_none_still_builds`, `so_apk_fat_and_none_still_build`,
+`so_apk_arch_message_names_flag` and `so_apk_linux_android_still_build` failed in CI and passed only where `CI` was
+unset (there krc made a new random key on every run). The block now puts the suite's fixed test key in its own config
+(`kr_apk_test_key_put` in `tests/helpers/apk_test_key.sh`) after the refusal row, which still checks that no key is
+made. New row `s2_apk_rows_sign_under_ci` builds with `CI=1` and checks the APK is signed with that key. No other row
+depends on `CI`: the compiler reads it in that one place, and every other APK build runs with the suite's key or
+passes `--apk-key=`.
+
+**The malformed-image helper rows no longer time out on a busy machine (#591).** `pe_helpers_bounded_on_malformed`
+runs the shell PE and Mach-O parsers under a time limit that exists only to catch a hang. The shell helpers fork `od`/`dd`
+for every field, and the slowest case (`pe_slot_name` on the 64-thunk image) took about 17 s at load 65 on 24 threads, past
+the old 15 s limit, so the row failed with rc 124 while several suites ran. All four limits are now 60 s. A lost cap
+still fails the row: it changes the output or runs for minutes.
+
+**The Wine helper rows SKIP where the helper starts no program (#585).** `tests/helpers/wine/wine` starts Wine only
+in bwrap's `/dev`, which has no GPU device, or, where bwrap does not work, on a host with no GPU device. Otherwise it
+refuses every start (126), and that is right. The Linux ARM64 runner has no working bwrap and has a GPU device node,
+so `wine_helper_refuses_home_prefix`, `wine_runner_kills_group` and `wine_prefix_new_unit` failed there. The suite now
+asks the helper once (`wine_box_probe`: `true` as Wine, a prefix that is never created, nothing logged) and prints a
+`wine sandbox:` header line. Only the helper's own bwrap refusal counts; any other result lets the rows run and fail.
+Each of the three rows is split: the legs where the helper starts a program SKIP where it can start none
+(`wine_helper_starts_and_logs`, `wine_runner_kills_group`, `wine_prefix_new_unit`), and are allowed skips on a full
+run only then; the legs that start nothing run on every host (`wine_helper_refuses_home_prefix`: the prefix
+refusals, the wineserver helper and `kr_wine_prefix_stop`; `wine_runners_use_run_group`: `stop_wine` and the three
+runners' sources; `wine_prefix_state_unit`: a cur naming a removed clone, the template lock, the structural checks).
+New row `wine_box_probe_unit` checks the probe: on the host as it is, with a bwrap that always fails in a `/dev` with
+and without `/dev/dri`, and against stand-in helpers that refuse for another reason or with another status.
+
+## v2.13.0 (2026-12-21)
+
+### Added
+
+**What Android backs up of an app (`--emit=apk`).** `--apk-backup-exclude=<path>` keeps a file or directory in `files/` out of
+Android's backup, `--apk-backup-secret=<path>` backs one file outside `files/` up, but only encrypted, and
+`--apk-backup-secret-transfer` also sends that file to a new phone in a direct transfer. With any of them only `files/` and
+the secret are backed up: no databases, shared preferences or external files. Without them an APK is the same as before,
+byte for byte.
+
+### Fixed
+
+**An unknown option is an error (#533).** `krc` took every argument it did not know for the source file, and the next one
+replaced it without a word: `krc --legcy app.kr` built without `--legacy`, and a mistyped `--apk-key` signed with another
+key. It now stops with `unknown option '--legcy'` and exit status 1, and writes nothing.
+- **Behaviour change:** options that take no value are matched whole. `--debug=1`, `--irx`, `-g2` and `--promoted` used to
+  work as `--debug`, `--ir`, `-g` and `--promote`. `--help=anything` still prints the help.
+- **Behaviour change:** a second source file is refused; `krc check bad.kr good.kr` checked only the last one and said OK.
+  So are an empty argument, `-`, `--`, and `-output=x`, which wrote a file named `utput=x`. `-ofile` and `-o./a=b` still
+  work; a bare name with `=` in it needs a space: `-o a=b`.
+- `--apk-keygen=` and `--apk-key-info=` run after all arguments have been read, and one of them can be given.
+- Write `./-name.kr` for a source file whose name starts with `-`.
+- `kr` refuses an option of its own that it does not know (`--vfoo` printed the version). The program's arguments are not
+  touched.
+- `krc` started through Android's `linker64`, or by Termux, where its own path is the first argument, skips that path.
+
+## v2.12.1 (2026-12-14)
+
+### Fixed
+
+**A failing builtin syscall returns −errno on macOS, and `krc` works there again (#164).** Darwin reports a failure with the carry flag and a *positive* errno, and the builtins handed that on: a failed `file_open` returned 2, which looks like a valid fd, and `is_errno` never fired. `krc` itself took a `std/io.kr` that was not beside the source for fd 2, closed its own stderr and exited 1 without a word, so on macOS no installed `krc`, Homebrew's included, could compile a program that imports `std/` (a copy of `std/` beside the source hid it). Every trap the compiler emits for macOS is now followed by a negate-on-carry, on both arches and both backends, in objects and in the macOS slices of fat binaries.
+- **Behaviour change on macOS:** `syscall_raw` and `exec_errno` follow the same rule, so code that tested for a *positive* errno there must test for a negative one. The numbers are Darwin's: 1 to 34 are the same as Linux's except 11 (`EDEADLK` there, `EAGAIN` on Linux), higher ones differ (`EAGAIN` is 35). A `syscall` / `svc` typed in inline `asm` is unchanged.
+- `krc` finds `$HOME/.local/share/kernrift` on macOS, where `install.sh` puts the stdlib. It read `HOME` from `/proc/self/environ`, which macOS does not have.
+- The arm64 `--debug` divide and modulo traps end the process with status 1 on macOS. They loaded the exit number into the wrong register, repeated the last syscall instead, and the program went on.
+
+**An in-bounds array access under `--debug` no longer makes a syscall on arm64 (#456).** In IR-backend `--debug` builds for Linux, Android and macOS, the branch that skips the bounds-check trap landed on its `svc`, so every access that was *in* bounds repeated the last syscall: a `write` followed by one array store and one load wrote twice more. Present since v2.8.14, when the check was added. `--legacy` and non-`--debug` builds were not affected.
+
+**`--legacy` builds a program whose function is called, or has its address taken, only in the arm of an OS or architecture test that never runs.** It stopped with "undefined function", although the function was there.
+
+**A failed system call on a 32-bit target is an errno (#451).** On `x86`, `arm32` and `riscv32` the result of
+`file_open`, `file_read`, `file_write`, `file_close`, `file_size`, `read`, `write` and `syscall_raw` arrived as a
+32-bit number and was zero-extended, so a failed open gave 4294967294 instead of −2: `is_errno` was false, `get_errno`
+0, and code that checks for errors carried on with a bad descriptor. The result is now the same 64-bit −errno as on
+x86_64 and arm64. 0xFFFFF001 to 0xFFFFFFFF counts as an error, as in libc; a high `mmap` address is still an address.
+- On x86 Windows a failed `file_open` and `file_size` are −1 as a 64-bit value. riscv32 `file_size` returns all 64 bits
+  of a size above 4 GiB, and −errno when it fails.
+- `krc` running on a 32-bit host reports a missing import again instead of `out of memory reading import`.
+
+**Negative numbers keep their sign on 32-bit targets (#461, #480).** `uint64 x = 0 - 2`, `return 0 - 38` from a
+`uint64` function, and `-E`, `~E`, `N - E` and sums of them, gave a value with a zero high half. They are now widened as on
+a 64-bit target, and so is every `A - B` below zero (`uint64 i = n - 1` with `n` zero equals `0 - 1`), also without an
+operating system: `uint64 x = ~0` is 64 ones, and `addr & ~0xFFF` no longer clears the high half of `addr`. `xtensa` is
+unchanged.
+- **Behaviour change:** some comparisons that were true are false now. Against a failed result `r`: `r == 0xFFFFFFFE`, as
+  on x86_64, and `r == u` where `u` is a `uint32` copy of the result, which really is the 32-bit number here (compare two
+  `uint32`s, or test `is_errno(r)`). Against `0 - 1`: a `uint64` that holds 0xFFFFFFFF, as on x86_64. `return ~k` from a
+  `uint64` function with a `uint32 k`: a CRC computed that way no longer equals 0xCBF43926 but has 32 ones above it, as on
+  x86_64; return `uint32` or store it in one.
+- **Behaviour change:** adding up unchecked results. `off = off + file_read(...)` with a `uint64 off` moves back by the errno
+  when the read fails, as on x86_64; it used to jump ahead by almost 4 GiB. Check the result first.
+- **Behaviour change:** the difference of two `uint32` counters that wrapped around. With `now` = 0x10 and `start` =
+  0xFFFFFFF0, `uint64 d = now - start` was 0x20 and is 0xFFFFFFFF00000020 now, as on x86_64. Write
+  `(now - start) & 0xFFFFFFFF`, which is 0x20 on every target; a `uint32` variable is enough on a 32-bit target only.
+- Still 32 bits wide: a `call_ptr(f)` result stored in a `uint64` (#466), and `>>`, `/` or `%` of a negative number: with
+  `uint32 n = 1`, `uint64 x = (n - 3) / 2` is 0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Such a value no longer
+  equals a failed result.
+- Tuple results are still passed as 32-bit values (#466). Stored in `uint64` variables, only their low halves are right: the
+  high half of the first one can be the low half of the second. Store them in `uint32` variables.
+- `call_ptr(f, r)` with an I/O result `r` passes two argument slots, as for any `uint64`. For a `uint32` parameter store
+  `r` in a `uint32` first.
+
+**32-bit targets: an inlined call converts like a real one (#451).** Small functions are compiled into their caller, and
+there a `uint32` argument stayed 32 bits wide for a `uint64` parameter and the other way round: with
+`fn half(uint64 a) -> uint64 { return a / 2 }`, `half(-2)` was 0x7FFFFFFF instead of 0x7FFFFFFFFFFFFFFF, and a `uint32`
+parameter kept the high half of a 64-bit argument. Arguments and results now have the declared width and sign, so a
+function gives the same number whether it is inlined or not.
+
+**32-bit targets: a `type` alias of `uint64`, `int64`, `f64` or `f32` is that type (#451).** With `type Big = uint64`, a
+parameter, result, variable, `static` or field declared `Big` had 32 bits and lost the high half, without a message. An
+alias of `int64` is signed now: with `type Sg = int64` and `Sg a` = −5, `a < 0` is true, and `>>` and `/` keep the sign. An
+alias of `f32` or `f64` was an integer: a `static` or field of type `Real` (`type Real = f64`) lost half of its bits, and
+`a > 2.0` in an exported function with a parameter `Real a` was false for 3.5. The checks for `f32` and `f64` apply to
+their aliases as well, so `Real x = 1` is refused as `f64 x = 1` is. The alias may stand on the line before the name, and a
+type parameter `T` of a generic function is not an alias `T`. Rebuild programs that use such an alias; a struct with one has
+another layout and size now.
+
+**32-bit targets: `a && b` and `a || b` took the wrong branch for some 64-bit `b` (#479).** The value of `&&` and `||` is
+the right operand when that one is evaluated, and on `x86`, `arm32`, `riscv32` and `xtensa` only its low 32 bits were kept.
+With `x` = 0x100000000, `if ok && x` was not taken and `if bad || x` was not either, although `x` is not zero; an `f64` right
+operand such as 0.5 was false in the same way. v2.12.0 compiles such a condition without a message: rebuild. The left
+operand was always tested whole. On `xtensa`, a ternary or `match` with a 64-bit arm lost the high half as well. A signed
+right operand keeps its sign: `int64 v = ok && s` with `int32 s` = −7 was 4294967289.
+
+**32-bit targets: printing a `uint64` or `int64` prints all of it (#451).** On `x86`, `arm32`, `riscv32` and `xtensa`,
+`print`, `println`, `print_int`, f-strings and `fmt_uint` used the low 32 bits only: 0x500000001 was printed as 1,
+2^64 − 1 as 4294967295, and an `int64` below −2^31 wrongly as well. They give the same digits as on a 64-bit
+target now, also with `--target=none`.
+- `fmt_uint` of a `uint64` writes up to 20 bytes now; a buffer of 10 was enough on a 32-bit target before.
+- With `--target=none` on these targets, the program's own `write` and `alloc` got their arguments in the wrong places when
+  declared with `uint64` parameters, as the reference has them: `println` wrote nothing or crashed. `uint32` parameters worked.
+- Each printed 64-bit value takes more code (about 370 bytes on x86), and a function that prints very many of them can be
+  refused where it was not: on riscv32 with `spill offset exceeds imm12 range`, from 80 to 500 values in one function
+  depending on its other variables; on x86 and arm32 with `IR basic block overflow`, from about 1000. Split it.
+- riscv32: a branch over more than 4 KiB of code is no longer refused with `B-type branch displacement out of range`.
+
+**arm32: `syscall_raw` passes its fifth and sixth arguments (#463).** They were left on the stack, while the kernel reads
+them from `r4` and `r5`, so a call such as `mmap2` with a file descriptor and an offset used whatever those registers held.
+
+**x86: a `clone` through `syscall_raw` no longer crashes the new thread (#463).** Four registers were kept on the stack
+during the call, and the child, which returns on its own stack, read them from above the top of it. Leave some room there
+all the same: on x86 a call made by the child writes its arguments at the stack pointer.
+
+**x86 Windows: the import address table is declared at its full size (#457).** The PE32 header gave 44 bytes for a table of
+12 functions and its terminator, which is 52. Programs ran (checked under wine); a tool that goes by the directory missed the
+last entries.
+
+**The message for an unsupported target pair names `x86` and `arm32` (#452).** It listed only the other four architectures.
+
+**`--target=android` for `x86` and `arm32` names the right architecture.** An executable is refused there; the message said
+that `riscv32` was not implemented.
+
+**`--arch=x86 --target=windows --emit=obj` is an error (#459).** There is no 32-bit COFF writer; the compiler wrote a Linux ELF
+object instead and exited 0.
+
+**riscv32: a long function is no longer refused for a few spilled values (#477).** `lw`/`sw` reach 496 spill
+slots and every vreg owned one, spilled or not, so a function that spilled any vreg numbered past 496 failed
+with `spill offset exceeds imm12 range`, even when it spilled only a handful. Such a function now gets one slot
+per vreg that is really spilled, and only one that spills more than 496 is refused. `std/sha256.kr` and
+`std/gzip.kr` build for riscv32 as a result. Functions that were accepted before keep their frame and their bytes.
+
+**32-bit targets: wrong code in loops next to a 64-bit shift or division (#490).** On `x86`, `arm32`, `riscv32`
+and `xtensa`, a 64-bit `<<`, `>>`, `/` or `%` with both halves in use is compiled into several blocks. Loop-invariant code
+motion still used the block numbers from before that: in an outer loop it could move a computation above the
+assignment it depends on, or take a value that changes on every pass for a constant one. Nothing was reported. A
+loop nest with such an operation in it could compute wrong values or crash; `std/gzip.kr` wrote corrupt output for any
+non-empty input, and a SHA-256 benchmark crashed. `--O0` was not affected, nor were the 64-bit targets. Rebuild
+32-bit programs made with v2.12.0.
+
+### Correctness fixes that stop a program from building
+
+Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
+
+- **A 17th `--apk-asset` or `--apk-perm` is an error (#444)** — each holds at most 16 entries, and the 17th
+  was dropped without a word (the APK lacked that asset or permission). The error names the flag, the limit
+  and the refused entry, and no APK is written. The limit is the same for every `--apk-fat*` form.
+- **An APK's buffer is the size of its contents (#454)** — the entries were written to a buffer of their data plus
+  a fixed 65536 bytes. `--apk-fat-all --apk-min-sdk=21` with an icon of some sizes wrote about 1000 bytes past it,
+  and with one 800-letter asset name as well the result was an APK with a broken `META-INF/CERT.EC` and exit
+  code 0. APKs that were correct are byte-identical.
+- **Long names and strings no longer break an APK (#453)** — the central directory, `MANIFEST.MF` and `CERT.SF`
+  were fixed buffers of 8192 bytes: 16 asset names of 3000 bytes overran them and the APK was broken, with exit
+  code 0. They are now sized from the entries. What the format cannot hold is an error that names the flag, and no
+  APK is written: a name of more than 65489 bytes in the APK, an `--apk-pkg`, `--apk-label`, `--apk-version-name`
+  or `--apk-perm` of more than 32767 bytes (its length was cut to 16 bits), and an `--apk-version-code` or
+  `--apk-min-sdk` above 2147483647 (it was cut to 32 bits). The errors about an asset file name `--apk-asset`, not
+  `--apk-icon`. APKs that were correct are byte-identical.
+
+- **APK labels are read as UTF-8 (#486)** — each byte of `--apk-label`, `--apk-version-name` and `--apk-perm` became one
+  character, so `Καφές` came out garbled. Bytes that are not UTF-8 are an error. On Windows `krc` now takes this text,
+  the package name and the names of assets in the APK from the UTF-16 command line: in the ANSI code page `Ω` had
+  become `O` and `日本` `??`. When a letter became a quote or a blank there, so that the arguments are split elsewhere, it
+  stops. The new `--apk-label-file=<file>` takes the label from a UTF-8 file, on every system.
+- **More APK inputs that gave a wrong result with exit 0 are errors** — two files of one name in the APK (two
+  `--apk-asset`s, or one named like a file `krc` writes itself), an asset name that is not UTF-8, and an
+  `--apk-version-code` or `--apk-min-sdk` that is not a decimal number (`12abc` was 12, an empty value the default) or is
+  0 (it was replaced by the default, #498). A key file must hold one whole key: half a hex key was taken for a raw one,
+  and what followed 64 hex characters was ignored. `krc` warns when others can read the file.
+- **`--apk-asset` takes a Windows path with a drive** — `C:\art\a.png:assets/a.png` was read as the file `C`.
+- **`--apk-pkg` must be a package name Android accepts (#492)** — others gave an APK that no device installs, with exit 0.
+
+### APK signing
+
+- **Security: APKs are no longer signed with a private key that is in this source (#483).** That was the default without
+  `--apk-key`, so anyone could sign an update to such an app. `krc` now makes a key of your own on first use and keeps it
+  outside your projects (`~/.config/kernrift/apk-signing.key`, on Windows `%APPDATA%\KernRift`); back it up. With `CI` set
+  it never makes one. New: `--apk-keygen=<file>` and `--apk-key-info=<file>`. **An app already installed from an APK
+  with the old default key must be uninstalled once** before one signed with your key installs.
+- **An app can be renamed and still be updated (#484).** The signing certificate contained the app label, and Android
+  refuses an update with another certificate. It now depends on the key alone. **The certificate of a given key
+  changes once with this release**: to update an app published with v2.12.0, pass its old certificate with the new flag
+  `--apk-cert=<file>` (LANGUAGE.md section 25 has the command).
+- **The signature nonce is the one of RFC 6979 (#485)**; it was a hash of the key and the digest. A key file holding 0
+  or a number not below the curve order is an error that says so.
+
+### Diagnostics
+
+**No debug line on stderr from a clean compile (#255).** A function with two parameters, two variable declarations
+and a return printed `[rot] init1 not BinOp` when its first initialiser was not a binary operator -- 8 times in a
+fat build, and for every program that imports `std/gc_init.kr`. The output is unchanged.
+
+### Documentation and `--help`
+
+**`krc --help` and LANGUAGE.md list the shared-library, APK and 32-bit forms.** `--help` named neither
+`--emit=so` nor `--emit=apk` nor any `--apk-*` flag, and `--arch=`, `--emit=image`, `--stack-top=` and
+`--image-header` left out `arm32` and `x86`; LANGUAGE.md section 25 listed neither `--emit=so` nor `--emit=apk`.
+Both now describe them, with every `--apk-*` flag (`--apk-fat-arm32` and `--apk-fat-all` included), its default
+and its limit. LANGUAGE.md also said that zero-initialised statics of an object file are stored as zero bytes;
+they go to the zero-fill section (#401).
+
+**Figures re-measured.** README and STDLIB.md counted 55 modules and 731 functions in `std/`: there are 56 and
+781 (`std/android.kr` joined it). ABI_POLICY.md names the current release.
+
+**Which `std/` modules compile for which architecture is measured.** `scripts/std-arch-table.py` compiles each module
+with every function kept: 56 of 56 for x86_64, 43 for arm64 (the other 13 use x86_64 registers in inline assembly),
+40 for arm32, 41 for x86 and 40 for riscv32. README and STDLIB.md carry its table, and the row
+`std_arch_table_matches_docs` compares them with a fresh run. They said that `std/` as a whole targets 64-bit hosts,
+and that `std/sha256.kr` compiles for no 32-bit target; it does for arm32, x86 and riscv32.
+
+**A row compares `--help` and LANGUAGE.md with the flags the compiler parses.** The existing rows compare the two
+texts with each other, so a flag missing from both passed; the new row (`parsed_flags_are_documented`) reads the
+list from main.kr. 118 line citations of IR_REFERENCE.md and of source comments that had drifted point at the
+lines they name again.
+
+### Packaging and installation
+
+**One install layout in every POSIX package (#395).** The `.deb`, the AUR package and the Homebrew formula now
+install what `make install` does: `kr` is the wrapper `packaging/kr.sh` and the runner is `kr-bin` beside it. They
+used to install the runner itself as `kr`, without the wrapper. Each depends on bash (the wrapper is a bash
+script). The manifests come from the
+same generator as before (`scripts/update-packaging.sh`), which now emits the layout. Scoop and winget still
+install `kr.exe`: the wrapper is a POSIX script.
+
+**The apt repository is checked before it is signed.** `packaging/deb/update-apt-repo.sh` (tracked; it was a
+script on the apt host) refuses to sign unless every `.deb`'s control names its file, none is a local build, no
+(Package, Version, Architecture) appears twice, the newest version exists for both amd64 and arm64, that version's
+`krc` and `kr-bin` equal the GitHub release's `SHA256SUMS` and its `kr` the tag's `packaging/kr.sh`, the
+`Packages` index lists every `.deb` with its real Size and SHA256, `Packages.gz` is `Packages` gzipped, and
+`Release` matches them with the live `Release`'s header. The signing key must be exactly one secret key whose
+fingerprint is the one key of the live `kernrift-archive-keyring.gpg` -- a wrong or ambiguous `--key=` is refused,
+and the published public-key files are never rewritten. It builds and signs in a staging directory, verifies both
+signatures with `gpgv` against the live keyring, and only then renames the files into place: a failure leaves the
+published metadata as it was. `--check-only` runs the checks without writing anything or needing gpg. `build-deb.sh --local DIST VERSION`
+builds from local binaries (marked `X-KernRift-Build: local`, which the publish script refuses), and both modes
+refuse to write a package whose binaries are not of its architecture, whose `krc` reports another version, or
+with fewer than 30 stdlib modules -- both packages or neither.
+
+**The release installs and tests the Homebrew formula on macOS.** A release job (read-only; arm64 and Intel
+runners, every step with a time limit) installs the generated formula through a local tap and runs `brew test`
+(`krc` builds a program that imports `std/`; `krc --version`; `kr --version` through the wrapper). The manifests
+are committed and published only after it passes.
+
+Twenty-two rows pin this: the `.deb` control, layout and architecture refusal; the repository check on a read-only
+good fixture and on one fixture per refusal; signing runs with two throwaway keys -- one that signs and verifies
+against the live keyring, the other key, an ambiguous and an unknown one refused, a live keyring holding two keys
+or none refused, a `Packages.gz` of other content refused (in staging and by `--check-only`), a `kr` that is not
+the tag's `kr.sh` refused, and five failures (bad `.deb`, corrupt `Packages.gz`, changed `Release` header, gpg failing,
+an unverifiable `InRelease`) leaving the live metadata byte-identical; no option or environment variable that
+skips a check; no key material under `packaging/`; and the generator's manifests (run offline) installing the
+wrapper.
+
+**A release says when it did not publish a channel (#455).** Without the `TAP_TOKEN` or `AUR_SSH_KEY` secret the
+Homebrew and AUR steps were skipped and shown as successful; v2.12.0 left both channels on 2.11.0. Each skip is now
+a warning on the run and a line in the job summary, with the version, the channel and what to publish by hand. The
+release still succeeds.
+
+## v2.12.0 (2026-12-13)
+
+### Added
+
+**ARM32 backend (`--arch=arm32`, ARMv7-A A32 EABI5 + VFPv3-D16, self-hosting).** New IR backend (`src/ir_arm32.kr`, `src/codegen_arm32.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_ARM_CALL`), PIC `ET_DYN` `.so` (`R_ARM_GLOB_DAT`), zero-Java `armeabi-v7a` Android APKs (standalone, `--apk-fat-arm32`, `--apk-fat-all`), labeled A32 `--emit=asm` disassembly, and bare-metal `--target=none --emit=image` PIC flat binaries with ARM Linux zImage `--image-header` (`0x016F2818`) + VFPv3-enabling `--stack-top=` boot stub. Full `u64`/`i64` arithmetic, hardware VFPv3-D16 `f32`/`f64`, `ldrex`/`strex` hardware atomics, 64-bit `time_ns()`, and bidirectional AAPCS32 softfp C struct-by-value ABI. Verified live on `qemu-arm`, `qemu-system-arm -M virt`, and **4 independent physical ARM32 SoCs** hitting a 3-stage bit-exact self-compilation fixed point (`krc_arm32 == krc3 == krc4`): Raspberry Pi (`3.10 s`), Samsung Galaxy Watch 7 (`SM-L310`, Exynos W1000, Android 16, `3.65 s` + Bionic `dlopen()` + zero-Java APK), Motorola `moto g22` (`mt6765`, Android 12), and Lenovo `A6020a41` (`msm8916`, Android 5.1.1).
+
+**x86 32-bit backend (`--arch=x86`, IA-32 / i686 + SSE2, self-hosting on Linux & Win32).** New IR backend (`src/ir_x86.kr`, `src/codegen_x86.kr`) emitting Linux ELF32 executables, `Elf32` `.o` relocatables (`R_386_PC32`), PIC `ET_DYN` `.so` (`R_386_GLOB_DAT`, native `dlopen()` verified), Android `x86` APKs (`--apk-fat-all`), labeled IA-32 `--emit=asm` disassembly, bare-metal `--target=none --emit=image` PIC flat binaries with 32-bit Multiboot1 + SSE2-enabling `--stack-top=` boot stub (booted live on `qemu-system-i386 -kernel`), and **Win32 PE32** (`--emit=pe`, `0x010B`, 12-import `KERNEL32.DLL` IAT with dynamic IAT fixups, `VirtualAlloc`/`VirtualFree`, file I/O, 64-bit `GetTickCount`, `GetModuleFileNameA`, and quote-aware `GetCommandLineA` CLI parser). Full `u64`/`i64` arithmetic, hardware SSE2 `f32`/`f64`, `lock` hardware atomics, and i386 SysV C struct-by-value ABI (`sret` + `ret 4`). Verified with **3-stage bit-exact self-compilation fixed points** on native Linux IA-32 (`1.96 s`) and Win32 PE32 under Wine (`6.07 s`).
+
+**Target-independent 64-bit integer legalization (`ir_legalize_i64`) & 32-bit hardware `f64` (ops 149–154).** Splits 64-bit integers (`u64`/`i64`) and 32-bit `f64` vregs into `(lo, hi)` 32-bit register pairs right after function lowering, leaving 64-bit targets untouched. Adds `IR_MULHU (149)` (`umull`/`mul`/`mulhu`/`muluh`) on all four 32-bit targets and hardware `f64` (`150..154`) on `arm32` (VFPv3-D16), `x86` (SSE2), and `riscv32` (RV32D); `f64` on `xtensa` and `f16` on all four 32-bit targets remain hard compile errors. Includes full 64-bit `IR_TIME_NS` across `arm32`/`x86`/`riscv32` (eliminating 4.29 s 32-bit wraparound) and 2/3-tuple multi-return across all four 32-bit arches.
+
+**32-bit C struct-by-value ABI (#307 closed).** Replaced `refuse_rv32_obj_struct_abi` with shared `ir_c32_*` lowering in `src/ir.kr`: `riscv32` ILP32 (≤8 B in regs, >8 B by ptr/sret), `arm32` AAPCS32 softfp (even-slot alignment for 64-bit scalars/structs, ≤4 B in `r0`, >4 B sret), and `x86` i386 SysV (sret + callee `ret 4`), including `call_ptr` (`IR_CALL_IND`) and nested struct literals. Verified bidirectionally against `clang` + `ld.lld` across all three arches.
+
+**RISC-V 32 (RV32IMAFD) & Xtensa LX6 / ESP32 expansion.** Added RV32F (`f32`), RV32D (`f64`), RV32A hardware atomics (`amo*`/`lr.w`/`sc.w`), `SYS_clock_gettime64` `time_ns()`, and freestanding stack-allocated structs ≤ 4 KiB (`IR_STACK_ADDR`) on all four 32-bit targets. Added Xtensa LX6 hardware `f32` FPU (with IEEE-754 ±0.0f guards) and full `S32C1I` hardware atomics (`atomic_store`/`load`/`add`/`sub`/`and`/`or`/`xor`/`cas`), silicon-verified on ESP32, plus `examples/esp32/fpu_mandelbrot.kr`.
+
+**32-bit test infrastructure & CI (`make test-32bit`, `ci.yml` `test-32bit`).** Added 5 dedicated 32-bit test suites (137 tests total: `arm32`, `x86`, `rv32f_structs`, negative/stress, and `x86_64`-oracle differential + bidirectional C ABI parity) with automatic `qemu-i386`/`qemu-x86_64` fallback on non-x86 hosts, wired into `Makefile` (`make test-32bit`) and GitHub Actions (`test-32bit`, including 3-stage `x86` self-hosting fixed point and `qemu-system-arm`/`qemu-system-i386` bare-metal boot checks).
 
 **x86_64 inline asm: `wbinvd`, `invd`, `ud2`, and a general `clflush` operand (roadmap R7a).** `wbinvd`
 (`0F 09`), `invd` (`0F 08`) and `ud2` (`0F 0B`) assemble as text, and `clflush [reg]` /
@@ -30,6 +676,16 @@ unchanged and the 1536-byte table is byte-identical (pinned by sha256 in the new
 `font_init_split_table_unchanged`, 5093 tests).
 
 ### Fixed — correctness
+
+**Nested struct literal fields copy by value (`StructLit`, IR).** Initializing a struct whose field is itself a struct (`Outer { Inner { ... }, ... }`) previously stored the inner struct's address rather than copying its bytes into the outer struct's field slot. `ir.kr` now emits `IR_MEMCPY` when `ftk >= 256`. Also fixed `IR_RET2`/`IR_RET3` register aliasing on `riscv32` (`t5`/`t6`) and `xtensa` (`a8`/`a9`/`a10`), 32-bit `call_ptr` (`IR_CALL_IND`) struct-by-value and 64-bit scalar arg lowering, and `krc --help` now lists `--minimal-imports`.
+
+**`exit()` ends the process on Linux / Android arm64 and riscv32 (#440).** Every process exit there used syscall
+93 (`exit`), which ends only the calling thread: with another thread alive (a thread library, a raw `clone`), the
+program did not end -- or ended later with another thread's status. `exit()`, a return from `main` and every
+`--debug` trap (status 1) now use `exit_group` (94), as x86_64 always did (231): 26 sites, both arm64 backends and
+riscv32, one immediate each (no size or layout change). `syscall_raw` is unchanged and never remapped, so
+`syscall_raw(93, …)` still ends one thread. A `--emit=so` library's `exit()` now ends the host process (as bionic's
+does). LANGUAGE.md Appendix B states the rule; the perf ports' hand-written exits follow it.
 
 **`atomic_cas` through a spilled pointer swapped at a wild address (#351, x86_64).** When the pointer
 operand was not in a register -- a static's address hoisted out of a CAS loop, or plain register
@@ -293,6 +949,13 @@ Zero statics now go to a zero-fill section (`.bss`, COFF `.bss`, Mach-O `__DATA,
 bytes, and their relocations name it. An object with no zero static is byte-identical; executables,
 `.ko` and bare images are unchanged.
 
+**`--minimal-imports` kept ws2_32 / bcrypt out of ARM64 PE images that use them (#424).** The flag drops the
+ws2_32 and bcrypt import descriptors of an image that calls none of their imports, but only the x86_64 backends
+recorded which import slots an image calls: an ARM64 image built with it lost both DLLs even when it called
+`WSAStartup` or `BCryptGenRandom`, and the loader left those slots unbound (a call through one jumped to 0). Both
+arches now record them, and the record is cleared per image, so the two Windows slices of a fat build each list
+what that slice calls.
+
 ### Language change
 
 **`>>` is arithmetic iff its left operand is signed (#406).** A signed shift count no longer makes `>>`
@@ -317,6 +980,17 @@ precedence table and the four common traps worked out with values.
 
 Emergency correctness breakage (ABI_POLICY.md), no deprecation period:
 
+- **A macOS executable calling an undefined `extern fn` is refused again, except on ARM64 with the IR
+  backend (#423)** — since the macOS ARM64 libSystem binding, the "extern fn ... is never
+  defined" check was skipped for every macOS executable, so macOS x86_64 (both backends) and ARM64
+  `--legacy` built such a program (exit 0) whose extern call went nowhere: `--legacy` left a
+  zero-displacement call, x86_64 IR called whatever function followed. Only ARM64 with the IR backend
+  binds externs -- each from libSystem, at load time -- so only there is the check skipped; the others
+  refuse it again, with a hint (`--emit=obj`, or drop `--legacy`). On ARM64 IR every name is accepted: a
+  name libSystem does not export builds, and dyld refuses to launch the program ("Symbol not found"), not
+  the compiler (LANGUAGE.md §24). An extern called only in a dead `get_target_os()` / `get_arch_id()` arm
+  is still never refused; LANGUAGE.md §6 now says that `--legacy` keeps that arm as code that never runs
+  (#430).
 - **Assigning to a `const` is an error (#206)** — `C = v`, `C OP= v`, `*(p as T) -> C` and asm
   `out(r -> C)`. It used to write the constant's storage, so runtime reads changed while folded
   uses (e.g. `static u64 s = C + 1`) kept the old value. Migration: declare it `static`.

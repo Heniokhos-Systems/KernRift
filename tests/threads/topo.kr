@@ -1,0 +1,266 @@
+// FT-L1 #439 rows: the core-type query (std/thread.kr). argv[1] selects the row:
+//   uniform        threads_hybrid_query_uniform_<arch>: the real machine. The
+//                  program's own oracle decides what to expect -- x86: sysfs
+//                  cpu_core/cpu_atom absent and CPUID 7.EDX[15] clear -> every
+//                  online CPU UNIFORM; arm64: it reads every cpu<N>/cpu_capacity
+//                  and midr_el1 itself -- none -> UNKNOWN, one class -> UNIFORM;
+//                  more than one class (or x86 hybrid) -> exit 90 (the uniform
+//                  expectation would be wrong). Prints "expect=<UNIFORM|UNKNOWN>".
+//   fixture <root> prints "hybrid=H n=N perf=P eff=E uniform=U unknown=K canary=C"
+//                  for the fixture tree pos <root> (the TEST-ONLY hook).
+//   parser         threads_cpu_list_parser_<arch>
+//   map            threads_cpu_core_type_map_<arch>
+//   fill           threads_topo_fill_cpuid_unit_<arch>
+//   shortmask <root> threads_core_mask_short_buffer_x86_64 (the intel fixture)
+//   pinned         threads_hybrid_online_pinned_before_query_<arch>: main pins
+//                  itself to its current CPU (raw sched_setaffinity) BEFORE the
+//                  first query; the online count must still be sysfs's.
+// Exit 42 = pass (uniform/parser/map/fill/shortmask); 0 after printing (fixture);
+// 10+ = which check failed.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+static u64[16] m
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+
+fn readall(u64 path, u64 out, u64 cap) -> u64 {
+    u64 fd = file_open(path, 0)
+    if fd > 0x7FFFFFFFFFFFFFFF { return 0 }
+    u64 n = file_read(fd, out, cap - 1)
+    file_close(fd)
+    if n > 0x7FFFFFFFFFFFFFFF { return 0 }
+    store8(out + n, 0)
+    return n
+}
+
+fn hex(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    if load8(p) == 48 && (load8(p + 1) == 120 || load8(p + 1) == 88) { i = 2 }
+    loop {
+        u64 c = load8(p + i)
+        if c >= 48 && c <= 57 { v = v * 16 + (c - 48) }
+        else if c >= 97 && c <= 102 { v = v * 16 + (c - 87) }
+        else if c >= 65 && c <= 70 { v = v * 16 + (c - 55) }
+        else { break }
+        i = i + 1
+    }
+    return v
+}
+
+// The oracle's own count of /sys/devices/system/cpu/online.
+fn sysfs_online() -> u64 {
+    u8[1024] t
+    u64[16] om
+    u64 n = readall("/sys/devices/system/cpu/online", t, 1024)
+    if n == 0 { exit(91) }
+    return _kr_thr_cpulist_parse(t, n, om, 16)
+}
+
+fn num(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    while load8(p + i) >= 48 && load8(p + i) <= 57 {
+        v = v * 10 + (load8(p + i) - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn summary() {
+    print("hybrid=", thr_hybrid(), " n=", thr_core_count(THR_CORE_ALL), " perf=", thr_core_count(THR_CORE_PERF))
+    print(" eff=", thr_core_count(THR_CORE_EFF), " uniform=", thr_core_count(THR_CORE_UNIFORM))
+    println(" unknown=", thr_core_count(THR_CORE_UNKNOWN), " canary=", _kr_thr_topo_canary_bad)
+}
+
+fn uniform() {
+    u64 want = THR_CORE_UNIFORM
+    u8[256] b
+    if get_arch_id() == 1 {
+        if readall("/sys/devices/cpu_core/cpus", b, 256) != 0 { exit(90) }
+        if readall("/sys/devices/cpu_atom/cpus", b, 256) != 0 { exit(90) }
+        if _kr_thr_cpuid(0, 0, 0) >= 7 {
+            if ((_kr_thr_cpuid(7, 0, 3) >> 15) & 1) != 0 { exit(90) }
+        }
+    }
+    if get_arch_id() == 2 {
+        // the oracle: every capacity / MIDR file this machine has
+        u64 caps = 0
+        u64 cap0 = 0
+        u64 midrs = 0
+        u64 midr0 = 0
+        u64 i = 0
+        while i < 1024 {
+            u8[128] path
+            memcpy(path, "/sys/devices/system/cpu/cpu", 27)
+            u64 pos = 27
+            u64 x = i
+            u8[8] dg
+            u64 nd = 0
+            loop {
+                dg[nd] = 48 + x % 10
+                nd = nd + 1
+                x = x / 10
+                if x == 0 { break }
+            }
+            while nd > 0 {
+                nd = nd - 1
+                store8(path + pos, dg[nd])
+                pos = pos + 1
+            }
+            memcpy(path + pos, "/cpu_capacity", 14)
+            if readall(path, b, 256) != 0 {
+                u64 v = num(b)
+                if caps == 0 { cap0 = v }
+                else if v != cap0 { exit(90) }
+                caps = caps + 1
+            }
+            memcpy(path + pos, "/regs/identification/midr_el1", 30)
+            if readall(path, b, 256) != 0 {
+                u64 h = hex(b)
+                u64 v = ((h >> 24) & 0xFF) * 0x10000 + ((h >> 4) & 0xFFF)   // implementer, part number
+                if midrs == 0 { midr0 = v }
+                else if v != midr0 { exit(90) }
+                midrs = midrs + 1
+            }
+            i = i + 1
+        }
+        if caps == 0 && midrs == 0 { want = THR_CORE_UNKNOWN }
+    }
+    u64 on = sysfs_online()
+    eq(thr_hybrid(), 0, 10)
+    eq(thr_core_count(THR_CORE_ALL), on, 11)
+    eq(thr_core_count(want), on, 12)
+    eq(thr_core_count(THR_CORE_PERF), 0, 13)
+    eq(thr_core_count(THR_CORE_EFF), 0, 14)
+    u64 c = 0
+    u64 seen = 0
+    while c < 1024 {
+        u64 t = thr_core_type(c)
+        if t != THR_CORE_UNKNOWN || want == THR_CORE_UNKNOWN {
+            if _kr_thr_bit(_kr_thr_topo_online, c) != 0 {
+                if t != want { exit(15) }
+                seen = seen + 1
+            }
+        }
+        c = c + 1
+    }
+    eq(seen, on, 16)
+    eq(thr_core_count(99), 0, 17)
+    if want == THR_CORE_UNIFORM { println("expect=UNIFORM") } else { println("expect=UNKNOWN") }
+    exit(42)
+}
+
+fn parser() {
+    eq(_kr_thr_cpulist_parse("0-3,8,10-11\n", 12, m, 16), 7, 20)
+    eq(load64(m), 0xD0F, 21)
+    eq(_kr_thr_cpulist_parse("5", 1, m, 16), 1, 22)
+    eq(load64(m), 0x20, 23)
+    eq(_kr_thr_cpulist_parse("", 0, m, 16), 0, 24)
+    eq(_kr_thr_cpulist_parse("\n", 1, m, 16), 0, 25)
+    eq(_kr_thr_cpulist_parse("0-1023", 6, m, 16), 1024, 26)
+    eq(load64(m + 120), 0xFFFFFFFFFFFFFFFF, 27)
+    eq(_kr_thr_cpulist_parse("64-71", 5, m, 16), 8, 28)
+    eq(load64(m), 0, 29)
+    eq(load64(m + 8), 0xFF, 30)
+    eq(_kr_thr_cpulist_parse("1-x", 3, m, 16), 0, 31)
+    eq(load64(m), 0, 32)
+    eq(_kr_thr_cpulist_parse("3-1", 3, m, 16), 0, 33)
+    eq(_kr_thr_cpulist_parse("0-1024", 6, m, 16), 0, 34)
+    eq(_kr_thr_cpulist_parse("2,", 2, m, 16), 1, 35)
+    exit(42)
+}
+
+fn map() {
+    eq(_kr_thr_cpuid_core_type(0x40000000), THR_CORE_PERF, 40)
+    eq(_kr_thr_cpuid_core_type(0x20000000), THR_CORE_EFF, 41)
+    eq(_kr_thr_cpuid_core_type(0), THR_CORE_UNKNOWN, 42)
+    eq(_kr_thr_cpuid_core_type(0x10000000), THR_CORE_UNKNOWN, 43)
+    eq(_kr_thr_cpuid_core_type(0xFF000000), THR_CORE_UNKNOWN, 44)
+    eq(_kr_thr_cpuid_core_type(0x40000001), THR_CORE_PERF, 45)
+    eq(_kr_thr_cpuid_core_type(0x20FFFFFF), THR_CORE_EFF, 46)
+    exit(42)
+}
+
+fn count_t(u64 tab, u64 t) -> u64 {
+    u64 n = 0
+    u64 i = 0
+    while i < 1024 {
+        if load8(tab + i) == t { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn fill() {
+    u8[1024] tab
+    u64[16] on
+    _kr_thr_cpulist_parse("0-9", 3, on, 16)
+    eq(_kr_thr_fill_cpuid_types(tab, on, 0, 0, 3), 0, 50)
+    eq(count_t(tab, THR_CORE_UNIFORM), 10, 51)
+    eq(tab[10], THR_CORE_UNKNOWN, 52)
+    eq(_kr_thr_fill_cpuid_types(tab, on, 1, 0x40000000, 3), 1, 53)
+    eq(tab[3], THR_CORE_PERF, 54)
+    eq(count_t(tab, THR_CORE_PERF), 1, 55)
+    eq(count_t(tab, THR_CORE_EFF), 0, 56)
+    eq(count_t(tab, THR_CORE_UNKNOWN), 1024 - 1, 57)
+    eq(_kr_thr_fill_cpuid_types(tab, on, 1, 0x20000000, 3), 1, 58)
+    eq(tab[3], THR_CORE_EFF, 59)
+    eq(_kr_thr_fill_cpuid_types(tab, on, 1, 0x40000000, 0xFFFFFFFFFFFFFFFF), 1, 60)
+    eq(count_t(tab, THR_CORE_UNKNOWN), 1024, 61)
+    eq(_kr_thr_fill_cpuid_types(tab, on, 1, 0x40000000, 20), 1, 62)
+    eq(tab[20], THR_CORE_UNKNOWN, 63)
+    exit(42)
+}
+
+fn shortmask() {
+    u64[4] b
+    b[0] = 0x1234
+    b[1] = 0x5678
+    eq(thr_core_mask(THR_CORE_EFF, b, 8), 8, 70)
+    eq(b[0], 0, 71)
+    eq(b[1], 0x5678, 72)
+    eq(thr_core_mask(THR_CORE_EFF, b, 16), 8, 73)
+    eq(b[0], 0, 74)
+    eq(b[1], 0xFF, 75)
+    b[0] = 0x1111
+    eq(thr_core_mask(THR_CORE_PERF, b, 0), 6, 76)
+    eq(thr_core_mask(THR_CORE_PERF, b, 12), 6, 77)
+    eq(b[0], 0x1111, 78)
+    eq(thr_core_mask(THR_CORE_PERF, b, 8), 6, 79)
+    eq(b[0], 0x3F, 80)
+    exit(42)
+}
+
+fn pinned() {
+    u64 c = _kr_thr_getcpu()
+    u64[16] one
+    memset(one, 0, 128)
+    store64(one + (c / 64) * 8, 1 << (c % 64))
+    if get_arch_id() == 1 { if syscall_raw(203, 0, 128, one, 0, 0, 0) != 0 { exit(19) } }
+    if get_arch_id() == 2 { if syscall_raw(122, 0, 128, one, 0, 0, 0) != 0 { exit(19) } }
+    u64 on = sysfs_online()
+    if on < 2 { exit(18) }
+    eq(thr_core_count(THR_CORE_ALL), on, 11)
+    exit(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { exit(2) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 117 { uniform() }
+    if c == 112 && load8(a + 1) == 105 { pinned() }
+    if c == 112 && load8(a + 1) == 97 { parser() }
+    if c == 109 { map() }
+    if c == 102 && load8(a + 1) == 105 && load8(a + 2) == 108 { fill() }
+    if sys_argc() < 3 { exit(3) }
+    _kr_thr_test_sysfs_root = sys_arg(2)
+    if c == 102 {
+        summary()
+        exit(0)
+    }
+    if c == 115 { shortmask() }
+    exit(4)
+}

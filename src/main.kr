@@ -9,6 +9,10 @@ import "ir_riscv.kr"
 import "codegen_riscv.kr"
 import "ir_xtensa.kr"
 import "codegen_xtensa.kr"
+import "ir_arm32.kr"
+import "codegen_arm32.kr"
+import "ir_x86.kr"
+import "codegen_x86.kr"
 import "format_macho.kr"
 import "format_pe_unwind.kr"
 import "format_pe.kr"
@@ -640,84 +644,7 @@ static uint64 import_search_count = 0
 static uint64 import_search_cap = 0
 
 fn import_read_home() -> uint64 {
-    // Read HOME from /proc/self/environ (Linux-specific).
-    //
-    // THE WHOLE FILE, not its first 4096 bytes. The old single read stopped
-    // there, so a HOME entry that STARTED inside the first page but ended past
-    // it was cut mid-value -- and the str_len() that measured it then ran on
-    // past the end of the 4096-byte buffer into whatever followed it, because
-    // nothing had terminated it. A HOME that started past 4096 was simply never
-    // seen. /proc reports st_size 0, so the read loops until it returns 0,
-    // growing the buffer, and every scan below is bounded by the byte count.
-    uint64 fd = file_open("/proc/self/environ", 0)
-    if fd >= 0xFFFFFFFF { return 0 }
-    uint64 cap = 4096
-    uint64 buf = alloc(cap + 1)
-    // Refused: no HOME lookup, exactly as when environ cannot be opened.
-    if buf == 0 {
-        file_close(fd)
-        return 0
-    }
-    uint64 total = 0
-    uint64 reading = 1
-    while reading != 0 {
-        if total == cap {
-            buf = grow_buf(buf, total, cap * 2 + 1)
-            cap = cap * 2
-        }
-        uint64 n = file_read(fd, buf + total, cap - total)
-        // 0 is end of file; anything larger than the room left is an error
-        // return (a negative errno read as unsigned), not a count.
-        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
-    }
-    file_close(fd)
-    uint64 endp = buf + total
-    uint8 ez = 0
-    unsafe { *(endp as uint8) = ez }
-    // environ is null-separated: VAR=VALUE\0VAR=VALUE\0...
-    uint64 pos = 0
-    while pos < total {
-        uint64 p = buf + pos
-        uint64 ch = 0
-        unsafe { *(p as uint8) -> ch }
-        // Check for "HOME=" (all five bytes inside the data read)
-        if ch == 72 && pos + 5 <= total {
-            uint64 p1 = p + 1; uint64 c1 = 0; unsafe { *(p1 as uint8) -> c1 }
-            uint64 p2 = p + 2; uint64 c2 = 0; unsafe { *(p2 as uint8) -> c2 }
-            uint64 p3 = p + 3; uint64 c3 = 0; unsafe { *(p3 as uint8) -> c3 }
-            uint64 p4 = p + 4; uint64 c4 = 0; unsafe { *(p4 as uint8) -> c4 }
-            if c1 == 79 && c2 == 77 && c3 == 69 && c4 == 61 {
-                // Found HOME=, copy value to new buffer. Bounded by `total`:
-                // the terminator written above guarantees a stop even when the
-                // last entry has no NUL of its own.
-                uint64 home_ptr = p + 5
-                uint64 home_len = 0
-                uint64 hc = 0
-                uint64 hp = home_ptr
-                unsafe { *(hp as uint8) -> hc }
-                while hc != 0 && pos + 5 + home_len < total {
-                    home_len = home_len + 1
-                    hp = home_ptr + home_len
-                    unsafe { *(hp as uint8) -> hc }
-                }
-                uint64 home_copy = cg_alloc(home_len + 1)
-                memcpy(home_copy, home_ptr, home_len)
-                uint64 htp = home_copy + home_len
-                uint8 hz = 0
-                unsafe { *(htp as uint8) = hz }
-                return home_copy
-            }
-        }
-        // Skip to the byte after the next NUL
-        uint64 skipping = 1
-        while pos < total && skipping != 0 {
-            p = buf + pos
-            unsafe { *(p as uint8) -> ch }
-            if ch == 0 { skipping = 0 }
-            pos = pos + 1
-        }
-    }
-    return 0
+    return initial_env_value("HOME=", 5)
 }
 
 fn import_init_search_paths() {
@@ -1186,6 +1113,27 @@ fn write_a64_xreg(uint64 fd, uint64 reg) {
         uint64 rl = fmt_uint(rb, reg)
         write(fd, rb, rl)
     }
+}
+
+// #352 (FT-K3): the x86_64 boot stubs set rsp to --stack-top= and `call` the
+// entry function, and the KernRift/SysV ABI wants rsp a multiple of 16 at a
+// call, so an x86_64 --stack-top= must be 16-aligned (--emit=image's multiboot
+// stub, --reset-vector's stage and each fat image's x86_64 slice). Run LAST,
+// after the range and overlap checks, so a value those refuse keeps their more
+// specific message.
+fn img_x86_stack_align_check(uint64 st) {
+    if (st & 15) != 0 {
+        uint64 m = "error: --stack-top= must be 16-byte aligned on x86_64: the boot stub sets rsp to it and then `call`s the entry function, and the ABI requires rsp to be a multiple of 16 at a call (#352)\n"
+        write(2, m, str_len(m))
+        fatal_exit()
+    }
+}
+
+// Register 31 as the 32-bit stack pointer, for the fields where 31 means sp
+// (add/sub immediate without S); everywhere else write_a64_wreg's wzr.
+fn write_a64_wsp(uint64 fd, uint64 reg) {
+    if reg == 31 { write(fd, "wsp", 3)  return }
+    write_a64_wreg(fd, reg)
 }
 
 fn write_a64_wreg(uint64 fd, uint64 reg) {
@@ -1951,6 +1899,17 @@ fn riscv32_nyi(uint64 what) {
     fatal_exit()
 }
 
+// An Android executable (--target=android without --emit=apk or --emit=so) is
+// written for x86_64 and arm64 only.
+fn android_exe_nyi(uint64 a) {
+    if a == 2 { riscv32_nyi("Android image emission") }
+    if a == 3 { xtensa_nyi("Android image emission") }
+    uint64 m = "error: --target=android: no executable for x86; use --emit=apk or --emit=so, or --arch=x86_64 or arm64\n"
+    if a == 4 { m = "error: --target=android: no executable for arm32; use --emit=apk or --emit=so, or --arch=x86_64 or arm64\n" }
+    write(2, m, str_len(m))
+    fatal_exit()
+}
+
 // xtensa (arch==3) backend is a stub during Milestone 1: every arch-dispatch
 // site routes arch==3 here explicitly instead of silently falling through
 // to the riscv32 or x86_64/arm64 arm of a binary if/else. See task 1 audit.
@@ -1980,6 +1939,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         write(fd, "; Architecture: ARM64\n", 22)
     } else if arch == 2 {
         write(fd, "; Architecture: RV32IMC\n", 24)
+    } else if arch == 4 {
+        write(fd, "; Architecture: ARM32 (ARMv7-A A32)\n", 36)
+    } else if arch == 5 {
+        write(fd, "; Architecture: x86 (IA-32 / i686)\n", 35)
     } else {
         riscv32_nyi("asm listing")
     }
@@ -2010,6 +1973,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
             } else if arch == 1 {
                 write(fd, ",\"ax\",%progbits\n", 16)
             } else if arch == 2 {
+                write(fd, ",\"ax\",@progbits\n", 16)
+            } else if arch == 4 {
+                write(fd, ",\"ax\",%progbits\n", 16)
+            } else if arch == 5 {
                 write(fd, ",\"ax\",@progbits\n", 16)
             } else {
                 riscv32_nyi("asm listing")
@@ -2060,6 +2027,9 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 if wi == 0xD503201F { write(fd, "nop", 3) }
                 else if wi == 0xD65F03C0 { write(fd, "ret", 3) }
                 else if wi == 0xD503207F { write(fd, "wfi", 3) }
+                else if wi == 0xD503205F { write(fd, "wfe", 3) }
+                else if wi == 0xD503209F { write(fd, "sev", 3) }
+                else if wi == 0xD503203F { write(fd, "yield", 5) }
                 else if wi == 0xD5033FDF { write(fd, "isb", 3) }
                 else if wi == 0xD5033BBF { write(fd, "dmb ish", 7) }
                 else if wi == 0xD5033B9F { write(fd, "dsb ish", 7) }
@@ -2105,23 +2075,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         write(fd, drb, drl)
                     }
                 }
-                // ADD/SUB immediate (bits 28:24 = 10001)
-                else if (wi & 0x1F000000) == 0x11000000 && (wi & 0x20000000) == 0 {
+                // ADD/SUB immediate (bits 28:24 = 10001). Bit 29 (S) makes it
+                // adds/subs, whose Rd 31 is the zero register, and with Rd 31
+                // they are the cmn/cmp aliases. Ignoring S listed
+                // `subs xzr, x0, #5` (cmp x0, #5) as `sub sp, x0, #5` or not at
+                // all (#353). Rn is always sp-or-register here.
+                else if (wi & 0x1F000000) == 0x11000000 {
                     uint64 is_64 = (wi >> 31) & 1
-                    if (wi & 0x40000000) != 0 {
-                        write(fd, "sub ", 4)
+                    uint64 is_sub = (wi >> 30) & 1
+                    uint64 sflag = (wi >> 29) & 1
+                    if sflag != 0 && rd == 31 {
+                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
                     } else {
-                        write(fd, "add ", 4)
-                    }
-                    if is_64 != 0 {
-                        write_a64_xreg(fd, rd)
+                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
+                        if sflag != 0 { write(fd, "s", 1) }
+                        write(fd, " ", 1)
+                        if is_64 != 0 {
+                            if sflag != 0 { write_a64_xzr(fd, rd) } else { write_a64_xreg(fd, rd) }
+                        } else {
+                            if sflag != 0 { write_a64_wreg(fd, rd) } else { write_a64_wsp(fd, rd) }
+                        }
                         write(fd, ", ", 2)
-                        write_a64_xreg(fd, rn)
-                    } else {
-                        write_a64_wreg(fd, rd)
-                        write(fd, ", ", 2)
-                        write_a64_wreg(fd, rn)
                     }
+                    if is_64 != 0 { write_a64_xreg(fd, rn) } else { write_a64_wsp(fd, rn) }
                     write(fd, ", #", 3)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     drl = fmt_uint(drb, imm12)
@@ -2130,26 +2106,42 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     // review finding 4: d14023ff read as `sub sp, sp, #8`)
                     if (wi & 0x400000) != 0 { write(fd, ", lsl #12", 9) }
                 }
-                // ADD/SUB register (shifted): bits 28:24 = 01011, bit 21 = 0
+                // ADD/SUB register (shifted): bits 28:24 = 01011, bit 21 = 0.
+                // Register 31 is the zero register in all three fields of this
+                // form (it was listed as sp), S makes it adds/subs and, with
+                // Rd 31, cmn/cmp (#353), and imm6 is a shift of Rm (it was
+                // dropped).
                 else if (wi & 0x1F200000) == 0x0B000000 {
                     uint64 is_64 = (wi >> 31) & 1
-                    if (wi & 0x40000000) != 0 {
-                        write(fd, "sub ", 4)
+                    uint64 is_sub = (wi >> 30) & 1
+                    uint64 sflag = (wi >> 29) & 1
+                    if sflag != 0 && rd == 31 {
+                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
                     } else {
-                        write(fd, "add ", 4)
+                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
+                        if sflag != 0 { write(fd, "s", 1) }
+                        write(fd, " ", 1)
+                        if is_64 != 0 { write_a64_xzr(fd, rd) } else { write_a64_wreg(fd, rd) }
+                        write(fd, ", ", 2)
                     }
                     if is_64 != 0 {
-                        write_a64_xreg(fd, rd)
+                        write_a64_xzr(fd, rn)
                         write(fd, ", ", 2)
-                        write_a64_xreg(fd, rn)
-                        write(fd, ", ", 2)
-                        write_a64_xreg(fd, rm)
+                        write_a64_xzr(fd, rm)
                     } else {
-                        write_a64_wreg(fd, rd)
-                        write(fd, ", ", 2)
                         write_a64_wreg(fd, rn)
                         write(fd, ", ", 2)
                         write_a64_wreg(fd, rm)
+                    }
+                    uint64 sh_amt = (wi >> 10) & 0x3F
+                    if sh_amt != 0 {
+                        uint64 sh_ty = (wi >> 22) & 3
+                        if sh_ty == 0 { write(fd, ", lsl #", 7) }
+                        else if sh_ty == 1 { write(fd, ", lsr #", 7) }
+                        else if sh_ty == 2 { write(fd, ", asr #", 7) }
+                        else { write(fd, ", <reserved shift> #", 20) }
+                        drl = fmt_uint(drb, sh_amt)
+                        write(fd, drb, drl)
                     }
                 }
                 // LDR 64-bit unsigned offset
@@ -2989,6 +2981,48 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         write_hex32(fd, imm_ii)
                     }
                     pos = pos + tlen_ii
+                } else if (b0 & 0xF8) == 0x48 && (b0 & 3) != 0 && pos + 3 <= fn_end && (x86_lb(bp + 1) == 0x89 || x86_lb(bp + 1) == 0x8B) {
+                    // FT-K10: REX.W mov with REX.B and/or REX.X (49 4A 4B 4D 4E 4F):
+                    // a base or index in r8-r15, or a register operand there.
+                    // These used to list with a blank mnemonic (`49 8b 04 24`,
+                    // mov rax, [r12]; `4d 89 3f`, mov [r15], r15).
+                    uint64 b1_x = x86_lb(bp + 1)
+                    uint64 bp2x = bp + 2
+                    uint64 modrm_x = x86_lb(bp2x)
+                    uint64 reg_x = ((modrm_x >> 3) & 7) | (((b0 >> 2) & 1) << 3)
+                    uint64 rm_x = (modrm_x & 7) | ((b0 & 1) << 3)
+                    uint64 tlen_x = 3 + x86_modrm_extra(bp2x)
+                    uint64 whole_x = 1
+                    if pos + tlen_x > fn_end { tlen_x = fn_end - pos  whole_x = 0 }
+                    uint64 dbix = 0
+                    while dbix < tlen_x {
+                        write_hex8(fd, x86_lb(bp + dbix))
+                        if dbix + 1 < tlen_x { write(fd, " ", 1) }
+                        dbix = dbix + 1
+                    }
+                    if whole_x != 0 {
+                        write(fd, "  mov ", 6)
+                        if ((modrm_x >> 6) & 3) == 3 {
+                            if b1_x == 0x89 {
+                                write_x86_reg64(fd, rm_x)
+                                write(fd, ", ", 2)
+                                write_x86_reg64(fd, reg_x)
+                            } else {
+                                write_x86_reg64(fd, reg_x)
+                                write(fd, ", ", 2)
+                                write_x86_reg64(fd, rm_x)
+                            }
+                        } else if b1_x == 0x89 {
+                            write_x86_mem(fd, bp2x, b0 & 3)
+                            write(fd, ", ", 2)
+                            write_x86_reg64(fd, reg_x)
+                        } else {
+                            write_x86_reg64(fd, reg_x)
+                            write(fd, ", ", 2)
+                            write_x86_mem(fd, bp2x, b0 & 3)
+                        }
+                    }
+                    pos = pos + tlen_x
                 } else if (b0 == 0x4C) && pos + 3 <= fn_end {
                     // REX.WR prefix (r8-r15 in reg field) + mov r/m,r or mov r,r/m
                     uint64 bp1_c = bp + 1
@@ -3541,6 +3575,16 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 uint64 step = rv_disasm_at(fd, pos, text_start)
                 pos = pos + step
             }
+        } else if arch == 4 {
+            while pos + 4 <= fn_end {
+                uint64 step = a32_disasm_at(fd, pos, text_start)
+                pos = pos + step
+            }
+        } else if arch == 5 {
+            while pos < fn_end {
+                uint64 step = x86_32_disasm_at(fd, pos, text_start)
+                pos = pos + step
+            }
         } else {
             riscv32_nyi("asm listing")
         }
@@ -3979,6 +4023,56 @@ fn emit_x86_image_stub(uint64 ld, uint64 sp) {
     patch_u32(xs_lgdt, ld + xs_gdtr)
     patch_u32(xs_ljmp, ld + xs_lm)
     patch_u32(xs_gdtr_base, ld + xs_gdt)
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit x86 (IA-32) Multiboot1 self-boot stub (--arch=x86 --emit=image
+// --stack-top=). Multiboot1 already enters in flat 32-bit protected mode
+// (4 GiB flat CS/DS/ES/SS), so no page tables or GDT switch are needed:
+// disable interrupts, enable SSE2 (CR4.OSFXSR|OSXMMEXCPT, CR0.MP & ~(EM|TS)),
+// load ESP from --stack-top=, call entry, and park on `hlt; jmp .`.
+// ---------------------------------------------------------------------------
+static uint64 x86_32stub_entry_site = 0
+static uint64 x86_32stub_start32_off = 0
+
+fn emit_x86_32_image_stub(uint64 ld, uint64 sp) {
+    uint64 base = out_len
+    uint64 mb_magic = 0x1BADB002
+    uint64 mb_flags = 0x00010000            // MULTIBOOT_AOUT_KLUDGE
+    uint64 mb_sum = (mb_magic + mb_flags) & 0xFFFFFFFF
+    uint64 mb_ck = (0xFFFFFFFF - mb_sum + 1) & 0xFFFFFFFF
+    emit_u32_le(mb_magic)
+    emit_u32_le(mb_flags)
+    emit_u32_le(mb_ck)
+    emit_u32_le((ld + base) & 0xFFFFFFFF)   // header_addr
+    emit_u32_le(ld & 0xFFFFFFFF)            // load_addr (file offset 0)
+    emit_u32_le(0)                          // load_end_addr = 0 = whole file
+    emit_u32_le(0)                          // bss_end_addr = 0
+    uint64 x32_hdr_entry = out_len
+    emit_u32_le(0)                          // entry_addr <- patched below
+
+    uint64 x32_start = out_len
+    x86_32stub_start32_off = x32_start
+    emit_byte(0xFA)                         // cli
+    emit_byte(0xFC)                         // cld
+    // Enable SSE2: CR4 |= OSFXSR|OSXMMEXCPT (0x600), CR0 = (CR0 & ~(EM|TS)) | MP
+    emit_byte(0x0F); emit_byte(0x20); emit_byte(0xE0) // mov eax, cr4
+    emit_byte(0x0D); emit_u32_le(0x600)               // or eax, 0x600
+    emit_byte(0x0F); emit_byte(0x22); emit_byte(0xE0) // mov cr4, eax
+    emit_byte(0x0F); emit_byte(0x20); emit_byte(0xC0) // mov eax, cr0
+    emit_byte(0x83); emit_byte(0xE0); emit_byte(0xF3) // and eax, ~0xC
+    emit_byte(0x83); emit_byte(0xC8); emit_byte(0x02) // or eax, 0x2
+    emit_byte(0x0F); emit_byte(0x22); emit_byte(0xC0) // mov cr0, eax
+    // Set stack pointer and call entry
+    emit_byte(0xBC); emit_u32_le(sp & 0xFFFFFFFF)     // mov esp, sp
+    emit_byte(0xB8)                                   // mov eax, entry_va
+    x86_32stub_entry_site = out_len
+    emit_u32_le(0)                                    // <- patched: ld + entry_off
+    emit_byte(0xFF); emit_byte(0xD0)                  // call eax
+    emit_byte(0xF4)                                   // hlt
+    emit_byte(0xEB); emit_byte(0xFD)                  // jmp .-2
+    while (out_len & 15) != 0 { emit_byte(0x90) }
+    patch_u32(x32_hdr_entry, (ld + x32_start) & 0xFFFFFFFF)
 }
 
 // ---------------------------------------------------------------------------
@@ -4505,15 +4599,15 @@ fn krc_token_buffer() -> uint64 {
 // PROT_NONE page begins, so a write one byte past either faults (exit 139)
 // instead of landing silently in a neighbouring mapping. That is how
 // xtensa_pcbase_token_at_exact_cap proves the synthetic token stays inside the
-// buffer. Read once at start from /proc/self/environ; the only accepted value
-// is 1. Elsewhere there is no /proc/self/environ and the hook stays off.
+// buffer. Read once at start from the environment; the only accepted value is
+// 1. Linux only (guard_nr): elsewhere the hook stays off.
 static uint64 krc_guard_arenas = 0
 static uint64 krc_guard_banner = 0
 static uint64 krc_test_ast_realloc = 0
 
 fn guard_hook_init() {
     if get_target_os() != 0 { return }
-    uint64 v = proc_environ_value("KRC_TEST__GUARD_ARENAS=", 23)
+    uint64 v = initial_env_value("KRC_TEST__GUARD_ARENAS=", 23)
     if v == 0 { return }
     if str_eq_full(v, "1") == 0 {
         uint64 gm = "krc: KRC_TEST__GUARD_ARENAS accepts only 1 (it is a test hook)\n"
@@ -4523,45 +4617,25 @@ fn guard_hook_init() {
     krc_guard_arenas = 1
 }
 
-// The value of one NAME= entry of /proc/self/environ (a fresh copy), or 0.
-fn proc_environ_value(uint64 prefix, uint64 plen) -> uint64 {
-    uint64 fd = file_open("/proc/self/environ", 0)
-    if fd >= 0xFFFFFFFF { return 0 }
-    uint64 cap = 4096
-    uint64 buf = cg_alloc(cap + 1)
-    uint64 total = 0
-    uint64 reading = 1
-    while reading != 0 {
-        if total == cap {
-            buf = grow_buf(buf, total, cap * 2 + 1)
-            cap = cap * 2
-        }
-        uint64 n = file_read(fd, buf + total, cap - total)
-        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
-    }
-    file_close(fd)
-    uint64 endp = buf + total
-    uint8 ez = 0
-    unsafe { *(endp as uint8) = ez }
-    uint64 pos = 0
-    while pos < total {
-        uint64 e = buf + pos
-        uint64 elen = str_len(e)
-        uint64 same = 0
-        if elen >= plen {
-            same = 1
-            uint64 k = 0
-            while k < plen && same != 0 {
-                if load8(e + k) != load8(prefix + k) { same = 0 }
-                k = k + 1
-            }
-        }
-        if same != 0 {
-            uint64 vcopy = cg_alloc(elen - plen + 1)
-            memcpy(vcopy, e + plen, elen - plen + 1)
-            return vcopy
-        }
-        pos = pos + elen + 1
+// The value of the first `prefix` (NAME=) entry of the environment krc started
+// with, or 0. It points into the initial stack, which lives as long as krc.
+//
+// The kernel puts the environment right after argv's NULL: slots argc + 1,
+// argc + 2, ... up to a 0, in the host's own pointer width (cli_argv_at).
+// Not /proc/self/environ, which macOS does not have (#164). Not cli_envp
+// either: declaring it would grow main's prologue on every target and make
+// exec_process forward the environment.
+// Windows has no environment there: argv is a heap array.
+fn initial_env_value(uint64 prefix, uint64 plen) -> uint64 {
+    if get_target_os() == 2 { return 0 }
+    uint64 i = cli_argc + 1
+    uint64 e = cli_argv_at(i)
+    while e != 0 {
+        uint64 k = 0
+        while k < plen && load8(e + k) == load8(prefix + k) { k = k + 1 }
+        if k == plen { return e + plen }
+        i = i + 1
+        e = cli_argv_at(i)
     }
     return 0
 }
@@ -4664,7 +4738,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // collects for every target_os == 2 build.
     uw_reset()
     uw_emit_tables = 0
-    if target_os == 2 && (emit_mode == 2 || emit_mode == 3) && uw_test_no_unwind == 0 { uw_emit_tables = 1 }
+    if target_os == 2 && (emit_mode == 2 || emit_mode == 3) && arch != 5 && uw_test_no_unwind == 0 { uw_emit_tables = 1 }
     import_init()
     import_check_file(input_path)
     import_process(input_path)
@@ -4831,7 +4905,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // function, not a separate entry point, so this check runs before
     // either is reached.
     refuse_unresolved_externs(emit_mode_is_executable(emit_mode))
-    if arch == 2 && emit_mode == 3 { refuse_rv32_obj_struct_abi(root) }   // #307
+    if arch == 2 || arch == 4 || arch == 5 { ir_prescan_struct_rets(root) }   // #307: 32-bit C struct-by-value ABI
 
     // IR dump: lower each function to IR and print, then exit early
     if emit_mode == 6 {
@@ -4884,6 +4958,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // riscv32 hosted: Elf32 executable header + program header.
             emit_elf_header_rv32()
             header_size = 84
+        } else if arch == 4 {
+            // arm32 (ARMv7-A A32 EABI5): Elf32 executable header + program header.
+            emit_elf_header_arm32()
+            header_size = 84
+        } else if arch == 5 {
+            // x86 (IA-32 / i686 + SSE2): Elf32 executable header + program header.
+            emit_elf_header_x86()
+            header_size = 84
         } else if xt_raw != 0 {
             if machine_target == 1 {
                 // xtensa --freestanding --target=esp32: no container header at
@@ -4908,6 +4990,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             emit_program_header(0)
         } else if arch == 2 && rv_raw == 0 {
             emit_program_header_rv32(0)
+        } else if arch == 4 {
+            emit_program_header_arm32(0)
+        } else if arch == 5 {
+            emit_program_header_x86(0)
         } else if xt_raw != 0 && machine_target == 0 {
             emit_program_header_xtensa(0)
         }
@@ -4926,6 +5012,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             header_size = emit_pe_headers_x64(0)
         } else if arch == 1 {
             header_size = emit_pe_headers_a64(0)
+        } else if arch == 5 {
+            header_size = emit_pe_headers_x86()
         } else {
             riscv32_nyi("PE image emission")
         }
@@ -4941,8 +5029,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             emit_elf_so_header(0x3E)
         } else if arch == 1 {
             emit_elf_so_header(0xB7)
+        } else if arch == 4 {
+            emit_elf32_so_header(40)
+        } else if arch == 5 {
+            emit_elf32_so_header(3)
         } else {
-            write(2, "error: --emit=so supports x86_64 and arm64 only\n", 48)
+            // refused at the command line (#469 N2); unreachable
+            uint64 so_m = "error: internal: --emit=so/--emit=apk reached the ELF .so writer for an architecture the command line refuses\n"
+            write(2, so_m, str_len(so_m))
             fatal_exit()
         }
         header_size = 1024
@@ -4953,7 +5047,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 1 {
             emit_elf_header_android_a64()
         } else {
-            riscv32_nyi("Android image emission")
+            android_exe_nyi(arch)
         }
         header_size = 1024
     } else if emit_mode == 5 {
@@ -4963,7 +5057,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7795) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7796) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5123,7 +5217,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7795), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7796), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5221,6 +5315,27 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         emit_u32_le(0)              // 60: res5
     }
 
+    // ARM32 Linux zImage header (--arch=arm32 --emit=image --image-header --stack-top=):
+    // 48 bytes at offset 0: b <stub> at 0x00, ARM NOPs (0xE1A00000) at 0x04..0x20,
+    // zImage magic 0x016F2818 at 0x24, start=0 at 0x28, end=img_size at 0x2C.
+    // Boots directly under `qemu-system-arm -M virt -kernel` and Raspberry Pi kernel7.img.
+    uint64 a32hdr_on = 0
+    if img_raw != 0 && arch == 4 && image_header_set != 0 {
+        a32hdr_on = 1
+        emit_u32_le(0xE1A00000)     // 0x00: b <stub>, PATCHED after stub emission
+        emit_u32_le(0xE1A00000)     // 0x04: mov r0, r0 (NOP)
+        emit_u32_le(0xE1A00000)     // 0x08: NOP
+        emit_u32_le(0xE1A00000)     // 0x0C: NOP
+        emit_u32_le(0xE1A00000)     // 0x10: NOP
+        emit_u32_le(0xE1A00000)     // 0x14: NOP
+        emit_u32_le(0xE1A00000)     // 0x18: NOP
+        emit_u32_le(0xE1A00000)     // 0x1C: NOP
+        emit_u32_le(0xE1A00000)     // 0x20: NOP
+        emit_u32_le(0x016F2818)     // 0x24: ARM Linux zImage magic
+        emit_u32_le(0)              // 0x28: start offset (0)
+        emit_u32_le(0)              // 0x2C: end offset = img_size (PATCHED at finalize)
+    }
+
     // ------------------------------------------------------------------
     // The x86_64 entry stub, PART 1 OF 2: the bytes (sub-project B2, D6).
     //
@@ -5271,6 +5386,12 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     if img_raw != 0 && arch == 0 && stack_top_set != 0 && reset_vector_set == 0 {
         x86_stub_on = 1
         emit_x86_image_stub(load_addr, stack_top)
+    }
+
+    uint64 x86_32_stub_on = 0
+    if img_raw != 0 && arch == 5 && stack_top_set != 0 {
+        x86_32_stub_on = 1
+        emit_x86_32_image_stub(load_addr, stack_top)
     }
 
     // ------------------------------------------------------------------
@@ -5412,7 +5533,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     }
                 } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 && emit_mode != 7 {
                     // IR codegen ARM64 (default; --legacy + --emit=obj/lkm bypass)
-                    if (emit_mode == 12 || emit_mode == 13 || emit_mode == 1) && (ast_data4(wchild) & 8) != 0 {
+                    // .so / APK, and a macOS executable that binds its externs
+                    // (macho_binds_externs, codegen.kr -- the refusal's predicate)
+                    if (emit_mode == 12 || emit_mode == 13 || macho_binds_externs() != 0) && (ast_data4(wchild) & 8) != 0 {
                         so_emit_extern_stub(1, fn_name)
                     } else {
                         fn_register(fn_name, out_len)
@@ -5430,7 +5553,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16057 / codegen_aarch64.kr:6885).
+                    // early-return, codegen.kr:16184 / codegen_aarch64.kr:6895).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -5440,6 +5563,32 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                         line_table_record_fn_entry(fn_name)
                         ir_init()
                         ir_riscv_gen(wchild)
+                    }
+                } else if arch == 4 {
+                    // ARM32 (ARMv7-A A32 EABI5) — IR-only backend.
+                    uint32 a32_ann_flags = ast_data4(wchild)
+                    uint64 a32_is_extern = a32_ann_flags & 8
+                    if (emit_mode == 12 || emit_mode == 13) && a32_is_extern != 0 {
+                        so_emit_extern_stub(4, fn_name)
+                    } else if a32_is_extern == 0 {
+                        fn_register(fn_name, out_len)
+                        if (a32_ann_flags & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_arm32_gen(wchild)
+                    }
+                } else if arch == 5 {
+                    // x86 (IA-32 / i686 + SSE2) — IR-only backend.
+                    uint32 x86_ann_flags = ast_data4(wchild)
+                    uint64 x86_is_extern = x86_ann_flags & 8
+                    if (emit_mode == 12 || emit_mode == 13) && x86_is_extern != 0 {
+                        so_emit_extern_stub(5, fn_name)
+                    } else if x86_is_extern == 0 {
+                        fn_register(fn_name, out_len)
+                        if (x86_ann_flags & 4) != 0 { export_fn_register(fn_name) }
+                        line_table_record_fn_entry(fn_name)
+                        ir_init()
+                        ir_x86_gen(wchild)
                     }
                 } else if arch == 0 {
                     // Legacy x86: gen_function registers internally.
@@ -5655,6 +5804,47 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         emit_a64(0x14000000)
     }
 
+    // ARM32 bare-metal entry stub (--arch=arm32 --emit=image --stack-top=):
+    // disable IRQ/FIQ, enable VFPv3-D16 (CPACR cp10/cp11 + ISB + FPEXC.EN),
+    // load SP from --stack-top=, `bl <entry>`, and park on `b .` (0xEAFFFFFE).
+    if img_raw != 0 && arch == 4 && stack_top_set != 0 {
+        uint64 a32s_node = find_entry_node(root)
+        if a32s_node == 0 {
+            entry_missing_die()
+        }
+        uint32 a32s_tok = ast_data1(a32s_node)
+        while (out_len & 3) != 0 { emit_byte(0) }
+        img_stub_off = out_len
+        img_stub_set = 1
+        emit_u32_le(0xF10C00C0)                         // cpsid if
+        emit_u32_le(0xEE110F50)                         // mrc p15, 0, r0, c1, c0, 2 (CPACR)
+        emit_u32_le(0xE380060F)                         // orr r0, r0, #0x00F00000 (cp10+cp11 full)
+        emit_u32_le(0xEE010F50)                         // mcr p15, 0, r0, c1, c0, 2
+        emit_u32_le(0xF57FF06F)                         // isb sy
+        emit_u32_le(0xE3A00101)                         // mov r0, #0x40000000 (FPEXC.EN)
+        emit_u32_le(0xEEE80A10)                         // vmsr fpexc, r0
+        a32_movw(A32_SP, stack_top & 0xFFFF)
+        a32_movt(A32_SP, (stack_top >> 16) & 0xFFFF)
+        uint64 a32s_patch = out_len
+        emit_u32_le(0xEB000000)                         // bl #0 (placeholder)
+        fixup_table_ensure()
+        uint64 a32s_fe = fixup_table + fixup_count * 8
+        uint32 a32s_po = a32s_patch
+        unsafe { *(a32s_fe as uint32) = a32s_po }
+        unsafe { *((a32s_fe + 4) as uint32) = a32s_tok }
+        fixup_count = fixup_count + 1
+        emit_u32_le(0xEAFFFFFE)                         // b . (halt park)
+    }
+    if a32hdr_on != 0 && img_stub_set != 0 {
+        if img_stub_off > 33554436 {
+            uint64 ih32_far = "error: --image-header cannot reach the ARM32 entry stub (exceeds +/-32 MiB A32 branch range)\n"
+            write(2, ih32_far, str_len(ih32_far))
+            fatal_exit()
+        }
+        uint64 ih32_imm = ((img_stub_off - 8) >> 2) & 0x00FFFFFF
+        patch_u32(0, 0xEA000000 | ih32_imm)
+    }
+
     // ------------------------------------------------------------------
     // The Image header's `code0`, PART 2 OF 2 (sub-project C, Task 2).
     //
@@ -5762,6 +5952,24 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // any other way would run with a garbage stack, in 32-bit mode, on a
         // CPU with paging off.
         img_stub_off = x86stub_start32_off
+        img_stub_set = 1
+    }
+
+    if x86_32_stub_on != 0 {
+        uint64 x32_node = find_entry_node(root)
+        if x32_node == 0 {
+            entry_missing_die()
+        }
+        uint32 x32_tok = ast_data1(x32_node)
+        uint64 x32_wtok = x32_tok
+        uint64 x32_off = fn_lookup(x32_wtok)
+        if x32_off == 0xFFFFFFFF {
+            uint64 x32x_msg = "error: internal: entry function was selected but never registered in the code image\n"
+            write(2, x32x_msg, str_len(x32x_msg))
+            fatal_exit()
+        }
+        patch_u32(x86_32stub_entry_site, (load_addr + x32_off) & 0xFFFFFFFF)
+        img_stub_off = x86_32stub_start32_off
         img_stub_set = 1
     }
 
@@ -6049,6 +6257,12 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // xtensa: patch the call0 sites (ir_xtensa.kr). fn_addr() pool
         // address-literals are a later task, so no resolve_fnaddr here yet.
         resolve_fixups_xtensa()
+    } else if arch == 4 {
+        resolve_fixups_arm32()
+        resolve_fnaddr_fixups_arm32()
+    } else if arch == 5 {
+        resolve_fixups_x86()
+        resolve_fnaddr_fixups_x86()
     }
     // #143: the end of code (before any string or static byte, spec M1):
     // the last function's record ends here, and so does a --test-listing.
@@ -6072,6 +6286,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     } else if arch == 3 {
         // xtensa: 4-byte alignment (instruction-fetch alignment).
         while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    } else if arch == 4 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
+    } else if arch == 5 {
+        while (codegen_output_len() & 3) != 0 { emit_byte(0) }
     }
     uint64 str_start = codegen_output_len()
     emit_string_data()
@@ -6084,6 +6302,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // at str_start + str_offset (ir_riscv.kr). Sites were already
         // remapped through C-compression, and the string blob now exists.
         resolve_string_fixups_riscv(str_start)
+    } else if arch == 4 {
+        resolve_string_fixups_arm32(str_start)
+    } else if arch == 5 {
+        resolve_string_fixups_x86(str_start)
     } else if arch == 3 {
         xtensa_nyi("fixup resolution")
     }
@@ -6129,7 +6351,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // chunks). The .o, Mach-O, PE, LKM, image/UEFI/ARX, raw riscv, listing and
     // DWARF paths read out_buf and out_len directly, so there the fill is
     // emitted as before.
-    if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2) {
+    if emit_mode == 0 && rv_raw == 0 && debug_info_mode == 0 && (arch == 0 || arch == 1 || arch == 2 || arch == 4 || arch == 5) {
         codegen_set_vzero_ok(1)
     }
     // The finalizer emits the statics itself for these containers (#356).
@@ -6160,6 +6382,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // (ir_riscv.kr). Sites were already remapped through
             // C-compression, and the static-data segment now exists.
             resolve_static_fixups_riscv(data_start)
+        } else if arch == 4 {
+            resolve_static_fixups_arm32(data_start)
+        } else if arch == 5 {
+            resolve_static_fixups_x86(data_start)
         } else if arch == 3 {
             xtensa_nyi("fixup resolution")
         }
@@ -6182,6 +6408,10 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if arch == 2 {
             // riscv is Linux-ELF only — bypass the target_os Mach-O/COFF split.
             emit_elf_relocatable_rv32(data_start, total_code - data_start)
+        } else if arch == 4 {
+            emit_elf_relocatable_arm32(data_start, total_code - data_start)
+        } else if arch == 5 {
+            emit_elf_relocatable_x86(data_start, total_code - data_start)
         } else if arch == 3 {
             xtensa_nyi("relocatable (.o) emission")
         } else if target_os == 1 {
@@ -6226,11 +6456,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // violation"). String-literal refs stay intra-.text and need no
         // relocation; static-var refs cross .text→.data and DO — see
         // emit_elf_lkm's static-fixup relocation pass.
-        if arch == 2 {
-            riscv32_nyi("LKM (.ko) emission")
-        } else if arch == 3 {
-            xtensa_nyi("LKM (.ko) emission")
-        }
+        if arch == 2 || arch == 3 { lkm_arch_refuse(arch) }   // xtensa: refused up front; a backstop
         uint64 lkm_total = codegen_output_len()
         uint64 lkm_text_len = data_start
         uint64 lkm_data_len = lkm_total - data_start
@@ -6401,11 +6627,13 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if debug_info_mode != 0 {
             emit_elf_debug_footer(text_start, input_path)
         }
-    } else if emit_mode == 0 && rv_raw == 0 && arch == 2 {
-        // RV32 hosted: Elf32 entry + BSS patch. Distinct offsets from the
-        // Elf64 path above — e_entry is a single u32 at 24 (offset 28 is
-        // e_phoff in Elf32); p_filesz/p_memsz live at 68/72.
-        uint64 entry_va_rv = 0x10000 + entry_off
+    } else if emit_mode == 0 && rv_raw == 0 && (arch == 2 || arch == 4 || arch == 5) {
+        // Elf32 hosted (rv32 / arm32 / x86): entry + BSS patch. Distinct offsets
+        // from Elf64 — e_entry is a single u32 at 24 (offset 28 is e_phoff in
+        // Elf32); p_filesz/p_memsz live at 68/72.
+        uint64 elf32_base = 0x10000
+        if arch == 5 { elf32_base = 0x08048000 }
+        uint64 entry_va_rv = elf32_base + entry_off
         patch_u32(24, entry_va_rv)
         uint64 total_size_rv = header_size + text_size
         uint64 p_filesz_rv = total_size_rv
@@ -6581,6 +6809,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 write(2, rvo_m, str_len(rvo_m))
                 fatal_exit()
             }
+            img_x86_stack_align_check(stack_top)
             // PAYLEN, the seventh and last patch site. The stage copies with
             // `rep movsl`, so the immediate is a DWORD COUNT and the `+ 3`
             // rounds it UP. The over-read of up to 3 bytes past the payload
@@ -6646,6 +6875,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // build that exited 0.
         if a64hdr_on != 0 {
             patch_u64(16, img_size)
+        }
+        if a32hdr_on != 0 {
+            patch_u32(44, img_size & 0xFFFFFFFF)
         }
         // The two checks that need the FILE SIZE, so they cannot live with
         // the rest of the --load-addr/--stack-top validation (B2 Task 4,
@@ -6723,6 +6955,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 write(2, st_in, str_len(st_in))
                 fatal_exit()
             }
+            if arch == 0 { img_x86_stack_align_check(stack_top) }
         }
         uint8[64] ib
         uint64 im = "image: arch="
@@ -7040,6 +7273,8 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         } else if arch == 0 {
             pe_finalize_x64(header_size, text_start, text_size)
             uw_maybe_write_listing(uw_test_listing_path, arch, text_start, source)
+        } else if arch == 5 {
+            pe_finalize_x86(entry_off, text_start, text_size)
         } else {
             // arch==2 unreachable (PE header site already refused).
             riscv32_nyi("PE image emission")
@@ -7084,7 +7319,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             resolve_static_fixups_a64(a_dfoff)
         } else {
             // arch==2 unreachable (Android header site already refused).
-            riscv32_nyi("Android image emission")
+            android_exe_nyi(arch)
         }
         // Patch PT_LOAD RW @288: p_offset, p_vaddr, p_paddr, p_filesz, p_memsz
         patch_u32(296, a_dfoff & 0xFFFFFFFF)
@@ -9056,8 +9291,8 @@ fn parse_uint_or_die(uint64 v, uint64 flag) -> uint64 {
 
 // #258 (C1): a value that is a flag (it starts with `-`) is refused rather
 // than swallowed: `-o --arch=arm64` wrote a file named `--arch=arm64` and
-// dropped the architecture. `-` alone is not a flag (it is check's stdin
-// input), so it gets its own wording. For -o (is_o) the message says how to
+// dropped the architecture. `-` alone is not a flag, so it gets its own
+// wording (krc does not read stdin). For -o (is_o) the message says how to
 // name such a file anyway.
 fn c1_value_not_flag(uint64 flag, uint64 what, uint64 v, uint64 is_o) {
     if load8(v) != 45 { return }
@@ -9081,6 +9316,27 @@ fn c1_value_not_flag(uint64 flag, uint64 what, uint64 v, uint64 is_o) {
 // read past argv (exit 139) and `--promote` with nothing after it silently
 // ran the report -- or it may be a flag. Returns argv[i + 1]; the caller
 // steps over it.
+fn cli_argv_at(uint64 idx) -> uint64 {
+    if sizeof(word) == 4 {
+        uint32 p32 = 0
+        unsafe { *((cli_argv + idx * 4) as uint32) -> p32 }
+        return p32
+    }
+    uint64 p64 = 0
+    unsafe { *((cli_argv + idx * 8) as uint64) -> p64 }
+    return p64
+}
+
+// #533: an option krc does not know. A file whose name starts with `-` is reachable as ./-name.
+fn cli_unknown_option(uint64 arg, uint64 hint) {
+    c1_w("error: unknown option '")
+    c1_w(arg)
+    c1_w("'")
+    c1_w(hint)
+    c1_w("\n")
+    fatal_exit()
+}
+
 fn next_arg_or_die(uint64 i, uint64 flag, uint64 what, uint64 is_o) -> uint64 {
     if i + 1 >= cli_argc {
         c1_w("error: ")
@@ -9090,9 +9346,7 @@ fn next_arg_or_die(uint64 i, uint64 flag, uint64 what, uint64 is_o) -> uint64 {
         c1_w("\n")
         fatal_exit()
     }
-    uint64 np = cli_argv + (i + 1) * 8
-    uint64 v = 0
-    unsafe { *(np as uint64) -> v }
+    uint64 v = cli_argv_at(i + 1)
     c1_value_not_flag(flag, what, v, is_o)
     return v
 }
@@ -9165,6 +9419,21 @@ fn arch_os_pair_supported(uint64 arch, uint64 os) -> uint64 {
         // "xtensa ELF image emission not yet implemented", which is the
         // accurate diagnostic for it.
         if os == 0 { return 1 }
+        if os == 4 { return 1 }
+        return 0
+    }
+    if arch == 4 {
+        // arm32 (ARMv7-A A32 EABI5) — hosted Linux ELF32, Android armeabi-v7a, bare metal.
+        if os == 0 { return 1 }
+        if os == 3 { return 1 }
+        if os == 4 { return 1 }
+        return 0
+    }
+    if arch == 5 {
+        // x86 (IA-32 / i686 + SSE2) — hosted Linux ELF32, Win32 PE32, Android x86, bare metal.
+        if os == 0 { return 1 }
+        if os == 2 { return 1 }
+        if os == 3 { return 1 }
         if os == 4 { return 1 }
         return 0
     }
@@ -9285,6 +9554,8 @@ fn arch_flag_name(uint64 arch) -> uint64 {
     if arch == 1 { return "arm64" }
     if arch == 2 { return "riscv32" }
     if arch == 3 { return "xtensa" }
+    if arch == 4 { return "arm32" }
+    if arch == 5 { return "x86" }
     return "x86_64"
 }
 
@@ -10631,19 +10902,36 @@ fn main() {
     uint64 target_arg_seen = 0
     uint64 target_arg_kind = 0
     uint64 target_arg_str = 0
+    uint64 apk_keygen_path = 0
+    uint64 apk_info_path = 0
 
     if cli_argc > 1 {
         uint64 i = 1
+        // Started through Android's linker, or by Termux (which repeats the path), argv[1] is krc itself and no source
+        // file: src/runner.kr says more.
+        uint64 self = cli_argv_at(0)
+        if str_eq_full(self, "/system/bin/linker64") != 0 || str_eq_full(self, "/apex/com.android.runtime/bin/linker64") != 0 { i = 2 }
+        if str_eq_full(self, cli_argv_at(1)) != 0 {
+            uint64 si = 0
+            while load8(self + si) != 0 {
+                if load8(self + si) == 47 { i = 2 }
+                si = si + 1
+            }
+        }
         while i < cli_argc {
-            uint64 arg_ptr = cli_argv + i * 8
-            uint64 arg = 0
-            unsafe { *(arg_ptr as uint64) -> arg }
+            uint64 arg = cli_argv_at(i)
             if str_starts_with(arg, "-o", 2) != 0 {
                 uint64 arg_len = str_len(arg)
                 if arg_len == 2 {
                     output_path = next_arg_or_die(i, "-o", "an output path", 1)
                     i = i + 1
                 } else {
+                    // -output=x is a mistyped option, not a file named utput=x; -o./b=1/x is a path
+                    uint64 oi = 2
+                    while oi < arg_len && load8(arg + oi) != 47 && load8(arg + oi) != 92 {
+                        if load8(arg + oi) == 61 { cli_unknown_option(arg, "; write -o <path> to name the output") }
+                        oi = oi + 1
+                    }
                     output_path = arg + 2
                     c1_value_not_flag("-o", "an output path", output_path, 1)
                 }
@@ -10681,6 +10969,18 @@ fn main() {
                     fatal_exit()
                 } else if str_eq_full(arch_str, "xtensa") != 0 {
                     arch = 3
+                } else if str_eq_full(arch_str, "arm32") != 0 {
+                    arch = 4
+                } else if str_eq_full(arch_str, "armv7") != 0 {
+                    arch = 4
+                } else if str_eq_full(arch_str, "arm") != 0 {
+                    arch = 4
+                } else if str_eq_full(arch_str, "x86") != 0 {
+                    arch = 5
+                } else if str_eq_full(arch_str, "i386") != 0 {
+                    arch = 5
+                } else if str_eq_full(arch_str, "i686") != 0 {
+                    arch = 5
                 } else if str_eq_full(arch_str, "x86_64") != 0 {
                     arch = 0
                 } else if str_eq_full(arch_str, "x86-64") != 0 {
@@ -10856,10 +11156,6 @@ fn main() {
             } else if str_starts_with(arg, "--mod-version=", 14) != 0 {
                 mod_version = parse_load_addr(arg + 14, "--mod-version=", "number")
             } else if str_starts_with(arg, "--load-addr=", 12) != 0 {
-                // An explicit arm, and it must precede the final
-                // `else { input_path = arg }` fallthrough: before this,
-                // --load-addr=0x400000 was swallowed as an INPUT FILENAME and
-                // the build died with "cannot open '--load-addr=0x400000'".
                 // A COLON SELECTS THE PER-ARCHITECTURE FORM. A fat image has
                 // one load address per slice, so a bare --load-addr= under
                 // --emit=fatimage would have to pick one and silently apply it
@@ -10876,11 +11172,6 @@ fn main() {
                     load_addr_set = 1
                 }
             } else if str_starts_with(arg, "--stack-top=", 12) != 0 {
-                // Same V7 hazard load_addr's arm comments on: without an
-                // explicit arm here, --stack-top=... falls through to the
-                // final `else { input_path = arg }` and dies with
-                // "cannot open '--stack-top=...': file not found" instead
-                // of naming itself.
                 // Same colon discriminator as --load-addr= above, and for the
                 // same reason: each slice's stub sets its own SP.
                 uint64 st_v = arg + 12
@@ -10892,18 +11183,12 @@ fn main() {
                     stack_top_set = 1
                 }
             } else if str_starts_with(arg, "--slice=", 8) != 0 {
-                // An explicit arm, for the V7 reason --load-addr='s arm gives:
-                // without one, --slice=arm64:x.img falls through to the final
-                // `else { input_path = arg }` and the build dies with "cannot
-                // open '--slice=arm64:x.img'" instead of the flag naming
-                // itself. Validated against --emit=fatimage after the loop.
+                // Validated against --emit=fatimage after the loop.
                 parse_fat_slice_arg(arg + 8)
             } else if str_starts_with(arg, "--fat-uefi=", 11) != 0 {
                 parse_fat_uefi_arg(arg + 11)
             } else if str_eq_full(arg, "--fat-uefi") != 0 {
-                // str_starts_with above matches the `=` form only, so without
-                // this arm a bare --fat-uefi falls through to the input-path
-                // else and is read as a filename. This flag REQUIRES a value
+                // This flag REQUIRES a value
                 // (unlike --image-header, which takes none), so the bare form
                 // is rejected rather than defaulted -- defaulting it would make
                 // "--fat-uefi" and "no --fat-uefi at all" mean the same thing
@@ -10912,44 +11197,19 @@ fn main() {
                 write(2, fu_bare, str_len(fu_bare))
                 fatal_exit()
             } else if str_eq_full(arg, "--image-header") != 0 {
-                // No value to parse -- an explicit arm is still needed for
-                // the same V7 reason --load-addr=/--stack-top= have one:
-                // without it, --image-header falls through to the final
-                // `else { input_path = arg }` and dies with "cannot open
-                // '--image-header': file not found" instead of naming
-                // itself. Validated below; the 64 bytes it turns on are
+                // Validated below; the 64 bytes it turns on are
                 // emitted from the `a64hdr_on` block on the emit_mode 8 path.
                 image_header_set = 1
             } else if str_starts_with(arg, "--image-header=", 15) != 0 {
-                // str_eq_full above only matches the bare spelling, so
-                // without this arm `--image-header=1` fell through to the
-                // final `else { input_path = arg }` and was silently
-                // ignored (exit 0, 56-byte artifact with no header instead
-                // of the 120-byte header-prefixed one). This flag takes no
-                // value, unlike --load-addr=/--stack-top=, so unlike those
-                // the fix is to reject the `=` form outright rather than
-                // parse it.
+                // This flag takes no value, unlike --load-addr=/--stack-top=.
                 write(2, "error: --image-header takes no value\n", 37)
                 fatal_exit()
             } else if str_eq_full(arg, "--reset-vector") != 0 {
-                // No value to parse -- same V7 reason --image-header's arm
-                // comments above give: without an explicit arm here,
-                // --reset-vector falls through to the final
-                // `else { input_path = arg }` and dies with "cannot open
-                // '--reset-vector': file not found" instead of naming
-                // itself. Validated below, alongside --emit=image's other
+                // Validated below, alongside --emit=image's other
                 // flags; the stage bytes it opts into are emitted by
                 // emit_x86_reset_vector_stage on the emit_mode 8 path.
                 reset_vector_set = 1
             } else if str_starts_with(arg, "--reset-vector=", 15) != 0 {
-                // str_eq_full above matches the bare spelling only, so
-                // without this arm `--reset-vector=1` fell through to the
-                // final `else { input_path = arg }` -- measured: exit 0 and
-                // a 256-byte MULTIBOOT artifact, because the flag was never
-                // set and --stack-top alone selects B2's stub, instead of
-                // the 65536-byte reset-vector image the user asked for.
-                // This flag takes no value, so the fix is to reject the
-                // `=` form outright rather than parse it.
                 write(2, "error: --reset-vector takes no value\n", 37)
                 fatal_exit()
             } else if str_eq_full(arg, "-c") != 0 {
@@ -10958,11 +11218,6 @@ fn main() {
                 cli_emit_flag = "-c"
                 cli_emit_arch = 0xFF
             } else if str_starts_with(arg, "-c=", 3) != 0 {
-                // str_eq_full above matches bare "-c" only, so without this
-                // arm `-c=1` fell through to the final
-                // `else { input_path = arg }` -- measured: exit 0 and a
-                // 176-byte executable instead of a .o. This flag takes no
-                // value, so reject the `=` form outright.
                 write(2, "error: -c takes no value\n", 25)
                 fatal_exit()
             } else if str_starts_with(arg, "--targets=", 10) != 0 {
@@ -11075,29 +11330,43 @@ fn main() {
                     freestanding = 1
                 }
             } else if str_starts_with(arg, "--apk-pkg=", 10) != 0 {
-                apk_set_pkg(arg + 10)
+                apk_set_pkg(apk_arg_text(i, 10))
             } else if str_starts_with(arg, "--apk-label=", 12) != 0 {
-                apk_set_label(arg + 12)
+                apk_set_label(apk_arg_text(i, 12))
+            } else if str_starts_with(arg, "--apk-label-file=", 17) != 0 {
+                apk_set_label_file(arg + 17)
             } else if str_starts_with(arg, "--apk-version-name=", 19) != 0 {
-                apk_set_version_name(arg + 19)
+                apk_set_version_name(apk_arg_text(i, 19))
             } else if str_starts_with(arg, "--apk-version-code=", 19) != 0 {
-                uint64 vc = 0
-                uint64 vci = 19
-                while load8(arg + vci) >= 48 && load8(arg + vci) <= 57 {
-                    vc = vc * 10 + (load8(arg + vci) - 48)
-                    vci = vci + 1
-                }
-                if vc > 0 { apk_set_version_code(vc) }
+                apk_set_version_code(apk_num_arg("--apk-version-code", apk_arg_text(i, 19)))
             } else if str_starts_with(arg, "--apk-key=", 10) != 0 {
                 apk_set_key_path(arg + 10)
+            } else if str_starts_with(arg, "--apk-cert=", 11) != 0 {
+                apk_set_cert_path(arg + 11)
+            } else if str_starts_with(arg, "--apk-keygen=", 13) != 0 {
+                apk_one_key_command(apk_keygen_path | apk_info_path)
+                apk_keygen_path = arg + 13
+            } else if str_starts_with(arg, "--apk-key-info=", 15) != 0 {
+                apk_one_key_command(apk_keygen_path | apk_info_path)
+                apk_info_path = arg + 15
             } else if str_starts_with(arg, "--apk-icon=", 11) != 0 {
                 apk_set_icon_path(arg + 11)
             } else if str_starts_with(arg, "--apk-asset=", 12) != 0 {
-                apk_add_asset(arg + 12)
+                apk_add_asset(arg + 12, apk_arg_text(i, 12))
             } else if str_starts_with(arg, "--apk-perm=", 11) != 0 {
-                apk_add_permission(arg + 11)
+                apk_add_permission(apk_arg_text(i, 11))
+            } else if str_starts_with(arg, "--apk-backup-exclude=", 21) != 0 {
+                apk_add_backup_exclude(apk_arg_text(i, 21))
+            } else if str_starts_with(arg, "--apk-backup-secret=", 20) != 0 {
+                apk_set_backup_secret(apk_arg_text(i, 20))
+            } else if str_eq_full(arg, "--apk-backup-secret-transfer") != 0 {
+                apk_set_backup_transfer(1)
             } else if str_eq_full(arg, "--apk-fat") != 0 {
                 apk_set_fat(1)
+            } else if str_eq_full(arg, "--apk-fat-arm32") != 0 {
+                apk_set_fat(2)
+            } else if str_eq_full(arg, "--apk-fat-all") != 0 {
+                apk_set_fat(3)
             } else if str_eq_full(arg, "--apk-v1") != 0 {
                 apk_set_v1(1)
             } else if str_eq_full(arg, "--apk-media-service") != 0 {
@@ -11105,27 +11374,12 @@ fn main() {
             } else if str_eq_full(arg, "--minimal-imports") != 0 {
                 pe_set_minimal_imports(1)
             } else if str_starts_with(arg, "--apk-min-sdk=", 14) != 0 {
-                uint64 ms = 0
-                uint64 msi = 14
-                while load8(arg + msi) >= 48 && load8(arg + msi) <= 57 {
-                    ms = ms * 10 + (load8(arg + msi) - 48)
-                    msi = msi + 1
-                }
-                if ms > 0 { apk_set_min_sdk(ms) }
+                apk_set_min_sdk(apk_num_arg("--apk-min-sdk", apk_arg_text(i, 14)))
             } else if str_starts_with(arg, "-h=", 3) != 0 {
-                // -h is matched with str_eq_full below (bare spelling
-                // only), so without this arm `-h=1` fell through to the
-                // final `else { input_path = arg }` and was silently
-                // treated as an input filename instead of printing help.
-                // --help itself keeps its str_starts_with arm below and so
-                // still accepts (and ignores) `--help=anything` -- that is
-                // the same shape every other `str_starts_with`-matched flag
-                // has, and is explicitly out of scope here (see the
-                // --image-header/--reset-vector/-c arms above). -h takes no
-                // value, so reject the `=` form outright.
+                // -h takes no value; --help= below accepts and ignores one.
                 write(2, "error: -h takes no value\n", 25)
                 fatal_exit()
-            } else if str_starts_with(arg, "--help", 6) != 0 || str_eq_full(arg, "-h") != 0 {
+            } else if str_eq_full(arg, "--help") != 0 || str_starts_with(arg, "--help=", 7) != 0 || str_eq_full(arg, "-h") != 0 {
                 write(1, "usage: krc [options] <file.kr> [-o output]\n", 43)
                 write(1, "       krc <command> <file.kr> [options]\n\n", 42)
                 write(1, "default: emit a .krbo fat binary covering all 8 supported targets\n", 66)
@@ -11133,7 +11387,8 @@ fn main() {
                 write(1, "and execs the matching slice at startup.\n\n", 42)
 
                 write(1, "output:\n", 8)
-                write(1, "  --arch=x86_64|arm64|riscv32|xtensa   single-arch binary (no fat-binary wrap)\n", 79)
+                uint64 arch_help = "  --arch=x86_64|arm64|arm32|x86|riscv32|xtensa   single-arch binary (no fat-binary wrap)\n"
+                write(1, arch_help, str_len(arch_help))
                 // C1: what --target= builds, where it combines (the R-rules
                 // at resolve_os_container); c1_help_mentions_rules pins these
                 // lines and the --targets=/--emit=/-g ones below.
@@ -11152,6 +11407,52 @@ fn main() {
                 write(1, "                              e.g. linux-x64,macos-arm64,win-x64\n", 65)
                 uint64 exe_help = "  --emit=elfexe|macho|pe|android        single-target executable; must match --target= (and --arch= for win-arm64 etc.)\n"
                 write(1, exe_help, str_len(exe_help))
+                uint64 h_apk0 = "  --emit=so                 dynamic ELF shared library (.so; x86_64, arm64, arm32, x86): @export fns are dynamic symbols, extern fns bound through the GOT\n"
+                write(1, h_apk0, str_len(h_apk0))
+                uint64 h_apk1 = "  --emit=apk                signed installable Android APK (AXML manifest, lib/<abi>/libmain.so, 16 KiB-aligned zip, v2 ECDSA P-256 signature)\n"
+                write(1, h_apk1, str_len(h_apk1))
+                uint64 h_apk2 = "    --apk-pkg=<name>          package name, two parts or more (default org.heniokhos.app)\n"
+                write(1, h_apk2, str_len(h_apk2))
+                uint64 h_apk3 = "    --apk-label=<text>        app label, UTF-8, at most 32767 UTF-16 units, as every string here (default KernRiftApp)\n"
+                write(1, h_apk3, str_len(h_apk3))
+                uint64 h_apk3f = "    --apk-label-file=<file>   the label from a UTF-8 file\n"
+                write(1, h_apk3f, str_len(h_apk3f))
+                uint64 h_apk4 = "    --apk-version-name=<text> versionName (default 1.0)\n"
+                write(1, h_apk4, str_len(h_apk4))
+                uint64 h_apk5 = "    --apk-version-code=<n>    versionCode, at most 2147483647 (default 1)\n"
+                write(1, h_apk5, str_len(h_apk5))
+                uint64 h_apk6 = "    --apk-min-sdk=<n>         minSdkVersion (default 24; below 24 also signs v1)\n"
+                write(1, h_apk6, str_len(h_apk6))
+                uint64 h_apk7 = "    --apk-v1                  also sign with the v1 (JAR / PKCS#7) scheme\n"
+                write(1, h_apk7, str_len(h_apk7))
+                uint64 h_apk8 = "    --apk-key=<file>          P-256 private key, 32 raw bytes or 64 hex chars (default: your own, made on first use)\n"
+                write(1, h_apk8, str_len(h_apk8))
+                uint64 h_apk8c = "    --apk-cert=<file>         sign with this certificate (DER) of the key, to go on updating an older app\n"
+                write(1, h_apk8c, str_len(h_apk8c))
+                uint64 h_apk8g = "    --apk-keygen=<file>       make a new key file and stop (never overwrites)\n"
+                write(1, h_apk8g, str_len(h_apk8g))
+                uint64 h_apk8i = "    --apk-key-info=<file>     print the SHA-256 of a key's certificate and stop\n"
+                write(1, h_apk8i, str_len(h_apk8i))
+                uint64 h_apk9 = "    --apk-icon=<png>          app icon (res/drawable/icon.png + resources.arsc)\n"
+                write(1, h_apk9, str_len(h_apk9))
+                uint64 h_apk10 = "    --apk-perm=<name>         uses-permission, repeatable, at most 16 (no '.' -> android.permission.<name>)\n"
+                write(1, h_apk10, str_len(h_apk10))
+                uint64 h_apk11 = "    --apk-asset=<host>:<path> bundle a file, repeatable, at most 16; <path> at most 65489 bytes (DEFLATE when smaller)\n"
+                write(1, h_apk11, str_len(h_apk11))
+                uint64 h_apk14 = "    --apk-backup-exclude=<path>  keep this file or directory in files/ out of Android's backup, repeatable, at most 8\n"
+                write(1, h_apk14, str_len(h_apk14))
+                uint64 h_apk15 = "    --apk-backup-secret=<path>   back up this file in the data directory, outside files/, but only encrypted (Android 9 and later)\n"
+                write(1, h_apk15, str_len(h_apk15))
+                uint64 h_apk16 = "    --apk-backup-secret-transfer also send it to a new device in a direct transfer. With any of these three options only files/ and the secret are backed up: no databases, shared preferences or external files\n"
+                write(1, h_apk16, str_len(h_apk16))
+                uint64 h_apk12 = "    --apk-fat                 two slices, arm64-v8a and x86_64\n"
+                write(1, h_apk12, str_len(h_apk12))
+                uint64 h_apk12a = "    --apk-fat-arm32           three slices: those of --apk-fat and armeabi-v7a\n"
+                write(1, h_apk12a, str_len(h_apk12a))
+                uint64 h_apk12b = "    --apk-fat-all             four slices: those of --apk-fat-arm32 and x86\n"
+                write(1, h_apk12b, str_len(h_apk12b))
+                uint64 h_apk13 = "    --apk-media-service       add a classes.dex with a foreground mediaPlayback service\n"
+                write(1, h_apk13, str_len(h_apk13))
                 write(1, "  --emit=obj                relocatable .o (.obj on Windows)\n", 61)
                 write(1, "  --emit=lkm                Linux loadable kernel module (.ko)\n", 63)
                 write(1, "  --emit=asm                annotated assembly listing\n", 55)
@@ -11170,7 +11471,7 @@ fn main() {
                 // the two sub-forms. Neither the help<->docs gate nor anything
                 // else could see that: those rows compare flag TOKENS, and both
                 // tokens are in both texts.
-                uint64 h_img = "  --emit=image             raw flat binary, no container (bare metal; needs --target=none and an explicit --arch; --load-addr= too, EXCEPT under --reset-vector, which refuses it). Sub-forms: --image-header prefixes an arm64 boot header, --reset-vector selects the x86_64 QEMU -bios form\n"
+                uint64 h_img = "  --emit=image             raw flat binary, no container (bare metal; needs --target=none and an explicit --arch=x86_64|arm64|arm32|x86; --load-addr= too, EXCEPT under --reset-vector, which refuses it). Sub-forms: --image-header prefixes an arm64 Image or arm32 zImage header, --reset-vector selects the x86_64 QEMU -bios form\n"
                 write(1, h_img, str_len(h_img))
                 // A dedicated line, not a clause inside another flag's
                 // description: `hd_flags`'s regex stops at `=`, so it reads
@@ -11199,7 +11500,7 @@ fn main() {
                 write(1, h_arx, str_len(h_arx))
                 uint64 h_axm = "  --emit=arxmod            the same container as --emit=arx plus header flag bit 2 and a MODINFO table: an ApexRift LOADABLE KERNEL MODULE. Requires --mod-name=NAME and --mod-abi=N (the kernel module ABI it was built against); --mod-version=N is optional. The loader reads all three before it enters anything, which is the point -- a module discovers a mismatched ABI while it is already loaded and already privileged\n"
                 write(1, h_axm, str_len(h_axm))
-                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned) and reported, never embedded\n"
+                uint64 h_la = "  --load-addr=<addr>       where the image will be loaded; validated (arm64: 4096-aligned; arm32: 4-aligned; arm32 and x86: <2^32; x86_64: a multiple of 8) and reported; embedded only by the --stack-top= entry stub\n"
                 write(1, h_la, str_len(h_la))
                 // EVERY x86_64 NUMBER ON THIS LINE IS THE MULTIBOOT STUB's, AND
                 // --reset-vector REPLACES ALL OF THEM (sub-project E, Task 4):
@@ -11210,12 +11511,14 @@ fn main() {
                 // second set of numbers: help_docs_stacktop_* probes THESE
                 // numbers against the compiler, and a line carrying two rule
                 // sets could satisfy those greps with the wrong one.
-                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline); validated per-arch (arm64: 16-byte aligned, <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4008, and --load-addr must then be in [0x4000,0x40000000)); on both arches the stack must not start inside the image; no default. Under --reset-vector NONE of the x86_64 rules here apply -- that form has its own, wider ones; see LANGUAGE.md\n"
+                uint64 h_st = "  --stack-top=<addr>       emit a self-booting entry stub that sets SP here (x86_64 also gets a multiboot header + long-mode trampoline, x86 a multiboot header); validated per-arch (arm64, x86 and x86_64: 16-byte aligned; arm32: 8-byte aligned; arm64, arm32 and x86: <2^32; x86_64: <=0x40000000, its first push must clear the page tables at 0x1000-0x4000 so the stack top is <=0x1000 or >=0x4010 once 16-aligned, and --load-addr must then be in [0x4000,0x40000000)); on every arch the stack must not start inside the image; no default. Under --reset-vector none of the x86_64 rules here apply except the 16-byte alignment -- that form has its own, wider ones; see LANGUAGE.md\n"
                 write(1, h_st, str_len(h_st))
-                uint64 h_ih = "  --image-header            prefix the 64-byte arm64 Linux Image header (magic 0x644d5241) so a loader can boot the artifact from its first byte; requires --emit=image, --arch=arm64 and --stack-top=\n"
+                uint64 h_ih = "  --image-header            prefix the 64-byte arm64 Linux Image header (magic 0x644d5241), or on arm32 the zImage header (magic 0x016f2818), so a loader can boot the artifact from its first byte; requires --emit=image, --arch=arm64 or arm32, and --stack-top=\n"
                 write(1, h_ih, str_len(h_ih))
-                uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top=, refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
+                uint64 h_rv = "  --reset-vector            x86_64 QEMU -bios reset-vector form: fixed 64 KiB, entered directly with no loader; requires --arch=x86_64, --target=none and --stack-top= (16-byte aligned), refuses --load-addr=; the stack must also lie within the guest's INSTALLED RAM, which cannot be checked here -- see LANGUAGE.md\n"
                 write(1, h_rv, str_len(h_rv))
+                uint64 hmi = "  --minimal-imports         PE only: list ws2_32.dll / bcrypt.dll only when the image calls one of their imports\n"
+                write(1, hmi, str_len(hmi))
                 write(1, "  -c                        shorthand for --emit=obj\n", 53)
                 write(1, "  -o <path>                 output path\n\n", 41)
 
@@ -11256,27 +11559,25 @@ fn main() {
                 write(1, "  --version                 show version\n", 41)
                 write(1, "  --help, -h                show this help\n", 43)
                 exit(0)
-            } else if str_starts_with(arg, "--version", 9) != 0 {
-                uint64 msg = "krc 2.11.0 (KernRift self-hosted compiler)\n"
+            } else if str_eq_full(arg, "--version") != 0 {
+                uint64 msg = "krc 2.13.0 (KernRift self-hosted compiler)\n"
                 write(1, msg, str_len(msg))
                 exit(0)
-            } else if str_starts_with(arg, "--freestanding", 14) != 0 {
+            } else if str_eq_full(arg, "--freestanding") != 0 {
                 freestanding = 1
                 cli_freestanding_flag = 1
-            } else if str_starts_with(arg, "--legacy", 8) != 0 {
+            } else if str_eq_full(arg, "--legacy") != 0 {
                 emit_ir_mode = 0
-            } else if str_starts_with(arg, "--ir", 4) != 0 {
+            } else if str_eq_full(arg, "--ir") != 0 {
                 emit_ir_mode = 2
-            } else if str_starts_with(arg, "--O0", 4) != 0 {
+            } else if str_eq_full(arg, "--O0") != 0 {
                 ir_opt_level = 0
-            } else if str_starts_with(arg, "--no-coalesce", 13) != 0 {
+            } else if str_eq_full(arg, "--no-coalesce") != 0 {
                 ir_set_coalesce(0)
-            } else if str_starts_with(arg, "--coalesce", 10) != 0 {
+            } else if str_eq_full(arg, "--coalesce") != 0 {
                 ir_set_coalesce(1)
             } else if str_eq_full(arg, "-w") != 0 {
-                // Suppress warnings. Matched EXACTLY: "-w" is short enough
-                // that a prefix match would also swallow "-wsomething" and
-                // silently accept a typo.
+                // Suppress warnings.
                 diag_set_no_warnings(1)
             } else if str_starts_with(arg, "--dump-argv-parser=", 19) != 0 {
                 // Internal, undocumented in --help, NOT an --emit= mode: write
@@ -11370,23 +11671,23 @@ fn main() {
                 // lands in it. Accepted @shared sets merge as usual. Exact
                 // match.
                 set_static_dup_report_only(1)
-            } else if str_starts_with(arg, "--asm-strict", 12) != 0 {
+            } else if str_eq_full(arg, "--asm-strict") != 0 {
                 asm_strict = 1
-            } else if str_starts_with(arg, "--no-check-types", 16) != 0 {
+            } else if str_eq_full(arg, "--no-check-types") != 0 {
                 check_types_enabled = 0
-            } else if str_starts_with(arg, "--check-types", 13) != 0 {
+            } else if str_eq_full(arg, "--check-types") != 0 {
                 check_types_enabled = 1
-            } else if str_starts_with(arg, "--debug", 7) != 0 {
+            } else if str_eq_full(arg, "--debug") != 0 {
                 debug_mode = 1
-            } else if str_starts_with(arg, "-g", 2) != 0 {
+            } else if str_eq_full(arg, "-g") != 0 {
                 debug_info_mode = 1
-            } else if str_starts_with(arg, "--ci", 4) != 0 {
+            } else if str_eq_full(arg, "--ci") != 0 {
                 lc_ci_mode = 1
-            } else if str_starts_with(arg, "--fix", 5) != 0 {
+            } else if str_eq_full(arg, "--fix") != 0 {
                 lc_fix_mode = 1
-            } else if str_starts_with(arg, "--dry-run", 9) != 0 {
+            } else if str_eq_full(arg, "--dry-run") != 0 {
                 lc_dry_run = 1
-            } else if str_starts_with(arg, "--list-proposals", 16) != 0 {
+            } else if str_eq_full(arg, "--list-proposals") != 0 {
                 lc_list_proposals = 1
                 mode = 2
             } else if str_starts_with(arg, "--promote=", 10) != 0 {
@@ -11394,7 +11695,7 @@ fn main() {
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_promote_name = c1_eq_value_or_die(arg + 10, "--promote=", "a value")
                 mode = 2
-            } else if str_starts_with(arg, "--promote", 9) != 0 {
+            } else if str_eq_full(arg, "--promote") != 0 {
                 // K7 hook: a `check`-mode refusal of this flag goes here, ahead of C1's
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_promote_name = next_arg_or_die(i, "--promote", "a proposal name", 0)
@@ -11405,7 +11706,7 @@ fn main() {
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_deprecate_name = c1_eq_value_or_die(arg + 12, "--deprecate=", "a value")
                 mode = 2
-            } else if str_starts_with(arg, "--deprecate", 11) != 0 {
+            } else if str_eq_full(arg, "--deprecate") != 0 {
                 // K7 hook: a `check`-mode refusal of this flag goes here, ahead of C1's
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_deprecate_name = next_arg_or_die(i, "--deprecate", "a proposal name", 0)
@@ -11416,7 +11717,7 @@ fn main() {
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_reject_name = c1_eq_value_or_die(arg + 9, "--reject=", "a value")
                 mode = 2
-            } else if str_starts_with(arg, "--reject", 8) != 0 {
+            } else if str_eq_full(arg, "--reject") != 0 {
                 // K7 hook: a `check`-mode refusal of this flag goes here, ahead of C1's
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 lc_reject_name = next_arg_or_die(i, "--reject", "a proposal name", 0)
@@ -11427,7 +11728,7 @@ fn main() {
                 // value checks below (C1 note 3.4 "Interplay with K7").
                 c1_eq_value_or_die(arg + 14, "--min-fitness=", "a value")
                 lc_min_fitness = parse_uint_or_die(arg + 14, "--min-fitness=")
-            } else if str_starts_with(arg, "--min-fitness", 13) != 0 {
+            } else if str_eq_full(arg, "--min-fitness") != 0 {
                 // --min-fitness N (next arg)
                 // K7 hook: a `check`-mode refusal of this flag goes here, ahead of C1's
                 // value checks below (C1 note 3.4 "Interplay with K7").
@@ -11446,18 +11747,37 @@ fn main() {
                 // Subcommands require an EXACT match (above); anything else —
                 // including a filename like `checksum.kr` or `lcd_driver.kr`
                 // that merely shares a prefix — is the input path, not a mode.
+                // #533: an unknown option used to be taken for the input path,
+                // which the next argument replaced without a word.
+                if load8(arg) == 45 { cli_unknown_option(arg, "") }
+                if load8(arg) == 0 {
+                    c1_w("error: an argument is empty\n")
+                    fatal_exit()
+                }
+                if input_path != 0 {
+                    c1_w("error: more than one source file: '")
+                    c1_w(input_path)
+                    c1_w("' and '")
+                    c1_w(arg)
+                    c1_w("'\n")
+                    fatal_exit()
+                }
                 input_path = arg
             }
             i = i + 1
         }
     }
 
-
+    // After the loop, so that an argument krc does not know stops them too
+    if apk_keygen_path != 0 || apk_info_path != 0 { apk_check_backup(0) }
+    if apk_keygen_path != 0 { apk_cmd_keygen(apk_keygen_path); exit(0) }
+    if apk_info_path != 0 { apk_cmd_key_info(apk_info_path); exit(0) }
 
     // C1: the one resolution of OS, container, architecture and
     // fat-vs-single (R1, R2, R9's derivation, R5) -- see resolve_os_container.
     uint64 c1_res = resolve_os_container(emit_mode, emit_set, arch, arch_set, target_arg_kind, target_arg_str)
     emit_mode = c1_res & 0xFF
+    if mode == 0 && emit_mode == 13 { apk_check_backup(1) } else { apk_check_backup(0) }
     arch = (c1_res >> 8) & 0xFF
 
     if c7_dump_parser_path != 0 || c7_dump_quoter_path != 0 {
@@ -11798,17 +12118,17 @@ fn main() {
         // below would silently not run (the exact "no --arch at all"
         // entrance that was sub-project A's Task-1 Critical).
         if arch_set == 0 {
-            uint64 im_ar = "error: --emit=image requires an explicit --arch=x86_64 or --arch=arm64: --load-addr validation is per-arch (arm64 demands 4096-alignment, x86_64 does not), so a silently defaulted arch would validate against the wrong rule\n"
+            uint64 im_ar = "error: --emit=image requires an explicit --arch=x86_64, arm64, arm32 or x86: --load-addr validation is per-arch (arm64 demands 4096-alignment, arm32 demands 4-alignment, 32-bit targets require < 2^32), so a silently defaulted arch would validate against the wrong rule\n"
             write(2, im_ar, str_len(im_ar))
             fatal_exit()
         }
         if arch == 2 {
-            uint64 im_rv = "error: --emit=image is x86_64/arm64 only: --arch=riscv32 --freestanding already emits a raw boot image (entry hoisted to offset 0, sp preamble) and --emit=image would be a second spelling of it with different entry semantics\n"
+            uint64 im_rv = "error: --emit=image is x86_64, arm64, arm32 and x86 only: --arch=riscv32 --freestanding already emits a raw boot image (entry hoisted to offset 0, sp preamble) and --emit=image would be a second spelling of it with different entry semantics\n"
             write(2, im_rv, str_len(im_rv))
             fatal_exit()
         }
         if arch == 3 {
-            uint64 im_xt = "error: --emit=image is x86_64/arm64 only: xtensa raw emission is --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image), each with its own entry semantics\n"
+            uint64 im_xt = "error: --emit=image is x86_64, arm64, arm32 and x86 only: xtensa raw emission is --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image), each with its own entry semantics\n"
             write(2, im_xt, str_len(im_xt))
             fatal_exit()
         }
@@ -11858,7 +12178,7 @@ fn main() {
         // every such build. See the reset-vector block just above for the
         // flag's own load-addr refusal.
         if load_addr_set == 0 && reset_vector_set == 0 {
-            uint64 im_la = "error: --emit=image requires --load-addr=<addr>: nothing in a flat image records where it will run -- not even --image-header's Image header, whose text_offset is an offset from the loader's own base and never an absolute address; the value is validated (arm64) and reported, never embedded in the bytes\n"
+            uint64 im_la = "error: --emit=image requires --load-addr=<addr>: nothing in a flat image records where it will run -- not even --image-header's Image header, whose text_offset is an offset from the loader's own base and never an absolute address; the value is validated and reported, and embedded only by the --stack-top= entry stub (the x86_64 multiboot header and entry address)\n"
             write(2, im_la, str_len(im_la))
             fatal_exit()
         }
@@ -11870,8 +12190,26 @@ fn main() {
             fatal_exit()
         }
         if arch == 1 && (load_addr & 4095) != 0 {
-            uint64 im_al = "error: --load-addr= must be 4096-aligned on arm64: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. This constraint is arm64-only -- x86_64 images are RIP-relative and boot at any address\n"
+            uint64 im_al = "error: --load-addr= must be 4096-aligned on arm64: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. This constraint is arm64-only -- x86_64 images are RIP-relative and boot at any 8-aligned address (LANGUAGE.md section 10)\n"
             write(2, im_al, str_len(im_al))
+            fatal_exit()
+        }
+        // FT-K3 (#334): every static is 8-aligned RELATIVE TO THE IMAGE START
+        // (LANGUAGE.md section 10), so the image must be placed 8-aligned. The
+        // multiboot stub embeds this address, and a loader honours it.
+        if arch == 0 && (load_addr & 7) != 0 && reset_vector_set == 0 {
+            uint64 im_a8 = "error: --load-addr= must be a multiple of 8 on x86_64: statics are 8-aligned relative to the image start, so the image must be placed on an 8-byte boundary (LANGUAGE.md section 10)\n"
+            write(2, im_a8, str_len(im_a8))
+            fatal_exit()
+        }
+        if (arch == 4 || arch == 5) && load_addr >= 4294967296 {
+            uint64 im_32r = "error: --load-addr= must be below 2^32 on 32-bit architectures (arm32/x86)\n"
+            write(2, im_32r, str_len(im_32r))
+            fatal_exit()
+        }
+        if arch == 4 && (load_addr & 3) != 0 {
+            uint64 im_a32 = "error: --load-addr= must be 4-byte aligned on arm32: A32 instructions are 4-byte aligned\n"
+            write(2, im_a32, str_len(im_a32))
             fatal_exit()
         }
         if debug_info_mode != 0 {
@@ -11903,7 +12241,7 @@ fn main() {
                 // if SP is not 16-byte aligned -- the same constraint
                 // make_stub.py already refuses on. x86_64 has no such rule.
                 if (stack_top & 15) != 0 {
-                    uint64 st_al = "error: --stack-top= must be 16-byte aligned on arm64: aarch64 faults on the first SP-relative stack access if SP is not 16-byte aligned. This constraint is arm64-only -- x86_64 accepts any alignment\n"
+                    uint64 st_al = "error: --stack-top= must be 16-byte aligned on arm64: aarch64 faults on the first SP-relative stack access if SP is not 16-byte aligned. x86_64 has the same 16-byte rule, for its `call` into the entry function (#352)\n"
                     write(2, st_al, str_len(st_al))
                     fatal_exit()
                 }
@@ -11914,6 +12252,30 @@ fn main() {
                 if stack_top >= 4294967296 {
                     uint64 st_rg = "error: --stack-top= must be below 2^32 on arm64: the movz/movk pair the stub patches into the entry code covers bits 31:0 only. This constraint is arm64-only -- x86_64 stacks are bounded by their own range rule instead\n"
                     write(2, st_rg, str_len(st_rg))
+                    fatal_exit()
+                }
+            }
+            if arch == 4 {
+                if (stack_top & 7) != 0 {
+                    uint64 st_a32 = "error: --stack-top= must be 8-byte aligned on arm32 (AAPCS32 stack alignment)\n"
+                    write(2, st_a32, str_len(st_a32))
+                    fatal_exit()
+                }
+                if stack_top >= 4294967296 {
+                    uint64 st_a32r = "error: --stack-top= must be below 2^32 on arm32\n"
+                    write(2, st_a32r, str_len(st_a32r))
+                    fatal_exit()
+                }
+            }
+            if arch == 5 {
+                if (stack_top & 15) != 0 {
+                    uint64 st_x32 = "error: --stack-top= must be 16-byte aligned on x86 (i386 SysV + SSE2 stack alignment)\n"
+                    write(2, st_x32, str_len(st_x32))
+                    fatal_exit()
+                }
+                if stack_top >= 4294967296 {
+                    uint64 st_x32r = "error: --stack-top= must be below 2^32 on x86\n"
+                    write(2, st_x32r, str_len(st_x32r))
                     fatal_exit()
                 }
             }
@@ -12111,8 +12473,8 @@ fn main() {
         // bytes it precedes). Checked after the arch==2/arch==3 refusals
         // above, so arch here is only ever 0 (x86_64) or 1 (arm64).
         if image_header_set != 0 {
-            if arch == 0 {
-                uint64 ih_a64 = "error: --image-header requires --arch=arm64: the header is arm64's Linux Image format (magic 0x644d5241); x86_64 --emit=image already has its own front-of-file forms (the multiboot header --stack-top= adds, and the stage --reset-vector adds), so --image-header on x86_64 has nothing to attach to\n"
+            if arch == 0 || arch == 5 {
+                uint64 ih_a64 = "error: --image-header requires --arch=arm64 (or --arch=arm32): the header is ARM's Linux Image/zImage format; x86_64/x86 --emit=image already has its own front-of-file multiboot header via --stack-top=, so --image-header on x86 has nothing to attach to\n"
                 write(2, ih_a64, str_len(ih_a64))
                 fatal_exit()
             }
@@ -12403,8 +12765,13 @@ fn main() {
             write(2, fa_z, str_len(fa_z))
             fatal_exit()
         }
+        if (fat_load_x86 & 7) != 0 {
+            uint64 fa_a8 = "error: --load-addr=x86_64: must be a multiple of 8: statics are 8-aligned relative to the slice start, every slice offset inside a fat image is 4096-aligned, so the base has to be 8-aligned (LANGUAGE.md section 10)\n"
+            write(2, fa_a8, str_len(fa_a8))
+            fatal_exit()
+        }
         if (fat_load_a64 & 4095) != 0 {
-            uint64 fa_al = "error: --load-addr=arm64: must be 4096-aligned: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. Every slice offset inside a fat image is already 4096-aligned, so the base has to be too. This constraint is arm64-only -- the x86_64 slice is RIP-relative and boots at any address\n"
+            uint64 fa_al = "error: --load-addr=arm64: must be 4096-aligned: ADRP page arithmetic is baked at compile time and only survives a page-aligned shift. Every slice offset inside a fat image is already 4096-aligned, so the base has to be too. This constraint is arm64-only -- the x86_64 slice is RIP-relative and boots at any 8-aligned address (LANGUAGE.md section 10)\n"
             write(2, fa_al, str_len(fa_al))
             fatal_exit()
         }
@@ -12436,6 +12803,13 @@ fn main() {
         if fat_stack_x86 > 1073741824 {
             uint64 fs_1g = "error: --stack-top=x86_64: must be at most 0x40000000: the multiboot slice's trampoline maps a single 512-entry page directory of 2 MiB pages, exactly the first 1 GiB, and a stack above that is unmapped the moment paging is enabled -- the first push triple-faults\n"
             write(2, fs_1g, str_len(fs_1g))
+            fatal_exit()
+        }
+        // #352 (FT-K3): last of the x86_64 slice's stack rules, like the
+        // single-image check, so a value refused above keeps its message.
+        if (fat_stack_x86 & 15) != 0 {
+            uint64 fs_al = "error: --stack-top=x86_64: must be 16-byte aligned: the multiboot slice's stub sets rsp to it and then `call`s the entry function, and the ABI requires rsp to be a multiple of 16 at a call (#352)\n"
+            write(2, fs_al, str_len(fs_al))
             fatal_exit()
         }
     }
@@ -12480,8 +12854,15 @@ fn main() {
         uint64 xo2 = " --target="
         write(2, xo2, str_len(xo2))
         write(2, xo_o, str_len(xo_o))
-        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
+        uint64 xo3 = " is not a supported target pair: x86_64 and arm64 build for linux, macos, windows, android or none; x86 builds for linux, windows, android or none; arm32 builds for linux, android or none; riscv32 and xtensa build for linux or none. (--emit=macho and --emit=pe select macos and windows even when --target= is absent.)\n"
         write(2, xo3, str_len(xo3))
+        fatal_exit()
+    }
+
+    // #459: there is no i386 COFF writer; without this an ELF object comes out.
+    if arch == 5 && target_os == 2 && emit_mode == 3 {
+        uint64 co_m = "error: --emit=obj (-c) has no COFF writer for --arch=x86 --target=windows; build the executable (--emit=pe), or drop --target=windows for an ELF object\n"
+        write(2, co_m, str_len(co_m))
         fatal_exit()
     }
 
@@ -12552,6 +12933,49 @@ fn main() {
         if cli_is_fat != 0 || emit_mode != 0 || (arch != 0 && arch != 1) {
             c1_r10_die(emit_mode, emit_set, target_arg_str)
         }
+    }
+    // #497, #553, #552: xtensa has no object writer, no disassembler and no
+    // .ko. These used to fail late, by accident -- "undefined function
+    // 'static'" (a __xt_pcbase fixup with no token), an IR-op or NYI
+    // message -- and `krc check` said OK. After the pair, esp32, --targets=
+    // and R10 checks, so each of those keeps its own message.
+    if arch == 3 && emit_mode == 3 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" has no xtensa form: objects are not supported on xtensa. Use --arch=xtensa --freestanding (lx60 boot ELF) or --target=esp32 (esp-image) instead\n")
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 5 {
+        uint64 xa_m = "error: --emit=asm has no xtensa form: krc has no xtensa disassembler. Build with --arch=xtensa --freestanding and disassemble the ELF (xtensa-lx106-elf-objdump -d)\n"
+        write(2, xa_m, str_len(xa_m))
+        fatal_exit()
+    }
+    if arch == 3 && emit_mode == 7 { lkm_arch_refuse(3) }
+    // #469: a single-arch .so (or an APK's libmain.so) built for macos or
+    // windows carried that OS's code paths in an ELF that neither that OS nor
+    // Linux/Android loads (the x86_64 windows one segfaulted under ctypes).
+    // --target=none keeps building; a fat APK's slices are android whatever
+    // --target= says, so it is exempt.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && (target_os == 1 || target_os == 2) {
+        if emit_mode == 12 {
+            c1_w("error: --emit=so conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an ELF shared library (.so) loads only on Linux or Android. Use --target=linux or --target=android, or drop --target=\n")
+        } else {
+            c1_w("error: --emit=apk conflicts with --target=")
+            c1_w(target_os_flag_name(target_os))
+            c1_w(": an APK installs only on Android. Use --target=android, or drop --target=\n")
+        }
+        fatal_exit()
+    }
+    // #469 N2: only these four arches have a .so writer. This used to be
+    // found in compile(), after codegen, naming --emit=so for an APK too, and
+    // krc check let it through. A fat APK ignores --arch=.
+    if (emit_mode == 12 || (emit_mode == 13 && apk_is_fat() == 0)) && arch != 0 && arch != 1 && arch != 4 && arch != 5 {
+        c1_w("error: ")
+        c1_w(cli_emit_flag)
+        c1_w(" supports x86_64, arm64, arm32 and x86 only\n")
+        fatal_exit()
     }
 
     // Derive output name from input if not specified with -o (#257: by
@@ -12802,10 +13226,34 @@ fn compile_fat_apk(uint64 input_path, uint64 output_path) {
     compile(input_path, "libmain.so", 0, 12)
     uint64 so_x64  = fat_cap_buf
     uint64 len_x64 = fat_cap_len
+
+    // Pass 3 (optional --apk-fat-arm32 / --apk-fat-all): armeabi-v7a libmain.so
+    apk_so_arm32_buf = 0
+    apk_so_arm32_len = 0
+    if apk_is_fat() >= 2 {
+        fat_capture = 1
+        compile(input_path, "libmain.so", 4, 12)
+        apk_so_arm32_buf = fat_cap_buf
+        apk_so_arm32_len = fat_cap_len
+    }
+
+    // Pass 4 (optional --apk-fat-all): x86 libmain.so
+    apk_so_x86_buf = 0
+    apk_so_x86_len = 0
+    if apk_is_fat() >= 3 {
+        fat_capture = 1
+        compile(input_path, "libmain.so", 5, 12)
+        apk_so_x86_buf = fat_cap_buf
+        apk_so_x86_len = fat_cap_len
+    }
     fat_capture = 0
 
-    // Compose universal dual-ABI APK (arm64-v8a + x86_64, both 16 KiB aligned, v2 signed)
+    // Compose universal dual/tri/quad-ABI APK (all 16 KiB aligned, v2 signed)
     apk_pack_and_sign(so_arm64, len_arm64, so_x64, len_x64)
+    apk_so_arm32_buf = 0
+    apk_so_arm32_len = 0
+    apk_so_x86_buf = 0
+    apk_so_x86_len = 0
     codegen_write_output(output_path)
 }
 

@@ -1,0 +1,33 @@
+// FT-L2 (P2-L) row threads_win_exit_main_returns_wine (#440; and its ExitThread
+// variant): main returns 42 while worker 1 is parked on a word nobody changes
+// and worker 2 spins on thr_yield. The return ends the PROCESS: status 42
+// within the row's bound. The variant replaces the marked return with
+// _kr_w32_ExitThread(42): only main's thread ends, the workers keep the process
+// alive, and the row's bound must kill it (124). 2 = the workers did not both
+// start within 5 s.
+import "../../std/thread.kr"
+
+static u64[1] started
+static u64[1] never_set
+
+fn parker(u64 x) {
+    atomic_add(started, 1)
+    loop { thr_park(never_set, 0) }
+}
+
+fn spinner(u64 x) {
+    atomic_add(started, 1)
+    loop { thr_yield() }
+}
+
+fn main() -> u64 {
+    thr_spawn(fn_addr("parker"), 0, 0, 0)
+    thr_spawn(fn_addr("spinner"), 0, 0, 0)
+    u64 t0 = time_ns()
+    while atomic_load(started) < 2 {
+        if time_ns() - t0 > 5000000000 { exit(2) }
+        thr_yield()
+    }
+    println_str("exit_main=returning")
+    return 42   // @@exit-main
+}

@@ -1,0 +1,10 @@
+// #423: libSystem functions -- bound on macOS arm64 (IR) through GOT stubs + chained-fixup imports.
+// fflush(NULL) is explicit because KernRift's exit is the raw exit syscall, not libc's exit(): stdio buffers are
+// never flushed at exit, so without it puts' "hi" is lost when stdout is a pipe (#441).
+extern fn puts(uint64 s) -> int32
+extern fn fflush(uint64 f) -> int32
+fn main() {
+    puts("hi")
+    fflush(0)
+    exit(0)
+}

@@ -1,0 +1,86 @@
+// FT-L1 H1/H2 stress row threads_barrier_<arch>: sense-reversing barrier: every round, every thread sees every slot of that round, and exactly one waiter per round returns 1.
+// 4 threads, N rounds each (N = argv[1], decimal; the row passes a smaller N
+// under qemu). Exit 42 = correct. The row's _nolock_control deletes every line
+// tagged `// LOCK`, turns each `// NOLOCK: <code>` line into <code>, and requires the result to be wrong (exit != 42, or a
+// bounded timeout): that is what shows the primitive is what made it right.
+import "../../std/sync.kr"
+import "../../std/args.kr"
+
+static u64 N = 1000
+static u64 T = 4
+static u64[8] go
+static u64[8] cnt
+static u64[8] bad
+
+fn arg_n() -> u64 {
+    if sys_argc() < 2 { return 1000 }
+    u64 p = sys_arg(1)
+    u64 v = 0
+    u64 i = 0
+    loop {
+        u64 c = load8(p + i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// All threads leave the start line together.
+fn start_line() {
+    atomic_add(go, 1)
+    while atomic_load(go) < T { spin_relax() }
+}
+
+// The racy part every row protects: a plain read-modify-write with a pause
+// inside it, so an unprotected run loses updates.
+fn bump(u64 p) {
+    u64 v = load64(p)
+    u64 k = 0
+    while k < 8 { k = k + 1 }
+    store64(p, v + k - 7)
+}
+
+fn run_threads(u64 body) {
+    u64[4] hs
+    u64 i = 0
+    while i < T {
+        hs[i] = thr_spawn(body, i, 0, 0)
+        if hs[i] == 0 { exit(3) }
+        i = i + 1
+    }
+    i = 0
+    while i < T {
+        thr_join(hs[i])
+        i = i + 1
+    }
+}
+
+static u64[3] br
+static u64[8] slot
+static u64[8] serial
+
+fn body(u64 id) -> u64 {
+    u64 r = 1
+    while r <= N {
+        atomic_store(slot + id * 8, r)
+        if barrier_wait(br) != 0 { atomic_add(serial, 1) }   // LOCK
+        u64 j = 0
+        while j < T {
+            if atomic_load(slot + j * 8) < r { atomic_store(bad, 1) }
+            j = j + 1
+        }
+        barrier_wait(br)              // LOCK
+        r = r + 1
+    }
+    return 0
+}
+
+fn main() {
+    N = arg_n()
+    barrier_init(br, T)
+    run_threads(fn_addr("body"))
+    if atomic_load(bad) != 0 { exit(1) }
+    if atomic_load(serial) != N { exit(2) }
+    exit(42)
+}

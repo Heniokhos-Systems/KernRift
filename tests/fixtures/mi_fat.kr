@@ -1,0 +1,11 @@
+// #424 per-image reset: WSAStartup only in the Windows x86_64 arm (get_arch_id() == 3; Windows arm64 is 4,
+// codegen.kr target_arch_id). A --minimal-imports fat build of win-x64 + win-arm64: the win-x64 slice keeps
+// ws2_32.dll; the win-arm64 slice (IR) must not inherit it. mi_fat_mirror.kr is the mirror.
+extern fn WSAStartup(uint64 ver, uint64 wsadata) -> int32
+fn main() {
+    u8[512] wd
+    if get_arch_id() == 3 {
+        if WSAStartup(514, wd) != 0 { exit(1) }
+    }
+    exit(7)
+}

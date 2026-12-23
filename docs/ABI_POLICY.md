@@ -4,7 +4,7 @@ This document defines what "ABI compatibility" means in KernRift, which
 versions are compatible with which, and what we promise not to break
 between releases.
 
-The current release is **v2.11.0**. KernRift is pre-1.0. The policy below
+The current release is **v2.13.0**. KernRift is pre-1.0. The policy below
 describes what we do today; it will tighten at 1.0.
 
 ## Scope of the ABI
@@ -18,27 +18,29 @@ This is the contract between a caller and a callee compiled by the same
 `krc` build. It includes register assignments, argument passing,
 return values, stack layout, and struct packing.
 
-All eight fat-binary targets, as `compile_fat` names its slices, plus the two
-embedded backends:
+All eight fat-binary targets, as `compile_fat` names its slices, plus the four
+32-bit / embedded backends:
 
-| Target                | Convention                                   | Stable? |
-|-----------------------|----------------------------------------------|---------|
-| Linux x86_64          | System V AMD64                               | Yes     |
-| Linux AArch64         | AAPCS64                                      | Yes     |
-| macOS x86_64          | System V AMD64                               | Yes     |
-| macOS AArch64 (ARM64) | AAPCS64 (Apple variant — arg spill rules)    | Yes     |
-| Windows x86_64        | Microsoft x64                                | Yes     |
-| Windows AArch64       | Microsoft ARM64                              | Yes     |
-| Android AArch64       | AAPCS64                                      | Yes     |
-| Android x86_64        | System V AMD64                               | Yes     |
-| Freestanding riscv32  | RV32 calling convention, 4-byte word         | Yes     |
-| Freestanding xtensa   | CALL0, 4-byte word                           | Yes     |
+| Target                | Convention                                                | Stable? |
+|-----------------------|-----------------------------------------------------------|---------|
+| Linux x86_64          | System V AMD64                                            | Yes     |
+| Linux AArch64         | AAPCS64                                                   | Yes     |
+| macOS x86_64          | System V AMD64                                            | Yes     |
+| macOS AArch64 (ARM64) | AAPCS64 (Apple variant — arg spill rules)                 | Yes     |
+| Windows x86_64        | Microsoft x64                                             | Yes     |
+| Windows AArch64       | Microsoft ARM64                                           | Yes     |
+| Android AArch64       | AAPCS64                                                   | Yes     |
+| Android x86_64        | System V AMD64                                            | Yes     |
+| Linux / Android ARM32 | AAPCS32 softfp (4-byte word, even-slot 64-bit align, sret)| Yes     |
+| Linux / Win32 x86     | i386 SysV cdecl (`ret 4` sret) / Win32 stdcall IAT, 4B    | Yes     |
+| Linux / raw riscv32   | RV32 ILP32 (≤8B regs, >8B ptr/sret; #307 closed), 4B      | Yes     |
+| Freestanding xtensa   | CALL0, 4-byte word                                        | Yes     |
 
-This table listed six of them until this revision; Windows AArch64 and Android
-x86_64 were missing although both have shipped in every fat binary, and the two
-32-bit embedded backends were absent entirely. **Their word size is 4 bytes, not
-8**, which is the one ABI difference that changes source: 64-bit integer types
-are refused at their declaration site on those two targets.
+**Their word size is 4 bytes, not 8.** 64-bit integers (`u64`/`i64`) and
+hardware `f64` (`arm32`/`x86`/`riscv32`) are legalized into `(lo, hi)` 32-bit
+register pairs following each platform's 32-bit C ABI (including AAPCS32
+even-slot alignment on `arm32` and bidirectional struct-by-value C ABI verified
+against `clang` + `ld.lld` on `arm32`, `x86`, and `riscv32`).
 
 **One convention is chosen by the emit mode, not the target,** and it catches
 people out: `call_ptr` uses System V on `--emit=image` and Microsoft x64 on
@@ -96,7 +98,7 @@ Currently frozen: all helpers documented in `docs/ERROR_HANDLING.md`
 | `--target=<name>`        | Stable — selects the OS and, absent `--emit=`, its container (ELF, Mach-O, PE, Android PIE; with `--freestanding`, macOS/Windows keep the ELF carrier) |
 | `--legacy`               | Stable during the IR migration; may become a no-op later. |
 | `--coalesce` / `--no-coalesce` | Stable surface — the heuristic may change. |
-| `--O0` / `--O1`          | Stable surface — the underlying optimizations may change. |
+| `--O0`                   | Stable surface — the underlying optimizations may change. |
 | `--check=<list>`         | Experimental — not yet present; reserved. |
 
 `--target=` takes a **name**, not an LLVM-style triple. The accepted values
@@ -127,10 +129,11 @@ as `win-arm64`); `--targets=` is exclusive of `--arch=`, a hosted `--target=`,
 `--emit=` and `-c`, and an unknown, upper-case or empty `--targets=` name is an
 error; `-g` is accepted only where DWARF is emitted (x86_64/arm64 ELF
 executables). A combination that would silently drop a typed flag is refused
-(exit 1) rather than built; LANGUAGE.md §20 has the rules.
+(exit 1) rather than built, and so is a flag `krc` does not know; LANGUAGE.md §20
+has the rules.
 
 Removing or renaming a flag requires a minor-version bump. Changing the
-*default* value of a flag (e.g., `--O1` becoming `--O2`) also requires a
+*default* value of a flag (e.g., `--coalesce` becoming `--no-coalesce`) also requires a
 minor-version bump.
 
 ## Versioning scheme

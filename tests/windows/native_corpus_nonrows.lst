@@ -11,8 +11,12 @@ a64_win_exec_words
 a64_win_frame_scan
 a64_win_legacy_fold_scan
 a64_win_shape_codes
+apk_backup_windows_            # the same, apk_backup_windows_$AL_V
+apk_windows_text_              # the prefix of apk_windows_text_$AL_V, whose rows are in the corpus
+unknown_option_refused_windows_  # the same, unknown_option_refused_windows_$AL_V
 c7_leaf_harness
 c7_wine_child
+check_windows                  # tests/apk/check_windows.py
 win_builtin_set_check
 win_frame_classes
 win_frame_classes_check
@@ -28,9 +32,12 @@ c7_skip
 c7_wine
 log_wine
 peu_wine_fault
+pk_wine
+pk_wine_row
 s1b_wine
 t10_wine
 t12_wine
+th_wine_bound
 wine_na
 wine_path
 
@@ -39,7 +46,9 @@ cg_win_is_builtin
 decl_is_routed_win_import
 ir_a64_win_op_sp_neutral
 ir_x86_win_op_sp_neutral
+resolve_a64_win_iat_fixups
 is_routed_win_import
+routed_win_import_by_name
 win_syscall_raw_refused
 
 # fixture, oracle and temporary file names
@@ -80,6 +89,8 @@ windows
 windowsBANANA
 wine
 winedbg
+wine_helper_check
+wine_start
 wineserver
 
 # SKIP-only labels: printed only when a Linux tool is missing; when they run, these rows report under other names (cpw_* rows, uefi_win64_call_ptr_placement)
@@ -143,3 +154,65 @@ _windows
 _windows_x86_64_wine
 _windows_arm64_overflow_refused
 _wine
+# #439 on Windows: std/thread.kr helpers that Linux rows name -- the P/E-swap
+# mutant's FAIL line (threads_w32_pe_swap_mutant_red_*), the word-scan
+# mutants' messages (threads_w32_scan_mutant_*_red) and the fold-shape check
+# (threads_os2_arms_fold_out_of_table_queries)
+_kr_thr_win_map
+_kr_thr_win_any
+_kr_thr_win_ncpu
+_kr_thr_win_ok
+
+# S1 suite hygiene (#535, #532, #534): the prefix functions of run_tests.sh and
+# helpers/wine/prefix.sh, the Python runners' stop_wine (helpers/proc_group.py),
+# the Wine programs the rows name (wineboot, winemenubuilder), and a gate
+# script the allow-list of wine_scripts_stop_before_rm names
+kr_wine_prefix_stop
+stop_wine
+wine_canary
+wine_clone
+wine_inf_mtime
+wine_links_ok
+wine_manifest
+wine_prefix_cur
+wine_prefix_done
+wine_prefix_new
+wine_prefix_rebuild
+wine_stamp_ok
+wine_starts_check
+wine_stop_all
+wine_template_ready
+wine_tmpl_fail
+wine_tmpl_ro_effective
+# #585: the probe of whether the Wine helper starts programs here, and the
+# skip_row call of the rows that need it to
+wine_box_probe
+wine_box_skip
+wineboot
+winemenubuilder
+diff_ir_legacy_stdout_win
+# their FAIL lines append the reason ($WES_WHY, $WGS_WHY, $WNH_WHY) to the row's
+# whole name, as defect-sweep's does; the checker reads that as a $-template
+wine_exit_stops_prefixes$WES_WHY
+wine_group_stop_kills_orphans$WGS_WHY
+wine_rows_never_use_home$WNH_WHY
+# FT-L2 (P2-L, provider W): the std/thread.kr and std/fiber.kr functions its rows name (row
+# threads_win_arms_only_in_provider_functions' allow-list, the mutants' edit sites) and its two
+# helpers (tests/helpers/strip_win_arms.py, tests/helpers/win_entry_shape.py)
+_kr_fib_win_start
+_kr_thr_win_alloc
+_kr_thr_win_apply_copy
+_kr_thr_win_current_cpu
+_kr_thr_win_entry
+_kr_thr_win_free
+_kr_thr_win_get_affinity
+_kr_thr_win_glpi
+_kr_thr_win_idx
+_kr_thr_win_idx_dec
+_kr_thr_win_idx_enc
+_kr_thr_win_lasterr
+_kr_thr_win_set_affinity
+_kr_thr_win_start
+_kr_thr_win_target
+strip_win_arms
+win_entry_shape

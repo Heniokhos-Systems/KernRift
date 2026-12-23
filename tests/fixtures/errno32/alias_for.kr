@@ -1,0 +1,25 @@
+// E22o: a loop variable with the name of an alias is a name, with `in` or without it (#451).
+import "../../../std/io.kr"
+type Big = uint64
+type Word = uint32
+// A struct wins over an alias of the same name.
+type Pt = uint64
+struct Pt { uint32 x }
+fn half(Pt p) -> uint32 { return p.x / 2 }
+fn main() {
+    uint32 a = 1
+    uint32 b = 4
+    for Big a..b { print_int(Big) }
+    for Big in a..b { print_int(Big) }
+    for
+    Big a..b { print_int(Big) }
+    for i a..b { Big x = 0x100000000  x = x + i  print_int(x >> 32) }
+    for Word a..b { Big y = 0x200000000  y = y + Word  print_int(y >> 32) }
+    Big z = 0x500000000
+    Pt q
+    q.x = 8
+    print_int(q.x + half(q))
+    for k 0..1 { print_int(k) }
+    print_int(z >> 32)
+    exit(42)
+}

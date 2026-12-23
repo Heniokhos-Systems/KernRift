@@ -1,0 +1,207 @@
+// KernRift std/fiber.kr -- cooperative green threads (fibers) on ctx.kr.
+//
+//   fib_create(fn_ptr, arg, stack, stack_bytes) -> fib   // 0 when no record is free
+//   fib_yield()          // run the next runnable fiber (round robin), if any
+//   fib_switch(fib)      // run this fiber now
+//   fib_exit(rc)         // end the running fiber; never returns
+//   fib_run()            // run fibers until every created fiber has ended
+//   fib_done(fib) -> u64 // 1 once fib has ended
+//   fib_rc(fib) -> u64   // its fn's return value (or fib_exit's rc)
+//   fib_free(fib)        // give an ended fiber's record back
+//
+// One run queue per program: fibers are not shared between OS threads (use
+// them from one thread). The caller provides every stack; nothing here
+// allocates, so the module runs unchanged on bare metal, where it is the
+// cooperative provider (B0) of std/thread.kr.
+//
+// Windows x64 and arm64 (FT-L2): each fiber is an OS fiber. The first call
+// converts the calling thread (ConvertThreadToFiber; it is never converted
+// back), and fib_create calls CreateFiber: the OS allocates the fiber's stack
+// (stack_bytes committed, 2 MiB when 0; the caller's `stack` is not used) and
+// fib_free releases it (DeleteFiber). A thread that foreign code already made
+// a fiber cannot use fib_* (the conversion fails, and fib_create returns 0),
+// and fib_create returns 0, its record left free, when CreateFiber fails. The
+// scheduling (round robin, the states, fib_exit, fib_run) is the same code as
+// everywhere else; on x64 a fiber is entered through _kr_fib_win_start, which
+// moves CreateFiber's parameter from rcx to rdi.
+//
+// A fiber is a 64-byte record in a fixed table of FIB_MAX = 64 (record 0 is
+// the context that first called into this module -- main, or the boot CPU):
+//   +0 self (the record's own address: a TCB, `tcb[0] = tcb`)
+//   +8 saved stack pointer   +16 state (0 free, 1 runnable, 2 running, 3 ended)
+//   +24 fn   +32 arg   +40 rc   +48 the Windows fiber (0 elsewhere)
+//   +56 Windows: the start parameter, a cell holding _kr_fib_win_entry's
+//   address (the entry finds the record at cell - 56)
+// fn runs as fn(arg); its return value, or fib_exit's rc, is kept in the record
+// until fib_free. When the running fiber ends and nothing else is runnable,
+// control returns to record 0.
+//
+// Bare metal (--target=none, get_arch_id 9 and 10): every switch also stores
+// the new record in the per-CPU block's +0 (_kr_fib_cpu_blk), which
+// std/thread.kr points IA32_GS_BASE (x86_64) or TPIDR_EL1 (arm64) at, so
+// thr_self() reads the running fiber there.
+//
+// Floating point: ctx_switch keeps arm64 d8-d15 and every x86_64 register the
+// SysV ABI makes callee-saved; it does not save MXCSR or the x87 control word.
+
+import "ctx.kr"
+import "win32_threads.kr"
+
+static u64 FIB_MAX = 64
+static u64[512] _kr_fib_tab          // FIB_MAX records x 64 bytes
+static u64 _kr_fib_cur = 0           // the running record's address (0: module not started)
+static u64[8] _kr_fib_cpu_blk        // bare metal: +0 = the running record
+
+fn _kr_fib_rec(u64 i) -> u64 { return _kr_fib_tab + i * 64 }
+
+// Make record 0 the running context on first use.
+fn _kr_fib_start() {
+    if _kr_fib_cur != 0 { return }
+    u64 r = _kr_fib_tab
+    store64(r, r)
+    store64(r + 16, 2)
+    _kr_fib_cur = r
+    _kr_fib_publish(r)
+    if get_target_os() == 2 { if get_arch_id() != 15 { store64(r + 48, _kr_w32_ConvertThreadToFiber(0)) } }   // Windows: record 0 is this thread's fiber; #556: not id 15
+}
+
+// Bare metal: the per-CPU block names the running record.
+fn _kr_fib_publish(u64 r) {
+    if get_arch_id() == 9 { store64(_kr_fib_cpu_blk, r) }
+    if get_arch_id() == 10 { store64(_kr_fib_cpu_blk, r) }
+}
+
+fn _kr_fib_entry(u64 r) -> u64 {
+    return call_ptr(load64(r + 24), load64(r + 32))
+}
+
+fn fib_create(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
+    _kr_fib_start()
+    if get_target_os() == 2 { if get_arch_id() != 15 { if load64(_kr_fib_tab + 48) == 0 { return 0 } } }   // Windows: the thread is not ours to convert; #556: not id 15
+    u64 i = 1
+    while i < FIB_MAX {
+        u64 r = _kr_fib_rec(i)
+        if load64(r + 16) == 0 {
+            memset(r, 0, 64)
+            store64(r, r)
+            store64(r + 24, fn_ptr)
+            store64(r + 32, arg)
+            if get_target_os() == 2 {
+                if get_arch_id() != 15 {      // Windows (#556: not id 15): an OS fiber; its stack is the OS's
+                    store64(r + 56, fn_addr("_kr_fib_win_entry"))
+                    u64 st = fn_addr("_kr_fib_win_entry")
+                    if get_arch_id() == 3 { st = fn_addr("_kr_fib_win_start") }
+                    u64 bytes = stack_bytes
+                    if bytes == 0 { bytes = 0x200000 }
+                    u64 p = _kr_w32_CreateFiber(bytes, st, r + 56)
+                    if p == 0 { return 0 }
+                    store64(r + 48, p)
+                    store64(r + 16, 1)
+                    return r
+                }
+            }
+            store64(r + 8, ctx_make(stack, stack_bytes, fn_addr("_kr_fib_entry"), r, fn_addr("fib_exit")))
+            store64(r + 16, 1)
+            return r
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// Switch from the running record to r (runnable). The running record stays
+// runnable unless the caller marked it otherwise first.
+fn _kr_fib_go(u64 r) {
+    u64 me = _kr_fib_cur
+    if load64(me + 16) == 2 { store64(me + 16, 1) }
+    store64(r + 16, 2)
+    _kr_fib_cur = r
+    _kr_fib_publish(r)
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_SwitchToFiber(load64(r + 48)); return } }   // #556: not id 15
+    ctx_switch(me + 8, load64(r + 8))
+}
+
+// The next runnable record after the running one, round robin; 0 if none.
+fn _kr_fib_next() -> u64 {
+    u64 me = (_kr_fib_cur - _kr_fib_tab) / 64
+    u64 k = 1
+    while k <= FIB_MAX {
+        u64 i = (me + k) % FIB_MAX
+        u64 r = _kr_fib_rec(i)
+        if r != _kr_fib_cur && load64(r + 16) == 1 { return r }
+        k = k + 1
+    }
+    return 0
+}
+
+fn fib_yield() {
+    _kr_fib_start()
+    u64 r = _kr_fib_next()
+    if r != 0 { _kr_fib_go(r) }
+}
+
+fn fib_switch(u64 fib) {
+    _kr_fib_start()
+    if fib == _kr_fib_cur { return }
+    if load64(fib + 16) != 1 { return }
+    _kr_fib_go(fib)
+}
+
+fn fib_exit(u64 rc) {
+    _kr_fib_start()
+    u64 me = _kr_fib_cur
+    store64(me + 40, rc)
+    store64(me + 16, 3)
+    u64 r = _kr_fib_next()
+    if r == 0 { r = _kr_fib_tab }
+    if r == me { loop { } }
+    _kr_fib_go(r)
+}
+
+fn fib_done(u64 fib) -> u64 { return load64(fib + 16) == 3 }
+
+fn fib_rc(u64 fib) -> u64 { return load64(fib + 40) }
+
+fn fib_free(u64 fib) {
+    if fib == _kr_fib_tab { return }
+    if load64(fib + 16) == 3 {
+        if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_DeleteFiber(load64(fib + 48)); store64(fib + 48, 0) } }   // #556: not id 15
+        store64(fib + 16, 0)
+    }
+}
+
+// The running record (0 before the module started).
+fn fib_self() -> u64 {
+    _kr_fib_start()
+    return _kr_fib_cur
+}
+
+// Whether any record other than the running one is runnable.
+fn fib_others_runnable() -> u64 {
+    _kr_fib_start()
+    return _kr_fib_next() != 0
+}
+
+fn fib_run() {
+    _kr_fib_start()
+    while _kr_fib_next() != 0 { fib_yield() }
+}
+
+// Windows (FT-L2): CreateFiber's start routine gets the record's +56 cell
+// (which holds _kr_fib_win_entry's address). x64 passes it in rcx, the KR
+// entry takes rdi: this thunk moves it and jumps through the cell. arm64
+// passes x0, the KR first argument, so its start is the entry itself and the
+// thunk is never referenced there.
+@naked
+fn _kr_fib_win_start() {
+    if get_arch_id() == 3 { asm { "mov rdi, rcx"; "mov rax, [rcx]"; "jmp rax" } }
+}
+
+// A Windows fiber's first KR function. It never returns into Windows (a
+// fiber's start routine must not return: the thread would end): fib_exit
+// switches away for good, and a branch to itself follows the call.
+fn _kr_fib_win_entry(u64 cell) {
+    u64 r = cell - 56
+    fib_exit(_kr_fib_entry(r))
+    loop { }
+}

@@ -1,0 +1,27 @@
+// FT-L2 (P2-L) row threads_win_arg_value_wine (and its thunk mutant): 8 threads
+// through thr_spawn, thread i's arg = 0x5A5A000000000000 + i; each returns
+// arg * 3 + 1, and thr_join must give back all 64 bits. Also built for Windows
+// arm64 (threads_win_arm64_builds) and with --legacy (threads_win_legacy_refused).
+// Prints `arg=ok`, exit 42. 2 = a spawn returned 0; 3 = a wrong result.
+import "../../std/thread.kr"
+
+fn body(u64 a) -> u64 {
+    return a * 3 + 1
+}
+
+fn main() {
+    u64[8] hs
+    u64 i = 0
+    while i < 8 {
+        hs[i] = thr_spawn(fn_addr("body"), 0x5A5A000000000000 + i, 0, 0)
+        if hs[i] == 0 { exit(2) }
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        if thr_join(hs[i]) != (0x5A5A000000000000 + i) * 3 + 1 { exit(3) }
+        i = i + 1
+    }
+    println_str("arg=ok")
+    exit(42)
+}

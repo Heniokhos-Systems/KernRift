@@ -1,0 +1,5 @@
+// #423: an extern declared and never called: never live, never refused, never imported.
+extern fn nosuchfn_kr423(uint64 s) -> int32
+fn main() {
+    exit(0)
+}

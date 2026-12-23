@@ -480,7 +480,7 @@ X86_STACK_TOP=0x90000
 # that does not exist and a grep-only parse goes green on it. Exit status
 # alone did not close that either: codegen_write_output used to ignore
 # file_write's return, so a SHORT write exited 0 (it now stops on one,
-# write_all_or_die, src/codegen.kr:22920). All three are still
+# write_all_or_die, src/codegen.kr:23052). All three are still
 # required here — exit 0, a parsable line, and on-disk size == the reported
 # filesz. The full compiler output is kept beside the artifact ($WORK survives
 # a red run) instead of going to /dev/null as the ELF form did, so a failed
@@ -3725,6 +3725,76 @@ leg9() {
 # triple-fault classes Task 2 measured, which until then had static coverage
 # only.
 # =============================================================================
+# L10 -- heap_bump on four CPUs at once (FT-S3, #335). std/heap_bump.kr's
+#        alloc used to be a plain read-modify-write of the cursor, so two CPUs
+#        could be handed the same block. Subjects heap_smp_a64.kr (qemu virt,
+#        cortex-a57, PSCI CPU_ON) and heap_smp_x86.kr (qemu64 + x2APIC,
+#        INIT-SIPI-SIPI): every CPU allocates 4096 16-byte blocks behind a
+#        start barrier, stamps each and records it; the boot CPU checks every
+#        stamp and heap_bump_used(), and prints HEAPSMP PASS or FAIL.
+#        -smp 4 with -accel tcg,thread=multi: the control's discrimination
+#        needs real parallelism, so MTTCG is pinned rather than assumed.
+#
+#        THE CONTROL is the same subject importing the pre-S3 allocator
+#        (boot/heap_bump_plain_ctl.kr). It must print `HEAPSMP FAIL overlap=`
+#        with a nonzero count in at least one of up to 5 boots (measured at
+#        S3: every boot, ~10000 overlaps on both arches); never seeing one
+#        means the leg cannot tell the two allocators apart, which is a FAIL.
+# =============================================================================
+L10_TIMEOUT=60
+l10_boot() {   # $1 arch a64|x86, $2 image, $3 entry, $4 serial
+    local sv_t="$BOOT_TIMEOUT" sv_d="$BOOT_DEADLINE_TICKS"
+    BOOT_TIMEOUT=$L10_TIMEOUT; BOOT_DEADLINE_TICKS=$(( L10_TIMEOUT * 20 ))
+    PARKED_PC=NOQMPRUN
+    if [ "$1" = a64 ]; then
+        boot_run a64 "$4" "HEAPSMP (PASS|FAIL)" -smp 4 -accel tcg,thread=multi \
+            -device loader,file="$2",addr=$(printf 0x%x "$A64_LOAD"),force-raw=on \
+            -device loader,addr=$(printf 0x%x $(( A64_LOAD + $3 ))),cpu-num=0
+    else
+        boot_run x86 "$4" "HEAPSMP (PASS|FAIL)" -cpu qemu64,+x2apic -smp 4 -accel tcg,thread=multi -kernel "$2"
+    fi
+    local rc=$?
+    BOOT_TIMEOUT="$sv_t"; BOOT_DEADLINE_TICKS="$sv_d"
+    return $rc
+}
+leg10() {
+    echo "--- L10: heap_bump on four CPUs (FT-S3) ---"
+    cp "$BOOT/heap_bump_plain_ctl.kr" "$WORK/"
+    local a st e ser line n got
+    for a in a64 x86; do
+        st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
+        cp "$BOOT/heap_smp_$a.kr" "$WORK/hs_$a.kr"
+        sed 's#^import "../std/heap_bump.kr"$#import "heap_bump_plain_ctl.kr"#' "$BOOT/heap_smp_$a.kr" > "$WORK/hsc_$a.kr"
+        if ! grep -q '^import "heap_bump_plain_ctl.kr"$' "$WORK/hsc_$a.kr"; then
+            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not switch the allocator import"; continue
+        fi
+        if ! e=$(build_image $a "$WORK/hs_$a.kr" "$WORK/hs_$a.img" "$st"); then
+            bad "L_heap_bump_smp_no_overlap_$a" "heap_smp_$a.kr did not compile"; continue
+        fi
+        ser="$WORK/hs_$a.ser"
+        l10_boot $a "$WORK/hs_$a.img" "$e" "$ser"
+        line=$(tr -d '\r' < "$ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
+        case "$line" in
+            "HEAPSMP PASS 16384/16384") ok "L_heap_bump_smp_no_overlap_$a" "$line" ;;
+            *) bad "L_heap_bump_smp_no_overlap_$a" "want 'HEAPSMP PASS 16384/16384', got '${line:-no HEAPSMP line}'" ;;
+        esac
+        if ! e=$(build_image $a "$WORK/hsc_$a.kr" "$WORK/hsc_$a.img" "$st"); then
+            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not compile"; continue
+        fi
+        got=""
+        for n in 1 2 3 4 5; do
+            l10_boot $a "$WORK/hsc_$a.img" "$e" "$WORK/hsc_$a.ser"
+            line=$(tr -d '\r' < "$WORK/hsc_$a.ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
+            case "$line" in
+                "HEAPSMP FAIL overlap=0 "*) ;;
+                "HEAPSMP FAIL overlap="*) got="$line (boot $n)"; break ;;
+            esac
+        done
+        if [ -n "$got" ]; then ok "L_heap_bump_smp_control_plain_overlaps_$a" "$got"
+        else bad "L_heap_bump_smp_control_plain_overlaps_$a" "5 boots of the pre-S3 allocator never showed an overlap (last: '${line:-no HEAPSMP line}'): the leg does not discriminate"; fi
+    done
+}
+
 # L11 -- a float in a bare boot (F1, #340). The stubs enabled no FP/SIMD: the
 #        x86_64 multiboot and reset-vector trampolines set only CR4.PAE, so the
 #        first SSE instruction was #UD -> #GP -> #DF -> triple fault; the arm64
@@ -3995,6 +4065,126 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
     done
 }
 
+
+# L12 -- the threads library on bare metal, provider B0 (FT-L1; spec rows B1,
+#        B2 and B7's boot-CPU legs). Subjects boot/threads_fibers_{x86,a64}.kr
+#        (two threads -- fibers on caller stacks -- ping-pong through
+#        thr_park/thr_wake/thr_yield; thr_self via IA32_GS_BASE / TPIDR_EL1;
+#        thr_join results; thr_bare_config smp_mode 1 -> reason 8, tp_n 0,
+#        inline pool jobs) print `THREADS PASS 100`, then (#439) a CORE line:
+#        the boot CPU's core type (arm64 UNIFORM 3; x86 3 with hyb=0, or the
+#        CPUID type 1/2 with hyb=1), affinity {0} -> 0 and {1} -> 22 (EINVAL),
+#        thr_get_affinity = {0}, thr_current_cpu 0, thr_spawn_on {0} -> a fiber
+#        that ran (7) and {1} -> 0, every query on a fiber given 4 KiB of
+#        stack above a 12 KiB pattern (larger than the deepest library chain,
+#        ~4.7 KB) that must survive (stack=ok) -- checked
+#        as L_threads_core_{x86,a64}; boot/threads_fp_fiber_
+#        {x86,a64}.kr (f64 recurrences across fiber switches; arm64 also
+#        d8-d15 set around a switch while the other fiber overwrites them)
+#        print `FPFIB PASS`. x86_64 `-kernel`, arm64 the emitted stub; FP/SIMD
+#        is the entry stub's (F1), the subjects enable nothing.
+#        CONTROLS build the same subjects against a copy of std/ with one
+#        edit: the fiber switch no longer publishes the running record in the
+#        per-CPU block (so thr_self is stale -> THREADS FAIL), and, arm64
+#        only, ctx_switch loses the d12/d13 save and restore -> FPFIB FAIL.
+#        A control that still passes means the leg cannot tell. The x86_64
+#        FP leg has no control: the library keeps no x86 FP state across a
+#        switch (every xmm register is caller-saved, spec 5.4), so there is
+#        nothing in it to break; the leg is a guard that FP works through the
+#        switch with the stub's FP enable.
+# =============================================================================
+l12_boot() {   # $1 arch, $2 image, $3 entry, $4 serial, $5 expect
+    if [ "$1" = a64 ]; then a64_self_boot "$A64_LOAD" "$2" "$3" "$4" "$5"
+    else PARKED_PC=NOQMPRUN; boot_run x86 "$4" "$5" -kernel "$2"; fi
+}
+l12_line() { tr -d '\r' < "$1" 2>/dev/null | grep -aoE "$2 .*|$2\$" | head -1; }
+l12_mstd() {   # $1 dir, $2 file, $3 python old, $4 python new -> 0 if applied once
+    rm -rf "$1"; mkdir -p "$1"; cp "$REPO"/std/*.kr "$1/"
+    python3 - "$1/$2" "$3" "$4" <<'L12PY'
+import sys
+p = sys.argv[1]; a = sys.argv[2].encode().decode('unicode_escape'); b = sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+if a == '': sys.exit(0)
+if s.count(a) != 1: sys.exit(1)
+open(p, 'w').write(s.replace(a, b))
+L12PY
+}
+leg12() {
+    echo "--- L12: the threads library on bare metal, provider B0 (FT-L1) ---"
+    local a st e line ok_pub ok_ctx want_t
+    ok_pub=1; ok_ctx=1
+    l12_mstd "$WORK/l12_pub" fiber.kr '    if get_arch_id() == 9 { store64(_kr_fib_cpu_blk, r) }\n    if get_arch_id() == 10 { store64(_kr_fib_cpu_blk, r) }\n' '' || ok_pub=0
+    l12_mstd "$WORK/l12_ctx" ctx.kr '' '' || ok_ctx=0
+    if [ $ok_ctx = 1 ]; then
+        python3 - "$WORK/l12_ctx/ctx.kr" <<'L12PY' || ok_ctx=0
+import sys
+p = sys.argv[1]; s = open(p).read()
+d1 = '            "0x6D0837EC";              // stp d12, d13, [sp, #128]\n'
+d2 = '            "0x6D4837EC";              // ldp d12, d13, [sp, #128]\n'
+if s.count(d1) != 3 or s.count(d2) != 3: sys.exit(1)
+open(p, 'w').write(s.replace(d1, '').replace(d2, ''))
+L12PY
+    fi
+    for a in x86 a64; do
+        st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
+        # B1/B2: fibers
+        cp "$BOOT/threads_fibers_$a.kr" "$WORK/thf_$a.kr"
+        if e=$(build_image $a "$WORK/thf_$a.kr" "$WORK/thf_$a.img" "$st"); then
+            l12_boot $a "$WORK/thf_$a.img" "$e" "$WORK/thf_$a.ser" "THREADS (PASS|FAIL)"
+            line=$(l12_line "$WORK/thf_$a.ser" THREADS)
+            if [ "$line" = "THREADS PASS 100" ]; then ok "L_threads_fibers_$a" "$line"
+            else bad "L_threads_fibers_$a" "want 'THREADS PASS 100', got '${line:-no THREADS line}'"; fi
+            # #439: the same image's CORE line (B0 core type, affinity, spawn_on,
+            # and the 4 KiB query-fiber stack)
+            line=$(l12_line "$WORK/thf_$a.ser" CORE)
+            case "$a:$line" in
+                # x86 type=0 hyb=1: the hybrid flag is visible but leaf 0x1A is
+                # zero or out of range (e.g. KVM -cpu host). The hybrid-B0
+                # branch (type 1/2/0 with hyb=1) is NOT exercised on this box:
+                # TCG's default CPU has no hybrid flag, so it prints type=3 hyb=0.
+                "x86:CORE type=3 hyb=0 "*|"x86:CORE type=1 hyb=1 "*|"x86:CORE type=2 hyb=1 "*|"x86:CORE type=0 hyb=1 "*|"a64:CORE type=3 hyb=0 "*) want_t=1 ;;
+                *) want_t=0 ;;
+            esac
+            if [ $want_t = 1 ] && printf '%s\n' "$line" | grep -qE ' aff0=0 aff1=22 get=1 cur=0 spawn0=[1-9][0-9]* ran=7 spawn1=0 stack=ok$'; then
+                ok "L_threads_core_$a" "$line"
+            else bad "L_threads_core_$a" "want 'CORE type=3 hyb=0 (x86 also 1/2/0 with hyb=1) aff0=0 aff1=22 get=1 cur=0 spawn0=<nonzero> ran=7 spawn1=0 stack=ok', got '${line:-no CORE line}'"; fi
+        else bad "L_threads_fibers_$a" "threads_fibers_$a.kr did not compile"; fi
+        if [ $ok_pub = 0 ]; then bad "L_threads_fibers_control_unpublished_self_$a" "the per-CPU publish lines were not found exactly once -- the control never ran"
+        else
+            sed 's#^import "../std/thread.kr"$#import "l12_pub/thread.kr"#' "$BOOT/threads_fibers_$a.kr" > "$WORK/thfc_$a.kr"
+            if e=$(build_image $a "$WORK/thfc_$a.kr" "$WORK/thfc_$a.img" "$st"); then
+                l12_boot $a "$WORK/thfc_$a.img" "$e" "$WORK/thfc_$a.ser" "THREADS (PASS|FAIL)"
+                line=$(l12_line "$WORK/thfc_$a.ser" THREADS)
+                case "$line" in
+                    "THREADS PASS"*) bad "L_threads_fibers_control_unpublished_self_$a" "still '$line' with the per-CPU block never updated: the leg does not check thr_self" ;;
+                    *) ok "L_threads_fibers_control_unpublished_self_$a" "${line:-no THREADS line}" ;;
+                esac
+            else bad "L_threads_fibers_control_unpublished_self_$a" "the control did not compile"; fi
+        fi
+        # B7, boot CPU: floating point across fiber switches
+        cp "$BOOT/threads_fp_fiber_$a.kr" "$WORK/thp_$a.kr"
+        if e=$(build_image $a "$WORK/thp_$a.kr" "$WORK/thp_$a.img" "$st"); then
+            l12_boot $a "$WORK/thp_$a.img" "$e" "$WORK/thp_$a.ser" "FPFIB (PASS|FAIL)"
+            line=$(l12_line "$WORK/thp_$a.ser" FPFIB)
+            if [ "$line" = "FPFIB PASS" ]; then ok "L_threads_fp_fiber_switch_$a" "$line"
+            else bad "L_threads_fp_fiber_switch_$a" "want 'FPFIB PASS', got '${line:-no FPFIB line}'"; fi
+        else bad "L_threads_fp_fiber_switch_$a" "threads_fp_fiber_$a.kr did not compile"; fi
+        [ $a = x86 ] && continue
+        if [ $ok_ctx = 0 ]; then bad "L_threads_fp_fiber_control_lost_save_$a" "the d12/d13 save/restore lines were not found -- the control never ran"
+        else
+            sed 's#^import "../std/thread.kr"$#import "l12_ctx/thread.kr"#' "$BOOT/threads_fp_fiber_$a.kr" > "$WORK/thpc_$a.kr"
+            if e=$(build_image $a "$WORK/thpc_$a.kr" "$WORK/thpc_$a.img" "$st"); then
+                l12_boot $a "$WORK/thpc_$a.img" "$e" "$WORK/thpc_$a.ser" "FPFIB (PASS|FAIL)"
+                line=$(l12_line "$WORK/thpc_$a.ser" FPFIB)
+                case "$line" in
+                    "FPFIB PASS") bad "L_threads_fp_fiber_control_lost_save_$a" "still FPFIB PASS with a callee-saved save lost: the leg does not discriminate" ;;
+                    *) ok "L_threads_fp_fiber_control_lost_save_$a" "${line:-no FPFIB line (the switch derailed)}" ;;
+                esac
+            else bad "L_threads_fp_fiber_control_lost_save_$a" "the control did not compile"; fi
+        fi
+    done
+}
+
 run_leg leg0 L0_deadboot_x86 L0_deadboot_a64 L0_liveboot_not_flagged L0_alarm_not_a_dead_boot
 run_leg leg1 L1_multiboot_header L1_no_header_image_refused L1_self_boot_sentinel \
              L1_halt_parked L1_control_entry_addr_honoured L1_control_no_return \
@@ -4027,6 +4217,8 @@ run_leg leg9 L9_reset_vector_report_and_anchors L9_reset_vector_boots L9_halt_pa
              L9_control_reset_jmp_spins_silent \
              L9_control_zeroed_payload L9_control_kentoff_steers_the_call \
              L9_stack_top_above_2_31_boots
+run_leg leg10 L_heap_bump_smp_no_overlap_a64 L_heap_bump_smp_control_plain_overlaps_a64 \
+              L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_control_plain_overlaps_x86
 run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
               L11_control_x86_multiboot_no_osfxsr L11_control_x86_cr0_and_nopped_ts \
               L11_control_x86_cr0_and_nopped_em L11_fp_x86_reset_vector \
@@ -4034,6 +4226,10 @@ run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
               L11_fp_a64_el2_tfp_max L11_fp_a64_el2_e2h_max L11_fp_a64_el3_refused \
               L11_control_a64_el1_block_nopped L11_control_a64_el2_tfp_block_nopped \
               L11_control_a64_el2_e2h_block_nopped
+run_leg leg12 L_threads_fibers_x86 L_threads_core_x86 L_threads_fibers_control_unpublished_self_x86 \
+              L_threads_fp_fiber_switch_x86 L_threads_fibers_a64 L_threads_core_a64 \
+              L_threads_fibers_control_unpublished_self_a64 L_threads_fp_fiber_switch_a64 \
+              L_threads_fp_fiber_control_lost_save_a64
 
 echo ""
 echo "boot gate: $PASS pass, $FAIL FAIL, $SKIP SKIP"

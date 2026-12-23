@@ -1,6 +1,6 @@
 # The ssh/scp options of every native-run script (#268); sourced by
-# native_exec.sh, native_hostrows.sh, native_concurrent.sh, native_perf.sh,
-# native_probe.sh and cdb_chain.sh. Row native_ssh_opts_single_site keeps every
+# native_exec.sh, native_hostrows.sh, native_handles.sh, native_concurrent.sh,
+# native_perf.sh, native_probe.sh and cdb_chain.sh. Row native_ssh_opts_single_site keeps every
 # ssh/scp call of tests/windows/*.sh on NATIVE_SSH_OPTS; row
 # native_ssh_weakcrypto_probe checks the probe below against fake ssh binaries.
 #

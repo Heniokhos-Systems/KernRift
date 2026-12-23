@@ -1,0 +1,10 @@
+// E25: a @naked arm32 function has no prologue that saves lr, so syscall_raw must give it back (#463).
+static uint32[1] n
+@naked fn bare(uint32 a) { syscall_raw(64, a, 0, 0, 0, 0, 0)  asm { "0xE12FFF1E" } }      // getppid; bx lr
+fn main() -> uint32 {
+    bare(5)
+    n[0] = n[0] + 1
+    bare(6)
+    n[0] = n[0] + 1
+    return n[0] == 2 ? 42 : 1
+}

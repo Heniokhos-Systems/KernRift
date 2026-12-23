@@ -1,29 +1,56 @@
 # KernRift Standard Library Reference
 
-The standard library lives in `std/*.kr` — **55 modules, 731 functions**. This
-document covers the **19 general-purpose modules** in the index below (307 of
-those functions). The other **36 modules (423 functions) are not documented
-here** — read their source directly. They fall into four groups:
+The standard library lives in `std/*.kr` — **62 modules, 939 functions**. This
+document covers the **19 general-purpose modules** in the index below (315 of
+those functions). The other **43 modules (624 functions) are not documented
+here** — read their source directly. They fall into six groups:
 
 - the bare-metal drivers added for the boot work — `console`, `cstr`, `fw_cfg`,
   `fw_cfg_mmio`, `gzip`, `heap_bump`, `idt`, `mouse`, `pci`, `pci_core`,
   `pci_ecam`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `uart_pl011`,
-  `vga_text`, `x86` (19 modules, 265 functions);
+  `vga_text`, `x86` (19 modules, 267 functions);
 - the AMD GPU bring-up modules — `gc_init`, `gmc`, `gmc_constants`,
   `gpu_activate`, `gpu_cp_load`, `gpu_imu_load`, `gpu_mes_load`,
   `gpu_mes_queue`, `gpu_navi32`, `gpu_pm4`, `gpu_portable`, `gpu_queue`,
   `gpu_rlc_load` (13 modules, 108 functions);
 - the portable system layer — `sys` (sockets, readiness wait, entropy,
-  stdio, exit, time; a Unix and a Windows backend), `args` (`sys_argc`/`sys_arg`)
-  and `win32` (the `_kr_w32_`-prefixed Win32 imports, the Winsock lifecycle,
+  stdio, exit, time; a Unix and a Windows backend), `args` (`sys_argc`/`sys_arg`),
+  `win32` (the `_kr_w32_`-prefixed Win32 imports, the Winsock lifecycle,
   the WSAGetLastError → errno map and the Win64 `fd_set`/`timeval` builders)
-  (3 modules, 33 functions);
+  and `win32_threads` (the kernel32 imports `thread` calls, declarations only,
+  so importing them adds no static to an image; `win32` imports it)
+  (4 modules, 54 functions);
+- `android` (19 functions): NativeActivity, ANativeWindow, AInputQueue, EGL / GLESv3
+  and AAudio bindings for programs built with `--emit=apk`;
+- the threads library, freestanding (in progress) — `relax` (`spin_relax`),
+  `ctx` (`ctx_make` / `ctx_switch` / `ctx_tramp`), `fiber` (cooperative
+  fibers), `thread` (`thr_*` threads and bare-metal fibers, the pool, core
+  types, affinity, `thr_spawn_on`) and `sync` (spin, mutex, condvar, semaphore,
+  barrier, once); the API is in each file's header (5 modules, 158 functions);
 - `apexrift` (18 functions).
 
-**Three of those modules define no functions at all** — `gmc_constants`,
+**Four of those modules define no functions at all** — `gmc_constants`,
 `gpu_navi32` and `pci` are register and constant tables that other modules
-import, so a function count of zero is the honest number for them and not a
-sign the count is broken.
+import, and `win32_threads` holds only `extern fn` declarations, so a function
+count of zero is the honest number for them and not a sign the count is broken.
+
+**Which modules compile for which architecture.** "Compiles", not "works": no function is run by this check
+(on 32-bit targets `sys`, for one, returns `-ENOSYS` for most of its calls).
+
+| Architecture | Modules that compile | x86_64-only | Do not compile |
+|---|---|---|---|
+| `x86_64` | 62 of 62 | 0 | — |
+| `arm64` | 49 of 62 | 13 | — |
+| `arm32` | 46 of 62 | 13 | `font`, `gc_init`, `widget` |
+| `x86` | 47 of 62 | 13 | `font`, `widget` |
+| `riscv32` | 41 of 62 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `relax`, `sync`, `thread`, `widget` |
+
+x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
+
+Measured by `scripts/std-arch-table.py`: each module compiled to an object file (`-c`) with every function kept,
+together with the modules whose functions it calls. The x86_64-only ones use x86_64 registers in inline assembly.
+The threads library (`ctx`, `fiber`, `relax`, `sync`, `thread`) is IR-only, and `-c` is legacy codegen, so each of
+those is compiled as a program whose `main` takes `fn_addr` of every function it defines.
 
 Import a module with its `std/` path:
 
@@ -504,7 +531,7 @@ file builtin (`file_open`, `file_read`, `read`, `file_write`, `write`,
 `file_size`) that just returned `r` — call it **immediately**: on Windows
 `file_open` reports every failure as −1 (INVALID_HANDLE_VALUE) and the other
 five as −5, and the cause lives only in `GetLastError()`, which the next Win32
-call overwrites.
+call overwrites. On macOS it is Darwin's number (1 to 34 are Linux's, except 11).
 `sys_getenv(name, out, cap)` (`std/args.kr`) copies a variable's value: its
 length, −ENOENT if unset, −ERANGE if it does not fit; the name matches whole.
 macOS and none return −ENOSYS for the four file calls (`sys_getenv` on macOS
@@ -546,13 +573,10 @@ A dependency-free SHA-256 (FIPS 180-4) with a streaming API. Verified against
 the standard test vectors, including the 56-byte case whose padding spills into
 a second block.
 
-> **Host-only.** Every declaration in this module is `u64`, and riscv32/xtensa
-> reject 64-bit integers — so this file does not compile for those targets. The
-> algorithm itself never needs a true 64-bit quantity (the message bit-length is
-> carried as two 32-bit halves), so a port would be a mechanical `u64` →
-> `uint32` substitution, **but that port has not been done.** Do not assume it
-> is drop-in for a 32-bit target. The ESP32 image hash is computed at compile
-> time, on the host, by the compiler; nothing hashes on the device.
+> **32-bit targets.** It compiles for `arm32`, `x86` and `riscv32`. Every
+> declaration is `u64`, which a 32-bit target carries in two registers, although
+> the algorithm never needs a 64-bit quantity. The ESP32 image hash is computed at compile time, on the host, by the
+> compiler; nothing hashes on the device.
 
 The context is a caller-provided flat byte buffer of `SHA256_CTX_SIZE`
 (112) bytes — not a struct. Digests are written as 32 raw bytes into a

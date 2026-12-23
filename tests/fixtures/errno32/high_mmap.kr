@@ -1,0 +1,26 @@
+// E2: an address above 0x80000000 is a result, not an error (#451). NR_MMAP is filled in by the suite.
+import "../../../std/io.kr"
+fn nr() -> uint64 { uint64 n = NR_MMAP  return n }
+fn main() -> uint32 {
+    uint64 n = nr()
+    uint64 want = 0xF0000000
+    uint64 tries = 0
+    uint64 m = 0
+    while tries < 16 {
+        m = syscall_raw(n, want, 4096, 3, 0x100022, 0xFFFFFFFFFFFFFFFF, 0)
+        if m == want { break }
+        want = want - 0x4000000
+        tries = tries + 1
+    }
+    if m != want { return 2 }
+    if is_errno(m) != 0 { return 3 }
+    if (m >> 32) != 0 { return 4 }
+    int64 s = m
+    if s < 0 { return 5 }
+    store64(m, 0x1122334455667788)
+    if load64(m) != 0x1122334455667788 { return 6 }
+    // the same address again must fail: -EEXIST
+    uint64 e = syscall_raw(n, want, 4096, 3, 0x100022, 0xFFFFFFFFFFFFFFFF, 0)
+    if get_errno(e) != 17 { return 7 }
+    return 42
+}

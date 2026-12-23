@@ -1,0 +1,58 @@
+// FT-L1 #439 step 5 row threads_affinity_no_provider_unit_<arch> (I5): the
+// no-provider behaviour (Windows until the imports land, macOS until FT-L3) is
+// a set of helpers the Windows/macOS arms call; a Linux program calls them
+// directly here, so the fallback is RUN, not only compiled:
+//   _kr_thr_np_core_type(cpu)  UNKNOWN for every CPU (0..3 checked)
+//   _kr_thr_np_count(kind)     UNKNOWN and THR_CORE_ALL -> thr_cpu_count();
+//                              PERF / EFF / UNIFORM and an unrecognised kind -> 0
+//   _kr_thr_np_hybrid()        0
+//   _kr_thr_np_set_affinity / _kr_thr_np_get_affinity -> THR_ENOSYS (buffer untouched)
+//   _kr_thr_np_current_cpu()   all ones (unknown)
+//   _kr_thr_np_spawn_on(...)   0, the function never runs
+// Exit 42 = pass; other values name the failing check.
+import "../../std/thread.kr"
+
+static u64[16] m
+static u64[8] ran
+
+fn die(u64 code) {
+    // exit_group itself (#440: exit() is the thread-only exit on Linux arm64);
+    // no thread is alive here, kept for uniformity with the other rows.
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0) }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
+
+fn never(u64 x) -> u64 {
+    atomic_add(ran, 1)
+    return 0
+}
+
+fn main() {
+    u64 c = 0
+    while c < 4 {
+        eq(_kr_thr_np_core_type(c), THR_CORE_UNKNOWN, 10 + c)
+        c = c + 1
+    }
+    u64 n = thr_cpu_count()
+    eq(_kr_thr_np_count(THR_CORE_UNKNOWN), n, 20)
+    eq(_kr_thr_np_count(THR_CORE_ALL), n, 21)
+    eq(_kr_thr_np_count(THR_CORE_PERF), 0, 22)
+    eq(_kr_thr_np_count(THR_CORE_EFF), 0, 23)
+    eq(_kr_thr_np_count(THR_CORE_UNIFORM), 0, 24)
+    eq(_kr_thr_np_count(7), 0, 25)
+    eq(_kr_thr_np_hybrid(), 0, 26)
+    memset(m, 0, 128)
+    store64(m, 1)
+    eq(_kr_thr_np_set_affinity(0, m, 128), THR_ENOSYS, 30)
+    memset(m, 0xAB, 128)
+    eq(_kr_thr_np_get_affinity(0, m, 128), THR_ENOSYS, 31)
+    eq(load64(m), 0xABABABABABABABAB, 32)
+    eq(_kr_thr_np_current_cpu(), 0xFFFFFFFFFFFFFFFF, 33)
+    memset(m, 0, 128)
+    store64(m, 1)
+    eq(_kr_thr_np_spawn_on(fn_addr("never"), 0, 0, 0, m, 128), 0, 34)
+    eq(atomic_load(ran), 0, 35)
+    die(42)
+}

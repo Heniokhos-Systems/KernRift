@@ -1,7 +1,10 @@
 // KernRift Standard Library -- Win32 imports (Windows only)
 //
-// The ONLY file that declares Win32 `extern fn`s (spec C5): ws2_32, bcrypt and
-// the kernel32 additions, every one under the reserved prefix `_kr_w32_<Export>`
+// With std/win32_threads.kr (which it imports), the ONLY file that declares
+// Win32 `extern fn`s (spec C5): ws2_32, bcrypt and the kernel32 additions --
+// GetLastError and the threads library's six are declared there, statics-free,
+// so std/thread.kr can import them alone -- every one under the reserved prefix
+// `_kr_w32_<Export>`
 // (the compiler strips the prefix to find the import, so importing this file
 // injects no Win32 name into user code; a user `fn send` keeps compiling). It
 // also holds the Winsock lifecycle, the 32-bit return masking, the
@@ -20,6 +23,8 @@
 // no test can redden if a mask is removed -- the masks are DEFENSIVE, stated
 // here rather than claimed as tested. A SOCKET is 64 bits (a handle): only
 // socket() and accept() return one, and INVALID_SOCKET is all 64 bits set.
+
+import "win32_threads.kr"
 
 // --- Winsock lifecycle ---------------------------------------------------------
 static u64 _kr_w32_started
@@ -64,14 +69,16 @@ extern fn _kr_w32_BCryptGenRandom(u64 alg, u64 buf, u64 len, u64 flags) -> u64
 // kernel32's other imports back compiler builtins and are not declared.
 extern fn _kr_w32_VirtualProtect(u64 addr, u64 size, u64 prot, u64 oldprot) -> u64
 extern fn _kr_w32_Sleep(u64 ms) -> u64
-// arsh Stage 1b (spec S1): the reason a file builtin failed. Read it
-// IMMEDIATELY after the failing call (sys_last_errno, std/sys.kr).
-extern fn _kr_w32_GetLastError() -> u64
+// _kr_w32_GetLastError: std/win32_threads.kr (imported at the top).
 // arsh Stage 1b (spec S2): the three kernel32 imports reserved at slots 16-18
 // since Stage 1, called now by sys_getenv (args.kr), sys_mkdir, sys_rename.
 extern fn _kr_w32_GetEnvironmentVariableA(u64 name, u64 out, u64 cap) -> u64
 extern fn _kr_w32_CreateDirectoryA(u64 path, u64 sa) -> u64
 extern fn _kr_w32_MoveFileExA(u64 from, u64 to, u64 flags) -> u64
+// #439 / FT-K1 (kr-w32-affinity-imports): GetCurrentThread,
+// GetLogicalProcessorInformationEx, Set/GetThreadGroupAffinity,
+// GetCurrentProcessorNumberEx and GetActiveProcessorCount are declared, with
+// their return rules, in std/win32_threads.kr (imported at the top).
 
 // --- lifecycle -----------------------------------------------------------------
 

@@ -1,0 +1,67 @@
+// FT-L2 (P2-L) G-PAR (a manual check, judged by reading; not a row): a
+// CPU-bound job on N = min(thr_cpu_count(), 8) workers vs on 1, natively.
+// Prints `par n=<N> t1_ms=<..> tn_ms=<..> ratio_x100=<t1*100/tN> cpus=<k>`,
+// k = the distinct thr_current_cpu() values the workers saw. Exit 42.
+import "../../std/thread.kr"
+
+static u64[8] sink
+static u64[8] cpu
+
+fn work(u64 i) -> u64 {
+    u64 x = i + 1
+    u64 k = 0
+    while k < 200000000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        k = k + 1
+    }
+    store64(sink + i * 8, x)
+    store64(cpu + i * 8, thr_current_cpu())
+    return 0
+}
+
+fn run(u64 n) -> u64 {
+    u64[8] hs
+    u64 t0 = time_ns()
+    u64 i = 0
+    while i < n {
+        hs[i] = thr_spawn(fn_addr("work"), i, 0, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        thr_join(hs[i])
+        i = i + 1
+    }
+    return (time_ns() - t0) / 1000000
+}
+
+fn main() {
+    u64 n = thr_cpu_count()
+    if n > 8 { n = 8 }
+    u64 t1 = run(1)
+    u64 tn = run(n)
+    u64 k = 0
+    u64 i = 0
+    while i < n {
+        u64 j = 0
+        u64 seen = 0
+        while j < i {
+            if load64(cpu + j * 8) == load64(cpu + i * 8) { seen = 1 }
+            j = j + 1
+        }
+        if seen == 0 { k = k + 1 }
+        i = i + 1
+    }
+    print_str("par n=")
+    print(n)
+    print_str(" t1_ms=")
+    print(t1)
+    print_str(" tn_ms=")
+    print(tn)
+    print_str(" ratio_x100=")
+    print(t1 * 100 / tn)
+    print_str(" cpus=")
+    print(k)
+    println_str("")
+    exit(42)
+}

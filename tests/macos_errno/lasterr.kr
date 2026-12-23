@@ -1,0 +1,10 @@
+// #164: std's sys_last_errno on a failed builtin: 42 when it names ENOENT (2), 10 when it
+// saw no error at all (what macOS gave for a +errno result), 11 otherwise.
+import "std/sys.kr"
+
+fn main() {
+    uint64 e = sys_last_errno(file_open("/nonexistent/164", 0))
+    if e == 2 { exit(42) }
+    if e == 0 { exit(10) }
+    exit(11)
+}

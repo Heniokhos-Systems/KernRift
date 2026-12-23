@@ -1,0 +1,39 @@
+// FT-L1 row threads_pool_shutdown_init_cycles_<arch> (H7): 100 x
+// (thread_pool_init(n), a job on every worker, thread_pool_wait,
+// thread_pool_shutdown). No cycle may hang (the row's bounded timeout), every
+// job runs exactly once, and nothing runs after shutdown returned: the job
+// counter is unchanged 20 ms later. Exit 42 = pass; 1 = a job lost or doubled;
+// 2 = something ran after shutdown; 3 = a worker did not start; 4 = tp_n not
+// reset. The row's op-128 mutation control makes the shutdown-join private and
+// must time out.
+import "../../std/thread.kr"
+static u64[8] runs
+
+fn job(u64 a, u64 b, u64 c) {
+    atomic_add(runs, 1)
+}
+
+fn main() {
+    u64 cycles = 100
+    u64 n = 4
+    u64 c = 0
+    while c < cycles {
+        thread_pool_init(n)
+        if tp_n != n { exit(3) }
+        u64 w = 0
+        while w < n {
+            thread_pool_submit(w, fn_addr("job"), 0, 0, 0)
+            w = w + 1
+        }
+        thread_pool_wait()
+        thread_pool_shutdown()
+        if tp_n != 0 { exit(4) }
+        if atomic_load(runs) != (c + 1) * n { exit(1) }
+        c = c + 1
+    }
+    u64 r0 = atomic_load(runs)
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 20000000 { thr_yield() }
+    if atomic_load(runs) != r0 { exit(2) }
+    exit(42)
+}

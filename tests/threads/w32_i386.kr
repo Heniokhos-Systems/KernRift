@@ -1,0 +1,46 @@
+// #556 row threads_win32_i386_builds_and_runs_serial: std/thread.kr on i386
+// Windows (--arch=x86 --target=windows, get_arch_id() 15). Its PE32 writer
+// routes no _kr_w32_ externs, so every Windows arm of thread.kr must fold out
+// there and the slice takes the no-provider row:
+//   1  thr_cpu_count() == 1
+//   2  thr_core_type(0) UNKNOWN, thr_hybrid() 0
+//   3  thr_core_count(ALL) 1, thr_core_count(PERF) 0
+//   4  thr_set_affinity / thr_get_affinity THR_ENOSYS, the buffer untouched
+//   5  thr_current_cpu() all ones
+//   6  thr_spawn and thr_spawn_on return 0; the function never runs
+//   then thr_exit(42), which must end the process; exit(9) after it means
+//   thr_exit returned.
+// Exit 42 = pass; 9 = thr_exit returned; 1..6 = the failing check.
+import "../../std/thread.kr"
+
+static u64[16] m
+static u64[8] ran
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { exit(code) } }
+
+fn never(u64 x) -> u64 {
+    atomic_add(ran, 1)
+    return 0
+}
+
+fn main() {
+    eq(thr_cpu_count(), 1, 1)
+    eq(thr_core_type(0), THR_CORE_UNKNOWN, 2)
+    eq(thr_hybrid(), 0, 2)
+    eq(thr_core_count(THR_CORE_ALL), 1, 3)
+    eq(thr_core_count(THR_CORE_PERF), 0, 3)
+    memset(m, 0, 128)
+    store64(m, 1)
+    eq(thr_set_affinity(0, m, 8), THR_ENOSYS, 4)
+    memset(m, 0xAB, 128)
+    eq(thr_get_affinity(0, m, 8), THR_ENOSYS, 4)
+    eq(load64(m), 0xABABABABABABABAB, 4)
+    eq(thr_current_cpu(), 0xFFFFFFFFFFFFFFFF, 5)
+    eq(thr_spawn(fn_addr("never"), 1, 0, 0), 0, 6)
+    memset(m, 0, 128)
+    store64(m, 1)
+    eq(thr_spawn_on(fn_addr("never"), 1, 0, 0, m, 8), 0, 6)
+    eq(atomic_load(ran), 0, 6)
+    thr_exit(42)
+    exit(9)
+}

@@ -160,6 +160,13 @@ except in an explicit type position such as `f"{sizeof(byte)}"`. The limits:
   statement on the same line (`addr  x = 1`) reads as a declaration (measured:
   a `redefinition` error, or a new variable with the same value). Such a
   statement does nothing; put the next statement on its own line.
+
+A `type` alias of your own (`type Big = uint64`) may stand on one line and the
+name it declares on the next, as a built-in type may. In a function body, once
+the alias is declared, its name followed by another name is always a
+declaration, line break or not: `Big` on a line and `x = 1` on the next declare
+`x`, even where a variable is called `Big` too.
+
 Floating-point types keep their declared width (f32 in 32-bit slots, f64 in
 64-bit slots) and are tracked through the IR with a per-vreg "fkind" tag so
 the emitter picks the right load/store/convert instructions.
@@ -216,6 +223,23 @@ char bad = 97              // compile error — int literal not assignable
   binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
   -- is a compile error at the literal ("integer literal does not fit in 64
   bits"), never a wrapped value. Leading zeros add no value and are fine.
+- **Negative numbers on 32-bit targets.** `-E`, `~E`, `A - B`, and `+ * & | ^`
+  and `<<` on one of those are computed in the width of their operands, and the
+  high half is kept for a place that needs 64 bits: a `uint64`/`int64` variable,
+  argument or return, or a comparison whose other side is 64 bits wide, gets the
+  same value as on a 64-bit target (`uint64 x = 0 - 2` is 0xFFFFFFFFFFFFFFFE, and
+  so is `uint64 x = n - 2` with `n` zero). A comparison with a 32-bit value or a
+  small literal is done in 32 bits: with `uint32 now = 0x10` and
+  `uint32 start = 0xFFFFFFF0`, `now - start < 100` is true on a 32-bit target and
+  false on a 64-bit one. Storing the number in a `uint32`, or passing it through
+  a `uint32` parameter or return, makes it that 32-bit value. For counters that
+  can wrap around write `(now - start) & 0xFFFFFFFF`, which is 0x20 here on every
+  target; `uint64 d = now - start` is 0xFFFFFFFF00000020, and on a 64-bit target
+  a `uint32 d` keeps those upper bits too. Not covered: `>>`, `/` and `%` of such
+  a number, which see 32 bits: with `uint32 n = 1`, `uint64 x = (n - 3) / 2` is
+  0x7FFFFFFF, and 0x7FFFFFFFFFFFFFFF on a 64-bit target. Use a `uint64` or
+  `int64` operand there. On `xtensa` a negative number of 32-bit operands stays
+  32 bits wide throughout.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - Char: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\x41'` —
@@ -474,7 +498,8 @@ f(p(), q(), r())          // p(), q(), r()
 address expression of an `unsafe` deref store — the *whole* address, before
 *any* of the value. `arr[i] OP= v` follows the same rule and evaluates `i`
 exactly once. `&&` and `||` still short-circuit, so the right operand of
-those may not run at all (§5).
+those may not run at all (§5). When it does run, it is the value of the whole
+expression, at its full width; otherwise `&&` is 0 and `||` is 1.
 
 This is a language guarantee, not an artifact: `tests/diff_ir_legacy.sh`
 pins the order on all four backend configurations.
@@ -708,7 +733,9 @@ every scalar is a 64-bit slot, so `T` is effectively `u64` at codegen
 time. There is no monomorphization and no type checking across
 instantiations — `max_t(3, 42)` and `max_t(struct_ptr_a, struct_ptr_b)`
 compile to the same machine code. Use the syntax when it makes the
-caller clearer; don't rely on it for type safety.
+caller clearer; don't rely on it for type safety. In its function, a type
+parameter hides a `type` alias of the same name. On a 32-bit target a generic
+that is called takes and returns one 32-bit word per `T`.
 
 ### Tuple return and destructure (2 or 3 elements)
 
@@ -1074,6 +1101,24 @@ bits are 0.0's, and is refused now with the rest):
 
 Arrays and structs are zero-filled; assign their elements and fields in code.
 
+### Alignment
+
+Every static begins at a multiple of 8 bytes in memory, on every backend and
+container — scalars of any type (each scalar static occupies an 8-byte slot),
+arrays of any element type, and struct statics. The elements of an array are at
+its base plus `i × sizeof(element)`, so a `u64[]`, `f64[]` or pointer array has
+every element 8-aligned and a `u32[]` every element 4-aligned. Struct fields are
+packed (§7): a `u64` field after a `u8` field is **not** aligned, and neither is
+a struct-array element whose struct size is not a multiple of 8 — pad the struct
+by hand when the field is used with `atomic_*` or as MMIO. There is no `@align`;
+for a larger alignment, over-allocate and round the address up.
+
+The guarantee needs the program loaded where its container says, which is
+automatic for every OS executable, `-c` object (its data section is 8-aligned),
+`.ko`, UEFI application and ARX container. For `--emit=image` the load address
+must be a multiple of 8 on x86_64 (refused otherwise, §20) and of 4096 on arm64.
+Rows `static_u64_naturally_aligned_*` check it on every backend and container.
+
 ### const
 
 ```kr
@@ -1162,7 +1207,9 @@ one address and never moves a read out of a loop. What a plain read does
 **not** carry is a hardware barrier — the CPU may still reorder it — so for
 device registers use `vload*`/`vstore*` or a `device` block (§12, §13). The one
 exception is reading a scalar `static` by name (`x = g`): it cannot fault, and
-the compiler may remove or reuse it. (Before 2.11.1 the default IR backend
+the compiler may remove it, or reuse an earlier read of the same static in the
+same straight-line stretch — but it, too, is performed on every loop iteration
+(§12, "Plain reads in loops"). (Before 2.11.1 the default IR backend
 deleted any unused plain read on every architecture; `--legacy`, `--emit=obj`
 and `--emit=lkm` never did.)
 
@@ -1271,9 +1318,36 @@ hardware MMIO registers are. A misaligned volatile access is undefined
 behaviour on every backend (UNDEFINED_BEHAVIOR.md): ARM64's `LDAR`/`STLR`
 fault on it, and nothing checks it.
 
+### Plain reads in loops
+
+**A plain read is re-executed on every loop iteration.** No optimization moves
+a memory read out of a loop, on any backend or at any optimization level: a
+`while` condition or loop body that reads a static, an array element,
+`load64(p)` or `*(p as T) ->` performs that read each time round (#336; rows
+`spin_loop_plain_read_*` check it). **Within one straight-line stretch, repeated
+plain reads of the same scalar static may be merged into one** when no store,
+call, atomic or `asm` lies between them; a loop iteration always starts a new
+stretch. **A call to a function the compiler inlines does not separate reads**:
+a function whose body is a single `return` of an expression with no calls, no
+loads through a pointer, no indexing and no asm (`fn ready() -> u64 { return
+flag }`) is expanded in place, so its static read merges with the caller's like
+any other. A call that is not inlined (its body does anything else) separates
+them. Reads through a pointer or an array index are not merged today, but do not
+rely on that.
+
+So a plain-read spin *terminates* once another thread's store becomes visible,
+but it is not a synchronization primitive: a plain read has no ordering — on
+arm64 it can be satisfied before earlier loads, and nothing orders the data the
+flag publishes. Shared words use `atomic_load` / `atomic_store` or an RMW (below);
+a spin on a word another CPU writes uses `atomic_load` and the spin hint
+(`pause` on x86_64, `yield` on arm64, §14).
+
 ### Atomic operations
 
-Lock-free atomic primitives are available as builtins:
+Lock-free atomic primitives are available as builtins. The address must be
+8-aligned: arm64's exclusives fault on an unaligned word, and an x86_64 `lock`
+across a cache line is a split lock. Every static begins 8-aligned (§10), so a
+`static u64[1]` word qualifies; a packed struct field may not.
 
 ```kr
 u64 v   = atomic_load(addr)
@@ -1427,15 +1501,44 @@ asm("0xD503201F")        // nop (ARM64)
 
 ### Supported instructions
 
-**x86_64**: `nop`, `ret`, `hlt`, `int3`, `iretq`, `cli`, `sti`, `cpuid`,
-`rdmsr`, `wrmsr`, `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax`, `swapgs`, `ud2`,
-`wbinvd`, `invd`, `sfence`/`lfence`/`mfence`, `clflush [reg]` / `clflush [reg+d]` (any 64-bit base,
-d 0..0x7FFFFFFF), control-register moves (`mov cr0, rax`, etc.), port I/O
-(`in al, dx`, `out dx, al`, wide variants), register-to-register `mov`,
-`push`/`pop` of a register, **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`), and
-**`crc32 r64, r8`** / **`crc32 r64, r64`** (SSE4.2 CRC32C, `F2 REX.W 0F 38 F0 /r` and `F1 /r`: the
-source register's name picks the width, `crc32 rax, bl` or `crc32 rax, rbx`; `ah`..`bh`, 32/16-bit
-registers and memory operands are refused). Check CPUID.1:ECX bit 20 before running `crc32`.
+**x86_64** (`<reg>` is a 64-bit register, `rax` … `r15`; this is the whole
+list -- row `lang_doc_x86_asm_list_complete` checks it against the assembler):
+- `nop`, `ret`, `hlt`, `int3`, `int 0xNN`, `iretq`, `cli`, `sti`, `cld`,
+  `std`, `pushfq`, `popfq`, `cpuid`, `rdtsc`, `rdmsr`, `wrmsr`, `swapgs`,
+  `syscall`, `sysret` (returns to 32-bit compatibility mode), `sysretq`
+  (returns to 64-bit mode), `ud2` (the guaranteed invalid opcode);
+- `pause` (the spin-loop hint, `F3 90`; a no-op on cores without it) and the
+  fences `mfence` (full: no load or store passes it), `lfence`, `sfence`;
+- `rdrand <reg>` / `rdseed <reg>` (CF = 1 when the register holds a value; CF
+  = 0 means the hardware declined and the register is zero), `setc <reg>`
+  (writes the register's low byte);
+- `lgdt [rax]`, `lidt [rax]`, `sidt [rax]`, `ltr ax`, `invlpg [rax]`;
+- caches: `clflush [<reg>]` and `clflush [<reg>+d]` (any 64-bit base, d
+  0..0x7FFFFFFF in decimal or 0x hex, no spaces inside the brackets; an index,
+  a negative displacement or a 32-bit base is a located error), `wbinvd`, and
+  `invd` (discards every cache line without writing it back);
+- control registers: `mov cr0|cr2|cr3|cr4, rax`, `mov rax, cr0|cr2|cr3|cr4`;
+- port I/O: `in al, dx`, `in ax, dx`, `in eax, dx`, `out dx, al`,
+  `out dx, ax`, `out dx, eax`, and the operand-less spellings of the same six,
+  `inb`, `inw`, `ind`, `outb`, `outw`, `outd` (port in `dx`);
+- registers: `mov <reg>, <reg>`, `mov <reg>, cs`, `push <reg>`, `pop <reg>`,
+  and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`);
+- CRC32C (SSE4.2): **`crc32 <reg>, <reg8>`** (`F2 REX.W 0F 38 F0 /r`; `<reg8>`
+  is `al` … `dil` or `r8b` … `r15b`) and **`crc32 <reg>, <reg>`**
+  (`F2 REX.W 0F 38 F1 /r`): the source register's name picks the width,
+  `crc32 rax, bl` or `crc32 rax, rbx`; `ah` … `bh`, 32/16-bit registers and
+  memory operands are refused; check CPUID.1:ECX bit 20 before running
+  `crc32`;
+- memory: `mov <reg>, [<reg>]` and `mov [<reg>], <reg>` (a base register and
+  nothing else between the brackets; 64-bit data registers only, `rsp`
+  included), `mov <reg>, [rsp+d]` (a load from the stack, e.g. an interrupt
+  frame), `mov <reg>, gs:[d]`, `mov gs:[d], <reg>`, `push gs:[d]`.
+
+A base-register `mov` memory operand takes no displacement or index (`[rcx+8]`,
+`[rax+rbx*8]`), no 32/16/8-bit data register (`mov eax, [rcx]`) and no
+immediate (`mov [rcx], 5`): each is a located error, as is text after the
+closing bracket. `[rsp]`/`[r12]` and `[rbp]`/`[r13]` are encoded with the SIB
+byte and the explicit zero displacement the hardware requires.
 
 Every form is matched exactly: `mov cr3, rax junk` or `invlpg [rax]; nop` is
 an error, not the first instruction. A `gs:` displacement (`mov rax, gs:[d]`,
@@ -1447,15 +1550,18 @@ bits is an error (#282, #289).
 `call <reg>` exists for the one thing `call_ptr` cannot do: enter a function
 after changing `rsp` yourself. `call_ptr` is framed normally by the compiler,
 and a compiler-managed frame does not survive `rsp` moving underneath it, so a
-stack-switching trampoline has to make the call from inline asm. Note what is
-still absent — there is **no memory operand** (`mov [rcx], rsp`) and no
-immediate arithmetic (`and rsp, -16`), so a trampoline must keep its saved
-state in registers and let the caller do any alignment.
+stack-switching trampoline has to make the call from inline asm. A trampoline
+can save and restore its state through memory (`mov [rdi], rsp`,
+`mov rsp, [rsi]`), but a form that **writes `rsp`** is sound only in a
+`@naked` function, or where the asm also does its own stack switch and never
+lets compiled code run on the old frame: a compiler-managed frame does not
+survive `rsp` moving underneath it. There is still no immediate arithmetic
+(`and rsp, -16`), so the caller does any alignment.
 
 **ARM64** (64-bit forms only; registers `x0` … `x30`, `sp`, `xzr`, with no
 leading zeros):
-- `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `isb`; barriers `dsb sy|ish`,
-  `dmb sy|ish`;
+- `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `yield` (the spin-loop hint,
+  `D503203F`), `isb`; barriers `dsb sy|ish`, `dmb sy|ish`;
 - `dc cvac|cvau|civac|cvap|ivac|isw|csw|cisw, xN`, `ic ivau, xN`,
   `ic iallu|ialluis`, `tlbi vmalle1|vmalle1is|alle1|alle2|alle3`;
 - `msr daifset|daifclr, #imm` (0 … 15); `svc`, `smc`, `hvc`, `brk #imm`
@@ -1954,11 +2060,20 @@ error for every I/O builtin (`read`, `file_read`, `write`, `file_write`,
 `file_size`); on Windows they become `GetStdHandle(−(10 + fd))`, and any other
 value is a handle from `file_open`. A Windows failure is reported as −5 (EIO)
 whatever its cause; `sys_last_errno` (`std/sys.kr`) gives the cause, mapped to a
-Linux errno, if called immediately after the failing builtin.
+Linux errno, if called immediately after the failing builtin. On **x86
+Windows** (`--arch=x86`) a failed `file_open` or `file_size` is −1, which
+`is_errno` recognises, and a failed `read`, `file_read`, `write` or
+`file_write` returns 0, not −5 (#468).
 
-**macOS caveat:** a failing system call on macOS currently returns a
-**positive** errno (Darwin sets the carry flag; the builtins do not negate it),
-so `is_errno` does not recognise it there. This is a known defect (#164).
+On the 32-bit targets the kernel answers in a 32-bit register. The builtins
+read it as libc does: 0xFFFFF001 to 0xFFFFFFFF is an error and becomes the
+negative errno as a full 64-bit value, the same one as on a 64-bit target
+(v2.12.1, #451); every other value, such as an address above 0x80000000, is a
+result and is zero-extended. The low 32 bits are always the kernel's.
+
+**macOS:** the result is −errno too (since v2.12.1, #164), but the NUMBERS are
+Darwin's: 1 to 34 (`ENOENT`, `EBADF`, `EACCES`, ...) are the same as Linux's
+except 11 (`EDEADLK`; `EAGAIN` is 35), and higher ones differ (`ENOSYS` 78, not 38).
 
 **f-strings** (v2.8.3): `f"x = {x}, pi ≈ {3.14}"` interpolates each
 `{expr}` with the same type-directed formatter `print` uses. The literal
@@ -2036,25 +2151,25 @@ signed_le(a, b)    signed_ge(a, b)
 |---|---|
 | `exit(code)` | Terminate the process with an exit code. |
 | `get_target_os()` | Target OS: `0`=Linux, `1`=macOS, `2`=Windows, `3`=Android, `4`=none (bare metal, `--target=none`). |
-| `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa. |
-| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. |
+| `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64, `9` bare-metal x86_64, `10` bare-metal arm64, `11` bare-metal riscv32, `12` bare-metal xtensa, `13` arm32 (Linux and bare metal), `14` Android arm32, `15` x86 (every OS). Hosted riscv32 returns `1` (#462). |
+| `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. If the program declares `static u64 exec_errno`, a failed `execve` (Linux, Android, macOS) returns with −errno in it. Not on the 32-bit targets: there the call is a compile error. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
 | `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
-| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
+| `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The number is passed as it is; a failure is −errno on every Unix target, macOS included. On a 32-bit target 0xFFFFF001 to 0xFFFFFFFF is sign-extended to the 64-bit −errno and any other value zero-extended, as for the I/O builtins. |
 
 **Command-line arguments on Windows.** A program reads its arguments through `static u64 cli_argc` / `static u64 cli_argv` (and `cli_envp`), which the `main` prologue fills. On Windows there is no argv from the loader, so the emitted prologue parses `GetCommandLineA()` itself, with the current MSVC CRT's (UCRT's) rules, into a fresh buffer: `argc` counts `argv[0]`, `argv[argc]` is 0, `cli_envp` stays 0, and the result matches what a C program built with MSVC sees. Whitespace is space or tab; `argv[0]` runs to the first whitespace outside quotes with every `"` dropped and no backslash rule; in later arguments `2n` backslashes before a `"` give `n` backslashes and the `"` delimits, `2n+1` give `n` and a literal `"`, other backslashes are literal, `""` inside quotes is a literal `"`, and `""` alone is an empty argument. Lead bytes are honoured as UCRT honours them: the prologue asks `GetCPInfo(CP_ACP)` for the ANSI code page's lead-byte ranges, and a lead byte takes the byte after it verbatim, so on a DBCS code page (932, 936, 949, 950 -- Japanese, Chinese, Korean) a trail byte `0x5C` is part of a character, not a backslash: `"C:\データ\表"` is one argument even though `表` is `95 5C` in code page 932. A lead byte with nothing after it ends the argument there (UCRT itself reads past the terminating NUL in that case). If `GetCPInfo` fails the parse has no lead bytes, as UCRT's own does when it cannot read a code page; single-byte and UTF-8 code pages have none either. A `@naked fn main` gets no parse (it sees `cli_argc = 0xFFFFFFFF` and the raw command line in `cli_argv`), and so does a `--legacy` build. If the argv buffer cannot be allocated the program exits 121 ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)).
 
-**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target is dropped entirely, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build). Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
+**Compile-time OS branches.** An `if` (or `else if`) whose condition is exactly `get_target_os()` or `get_arch_id()` compared with `==` or `!=` against an integer literal, in either order, is decided at compile time: the arm that cannot run on this target does not count, so it may call an `extern fn` that only another target can resolve (e.g. a Windows import in the `get_target_os() == 2` arm of a Linux build) on every backend, and functions that only that arm calls, or takes the address of with `fn_addr`, are not compiled. The default (IR) backend also drops the arm from the program; `--legacy` still emits it as code that never runs, including those calls (to an extern left unresolved, to a function of the program a trap instruction) and addresses (#430) — harmless (the branch is never taken; for an extern that only another target can resolve, such as a Windows import in a Linux build, no relocation, import or binding is made), but a call to a name in the Windows import table, in the other Windows architecture's arm (the ARM64 arm of an x86_64 build, or the reverse), is routed and bound under `--legacy` like any call: its DLL is imported, which for the synch DLL brings the Windows 8 floor (see "Windows executables need no linker for the built-in import table" below). Portable code that wants the dead arm gone from the binary builds with the IR backend. Nothing else qualifies, and those cases keep both arms, so an unresolvable extern in either arm is still refused: the value passed through a variable (`u64 o = get_target_os()  if o == 2`), a comparison against a non-literal, any other operator (`<`, `>=`, ...), a `@builtin_override` of either function, a ternary (`get_target_os() == 2 ? a() : b()`), and a `while` condition.
 
 ### Function pointers
 
 | Function | Description |
 |---|---|
 | `fn_addr("name")` | Get the address of a named function. **The name is a string literal**, resolved at link time — `fn_addr(name)` with a bare identifier is refused, because the resolver strips the quotes it expects and would otherwise look up a name two characters shorter than the one you wrote. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. |
 | `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`. The result comes back in the float return register, which `call_ptr` does not read. |
 
 Example — passing a comparator to a generic sort-ish loop:
@@ -2271,6 +2386,8 @@ krc <file.kr>                        # compile to <stem>.krbo (fat binary, all 8
 krc <file.kr> -o out                 # specify output name
 krc <file.kr> --arch=x86_64 -o out   # single-arch native ELF
 krc <file.kr> --arch=arm64 -o out    # single-arch ARM64 ELF
+krc <file.kr> --arch=arm32 -o out    # 32-bit ARM (ARMv7-A) ELF
+krc <file.kr> --arch=x86 -o out      # 32-bit x86 (IA-32) ELF; --emit=pe for a Win32 .exe
 krc <file.kr> --targets=linux-x64,macos-arm64 -o out.krbo   # custom fat subset (v2.8.x)
 
 # Single target (one platform, host or cross) instead of a fat binary,
@@ -2290,7 +2407,7 @@ krc <file.kr> --target=android -o out            # Android PIE ELF, arm64
 #   lkm                                                 → Linux kernel module (.ko) — see docs/LKM.md
 #   asm                                                 → annotated assembly listing (to -o path)
 #   ir                                                  → IR dump per function (to stdout; not SSA -- linear three-address code, see src/ir.kr)
-#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
+#   image                                               → raw flat binary, no container (bare metal; --image-header prefixes an arm64 or arm32 boot header; --reset-vector selects the x86_64 QEMU -bios form — emits the stage and boots, see below)
 #   uefi                                                → UEFI application (PE32+) that firmware loads and enters directly
 #   fatimage                                            → ONE boot image with several boot paths: x86_64 multiboot + UEFI and arm64 Image in one file (needs --arch=x86_64,arm64 — see below)
 krc <file.kr> --emit=pe -o out.exe
@@ -2368,14 +2485,14 @@ Emits a raw flat binary: there is no container, and nothing is truncated
 prefixed, and this format has **three** such front-of-file forms, never more
 than one at a time:
 
-* **arm64, `--image-header`** (below) — the 64-byte Linux `Image` header.
-* **x86_64, `--stack-top=`** (below) — a multiboot header.
+* **arm64 and arm32, `--image-header`** (below) — the 64-byte Linux `Image` header, or on arm32 the zImage header.
+* **x86_64 and x86, `--stack-top=`** (below) — a multiboot header.
 * **x86_64, `--reset-vector`** (below) — not a header at all but a whole
   16→32→64-bit stage, several hundred bytes of it, with the compiler's
   payload placed *after* it.
 
 They occupy the same slot and cannot combine: `--image-header` is refused on
-x86_64, and `--reset-vector` is refused on arm64 and never emits
+x86_64 and x86, and `--reset-vector` is refused on arm64 and never emits
 `--stack-top=`'s multiboot stub. So at most one thing ever precedes code.
 The build prints a report line the boot tooling parses:
 
@@ -2393,11 +2510,18 @@ vector must start at. Two forms override that, both to `0`: under
 `--reset-vector` the stage *is* the first byte of the file, so in both cases
 the address to start at is file offset 0. All values are decimal.
 
-`--load-addr=` is **required, validated, and reported — never embedded**:
-x86_64 images are fully RIP-relative and run at any address; arm64 images
-are position-independent modulo 4 KiB, so a non-4096-aligned `--load-addr`
-is refused on arm64 only. Requires `--target=none` (a hosted OS would put
-its syscalls in the blob), an explicit `--arch=x86_64|arm64` (riscv32/xtensa
+`--load-addr=` is **required, validated, and reported**, and embedded only by
+the `--stack-top=` stub below (the x86_64 and x86 multiboot headers and their
+entry addresses): x86_64 images are fully RIP-relative and run at any
+**8-aligned** address, so an x86_64 `--load-addr` that is not a multiple of 8
+is refused — every static is 8-aligned relative to the image start (§10), and
+a loader that places a stub-less image itself must place it 8-aligned too;
+arm64 images are position-independent modulo 4 KiB, so a non-4096-aligned
+`--load-addr` is refused on arm64. Requires `--target=none` (a hosted OS would
+put its syscalls in the blob), an explicit `--arch=x86_64|arm64|arm32|x86`
+(`arm32` and `x86` flat images are position-independent and require `< 2^32`;
+`arm32` supports `--image-header` ARM Linux zImage + VFPv3 `--stack-top=`, and
+`x86` supports 32-bit Multiboot1 + SSE2 `--stack-top=`; `riscv32`/`xtensa`
 already own their raw paths via `--freestanding`). `-g` is refused.
 **`--reset-vector` is the one exception to "required":** it *refuses*
 `--load-addr=` outright and reports `load=0` — see its own section below.
@@ -2425,6 +2549,10 @@ self-sufficient:
   loads a 64-bit GDT, sets RSP and calls the entry function, then `hlt; jmp .`.
   The header carries the load and entry addresses, so
   `qemu-system-x86_64 -kernel` is the whole command line.
+* **arm32** — masks interrupts, enables VFPv3 (CPACR and FPEXC), loads the stack
+  top into `sp`, calls the entry function, then `b .`.
+* **x86** — a multiboot header, then a 32-bit stub that enables SSE, loads `%esp`
+  and calls the entry function, then parks.
 
 **Floating point in a bare image.** Both stubs enable the FP/SIMD unit before
 the entry function runs, so `f32`/`f64` code — and any function the compiler
@@ -2470,9 +2598,11 @@ below:
 | | accepted `--stack-top=` | accepted `--load-addr=` |
 |---|---|---|
 | **arm64** | 16-byte aligned, below 2^32 | 4096-aligned (unchanged by this flag) |
-| **x86_64** | **at most `0x40000000`**, and **at most `0x1000` or at least `0x4008`** | **`0x4000` … below `0x40000000`** |
+| **x86_64** | **16-byte aligned**, **at most `0x40000000`**, and **at most `0x1000` or at least `0x4010`** | **`0x4000` … below `0x40000000`**, a multiple of 8 |
+| **arm32** | 8-byte aligned, below 2^32 | 4-byte aligned, below 2^32 (with or without this flag) |
+| **x86** | 16-byte aligned, below 2^32 | below 2^32 (with or without this flag) |
 
-Both arches additionally refuse a stack top that starts **inside the image**
+All four arches additionally refuse a stack top that starts **inside the image**
 (again, this section's stubs only — `--reset-vector` refuses `--load-addr=`,
 so there is no load address for this rule to be computed from and it is not
 applied there):
@@ -2494,8 +2624,13 @@ may live there. The stack bound is stated on the **first push**, not on the
 pointer: the trampoline's `call` writes the eight bytes below the stack top, so
 `0x1000` is accepted (its push lands at `0xFF8`, under the tables) and `0x4000`
 is refused (its push at `0x3FF8` would overwrite the last page-directory entry,
-which maps the top 2 MiB of the mapped GiB). `0x4008` is the lowest accepted
-value above the tables. Passing `--stack-top=` is what makes the two
+which maps the top 2 MiB of the mapped GiB). `0x4008` is the lowest value whose
+push clears the tables, and `0x4010` the lowest accepted one, because an
+x86_64 stack top must also be **16-byte aligned** (#352, refused otherwise,
+after the range checks so an out-of-range value keeps its own message): the
+stub sets `rsp` to it and then `call`s the entry function, and the ABI wants
+`rsp` a multiple of 16 at a call. Before this rule x86_64 accepted any
+alignment and the entry function started misaligned. Passing `--stack-top=` is what makes the two
 `--load-addr` bounds apply: without it no trampoline is emitted and the image is
 a blob for a loader of your own, which is subject to none of this.
 
@@ -2562,7 +2697,8 @@ Without the flag no byte of the output changes.
 `--image-header` requires all three of:
 
 * `--emit=image` — a flat image is the only thing to prefix.
-* `--arch=arm64` — the header is arm64's Linux `Image` format; x86_64
+* `--arch=arm64` (or `--arch=arm32`, which gets the ARM Linux zImage header, magic
+  `0x016f2818`, instead) — the header is arm64's Linux `Image` format; x86_64
   `--emit=image` already has its own front-of-file forms — the multiboot
   header `--stack-top=` adds, and the stage `--reset-vector` adds — so
   `--image-header` there has nothing to attach to.
@@ -2711,7 +2847,12 @@ in between. Because of that, the geometry differs from every other
   stack top whose first push (the stack grows down, so the first push writes
   the eight bytes *below* the stack top — same convention as the existing
   rule) would land in that wider band is refused: at most `0x1000`, or at
-  least `0x7008`. This bound is checked today, from the flag value alone.
+  least `0x7008` — `0x7010` in practice, because of the next rule. This bound
+  is checked today, from the flag value alone.
+* **`--stack-top=` must be 16-byte aligned (#352)** — the one rule this form
+  shares with the self-boot stub: the stage sets `rsp` to it and `call`s the
+  entry function. It is checked last, so a value the band, ceiling or payload
+  rules refuse keeps their message.
 * **`--stack-top=` also has its own, wider ceiling: `0x100000000` (4 GiB),
   not the existing trampoline's `0x40000000` (1 GiB).** The existing
   self-boot trampoline's identity map is a single GiB; the reset-vector
@@ -3029,9 +3170,9 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5119`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5500`–`5506`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3391`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+`uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
 legacy backend — every argument arrives (measured on this tree). Calling a
 boot service from KernRift code is still not shown working here.
@@ -3157,8 +3298,8 @@ its entry wrongly too, and only the compiled case can notice.
 and this is the one thing in the container that does not relocate.** Everything
 else does: x86_64 code is RIP-relative, arm64 code is position-independent
 modulo 4 KiB and every slice lands on a page boundary, and `--load-addr=` is
-elsewhere documented as validated-and-reported, never embedded. One immediate
-breaks it — the x86_64 self-boot trampoline ends in
+validated and reported, and embedded only by the `--stack-top=` stub. One
+immediate of that stub breaks it — the x86_64 self-boot trampoline ends in
 `movabs $entry,%rax; call *%rax`, and a 32-bit trampoline cannot form a
 RIP-relative reference to a 64-bit target, so that address is baked in from
 `--load-addr` at build time. **Measured:** a slice built at `0x20000000` and
@@ -3281,6 +3422,7 @@ krc --no-coalesce <file.kr>          # disable Briggs/George copy coalescing (de
 krc --coalesce <file.kr>             # ...and its explicit positive form (the default)
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
+krc -w <file.kr>                     # suppress warnings (errors are unaffected)
 krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
@@ -3302,8 +3444,13 @@ krc lc --deprecate <name>            # mark a proposal as deprecated
 krc lc --reject <name>               # revert a proposal to experimental
 krc --emit=ir <file.kr>              # dump the IR per function, not SSA
 krc --version                        # print the compiler version
-krc --help                           # usage info
+krc --help                           # usage info (also -h)
 ```
+
+An option `krc` does not know is an error, and nothing is written; so are an empty argument and a second source file.
+An option without `=` in its name here takes no value. A source file whose name starts with `-` is written `./-name.kr`.
+`kr` refuses an unknown option of its own in the same way, but only before the program's name: the rest belongs to the
+program.
 
 For debugging — `-g` DWARF in gdb, the `--debug` trap table, and the
 `--O0` → `--no-coalesce` → `--legacy` miscompile bisection ladder — see
@@ -3599,36 +3746,33 @@ stack. Big dispatch functions with many mutually exclusive branches
 legitimately allocate slots across branches; the threshold is set high
 enough to let those pass.
 
-### Embedded targets: riscv32 and xtensa
+### 32-bit & embedded targets: arm32, x86, riscv32, and xtensa
 
 On x86_64 and arm64, `--freestanding` only removes the startup glue — the whole
-language is still available. On the 32-bit embedded backends
-(`--arch=riscv32`, `--arch=xtensa`) the *language itself* is a subset, and the
-restrictions are hard compile errors rather than silent miscompiles:
+language is still available. On the 32-bit targets (`--arch=arm32`,
+`--arch=x86`, `--arch=riscv32`, `--arch=xtensa`), the native word size is 4
+bytes (`sizeof(word) == 4`), 64-bit integers (`u64`/`i64`) are legalized into
+`(lo, hi)` 32-bit register pairs via `ir_legalize_i64()`, hardware `f32` works
+on all four targets, and hardware `f64` works on `arm32` (VFPv3-D16), `x86`
+(SSE2), and `riscv32` (RV32D). Remaining restrictions are hard compile errors:
 
-| Construct | riscv32 hosted | riscv32 `--freestanding` | xtensa |
-|---|---|---|---|
-| Arithmetic, control flow, calls, `device` blocks | Yes | Yes | Yes |
-| String literals, `str_len` / `str_eq` | Yes | Yes | Yes |
-| `static` globals, fixed arrays | Yes | Yes | Yes |
-| Structs, `alloc()` | Yes | **No** | **No** |
-| `f16` / `f32` / `f64` | **No** | **No** | **No** |
-| `u64` / `i64` | **No** | **No** | **No** |
-| `exit()`, `syscall_raw` | Yes | **No** | **No** |
+| Construct | `arm32` / `x86` hosted | `riscv32` hosted | `--freestanding` (`arm32`/`x86`/`riscv32`) | `xtensa` |
+|---|---|---|---|---|
+| Arithmetic, control flow, calls, `device` blocks | Yes | Yes | Yes | Yes |
+| `u64` / `i64` (IR legalized) | Yes | Yes | Yes | Yes |
+| Hardware atomics | Yes | Yes (RV32A) | Yes | Yes (`s32c1i`) |
+| Hardware `f32` (incl. `sqrt_f32`) | Yes | Yes (RV32F) | Yes | Yes (LX6 FPU) |
+| Hardware `f64` (incl. `sqrt_f64`) | Yes (VFPv3 / SSE2) | Yes (RV32D) | Yes | **No** |
+| `f16` | **No** | **No** | **No** | **No** |
+| Structs (≤ 4 KiB on stack when freestanding) | Yes | Yes | Yes | Yes |
+| `alloc()`, `exit()`, `syscall_raw` | Yes | Yes | **No** | **No** |
+| `-c` object C struct-by-value ABI | Yes (AAPCS32 / i386 SysV) | Yes (ILP32, #307 closed) | Yes | **No** |
+| `--emit=image` bare-metal flat binary | Yes (zImage / Multiboot1) | — (`--freestanding` raw) | Yes | `--target=esp32` |
 
-```
-error: 64-bit integers not supported on riscv32; use uint32
-error: float (f16/f32/f64) not supported on riscv32 (no hardware FPU)
-error: riscv32: IR op 70 not yet implemented        // IR_ALLOC: struct or alloc()
-```
-
-In a riscv32 object (`-c` / `--emit=obj`), an `extern fn` or `@export` fn
-cannot take or return a struct by value yet: that is a compile error (#307;
-planned for v2.11.2). Pass a pointer to the struct instead.
-
-The 64-bit restriction is the one that bites first when porting existing code,
-because `u64` is the language's integer default (§3). On these targets the word
-is 4 bytes; write `u32` (or `uint32`) everywhere.
+In `-c` / `--emit=obj` objects, `extern fn` and `@export` functions support
+struct-by-value parameters and returns following each platform's 32-bit C ABI
+(RV32 ILP32 **#307 closed**, ARM32 AAPCS32 softfp, x86 i386 SysV with `ret 4`
+sret), verified bidirectionally against `clang` + `ld.lld`.
 
 ### The `fn main() -> uint32` shape
 
@@ -3680,7 +3824,7 @@ fn wait_tx_ready() {
 
 For the ESP32 machine target (`--target=esp32`), its flash-image layout, and its
 IRAM/DRAM budget, see the
-[README](../README.md#embedded-targets-riscv32--xtensa--esp32) and the annotated
+[README](../README.md#32-bit--embedded-targets-arm32--x86--riscv32--xtensa--esp32) and the annotated
 [`examples/esp32/hello.kr`](../examples/esp32/hello.kr).
 
 ---
@@ -3732,11 +3876,18 @@ The compiler emits relocations in the native format of each target:
 **Windows executables need no linker for the built-in import table.** On a
 Windows build that produces an executable (`--target=windows --emit=pe`, and
 the two Windows slices of a fat build), an `extern fn` whose name is one of the
-imports every KernRift PE carries — the kernel32 set (`ExitProcess`,
+imports every x86_64 and ARM64 KernRift PE carries — the kernel32 set (`ExitProcess`,
 `GetStdHandle`, `WriteFile`, `CreateFileA`, `ReadFile`, `CloseHandle`,
-`VirtualAlloc`, `VirtualFree`, ...), the ws2_32 set (`WSAStartup`, `socket`,
-`connect`, `send`, `recv`, `bind`, `listen`, `accept`, `select`, ...) and
-`BCryptGenRandom` — is bound by the Windows loader: each call is an indirect
+`VirtualAlloc`, `VirtualFree`, ..., and for threads `GetCurrentThread`,
+`GetLogicalProcessorInformationEx`, `SetThreadGroupAffinity`,
+`GetThreadGroupAffinity`, `GetCurrentProcessorNumberEx`,
+`GetActiveProcessorCount`, `CreateThread`, `ExitThread`, `SwitchToThread`,
+`TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `ConvertThreadToFiber`,
+`CreateFiber`, `SwitchToFiber`, `DeleteFiber`), the ws2_32 set (`WSAStartup`,
+`socket`, `connect`, `send`, `recv`, `bind`, `listen`, `accept`, `select`,
+...), `BCryptGenRandom`, and `WaitOnAddress`, `WakeByAddressSingle` and
+`WakeByAddressAll` from `api-ms-win-core-synch-l1-2-0.dll` — is bound by the
+Windows loader: each call is an indirect
 call through that import's IAT slot, using the Windows calling convention
 (x86_64: Microsoft x64 — `rcx`/`rdx`/`r8`/`r9`, the rest on the stack above a
 32-byte shadow area; ARM64: AAPCS64, `x0`–`x7` then the stack). Routed imports
@@ -3759,13 +3910,42 @@ error saying it is bound through the IAT. Routing happens only when an
 executable is produced, so `--emit=asm` and `--emit=ir` dumps for
 `--target=windows` show the pre-routing form (a stub body for the extern and
 a direct call to it), while the `.exe` calls through the IAT; `--emit=obj`
-keeps ordinary linker relocations.
+keeps ordinary linker relocations. Every such PE lists kernel32, ws2_32 and
+bcrypt; with `--minimal-imports` it lists ws2_32 and bcrypt only when the image
+calls one of their imports (on x86_64 and ARM64 alike, and per slice in a fat
+build). It lists the synch DLL (`api-ms-win-core-synch-l1-2-0.dll`) only when
+the image calls `WaitOnAddress`, `WakeByAddressSingle` or `WakeByAddressAll`,
+with or without `--minimal-imports`: that API set exists from Windows 8 on, so
+a program that calls one of them does not load on Windows 7, and one that calls
+none of them carries no such dependency. A `--legacy` build counts a call in
+an arm folded away by a compile-time OS branch (for example the ARM64 arm of an
+x86_64 build), because it still emits that arm (#430): the synch DLL, and with
+it the Windows 8 floor, is then listed for a call that can never run; the IR
+backend drops the arm and the import with it.
+A 32-bit x86 PE (`--arch=x86 --emit=pe`) binds no `extern fn`: it imports only
+the kernel32 functions the compiler itself calls, and a called extern is
+refused there, whatever its name (importing `std/win32.kr` is fine as long as
+nothing in it is called).
+
+**macOS executables: ARM64 binds externs from libSystem, at load time.** A
+macOS ARM64 executable built with the default (IR) backend (`--target=macos`
+or `--emit=macho`, `--arch=arm64`) binds every called `extern fn` as an import
+from `/usr/lib/libSystem.B.dylib`: the call goes through a GOT slot that dyld
+fills when the program starts (LC_DYLD_CHAINED_FIXUPS). Any name is accepted
+at compile time — the compiler has no list of what libSystem exports — so a
+name libSystem does not define builds, and dyld refuses to launch the program
+("Symbol not found: _name ... Expected in: /usr/lib/libSystem.B.dylib"). A
+macOS x86_64 executable, and an ARM64 one built with `--legacy`, bind no
+imports at all: a called `extern fn` with no definition is refused there,
+with a hint (use `--emit=obj` and link with the system linker; on ARM64, drop
+`--legacy`). The slices of a fat build bind no imports either.
 
 **What an object file holds.** `static` variables live in a writable data
 section of the object — `.data` in ELF and COFF, `__DATA,__data` in Mach-O —
 reached through relocations, so a linked program can read and write them.
-Zero-initialised statics are stored as zero bytes there too (there is no
-`.bss`). Every `@export` function is an external symbol in all three formats;
+Zero-initialised statics go to the zero-fill section instead — `.bss` in ELF
+and COFF, `__DATA,__bss` in Mach-O — which takes no bytes in the object file
+(#401). Every `@export` function is an external symbol in all three formats;
 the others are local (riscv32 objects export every function). String literals
 stay in the code section.
 
@@ -3781,9 +3961,11 @@ members, 9–16 bytes of integer members, or larger than 16 bytes.
 Not yet: structs mixing `f64` and integer members in one 16-byte struct, `f64`
 HFAs of 3–4 members on arm64, and any struct with `f32`/`f16` members or
 alignment padding. Pass those by pointer; tracked as #315–#320, which will
-refuse the non-C-compatible ones at compile time. In a riscv32 object, an
-`extern fn` or `@export` function cannot take or return a struct by value yet
-(a compile error; #307, planned for v2.11.2): pass a pointer.
+refuse the non-C-compatible ones at compile time. In 32-bit objects
+(`riscv32` ILP32 **#307 closed**, `arm32` AAPCS32 softfp, `x86` i386 SysV with
+`ret 4` sret), `extern fn` and `@export` struct-by-value parameters and returns
+follow each platform's 32-bit C ABI (verified bidirectionally against `clang` +
+`ld.lld`).
 
 `extern fn` names shadow built-ins: if you declare `extern fn write(...)`,
 calls to `write` resolve to the libc symbol instead of the `write` syscall
@@ -3809,7 +3991,7 @@ fn main() {
 
 ## 25. Binary formats
 
-All twelve `--emit=` modes, and the two formats that are reached by other flags:
+All fourteen `--emit=` modes, and the two formats that are reached by other flags:
 
 | Format | Produced by | Use |
 |---|---|---|
@@ -3821,6 +4003,8 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | Mach-O | `--emit=macho` | macOS executable (x86_64 or arm64) |
 | PE | `--emit=pe` | Windows `.exe` |
 | Android PIE ELF | `--emit=android` | Android ARM64 (default) or x86_64 (`--arch=x86_64`) |
+| ELF shared library | `--emit=so` | A dynamic `.so` (x86_64, arm64, arm32 or x86; Linux or Android) exporting every `@export` fn; see below |
+| Android APK | `--emit=apk` | A signed, installable Android package; see below |
 | Loadable kernel module | `--emit=lkm` | Linux `.ko`, x86_64 only; every function starts with `endbr64` for IBT kernels — see [LKM.md](LKM.md) |
 | Assembly listing | `--emit=asm` | Human-readable disassembly with labels |
 | IR dump | `--emit=ir` | Text on **stdout**; no file is written |
@@ -3828,6 +4012,104 @@ All twelve `--emit=` modes, and the two formats that are reached by other flags:
 | UEFI application | `--emit=uefi` | PE32+ image firmware loads and enters — needs `--target=none` |
 | Fat boot image | `--emit=fatimage` | ONE file, several boot paths (x86_64 multiboot + UEFI, arm64 `Image`) — needs `--target=none` and `--arch=x86_64,arm64` |
 | ESP32 flash image | `--arch=xtensa --freestanding --target=esp32` | Not an `--emit=` mode: the machine target selects it |
+
+### `--emit=so` and `--emit=apk`
+
+`--emit=so` writes a dynamic ELF shared library (`ET_DYN`). Every `@export` function is a dynamic symbol; each
+`extern fn` it calls is bound by the dynamic linker through a GOT slot (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT` /
+`R_ARM_GLOB_DAT` / `R_386_GLOB_DAT`) and an indirect stub. `DT_NEEDED` names libc; on Android only the libraries the code references (libdl,
+libandroid, liblog).
+
+`--emit=apk` writes a complete, signed, installable Android APK: a binary AXML manifest, the program as
+`lib/<abi>/libmain.so` (`x86_64`, `arm64-v8a`, `armeabi-v7a` or `x86`), a 16 KiB-aligned ZIP and an APK signature scheme v2 block (ECDSA P-256 over a self-signed
+X.509v3 certificate). Its options:
+
+| Flag | Effect | Default |
+|---|---|---|
+| `--apk-pkg=<name>` | The package name: two or more parts joined by dots, each a letter followed by letters, digits or `_`, at most 127 characters. Another name is an error: no device would install the APK | `org.heniokhos.app` |
+| `--apk-label=<text>` | The app label, in UTF-8 (at most 32767 UTF-16 units) | `KernRiftApp` |
+| `--apk-label-file=<file>` | The label from a file: one line of UTF-8 | |
+| `--apk-version-name=<text>` | `versionName`, at most 32767 UTF-16 units | `1.0` |
+| `--apk-version-code=<n>` | `versionCode`, decimal, 1 to 2147483647 | `1` |
+| `--apk-min-sdk=<n>` | `minSdkVersion`, decimal, 1 to 2147483647; below 24 also turns on v1 signing, below 23 native libraries are extracted at install | `24` |
+| `--apk-v1` | Also sign with the v1 (JAR / PKCS#7) scheme, for Android before 7.0 | off |
+| `--apk-key=<file>` | The P-256 private key: 32 raw bytes or 64 hex characters | your own key, see below |
+| `--apk-cert=<file>` | The certificate to sign with, in DER form; it must belong to the key. See below | one made from the key |
+| `--apk-keygen=<file>` | Make a new key file, print the SHA-256 of its certificate and stop. An existing file is never overwritten | |
+| `--apk-key-info=<file>` | Check a key file, print the SHA-256 of its certificate and stop | |
+| `--apk-icon=<png>` | `res/drawable/icon.png` plus a `resources.arsc` naming it | none |
+| `--apk-perm=<name>` | A `uses-permission`; a name without a `.` gets `android.permission.` in front; at most 32767 UTF-16 units. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-asset=<host path>:<apk path>` | Bundle a file of 1 to 16777216 bytes (DEFLATE-compressed when smaller). The path in the APK is at most 65489 bytes, and not one the APK has already. Repeatable, at most 16 (a 17th is an error) | none |
+| `--apk-fat` | Two slices: arm64-v8a and x86_64 (without it: the one `--arch` selects, x86_64 by default) | off |
+| `--apk-fat-arm32` | Three slices: arm64-v8a, x86_64 and armeabi-v7a | off |
+| `--apk-fat-all` | Four slices: arm64-v8a, x86_64, armeabi-v7a and x86 | off |
+| `--apk-backup-exclude=<path>` | Keep this file or directory out of Android's backup; the path is relative to the app's `files/`. Repeatable, at most 8. See below | none |
+| `--apk-backup-secret=<path>` | Back this file up only in encrypted form; the path is relative to the app's data directory, and outside `files/`. One | none |
+| `--apk-backup-secret-transfer` | The secret also goes along when the user moves from one device to another directly; needs `--apk-backup-secret` | off |
+| `--apk-media-service` | Add a `classes.dex` (Dalvik v035, built by krc) declaring a foreground `mediaPlayback` service, a `MediaSession.Callback` and an audio-noisy / focus receiver that forward to native code, plus the permissions they need | off |
+
+On Windows, the text that goes into the APK is read from the UTF-16 command line, so every letter arrives. A file path
+is not: it goes through the ANSI code page, where a letter the page lacks becomes another one, so `krc` can read another
+file than the one you named. Use paths of ASCII letters there. When a letter turned into a quote or a blank, the
+arguments are no longer the ones you wrote, and `krc` stops.
+
+**The signing key** is the app's identity: you need the same key for every update, and whoever has it can publish one.
+Without `--apk-key`, `krc` signs with a key of your own, which it makes on the first `--emit=apk` and keeps for all your
+projects in `$XDG_CONFIG_HOME/kernrift/apk-signing.key` (`~/.config/kernrift/apk-signing.key` when that variable is not
+set, `%APPDATA%\KernRift\apk-signing.key` on Windows), readable only by you. 32-bit Windows and riscv32 builds of `krc` cannot
+make a key; make it elsewhere. Every such build prints the key's path and
+its certificate's SHA-256. **Back the file up**, and never commit it to a repository. When the environment variable `CI`
+is set, `krc` uses an existing key but does not make one, since a build server would make a different one on every run:
+make a key with `--apk-keygen`, store it as a secret and pass it with `--apk-key`.
+
+Up to v2.12.0, APKs built without `--apk-key` were signed with a private key that is part of the published source. Anyone
+can sign an update to such an app. Publish it again with your own key: Android refuses to install that over the old app,
+so its users must uninstall the old one first, which deletes its data. (You can still update it as it is, with that
+public key and `--apk-cert` as below, but so can anyone else.) `krc` warns when it is given that key.
+
+**Updating an app.** Android installs an update only if it carries the same certificate as the installed app, byte for
+byte: the same key is not enough. `krc` makes the certificate from the key alone, so as long as you keep the key, every
+APK you build with it can update the previous one, whatever its label, version or package name. Up to v2.12.0 the
+certificate also contained the label. To go on updating an app published with one of those versions, take its
+certificate out of the old APK once and pass it on every build:
+
+```bash
+unzip -p old.apk META-INF/CERT.EC | openssl pkcs7 -inform DER -print_certs | openssl x509 -outform DER -out app.der
+krc --emit=apk --apk-key=my.key --apk-cert=app.der ... app.kr -o new.apk
+```
+
+An APK without v1 signing has no `CERT.EC`, and `openssl` cannot read the certificate of an app whose label was cut
+inside a letter. `apksigner`, from Android's build tools, prints it in both cases:
+
+```bash
+apksigner verify --print-certs-pem old.apk | sed -n '/BEGIN/,/END/p' | grep -v CERTIFICATE | base64 -d > app.der
+```
+
+**Android's backup.** Unless the user turns it off, Android copies an app's data to the user's Google account and, when they
+change phones, to the new one. Without options, an APK made by `krc` leaves that as it is: everything except the cache and
+`no_backup/`, encrypted or not. Any of the three options above writes rules into the APK:
+
+```bash
+krc --emit=apk --apk-backup-exclude=downloads --apk-backup-secret=private/login.key --apk-backup-secret-transfer app.kr -o app.apk
+```
+
+- **Only `files/`, without the excluded paths, and the secret are backed up then.** Databases, shared preferences and files
+  on external storage are not any more.
+- The secret goes into a cloud backup only when that is encrypted with the user's screen lock. On Android 9 to 11 an
+  unencrypted backup leaves the secret out. From Android 12 on the app has no cloud backup at all without encryption. Android
+  6 to 8.1 cannot tell the difference, so the secret is never backed up there.
+- Android 5 knows no such rules: `adb backup` copies everything there, `no_backup/` included.
+- A secret in `files/` would be backed up like the rest of it, and one in `no_backup/`, `cache/`, `code_cache/` or `lib/`
+  never, so both are errors: give it a directory of its own in the data directory. `databases` and `shared_prefs` as a
+  whole are errors too, since Android does not back them up by this rule; a file in them is fine.
+- A path is at most 200 printable ASCII characters, without `<`, `>`, `&`, `"`, `'`, `\` and `..`. There are no wildcards:
+  Android would look for a file named `*.apk`, so a `*` is an error.
+- The rules are in `res/xml/backup.xml`, `res/xml-v28/backup.xml` and `res/xml/extraction.xml`. A phone maker's own transfer
+  app may not follow them. A transfer to another platform (Android 17) takes nothing.
+
+Signatures use the deterministic nonce of RFC 6979, so the same input gives the same APK.
+
+`std/android.kr` gives the NativeActivity / ANativeWindow ABI an APK's native code uses.
 
 ### `--emit=arxmod` and its three flags
 
@@ -3884,6 +4166,29 @@ reason about register allocation, interoperate with C, or write
 | Linux   | `rdi rsi rdx rcx r8 r9` (then stack) | `rax`  | `rbx rbp r12 r13 r14 r15 rsp`   | 16                  |
 | macOS   | same (System V)                     | `rax`  | same                            | 16                  |
 | Windows | `rcx rdx r8 r9` (then stack, +32 shadow) | `rax` | `rbx rbp rdi rsi rsp r12..r15 xmm6..xmm15` | 16 |
+
+The Windows row is the platform ABI, used for every call to a Win32 import.
+**Calls between KernRift functions on Windows x64 follow the backend's own
+convention** (#342; measured, not a choice made per program):
+
+| Windows x64, KernRift → KernRift | Arg regs | Return | Stack args |
+|---|---|---|---|
+| IR backend (the default) | `rdi rsi rdx rcx r8 r9` | `rax` | at `[rsp]`, `[rsp+8]` … at the call, no shadow space |
+| `--legacy` and `-c` | `rcx rdx r8 r9` | `rax` | after 32 bytes of shadow space, as Win64 |
+
+So a KernRift function compiled by the IR backend is **not Win64-callable**:
+Windows passes the first argument in `rcx` and it expects it in `rdi`.
+**The callback rule:** a KernRift function handed to Windows as a callback on
+x64 — a thread start routine, a fiber start routine, a window procedure, any
+function Windows calls — goes through a `@naked` thunk that moves the argument
+(`mov rdi, rcx`) and `jmp`s to the KernRift function, keeping RSP at its entry
+value; and that function never returns to Windows (it ends a thread with
+`ExitThread`, a fiber with `SwitchToFiber`), because with either backend it
+does not preserve `rsi`, `rdi` or `xmm6`–`xmm15` (#160). On Windows arm64 the
+first argument is `x0` for both ABIs, so the function can be passed directly;
+the no-return rule still applies. `std/thread.kr` and `std/fiber.kr` follow
+this rule: on x64 their start routines are the thunks `_kr_thr_win_start` and
+`_kr_fib_win_start`; a thread ends in `ExitThread`, a fiber in `fib_exit`.
 
 - The table gives each platform's ABI. KernRift's own code does **not**
   preserve `rsi`, `rdi` or `xmm6`–`xmm15` on Windows (#160); an inline-asm
@@ -3988,6 +4293,17 @@ number used by each builtin on each supported (OS × arch) target.
 Useful when reading `--emit=asm` output, stepping through with a
 debugger, or writing portable code that uses `syscall_raw`.
 
+**Process exit.** On every hosted Linux and Android arch, `exit(code)`,
+a return from `main` (its implicit exit) and a `--debug` trap (status 1)
+end the WHOLE process — `exit_group` — whatever other threads are running.
+The same holds inside a `--emit=so` library: its `exit()` ends the host
+process, as bionic's and glibc's `exit` do. riscv32 has no `--debug`
+traps. `syscall_raw` is never remapped: the number you pass is the syscall
+made, so `syscall_raw` with Linux's `exit` number (60 x86_64, 93 arm64 and
+riscv32) ends only the calling thread — the threads library relies on it.
+Its RESULT is −errno on failure on macOS too, where the kernel itself reports
+a positive errno and the carry flag; a trap typed in inline `asm` stays raw.
+
 ### Linux x86_64
 
 | Builtin    | nr  | C name          |
@@ -4018,7 +4334,7 @@ Example: `getpid` is syscall 39 — `uint64 pid = syscall_raw(39, 0, 0, 0, 0, 0,
 |------------|-----|
 | `write`    | 64  |
 | `read`     | 63  |
-| `exit`     | 93  |
+| `exit`     | 94 (`exit_group`) |
 | `alloc`    | 222 (`mmap`)  |
 | `dealloc`  | 215 (`munmap`) |
 | `file_open`| 56  (`openat`) |
@@ -4089,15 +4405,38 @@ compile error naming its `file:line:col`. One inside the not-taken arm of a
 literal `if get_target_os() != 2 { ... }` is never lowered for Windows and
 compiles (the `--legacy` backend does not prune such arms and refuses it).
 
+The threads library (`std/thread.kr`, `std/fiber.kr` and `std/sync.kr` on
+them) runs on Windows x64 and arm64 through `CreateThread`, one TLS index,
+`WaitOnAddress` and OS fibers (the provider W of `std/thread.kr`'s header):
+
+- A program that parks — any `std/sync.kr` primitive, or the pool — needs
+  Windows 8 or later (`WaitOnAddress` lives in
+  `api-ms-win-core-synch-l1-2-0.dll`).
+- Windows allocates every thread's and every fiber's stack: `stack_bytes`
+  (2 MiB when 0) is committed, and a caller-provided stack is accepted and not
+  used. KernRift emits no stack probes, so only the committed part is safe.
+- The library is IR-only on Windows: `--legacy` is refused at `std/ctx.kr`'s
+  `@naked` functions (#143).
+- `thr_join` gives back all 64 bits of a thread's result, returned or passed
+  to `thr_exit(rc)`. The process exit code is 32 bits: when the last thread
+  ends through `thr_exit(rc)`, the process ends with the low 32 bits of `rc`,
+  and an exit code of 259 (`STILL_ACTIVE`) reads as "still running" to
+  anything that asks Windows for it.
+- A thread's affinity calls on its own handle (`thr_self()`) act on the
+  calling thread, even before `thr_spawn` has returned in the parent.
+- If `TlsAlloc` fails, the library runs serially for the whole process
+  (`thr_spawn` returns 0, the pool runs every job inline).
+
 ## Appendix C. `--emit=obj` section layout
 
 A relocatable object file (`.o` on Linux/macOS, `.obj` on Windows) produced
 by `--emit=obj` contains the minimum set of sections the platform linker
-needs. No `.rodata` and no `.bss`: string literals are placed at the end of
-`.text` and referenced PC-relatively; `static` variables (zero-initialised ones
-included, as zero bytes) live in a writable data section and are reached through
-relocations (v2.11.1: they used to sit in `.text`, so a write faulted, #294 #149
-#301).
+needs. No `.rodata`: string literals are placed at the end of `.text` and
+referenced PC-relatively. `static` variables live in a writable data section
+(`.data`; Mach-O `__DATA,__data`) and are reached through relocations (v2.12.0:
+they used to sit in `.text`, so a write faulted, #294 #149 #301); zero-initialised
+ones go to the zero-fill section (`.bss`; Mach-O `__DATA,__bss`), with no file
+bytes (#401). An object with no zero static has no zero-fill section.
 
 ### Linux x86_64 / arm64 (ELF)
 
@@ -4142,6 +4481,9 @@ or more past that symbol gets its own local label: `_krd<offset>` every 4 MiB
 of `__data` that is referenced, `_krt<offset>` at a far `__text` target.
 
 ### Windows x86_64 / arm64 (COFF `.obj`)
+
+There is no COFF writer for `--arch=x86`: `--emit=obj` with `--target=windows`
+is refused there (an ELF object or a PE32 executable can be built).
 
 A `.text` section, then `.pdata` and `.xdata` (each function's unwind record,
 with relocations against `.text`) when the module has any function, then a

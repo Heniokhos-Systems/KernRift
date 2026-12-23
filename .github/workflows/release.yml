@@ -45,7 +45,7 @@ jobs:
           mv build/krc2.stable build/krc2
           chmod +x build/krc2
 
-      # The release guard (v2.11.1, #199 review). During a release train the
+      # The release guard (#199 review). During a release train the
       # CHANGELOG opens with `## vX.Y.Z (unreleased)` and the suite's
       # version_*_matches_changelog rows accept that while the binaries still
       # report the previous version. A tag must not ship in that state: no
@@ -184,6 +184,58 @@ jobs:
             dist/SHA256SUMS
           generate_release_notes: true
 
+  brew-test:
+    # Installs the formula update-packaging is about to publish, on a real macOS Homebrew, and runs its
+    # `test do` block (krc compiles a program that imports std/, `krc --version` and `kr --version` -- the
+    # kr.sh wrapper finding kr-bin beside it). update-packaging needs this job, so a formula that does not
+    # install never reaches main, the tap or the AUR. Current Homebrew refuses to install a formula from a
+    # bare path, so it goes through a throwaway local tap.
+    # Both macOS architectures: macos-latest is arm64 (the formula's on_arm branch), macos-26-intel x86_64
+    # (on_intel). The formula's on_linux branches are not installed here; the .deb / AUR rows and
+    # aur.yml cover the Linux packages.
+    name: Homebrew install + test of the generated formula (${{ matrix.runner }})
+    needs: build-release
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    # a hung download or a prompt fails the job instead of holding it for GitHub's 6 h default
+    timeout-minutes: 45
+    # read-only: this job only installs and tests; nothing it runs can push
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        timeout-minutes: 10
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Generate the formula from the published release
+        timeout-minutes: 5
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          bash scripts/update-packaging.sh "$VERSION"
+      - name: brew install + brew test
+        timeout-minutes: 30
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git kernrift-ci/local
+          TAP="$(brew --repository)/Library/Taps/kernrift-ci/homebrew-local"
+          cp packaging/homebrew/kernrift.rb "$TAP/Formula/kernrift.rb"
+          brew install --formula kernrift-ci/local/kernrift
+          brew test kernrift-ci/local/kernrift
+          BIN="$(brew --prefix)/bin"
+          ls -l "$BIN/krc" "$BIN/kr" "$BIN/kr-bin"
+          for b in krc kr kr-bin; do
+            [ -x "$BIN/$b" ] || { echo "FAIL: $BIN/$b is not executable"; exit 1; }
+          done
+          grep -q bash <<< "$(head -1 "$BIN/kr")" || { echo "FAIL: bin/kr is not the kr.sh wrapper"; exit 1; }
+
   update-packaging:
     # AUR, Homebrew and Scoop manifests are hand-maintained files in this repo,
     # and every one of them pins both a version and the SHA256 of the published
@@ -195,7 +247,8 @@ jobs:
     # the manifests from the release's own SHA256SUMS, and commits the result
     # to main.
     name: Update packaging manifests
-    needs: build-release
+    # brew-test must pass first: the steps below commit the manifests and publish the formula and PKGBUILD.
+    needs: [build-release, brew-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,6 +280,7 @@ jobs:
             printf "\turl = %s\n" "$url"
             for a in "${arch[@]}"; do printf "\tarch = %s\n" "$a"; done
             for l in "${license[@]}"; do printf "\tlicense = %s\n" "$l"; done
+            for d in "${depends[@]}"; do printf "\tdepends = %s\n" "$d"; done
             for pr in "${provides[@]}"; do printf "\tprovides = %s\n" "$pr"; done
             for o in "${options[@]}"; do printf "\toptions = %s\n" "$o"; done
             for x in "${source_x86_64[@]}"; do printf "\tsource_x86_64 = %s\n" "$x"; done
@@ -243,6 +297,7 @@ jobs:
           echo "OK: .SRCINFO in sync"
 
       - name: Commit and push
+        id: manifests
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if git diff --quiet -- packaging/ bucket/; then
@@ -266,7 +321,10 @@ jobs:
       # 2.8.32, i.e. two releases behind, which is what `brew install` and
       # `yay -S` were actually serving. Scoop is unaffected: this repo IS the
       # bucket. Both steps are gated on their secret so a fork or an
-      # unconfigured repo skips them cleanly instead of failing the release.
+      # unconfigured repo skips them instead of failing the release. The skip is
+      # a ::warning:: annotation and a job-summary line with the manual step: it
+      # used to be a line in this step's own log, and v2.12.0 was published
+      # with both channels left on 2.11.0 and every step green (#455).
 
       - name: Publish formula to the Homebrew tap
         env:
@@ -274,8 +332,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${TAP_TOKEN:-}" ]; then
-            echo "TAP_TOKEN not configured — skipping Homebrew tap publish."
-            echo "The formula in packaging/homebrew/ is updated; the tap is not."
+            V="${GITHUB_REF_NAME#v}"
+            MSG="The Homebrew tap was NOT updated to $V: the TAP_TOKEN secret is not set. By hand: copy packaging/homebrew/kernrift.rb from main to Formula/kernrift.rb in Heniokhos-Systems/homebrew-kernrift, commit and push."
+            echo "::warning title=Homebrew not published::$MSG"
+            echo "- :warning: **Homebrew not published.** $MSG" >> "$GITHUB_STEP_SUMMARY"
             echo "To enable: a PAT with write access to Heniokhos-Systems/homebrew-kernrift, then"
             echo "  gh secret set TAP_TOKEN --repo Heniokhos-Systems/KernRift"
             exit 0
@@ -292,14 +352,18 @@ jobs:
           git commit -m "kernrift $VERSION"
           git push origin HEAD:main
 
+      # Runs after a failed Homebrew publish too: one channel must not keep the other back. The job stays red.
       - name: Publish PKGBUILD to the AUR
+        if: ${{ !cancelled() && steps.manifests.outcome == 'success' }}
         env:
           AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${AUR_SSH_KEY:-}" ]; then
-            echo "AUR_SSH_KEY not configured — skipping AUR publish."
-            echo "packaging/aur/ is updated in this repo; the AUR is not."
+            V="${GITHUB_REF_NAME#v}"
+            MSG="The AUR package was NOT updated to $V: the AUR_SSH_KEY secret is not set. By hand: copy packaging/aur/PKGBUILD and packaging/aur/.SRCINFO from main to a clone of ssh://aur@aur.archlinux.org/kernrift.git, commit and push to master."
+            echo "::warning title=AUR not published::$MSG"
+            echo "- :warning: **AUR not published.** $MSG" >> "$GITHUB_STEP_SUMMARY"
             echo "To enable: the private half of the key registered with the AUR account, then"
             echo "  gh secret set AUR_SSH_KEY --repo Heniokhos-Systems/KernRift < ~/.ssh/<key>"
             exit 0
@@ -465,15 +529,15 @@ jobs:
           git config --global user.name  "kernrift-release-bot"
 
           USER=$(gh api user --jq .login)
-          # Ensure the fork exists under the token holder's account.
+          # Ensure the fork exists and sync it server-side BEFORE cloning.
+          # Server-side `gh repo sync` brings upstream `.github/workflows/*` changes
+          # into the fork without needing the `workflow` PAT scope on `git push`.
           gh repo fork microsoft/winget-pkgs --clone=false --remote=false >/dev/null 2>&1 || true
+          gh repo sync "$USER/winget-pkgs" --branch master --force
 
           cd "$WORK"
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/$USER/winget-pkgs.git" fork
+          git clone --depth 1 --branch master "https://x-access-token:${GH_TOKEN}@github.com/$USER/winget-pkgs.git" fork
           cd fork
-          git remote add upstream https://github.com/microsoft/winget-pkgs.git
-          git fetch --depth 1 upstream master
-          git reset --hard upstream/master
 
           BRANCH="Pantelis23.KernRift-$VERSION"
           git checkout -b "$BRANCH"
@@ -481,7 +545,7 @@ jobs:
           cp "$MDIR"/*.yaml "manifests/p/Pantelis23/KernRift/$VERSION/"
           git add "manifests/p/Pantelis23/KernRift/$VERSION"
           git commit -m "New version: Pantelis23.KernRift $VERSION"
-          git push --force-with-lease origin "$BRANCH"
+          git push --force origin "$BRANCH"
 
           gh pr create \
             --repo microsoft/winget-pkgs \

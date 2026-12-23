@@ -1,0 +1,284 @@
+// FT-L1 #439 step 7 Windows rows (x86_64, under Wine on Linux; natively on the
+// laptop through tests/windows/native_exec.sh). argv[1]:
+//   query   threads_hybrid_query_windows_wine: prints
+//           `hybrid=<0|1> perf=<n> eff=<n> agree=<k>/<cpus>`. The oracle pins the
+//           caller to each CPU in turn (thr_set_affinity, dense numbering) and
+//           reads CPUID there: with the hybrid flag (leaf 7 EDX bit 15) the CPU's
+//           leaf-0x1A type, else UNIFORM; agree counts the CPUs whose
+//           EfficiencyClass type equals it. Exit 0 iff agree = cpus, on a
+//           hybrid machine perf + eff = cpus, and thr_cpu_count() = cpus (else
+//           4). The row accepts hybrid=0 (Wine on a uniform machine); on the
+//           hybrid laptop G-WIN additionally needs hybrid=1 with nonzero perf
+//           and eff, and that is a MANUAL check of the native run's log (spec
+//           section 6, Q3): neither this program nor tests/windows/
+//           native_judge.py enforces it.
+//   pin     threads_affinity_pin_each_cpu_windows_wine: every CPU in turn:
+//           thr_set_affinity(0, {i}) = 0, thr_current_cpu() reaches i (bounded),
+//           thr_get_affinity(0) = exactly {i}; a two-group or empty mask is
+//           THR_EINVAL; the original mask restored. 42. (A handle's affinity is
+//           mode handle's.)
+//   spawnon threads_spawn_on_windows_wine (provider W, FT-L2): for each mapped
+//           CPU c, thr_spawn_on(f, c, 0, 0, {c}); the caller overwrites its mask
+//           buffer at once. In the thread, thr_affinity_status(own handle) is not
+//           PENDING when f runs, and is 0; thr_current_cpu() reaches c
+//           (bounded). thr_affinity_status before the join is 0 and the join
+//           gives f's result (c + 1000). Prints `spawnon=ok cpus=<n>`, 42.
+//           40 = thr_spawn_on returned 0; 41 = PENDING inside the thread;
+//           43 = a status other than 0; 44 = c not reached; 45 = a wrong result.
+//   handle  threads_win_affinity_handle_wine (provider W, FT-L2): a worker
+//           parks; for each mapped CPU c, thr_set_affinity(h, {c}) = 0 and
+//           thr_get_affinity(h) = exactly {c}, and main's own mask is
+//           unchanged. Then the worker is released and exits; once
+//           WaitForSingleObject (declared here, unprefixed) has seen it end,
+//           both calls on h are THR_EINVAL; then thr_join. Prints
+//           `handle=ok cpus=<n>`, 42. 70 = the spawn returned 0; 71 = set on h
+//           failed; 72 = get on h is not {c}; 73 = main's mask changed;
+//           74 = the wait failed; 75 = set after the exit is not THR_EINVAL;
+//           76 = get after the exit is not THR_EINVAL; 77 = main's mask read failed.
+//   own     threads_win_affinity_own_handle_wine (provider W, FT-L2): a
+//           worker's first act is thr_get_affinity(thr_self()) and then
+//           thr_set_affinity(thr_self()) with that mask, both 0 even before
+//           thr_spawn has stored the thread's HANDLE (the parent may not have
+//           returned yet); then it flags main and parks for good, and main
+//           exits without a join (no thread is in ExitThread, #593). Prints
+//           `own=ok`, 42. 80 = the spawn returned 0; 81 = get on its own handle
+//           failed; 82 = set on its own handle failed.
+//   fail    threads_topo_fail_fallback_windows_wine: _kr_thr_test_sysfs_root
+//           set before any query, so the topology call counts as failed: the
+//           no-provider answers, consistent with thr_cpu_count() = 1 (counts of
+//           ALL / UNKNOWN 1, the other kinds 0, CPU 0 UNKNOWN, hybrid 0, the
+//           core mask {0}, set/get affinity THR_ENOSYS with the buffer
+//           untouched, current CPU all ones, nothing mapped). 42.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+extern fn WaitForSingleObject(u64 h, u64 ms) -> u64
+
+static u64[16] m
+static u64[16] orig
+static u64[16] got
+static u64[8] ran
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn same(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 16 {
+        if load64(a + i * 8) != load64(b + i * 8) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn reach(u64 c) -> u64 {
+    u64 k = 0
+    while k < 100000 {
+        if thr_current_cpu() == c { return 1 }
+        k = k + 1
+    }
+    return 0
+}
+
+fn oracle() -> u64 {
+    if _kr_thr_cpuid(0, 0, 0) < 0x1A { return THR_CORE_UNIFORM }
+    if ((_kr_thr_cpuid(7, 0, 3) >> 15) & 1) == 0 { return THR_CORE_UNIFORM }
+    return _kr_thr_cpuid_core_type(_kr_thr_cpuid(0x1A, 0, 0))
+}
+
+fn query() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(10) }
+    if thr_get_affinity(0, orig, 128) != 0 { exit(11) }
+    u64 agree = 0
+    u64 i = 0
+    while i < n {
+        one(i)
+        if thr_set_affinity(0, m, 128) == 0 && reach(i) != 0 {
+            if oracle() == thr_core_type(i) { agree = agree + 1 }
+        }
+        i = i + 1
+    }
+    thr_set_affinity(0, orig, 128)
+    u64 h = thr_hybrid()
+    u64 p = thr_core_count(THR_CORE_PERF)
+    u64 e = thr_core_count(THR_CORE_EFF)
+    print_str("hybrid=")
+    print(h)
+    print_str(" perf=")
+    print(p)
+    print_str(" eff=")
+    print(e)
+    print_str(" agree=")
+    print(agree)
+    print_str("/")
+    print(n)
+    println_str("")
+    if agree != n { exit(1) }
+    if h != 0 && p + e != n { exit(2) }
+    if thr_cpu_count() != n { exit(4) }
+    exit(0)
+}
+
+fn pin() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(20) }
+    if thr_get_affinity(0, orig, 128) != 0 { exit(21) }
+    u64 i = 0
+    while i < n {
+        one(i)
+        if thr_set_affinity(0, m, 128) != 0 { exit(22) }
+        if reach(i) == 0 { exit(23) }
+        if thr_get_affinity(0, got, 128) != 0 { exit(24) }
+        if same(got, m) == 0 { exit(25) }
+        i = i + 1
+    }
+    memset(m, 0, 128)
+    if thr_set_affinity(0, m, 128) != THR_EINVAL { exit(26) }
+    // a CPU of another group (multi-group machines only): THR_EINVAL
+    u64 j = 1
+    while j < n {
+        if (load64(_kr_thr_topo_vals + j * 8) & 0xFFFF) != (load64(_kr_thr_topo_vals) & 0xFFFF) {
+            store64(m + (j / 64) * 8, load64(m + (j / 64) * 8) | (1 << (j % 64)))
+            if thr_set_affinity(0, m, 128) != THR_EINVAL { exit(28) }
+            j = n
+        }
+        j = j + 1
+    }
+    if thr_set_affinity(0, orig, 128) != 0 { exit(29) }
+    if thr_get_affinity(0, got, 128) != 0 || same(got, orig) == 0 { exit(30) }
+    exit(42)
+}
+
+// spawnon's thread body: ran[0] = 1 if the status was PENDING when it ran,
+// ran[1] = the status, ran[2] = 1 once thr_current_cpu() reached c.
+fn pinned(u64 c) -> u64 {
+    u64 st = thr_affinity_status(thr_self())
+    if st == THR_AFF_PENDING { store64(ran, 1) }
+    store64(ran + 8, st)
+    store64(ran + 16, reach(c))
+    return c + 1000
+}
+
+fn spawnon() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(40) }
+    u64 c = 0
+    while c < n {
+        memset(ran, 0, 64)
+        one(c)
+        u64 h = thr_spawn_on(fn_addr("pinned"), c, 0, 0, m, 128)
+        if h == 0 { exit(40) }
+        memset(m, 0xFF, 128)                  // the caller's buffer is free at once (the mask was copied)
+        u64 st = 0
+        u64 k = 0
+        loop {
+            st = thr_affinity_status(h)
+            if st != THR_AFF_PENDING || k > 1000000 { break }
+            thr_yield()
+            k = k + 1
+        }
+        u64 r = thr_join(h)
+        if load64(ran) != 0 { exit(41) }
+        if st != 0 || load64(ran + 8) != 0 { exit(43) }
+        if load64(ran + 16) == 0 { exit(44) }
+        if r != c + 1000 { exit(45) }
+        c = c + 1
+    }
+    print_str("spawnon=ok cpus=")
+    print(n)
+    println_str("")
+    exit(42)
+}
+
+static u64[1] hold
+
+fn parked(u64 x) -> u64 {
+    while atomic_load(hold) == 0 { thr_park(hold, 0) }
+    return 7
+}
+
+fn handle() {
+    u64 n = thr_core_count(THR_CORE_ALL)
+    if n == 0 { exit(70) }
+    if thr_get_affinity(0, orig, 128) != 0 { exit(77) }
+    u64 h = thr_spawn(fn_addr("parked"), 0, 0, 0)
+    if h == 0 { exit(70) }
+    u64 c = 0
+    while c < n {
+        one(c)
+        if thr_set_affinity(h, m, 128) != 0 { exit(71) }
+        if thr_get_affinity(h, got, 128) != 0 || same(got, m) == 0 { exit(72) }
+        if thr_get_affinity(0, got, 128) != 0 || same(got, orig) == 0 { exit(73) }
+        c = c + 1
+    }
+    atomic_store(hold, 1)
+    thr_wake(hold, 1)
+    if get_target_os() == 2 {
+        if (WaitForSingleObject(load64(h + 8), 0xFFFFFFFF) & 0xFFFFFFFF) != 0 { exit(74) }
+    }
+    one(0)
+    if thr_set_affinity(h, m, 128) != THR_EINVAL { exit(75) }
+    if thr_get_affinity(h, got, 128) != THR_EINVAL { exit(76) }
+    thr_join(h)
+    print_str("handle=ok cpus=")
+    print(n)
+    println_str("")
+    exit(42)
+}
+
+static u64[1] owned
+static u64[2] ownrc
+
+fn ownself(u64 x) -> u64 {
+    u64 me = thr_self()
+    store64(ownrc, thr_get_affinity(me, got, 128))
+    store64(ownrc + 8, thr_set_affinity(me, got, 128))
+    atomic_store(owned, 1)
+    thr_wake(owned, 1)
+    loop { thr_park(hold, 0) }
+}
+
+fn own() {
+    if thr_spawn(fn_addr("ownself"), 0, 0, 0) == 0 { exit(80) }
+    while atomic_load(owned) == 0 { thr_park(owned, 0) }
+    if load64(ownrc) != 0 { exit(81) }
+    if load64(ownrc + 8) != 0 { exit(82) }
+    println_str("own=ok")
+    exit(42)
+}
+
+fn fail() {
+    _kr_thr_test_sysfs_root = 1
+    if thr_cpu_count() != 1 { exit(50) }
+    if thr_core_count(THR_CORE_ALL) != 1 { exit(51) }
+    if thr_core_count(THR_CORE_UNKNOWN) != 1 { exit(52) }
+    if thr_core_count(THR_CORE_PERF) != 0 || thr_core_count(THR_CORE_EFF) != 0 { exit(53) }
+    if thr_core_count(THR_CORE_UNIFORM) != 0 { exit(54) }
+    if thr_core_type(0) != THR_CORE_UNKNOWN { exit(55) }
+    if thr_hybrid() != 0 { exit(56) }
+    memset(got, 0xAB, 128)
+    if thr_core_mask(THR_CORE_ALL, got, 128) != 1 || load64(got) != 1 || load64(got + 8) != 0 { exit(57) }
+    one(0)
+    if thr_set_affinity(0, m, 128) != THR_ENOSYS { exit(58) }
+    memset(got, 0xAB, 128)
+    if thr_get_affinity(0, got, 128) != THR_ENOSYS { exit(59) }
+    if load64(got) != 0xABABABABABABABAB { exit(60) }
+    if thr_current_cpu() != 0xFFFFFFFFFFFFFFFF { exit(61) }
+    if _kr_thr_win_ncpu(_kr_thr_topo_online) != 0 { exit(62) }
+    exit(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { exit(2) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 113 { query() }
+    if c == 112 { pin() }
+    if c == 115 { spawnon() }
+    if c == 102 { fail() }
+    if c == 104 { handle() }
+    if c == 111 { own() }
+    exit(3)
+}

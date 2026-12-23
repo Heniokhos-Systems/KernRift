@@ -336,6 +336,14 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   (TN_BASE=9371dbe6, G1_MOVED_WANT=those six): exactly those six move, exit
 #   statuses unchanged; F1's atomics lowering moves nothing here (no gate-1 input
 #   uses an atomic).
+# FT-K2 (#353, the arm64 --emit=asm listing names flag-setting add/sub), 3 rows
+# more, listing text only: probe_io.kr's `eb0a001f` was listed as
+# `sub sp, x0, x10` and is now `cmp x0, x10` -- probe_arm64_{android,linux,
+# windows}_asm. No executable or object byte moved.
+# FT-K10 (the x86_64 --emit=asm listing decodes REX.W mov with REX.B/REX.X),
+# 4 rows more, listing text only: probe_io.kr's `49 89 dd` and friends had a
+# blank mnemonic and now read `mov r13, rbx` -- probe_x86_64_{android,linux,
+# macos,windows}_asm. The executables are byte-identical.
 # S1 #356: arm64 PE, arm64 Mach-O and Android (both arches), and those four fat
 #   slices, emit the static block once, in the writable region, instead of a
 #   second dead copy inside the code. Measured against main before S1
@@ -371,7 +379,48 @@ TN_PIN=fef010ed553fc72841407c6b2afd2eb50d5fe739
 #   the only row that was not already listed is probe_arm64_macho (measured
 #   with main 6440165a's own compiler: it, and nothing else, differed unlisted;
 #   krc_arm64_macho was listed by an earlier change).
-G1_MOVED="krc_x86_64_macos_ir
+# #440: exit(), main()'s epilogue and the --debug traps of Linux / Android arm64
+#   and riscv32 use exit_group (94), not exit (93) -- one immediate per site, no
+#   size change. Measured against main before #440 (TN_BASE=50d7eedb,
+#   G1_MOVED_WANT=the 28 rows): exactly these 28 move, exit statuses unchanged --
+#   every arm64 linux / android row (ir, legacy, obj, asm), debug_arm64_{linux,
+#   android}, fat_krc, fat_probe, rv32_hosted_{arith,bmarr} and the six
+#   suite_riscv32 hosted rows; no target_none, bare-metal, x86_64, PE, Mach-O or
+#   xtensa row. Against TN_PIN the nine not already listed are the last nine
+#   lines of the list.
+# #164: macOS only -- every trap the compiler emits there is followed by the
+#   fixup that turns Darwin's carry + positive errno into -errno, and the arm64
+#   IR --debug divide traps load their number into x16; #456: the arm64 IR
+#   --debug bounds check branches past its trap instead of onto it (Linux,
+#   Android, macOS). Against TN_PIN the three rows not already listed are the
+#   last three lines of the list.
+# #451, #461, #480: on the 32-bit targets a syscall result and a negative number
+#   keep 64 bits. Measured against v2.12.0 (TN_BASE=967f47fd): the hosted
+#   riscv32 rows echo_argv, heap and hello move, exit statuses unchanged. All
+#   three are listed above already.
+# kr-w32-affinity-imports: six kernel32 imports (GetCurrentThread,
+#   GetLogicalProcessorInformationEx, Set/GetThreadGroupAffinity,
+#   GetCurrentProcessorNumberEx, GetActiveProcessorCount) and 40-byte hint/name
+#   entries: every PE's .idata page and every IAT reference move. Measured
+#   against main before it (TN_BASE=f7e5d420, G1_MOVED_WANT=the 14 rows):
+#   exactly these 14 move, exit statuses unchanged -- debug_{arm64,x86_64}_windows,
+#   fat_krc, fat_probe, krc_{arm64,x86_64}_pe, krc_{arm64,x86_64}_windows_ir,
+#   probe_{arm64,x86_64}_pe, probe_{arm64,x86_64}_windows_{ir,legacy}; no ELF,
+#   Mach-O, COFF object, bare-metal, riscv32 or xtensa row.
+# Merge of main into freestanding-threads: this branch's FT-K2 and FT-K10 rows
+#   (the seven probe_*_asm lines at the top of the list) already name
+#   probe_arm64_{android,linux}_asm and probe_x86_64_macos_asm, so those three
+#   are not repeated at the end: #440's nine are the seven lines after
+#   probe_arm64_macho plus two of those seven, and #164's three are the last
+#   two lines plus probe_x86_64_macos_asm.
+G1_MOVED="probe_x86_64_android_asm
+probe_x86_64_linux_asm
+probe_x86_64_macos_asm
+probe_x86_64_windows_asm
+probe_arm64_android_asm
+probe_arm64_linux_asm
+probe_arm64_windows_asm
+krc_x86_64_macos_ir
 krc_x86_64_macos_legacy
 krc_x86_64_windows_ir
 krc_arm64_macos_ir
@@ -464,7 +513,16 @@ probe_arm64_android_ir
 probe_arm64_pe
 probe_x86_64_android_ir
 probe_x86_64_pe
-probe_arm64_macho"
+probe_arm64_macho
+probe_arm64_linux_ir
+suite_riscv32_emit_asm_examples_riscv_hosted_asm_sample_kr
+suite_riscv32_emit_asm_examples_riscv_hosted_asm_sysfence_sample_kr
+suite_riscv32_examples_riscv_hosted_echo_argv_kr
+suite_riscv32_examples_riscv_hosted_exit_code_kr
+suite_riscv32_examples_riscv_hosted_heap_kr
+suite_riscv32_examples_riscv_hosted_hello_kr
+probe_x86_64_macho
+probe_arm64_macos_asm"
 TN_BASE="${TN_BASE:-$TN_PIN}"
 if [ "$TN_BASE" = "$TN_PIN" ]; then G1_MOVED_WANT="${G1_MOVED_WANT-$G1_MOVED}"; else G1_MOVED_WANT="${G1_MOVED_WANT-}"; fi
 
@@ -1024,20 +1082,17 @@ gate2() {
     fi
 
     # riscv32/xtensa have NO provider path, and the reason is a language limit
-    # rather than a --target=none decision: the override's required signature
-    # is `fn write(uint64, uint64, uint64) -> uint64` and both arches reject
-    # uint64 in the type checker. Pinned with the exact diagnostic so that when
-    # riscv32 grows 64-bit integers, this fails and somebody revisits it
-    # instead of finding the providers quietly still unavailable.
+    # Both riscv32 and xtensa now support 64-bit integers via ir_legalize_i64(),
+    # so the @builtin_override `fn write(uint64, uint64, uint64) -> uint64`
+    # provider compiles cleanly under --target=none on both 32-bit arches.
     for A in riscv32 xtensa; do
         printf 'import "../std/uart_pl011.kr"\nfn main() {\n    println("hi")\n    loop { }\n}\n' > "$INREPO/p32.kr"
         rm -f "$INREPO/p32.out"
         ERR=$("$KRC" --arch=$A --target=none "$INREPO/p32.kr" -o "$INREPO/p32.out" 2>&1); ST=$?
-        if [ "$ST" != "0" ] && [ ! -f "$INREPO/p32.out" ] \
-           && echo "$ERR" | grep -q "64-bit integers not supported on $A"; then
-            ok "g2_no_provider_$A" "provider modules need uint64, which $A rejects"
+        if [ "$ST" = "0" ] && [ -f "$INREPO/p32.out" ]; then
+            ok "g2_provider_$A" "uart_pl011 uint64 provider compiles cleanly on $A --target=none"
         else
-            bad "g2_no_provider_$A" "expected the uint64 refusal, got exit $ST: '$ERR'"
+            bad "g2_provider_$A" "expected clean compile with legalized uint64, got exit $ST: '$ERR'"
         fi
         rm -f "$INREPO/p32.out"
     done
@@ -1080,7 +1135,14 @@ gate2() {
         for W in st bigarr; do
             rm -f "$INREPO/$W.out"
             ERR=$("$KRC" --arch=$A --target=none "$INREPO/$W.kr" -o "$INREPO/$W.out" 2>&1); ST=$?
-            if [ "$ST" = "0" ] || [ -f "$INREPO/$W.out" ]; then
+            if [ "$W" = "st" ]; then
+                # Small local structs (<= 4096 B) now lower to stack-allocated IR_STACK_ADDR when freestanding
+                if [ "$ST" = "0" ] && [ -f "$INREPO/$W.out" ]; then
+                    ok "g2_ir_alloc_unrouted_${W}_$A" "small freestanding struct compiles via IR_STACK_ADDR (zero IR_ALLOC)"
+                else
+                    bad "g2_ir_alloc_unrouted_${W}_$A" "expected freestanding stack struct to compile, got: '$ERR'"
+                fi
+            elif [ "$ST" = "0" ] || [ -f "$INREPO/$W.out" ]; then
                 bad "g2_ir_alloc_unrouted_${W}_$A" "this now COMPILES -- if the six IR_ALLOC sites were routed to the provider, rewrite this pin as a real provider assertion"
             elif ! echo "$ERR" | grep -q "reached the emitter from 'alloc'"; then
                 bad "g2_ir_alloc_unrouted_${W}_$A" "expected the generic backstop naming 'alloc', got: '$ERR'"
@@ -1115,12 +1177,10 @@ gate2() {
     for A in riscv32 xtensa; do
         rm -f "$INREPO/st32.out"
         ERR=$("$KRC" --arch=$A --target=none "$INREPO/st32.kr" -o "$INREPO/st32.out" 2>&1); ST=$?
-        if [ "$ST" = "0" ] || [ -f "$INREPO/st32.out" ]; then
-            bad "g2_ir_alloc_unrouted_struct_$A" "this now compiles -- IR op 70 must have been implemented; rewrite this pin"
-        elif ! echo "$ERR" | grep -q "error: $A: IR op 70 not yet implemented"; then
-            bad "g2_ir_alloc_unrouted_struct_$A" "expected the IR op 70 NYI refusal, got: '$ERR'"
+        if [ "$ST" = "0" ] && [ -f "$INREPO/st32.out" ]; then
+            ok "g2_ir_alloc_unrouted_struct_$A" "small freestanding struct compiles via IR_STACK_ADDR (zero IR_ALLOC)"
         else
-            ok "g2_ir_alloc_unrouted_struct_$A" "IR op 70 NYI -- fails closed, by a different route"
+            bad "g2_ir_alloc_unrouted_struct_$A" "expected freestanding stack struct to compile on $A, got: '$ERR'"
         fi
         rm -f "$INREPO/st32.out"
     done

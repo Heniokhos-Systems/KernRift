@@ -1296,6 +1296,11 @@ fn xt_emit_pic_addr(uint64 dst, uint64 table_sel, uint64 payload) {
     uint32 fo = call_patch
     unsafe { *(fentry as uint32) = fo }
     uint64 fe4 = fentry + 4
+    // #497: the __xt_pcbase helper is registered only on the --freestanding
+    // lx60/esp32 path (xt_setup_pcbase_tok); token 0 here used to surface as
+    // "undefined function '<the file's first token>'". main.kr refuses the
+    // other xtensa emit modes up front, so this cannot fire.
+    if xt_pcbase_tok == 0 { xt_err("error: xtensa: internal: a PC-relative site outside --freestanding has no __xt_pcbase\n") }
     uint32 ct = xt_pcbase_tok
     unsafe { *(fe4 as uint32) = ct }
     fixup_count = fixup_count + 1
@@ -1349,6 +1354,9 @@ fn xt_emit_esp32_wdt_ps() {
     xt_movi(XT_A8, XT_ESP32_PS)                     // movi a8, 0x2F
     xt_wsr(XT_SR_PS, XT_A8)                          // wsr.ps a8
     xt_rsync()                                       // PS visible before use
+    xt_movi(XT_A8, 1)                                // enable CP0 (ESP32 LX6 single-precision FPU)
+    xt_wsr(224, XT_A8)                               // wsr.cpenable a8 (SR 224 = 0xE0)
+    xt_rsync()                                       // CPENABLE visible before any FP op
 }
 
 // Freestanding boot SP preamble (Task 8, --arch=xtensa --freestanding only),
@@ -1684,7 +1692,7 @@ fn xt_relax_function(uint64 code_start, uint64 line_start) {
 
 // --- Inline-asm mnemonic assembler --------------------------------------
 // Assembles ONE quoted asm string token into the code stream. Mirrors
-// asm_emit_rv (ir_riscv.kr:995) but for Xtensa. Scope is deliberately tight:
+// asm_emit_rv (ir_riscv.kr:1124) but for Xtensa. Scope is deliberately tight:
 // operand-less nullary mnemonics only — the register conventions the boot
 // test exercises. (in()/out()/clobbers() constraints name a0, a2-a15 since
 // #215; they bind through the IR_ARG / IR_COPY imm >= 100 paths, not here.) Xtensa has no intra-instruction compression pass, so unlike
@@ -1732,7 +1740,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
 
     // ----- IR_CONST (1): dst = imm -----
     if op == 1 {
-        // >32-bit constant backstop (mirror of ir_riscv.kr:1163): reject a
+        // >32-bit constant backstop (mirror of ir_riscv.kr:1283): reject a
         // genuine 64-bit literal, but accept a sign-extended 32-bit negative
         // (the shared optimiser const-folds in 64-bit, so `int32 a = 0 - 5`
         // arrives as 0xFFFFFFFFFFFFFFFB — its low 32 bits are the value).
@@ -1766,6 +1774,38 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_RET2 (82) / IR_RET3 (83): multi-return in (a2, a3[, a4]) -----
+    // Stage through non-allocatable scratch regs A8/A9/A10 first so writing a2/a3
+    // cannot clobber a later return operand that happens to be allocated in a2/a3.
+    if op == 82 || op == 83 {
+        uint64 r0_src = xt_resolve_src(s1_v, XT_A8)
+        if r0_src != XT_A8 { xt_mv(XT_A8, r0_src) }
+        uint64 r1_src = xt_resolve_src(s2_v, XT_A9)
+        if r1_src != XT_A9 { xt_mv(XT_A9, r1_src) }
+        if op == 83 && imm > 0 && imm < ir_vreg_next {
+            uint64 r2_src = xt_resolve_src(imm, XT_A10)
+            if r2_src != XT_A10 { xt_mv(XT_A10, r2_src) }
+        }
+        xt_mv(XT_A2, XT_A8)
+        xt_mv(3, XT_A9)
+        if op == 83 && imm > 0 && imm < ir_vreg_next { xt_mv(4, XT_A10) }
+        uint64 rfp = ir_ret_fixups + ir_ret_fixup_count * 4
+        uint32 rpo = out_len
+        unsafe { *(rfp as uint32) = rpo }
+        ir_ret_fixup_count = ir_ret_fixup_count + 1
+        xt_emit24(0x6)
+        return
+    }
+
+    // ----- IR_EXTRACT_RDX (80) / IR_EXTRACT_R8 (81): 2nd/3rd tuple return in a3/a4 -----
+    if op == 80 || op == 81 {
+        uint64 src_r = 3
+        if op == 81 { src_r = 4 }
+        if dst_r != 0xFFFFFFFF { xt_mv(dst_r, src_r) }
+        else if dest_v != 0 { xt_store_spill(src_r, dest_v) }
+        return
+    }
+
     // ----- IR_RET_VOID (43): a2 = 0, branch to epilogue -----
     if op == 43 {
         xt_movi(XT_A2, 0)
@@ -1778,7 +1818,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_ARG (51): move value to CALL0 arg register a2..a7 -----
-    // Mirror of ir_riscv.kr:1543. imm is the 0-based arg index (ir.kr:3849):
+    // Mirror of ir_riscv.kr:1923. imm is the 0-based arg index (ir.kr:4310):
     // < 6 = register arg in a2..a7 (CALL0 ABI — six arg registers, vs
     // riscv's eight a0-a7); >= 100 = direct physical AR target (ASM I/O
     // constraints); 6..99 = overflow arg (the 7th+), stored to the pre-
@@ -1824,9 +1864,9 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_CALL (50): call0 <target> with a callee-name fixup -----
-    // Mirror of ir_riscv.kr:1579, but xtensa reaches the callee in a single
+    // Mirror of ir_riscv.kr:1959, but xtensa reaches the callee in a single
     // `call0` (24-bit, PC-relative ±512 KiB) rather than an auipc+jalr pair.
-    // src1 is the ARG COUNT (ir.kr:3853), NOT a vreg — never resolve it. imm
+    // src1 is the ARG COUNT (ir.kr:4314), NOT a vreg — never resolve it. imm
     // is the callee's name token. Emit a placeholder call0 (imm18=0) and
     // record [call0_site:u32, callee_tok:u32] into the shared fixup_table;
     // resolve_fixups_xtensa() patches the imm18 after every function is laid
@@ -1858,7 +1898,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_CALL_IND (87): callx0 <reg> — indirect through a pointer ----
-    // Mirror of ir_riscv.kr:1641 (jalr through a vreg). fn-pointer vreg in
+    // Mirror of ir_riscv.kr:2024 (jalr through a vreg). fn-pointer vreg in
     // src1, result in a2. callx0 reads the target register before writing a0
     // (return addr), so the pointer may live in the a8 scratch. imm==1 flags
     // an f64 return on other arches; floats are rejected on xtensa by sema,
@@ -1880,7 +1920,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // ----- IR_XOR(9), reg-reg. Resolve src1 into a8 / src2 into a9 when
     // spilled (mirror of rv_resolve_src's t5/t6 pair), dest falls back to
     // a8 + spill store — same "dest scratch aliases src1 scratch" safety
-    // argument as riscv (ir_riscv.kr:1184): every RRR instruction here
+    // argument as riscv (ir_riscv.kr:1304): every RRR instruction here
     // reads both sources before writing rd, so d==a_reg is fine even when
     // both fall back to a8.
     if op == 2 || op == 3 || op == 7 || op == 8 || op == 9 {
@@ -1898,12 +1938,13 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MUL (4): hardware MULL, reg-reg. -----
-    if op == 4 {
+    if op == 4 || op == 149 {
         uint64 a_reg = xt_resolve_src(s1_v, XT_A8)
         uint64 b_reg = xt_resolve_src(s2_v, XT_A9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = XT_A8 }
-        xt_mull(d, a_reg, b_reg)
+        if op == 4 { xt_mull(d, a_reg, b_reg) }
+        else { xt_rrr(0, b_reg, a_reg, d, 2, 0xA) } // muluh
         if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
         return
     }
@@ -1913,7 +1954,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // ----- IR_SMOD(133) signed -> REMS. ESP32/LX6 has the DIV32 option;
     // encoding provenance + s/t (dividend/divisor) convention documented
     // at xt_quou's definition above. Signed/unsigned mapping mirrors the
-    // riscv/arm64 handlers (ir_riscv.kr:1206-1232) — a mixup here silently
+    // riscv/arm64 handlers (ir_riscv.kr:1326-1353) — a mixup here silently
     // corrupts negative-number division, so keep this in lockstep with
     // those if either changes.
     if op == 5 || op == 6 || op == 132 || op == 133 {
@@ -1929,11 +1970,122 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         return
     }
 
+    // ----- Xtensa LX6 / ESP32 single-precision hardware FPU (f32) -----
+    // Uses f0/f1 (+ f2..f7 for div/sqrt Newton-Raphson). CPENABLE bit 0 is enabled
+    // in xt_emit_esp32_wdt_ps() at ESP32 boot.
+    if op == 20 || op == 21 || op == 22 || op == 23 {
+        uint64 a_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 b_reg = xt_resolve_src(s2_v, XT_A9)
+        xt_rrr(0, 0x5, a_reg, 0, 0xA, 0xF) // wfr f0, a_reg
+        xt_rrr(0, 0x5, b_reg, 1, 0xA, 0xF) // wfr f1, b_reg
+        if op == 20 { xt_rrr(0, 1, 0, 0, 0xA, 0x0) } // add.s f0, f0, f1
+        if op == 21 { xt_rrr(0, 1, 0, 0, 0xA, 0x1) } // sub.s f0, f0, f1
+        if op == 22 { xt_rrr(0, 1, 0, 0, 0xA, 0x2) } // mul.s f0, f0, f1
+        if op == 23 {
+            // Xtensa LX6 hardware recip0.s + 2x Newton-Raphson (f0 = f0 / f1, full 24-bit precision).
+            // Skip NR when b == ±0.0f so recip0.s(±0.0f)=±Inf yields exact IEEE-754 ±Inf / NaN
+            // instead of 1.0 - 0.0*Inf = NaN.
+            xt_rrr(0, 0x8, 1, 2, 0xA, 0xF) // recip0.s f2, f1 (~8-bit 1/b with exact sign+exp)
+            xt_slli(XT_A10, b_reg, 1)
+            uint64 p_div0 = codegen_output_len()
+            xt_beqz(XT_A10, p_div0 + 21)   // skip 6 x 3B NR insns -> mul.s
+            xt_rrr(0, 0x3, 1, 3, 0xA, 0xF) // const.s f3, 1 (1.0)
+            xt_rrr(0, 2, 1, 3, 0xA, 0x5)   // msub.s f3, f1, f2 (1 - b*y0)
+            xt_rrr(0, 3, 2, 2, 0xA, 0x4)   // madd.s f2, f2, f3 (y1 = y0 + y0*(1 - b*y0), ~16-bit)
+            xt_rrr(0, 0x3, 1, 3, 0xA, 0xF) // const.s f3, 1 (1.0)
+            xt_rrr(0, 2, 1, 3, 0xA, 0x5)   // msub.s f3, f1, f2 (1 - b*y1)
+            xt_rrr(0, 3, 2, 2, 0xA, 0x4)   // madd.s f2, f2, f3 (y2, ~24-bit)
+            xt_rrr(0, 2, 0, 0, 0xA, 0x2)   // mul.s f0, f0, f2 (a * (1/b))
+        }
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF) // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 24 || op == 25 || op == 99 || op == 100 || op == 101 || op == 102 {
+        uint64 a_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 b_reg = xt_resolve_src(s2_v, XT_A9)
+        xt_rrr(0, 0x5, a_reg, 0, 0xA, 0xF) // wfr f0, a_reg
+        xt_rrr(0, 0x5, b_reg, 1, 0xA, 0xF) // wfr f1, b_reg
+        if op == 24 || op == 99 { xt_rrr(0, 1, 0, 0, 0xB, 0x2) } // oeq.s b0, f0, f1
+        if op == 25             { xt_rrr(0, 1, 0, 0, 0xB, 0x4) } // olt.s b0, f0, f1
+        if op == 100            { xt_rrr(0, 1, 0, 0, 0xB, 0x6) } // ole.s b0, f0, f1
+        if op == 101            { xt_rrr(0, 0, 1, 0, 0xB, 0x4) } // olt.s b0, f1, f0 (a > b)
+        if op == 102            { xt_rrr(0, 0, 1, 0, 0xB, 0x6) } // ole.s b0, f1, f0 (a >= b)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_movi(d, 0)
+        xt_movi(XT_A9, 1)
+        if op == 99 {
+            xt_rrr(0, 0, XT_A9, d, 0x3, 0xC) // movf d, a9, b0
+        } else {
+            xt_rrr(0, 0, XT_A9, d, 0x3, 0xD) // movt d, a9, b0
+        }
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 26 || op == 107 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0, s_reg, 0, 0xA, 0xC) // float.s f0, s_reg, 0
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF)   // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 27 || op == 108 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x5, s_reg, 0, 0xA, 0xF) // wfr f0, s_reg
+        xt_rrr(0, 0, 0, d, 0xA, 0x9)       // trunc.s d, f0, 0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 118 {
+        // Xtensa LX6 hardware rsqrt0.s + 2x Newton-Raphson (f0 = sqrt(f0), full 24-bit precision):
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_rrr(0, 0x5, s_reg, 0, 0xA, 0xF) // wfr f0, s_reg
+        // Guard ±0.0f: rsqrt0.s(0.0f) = +Inf -> 0.0*Inf = NaN; return ±0.0f directly.
+        xt_slli(XT_A10, s_reg, 1)
+        uint64 p_sq0 = codegen_output_len()
+        xt_beqz(XT_A10, p_sq0 + 45)        // skip 14 x 3B rsqrt0+NR+mul insns -> rfr
+        xt_rrr(0, 0xA, 0, 2, 0xA, 0xF)     // rsqrt0.s f2, f0 (~8-bit 1/sqrt(x))
+        xt_rrr(0, 0x3, 3, 4, 0xA, 0xF)     // const.s f4, 3 (0.5)
+        xt_rrr(0, 0x3, 1, 6, 0xA, 0xF)     // const.s f6, 1 (1.0)
+        xt_rrr(0, 4, 6, 6, 0xA, 0x0)       // add.s f6, f6, f4 (1.5)
+        xt_rrr(0, 0, 4, 4, 0xA, 0x2)       // mul.s f4, f4, f0 (0.5 * x)
+        // Iter 1: f2 = f2 * (1.5 - (0.5*x)*(f2*f2))
+        xt_rrr(0, 0x0, 6, 3, 0xA, 0xF)     // mov.s f3, f6 (1.5)
+        xt_rrr(0, 2, 2, 5, 0xA, 0x2)       // mul.s f5, f2, f2
+        xt_rrr(0, 5, 4, 3, 0xA, 0x5)       // msub.s f3, f4, f5
+        xt_rrr(0, 3, 2, 2, 0xA, 0x2)       // mul.s f2, f2, f3
+        // Iter 2:
+        xt_rrr(0, 0x0, 6, 3, 0xA, 0xF)     // mov.s f3, f6 (1.5)
+        xt_rrr(0, 2, 2, 5, 0xA, 0x2)       // mul.s f5, f2, f2
+        xt_rrr(0, 5, 4, 3, 0xA, 0x5)       // msub.s f3, f4, f5
+        xt_rrr(0, 3, 2, 2, 0xA, 0x2)       // mul.s f2, f2, f3
+        // sqrt(x) = x * (1/sqrt(x))
+        xt_rrr(0, 2, 0, 0, 0xA, 0x2)       // mul.s f0, f0, f2
+        xt_rrr(0, 0x4, 0, d, 0xA, 0xF)     // rfr d, f0
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+    if op == 103 || op == 104 {
+        uint64 s_reg = xt_resolve_src(s1_v, XT_A8)
+        if dst_r != 0xFFFFFFFF { xt_mv(dst_r, s_reg) }
+        else { xt_store_spill(s_reg, dest_v) }
+        return
+    }
+
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // addi's imm8 field is signed −128..127. Outside that range,
     // materialize imm into a9 (xt_materialize: movi or literal pool) and
     // fall back to the R-type add/sub — mirrors riscv's li+R-type fallback
-    // (ir_riscv.kr:1234). No `subi` exists on Xtensa, so SUB_IMM negates
+    // (ir_riscv.kr:1584). No `subi` exists on Xtensa, so SUB_IMM negates
     // for the addi fast path (dst = src1 + (-imm)) but passes the ORIGINAL
     // imm to the materialize+sub fallback (xt_sub does the subtraction).
     if op == 135 || op == 136 {
@@ -2035,10 +2187,10 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_LOAD (30): dest = *(src1), width in imm (or src2) -----
-    // Mirror of ir_riscv.kr:1376. Offset is always 0 — struct/array offsets
+    // Mirror of ir_riscv.kr:1726. Offset is always 0 — struct/array offsets
     // are folded into a prior ADD by the IR lowering, so the address is
     // entirely in src1. Width can arrive in imm OR src2 (struct field
-    // loads reuse the src2 slot — ir.kr:4118/4154/4220 — the same as the
+    // loads reuse the src2 slot — ir.kr:4624/4660/4726 — the same as the
     // riscv/arm64 backends read it). l8ui/l16ui/l32i zero-extend (as riscv's
     // lbu/lhu/lw) unless ir.kr marks the load IR_LOAD_SX (width | 0x100,
     // #399: a declared int8/int16 value): a 2-byte one takes l16si
@@ -2071,7 +2223,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_STORE (31): *(src1) = src2, width in dest_v -----
-    // Mirror of ir_riscv.kr:1401. dest_v here is a WIDTH (1/2/4/8), not a
+    // Mirror of ir_riscv.kr:1751. dest_v here is a WIDTH (1/2/4/8), not a
     // vreg — the generic `dst_r = ir_get_phys_reg(dest_v)` computed at the
     // top of this function is garbage for this op and MUST NOT be used
     // below (same caveat riscv documents at its own IR_STORE). Offset is
@@ -2090,7 +2242,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_VSTORE (94) / IR_VLOAD (95): volatile MMIO store/load -----
-    // Same operand shape as IR_STORE/IR_LOAD (mirror of ir_riscv.kr:1432):
+    // Same operand shape as IR_STORE/IR_LOAD (mirror of ir_riscv.kr:1782):
     // width in dest_v for VSTORE, in imm for VLOAD; address entirely in src1,
     // offset 0. Unlike riscv (which relies on the in-order hart alone), emit a
     // MEMW fence before each access (xt_memw) so an MMIO access is
@@ -2166,8 +2318,56 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_ATOMIC_STORE (90): atomic_store(ptr, val) -----
+    if op == 90 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 val_reg  = xt_resolve_src(s2_v, XT_A9)
+        xt_memw()
+        xt_s32i(val_reg, addr_reg, 0)
+        xt_memw()
+        return
+    }
+
+    // ----- IR_ATOMIC_LOAD (91): atomic_load(ptr) -> val -----
+    if op == 91 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 d = dst_r
+        if d == 0xFFFFFFFF { d = XT_A8 }
+        xt_memw()
+        xt_l32i(d, addr_reg, 0)
+        xt_memw()
+        if dst_r == 0xFFFFFFFF { xt_store_spill(XT_A8, dest_v) }
+        return
+    }
+
+    // ----- Atomic RMW via S32C1I CAS loop: ADD (92), SUB (109), AND (110), OR (111), XOR (112) -----
+    // All return the OLD memory word. Loop body is 21 bytes (fits bri8 -128..127).
+    if op == 92 || op == 109 || op == 110 || op == 111 || op == 112 {
+        uint64 addr_reg = xt_resolve_src(s1_v, XT_A8)
+        uint64 val_reg  = xt_resolve_src(s2_v, XT_A9)
+        uint64 loop_pc = codegen_output_len()
+        xt_memw()
+        xt_l32i(XT_A10, addr_reg, 0)
+        xt_wsr(12, XT_A10)
+        xt_rsync()
+        if op == 92  { xt_add(XT_A11, XT_A10, val_reg) }
+        if op == 109 { xt_sub(XT_A11, XT_A10, val_reg) }
+        if op == 110 { xt_and(XT_A11, XT_A10, val_reg) }
+        if op == 111 { xt_or(XT_A11, XT_A10, val_reg) }
+        if op == 112 { xt_xor(XT_A11, XT_A10, val_reg) }
+        xt_s32c1i(XT_A11, addr_reg, 0)
+        xt_bne(XT_A11, XT_A10, loop_pc)
+        xt_memw()
+        if dst_r == 0xFFFFFFFF {
+            xt_store_spill(XT_A10, dest_v)
+        } else {
+            xt_mv(dst_r, XT_A10)
+        }
+        return
+    }
+
     // ----- IR_COPY (61): dst = src1, or param/phys-reg init -----
-    // Mirror of ir_riscv.kr:1469. src1 != 0: plain mv (bind a named
+    // Mirror of ir_riscv.kr:1819. src1 != 0: plain mv (bind a named
     // local/temp to an existing vreg — what `uint32 x = expr` lowers to).
     // src1 == 0 selects on imm: < 6 = incoming CALL0 param in a2..a7
     // (arg index i -> a2+i, the same slot the caller's IR_ARG wrote; the
@@ -2236,7 +2436,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // set instruction on core LX6 — the only compare is the fused compare-
     // and-branch — so materialise a 0/1 boolean via a local branch. The IR
     // feeds the boolean vreg into IR_BR_COND (src1) exactly as riscv does
-    // (rv_resolve_src at ir_riscv.kr:2635), so this backend mirrors riscv's
+    // (rv_resolve_src at ir_riscv.kr:3073), so this backend mirrors riscv's
     // "materialise 0/1, then branch on it" shape rather than fusing.
     //
     // Sequence (all displacements tiny + fixed, never relaxed):
@@ -2292,7 +2492,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // imm = byte offset into the string-literal blob. Materialize the address
     // via the PIC sequence (table_sel 0 = strings), resolved against str_start
     // once the string data is laid out (resolve_addr_fixups_xtensa). Mirror of
-    // ir_riscv.kr:1656, adapted to the xtensa PC-anchor addressing model.
+    // ir_riscv.kr:2039, adapted to the xtensa PC-anchor addressing model.
     if op == 79 {
         uint64 rd = dst_r
         if rd == 0xFFFFFFFF { rd = XT_A8 }
@@ -2315,7 +2515,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_FN_ADDR (86): dst = code address of a named function -----
-    // imm = the fn_addr("name") STRING-LITERAL token (ir.kr:3438). Same PIC
+    // imm = the fn_addr("name") STRING-LITERAL token (ir.kr:3716). Same PIC
     // sequence as STR_CONST/STATIC_ADDR, table_sel 2 (fn addrs), resolved
     // against the function's code offset in resolve_addr_fixups_xtensa (NO
     // remap — code_start is final, H1). One PIC site → one reserved pool word
@@ -2365,7 +2565,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
 
     // ----- IR_STACK_ADDR (32): dst = address of a compile-time local array -----
     // imm = byte offset within this function's stack-array region (rel_off,
-    // assigned by ir.kr:4568). The region sits directly above the spill
+    // assigned by ir.kr:5096). The region sits directly above the spill
     // slots — exactly matching the frame layout already folded into
     // cs_base/total_frame above (ir_xtensa_gen step 5):
     //     base_off = XT_OVERFLOW_RESERVE + ir_spill_count*4 + imm
@@ -2374,7 +2574,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // through xt_movi_frame — plain movi inside signed-12 (byte-identity with
     // the old path for every pre-existing frame), movi+addmi past it, NEVER
     // the literal pool (nothing here can drift from the pre-scan), loud-fail
-    // past the ADDMI range. Mirror of ir_riscv.kr:2046-2065 (rv_addi_sp_big),
+    // past the ADDMI range. Mirror of ir_riscv.kr:2429-2448 (rv_addi_sp_big),
     // adapted to Xtensa's addi imm8 range via xt_fits_addi / xt_movi_frame +
     // xt_add. STACK_ADDR has no source operands, so a8/a9 are both free
     // scratch here.
@@ -2393,10 +2593,10 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/11822, mirror of ir_riscv.kr:1804-1855): dest =
+    // Semantics (ir.kr:95/13327, mirror of ir_riscv.kr:2187-2238): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
-    // the one emit site, ir.kr:2193). Assume-equal result preset AFTER the
+    // the one emit site, ir.kr:2453). Assume-equal result preset AFTER the
     // loop (not before, unlike the riscv/arm64 twins): every write to `d`
     // happens only at the two converging exit points (natural loop
     // exhaustion / len==0 guard-skip -> both "equal") or at the mismatch
@@ -2458,7 +2658,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCPY (72): byte copy loop -----
-    // Semantics (ir.kr:79, mirror of ir_riscv.kr:1857-1915): dest = returned
+    // Semantics (ir.kr:79, mirror of ir_riscv.kr:2240-2298): dest = returned
     // dst pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
     // (not a literal — same "len vreg in imm" convention riscv/arm64 use).
     // End-pointer loop (cur < end via bltu) rather than riscv's decrement
@@ -2512,13 +2712,13 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         if od != d { xt_mv(d, od) }
         // dest_v==0 for the statement-form lowering (return value discarded) —
         // nothing to spill-store in that case; storing anyway would be a dead
-        // write into the overflow-reserve slot. Mirror of ir_riscv.kr:1913.
+        // write into the overflow-reserve slot. Mirror of ir_riscv.kr:2296.
         if dst_r == 0xFFFFFFFF && dest_v != 0 { xt_store_spill(XT_A8, dest_v) }
         return
     }
 
     // ----- IR_MEMSET (76): byte fill loop -----
-    // Semantics (ir.kr:83, mirror of ir_riscv.kr:1917-1968): dest = returned
+    // Semantics (ir.kr:83, mirror of ir_riscv.kr:2300-2351): dest = returned
     // dst pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same convention as MEMCPY above). End-pointer loop like
     // MEMCPY: cur=a8, end=a10; the fill value never mutates so it stays in
@@ -2561,13 +2761,13 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         uint64 od = xt_resolve_src(s1_v, d)
         if od != d { xt_mv(d, od) }
         // dest_v==0 for the statement-form lowering (return value discarded) —
-        // nothing to spill-store in that case. Mirror of ir_riscv.kr:1966.
+        // nothing to spill-store in that case. Mirror of ir_riscv.kr:2349.
         if dst_r == 0xFFFFFFFF && dest_v != 0 { xt_store_spill(XT_A8, dest_v) }
         return
     }
 
     // ----- IR_STRLEN (73): byte scan loop -----
-    // Semantics (ir.kr:80/2973, mirror of ir_riscv.kr:1711-1746): dest =
+    // Semantics (ir.kr:80/3247, mirror of ir_riscv.kr:2094-2129): dest =
     // length, src1 = NUL-terminated string pointer. cur=a8 (walking ptr),
     // start=a9 (fixed at the original ptr), byte tmp=a10. Loop scans cur
     // forward until a NUL byte (forward beqz -> END, placeholder + patch,
@@ -2600,7 +2800,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_STR_EQ (75): byte-by-byte string compare, no flags -----
-    // Semantics (ir.kr:82/2991, mirror of ir_riscv.kr:1748-1802): dest = 1
+    // Semantics (ir.kr:82/3265, mirror of ir_riscv.kr:2131-2185): dest = 1
     // if equal else 0, src1/src2 = pointers. Mirrors this file's IR_MEMCMP
     // (88) shape but with no length bound: loop body loads both bytes, a
     // mismatch (bne) jumps to NE, a shared NUL (beqz on byteA once bytes
@@ -2651,9 +2851,9 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_FMT_UINT (74): format uint to buffer -----
-    // Semantics (ir.kr:2981-2990, "fmt_uint(buf, val) -> IR_FMT_UINT"): dest
+    // Semantics (ir.kr:3255-3264, "fmt_uint(buf, val) -> IR_FMT_UINT"): dest
     // = digit count, src1 = output buffer pointer, src2 = value. Mirror of
-    // ir_riscv.kr:1970-2044's two-pass shape, but re-budgeted for Xtensa's
+    // ir_riscv.kr:2353-2427's two-pass shape, but re-budgeted for Xtensa's
     // narrower free-scratch set (a5,a8-a11 = 5 regs vs riscv's a0-a7 = 8):
     // digit loop divides by 10 (native xt_quou/xt_remu, no msub synthesis
     // needed) writing ASCII digits LEAST-significant-first into the frame
@@ -2747,7 +2947,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_ASM_BLOCK (96): inline asm passthrough -----
-    // Mirror of ir_riscv.kr:2245 / ir_aarch64.kr:2775: walk the AsmBlock node's
+    // Mirror of ir_riscv.kr:2628 / ir_aarch64.kr:2775: walk the AsmBlock node's
     // string children (data1 = single-line `asm("...")` form; child list =
     // multi-line `asm { "..."; ... }` form) and hand each to asm_emit_xt. I/O
     // constraints are NOT handled here: their moves are the IR_ARG / IR_COPY
@@ -2803,7 +3003,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
         // SIMCALL: a2 = call number (SYS_exit = 1), a3 = status.
         //
         // The status is NOT in `imm` — `imm` is 231, the exit_group syscall
-        // number (ir.kr:2329). The status arrives in a2 via IR_ARG (op 51),
+        // number (ir.kr:2603). The status arrives in a2 via IR_ARG (op 51),
         // because XT_ARG0 = 2 and CALL0 passes arg0 in a2 (ir_xtensa.kr:21).
         //
         // ORDER IS LOAD-BEARING: copy a2 into a3 BEFORE overwriting a2 with
@@ -2827,7 +3027,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
 }
 
 // --- Codegen driver ------------------------------------------------------
-// Mirror of ir_riscv_gen (ir_riscv.kr:2389), minus the C-compression pass
+// Mirror of ir_riscv_gen (ir_riscv.kr:2830), minus the C-compression pass
 // (there is no compressed relayout on xtensa) and plus the literal-pool
 // emission + self-registration described above.
 fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
@@ -2965,7 +3165,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
         mc = mc + 1
     }
     // Scratchpad sits between the stack-array region and the callee-saved
-    // block, exactly mirroring ir_riscv.kr:2480-2487 — every downstream
+    // block, exactly mirroring ir_riscv.kr:2918-2925 — every downstream
     // offset (cs_base, saved-reg loops, a0 slot, total_frame) is derived
     // FROM ir_xt_scratch_off, so it shifts automatically with the frame.
     // XT_SCRATCH_SIZE=32 is a multiple of 4, so 16-byte alignment of
@@ -3214,7 +3414,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
 
     // 9. Emit basic blocks. IR_RET/IR_RET_VOID are non-terminators here (like
     //    riscv) — emitted in the insn loop. IR_BR/IR_BR_COND terminators emit
-    //    a placeholder branch + a fixup record (mirror of ir_riscv.kr:2605);
+    //    a placeholder branch + a fixup record (mirror of ir_riscv.kr:3043);
     //    displacements are resolved after relaxation (step 9a) so the layout
     //    is final. Conditional branches are BNEZ on the compare's 0/1 boolean
     //    (src1) — the non-fused shape riscv uses.
@@ -3438,21 +3638,10 @@ fn resolve_fixups_xtensa() {
             uint64 w = 0x5 | (imm18 << 6)
             xt_patch24(wpo, w)
         } else {
-            // Undefined function — mirror resolve_fixups_riscv
-            // (ir_riscv.kr:2805): without this the placeholder call0 would
-            // reach its own (rounded) PC at runtime.
-            diag_loc_head(wtt, 0)
-            write(2, "undefined function '", 20)
-            uint64 ts = tok_text_start(wtt)
-            uint64 tl = tok_text_len(wtt)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-            diag_sugg_reset()
-            diag_sugg_scan(wtt, fn_table, fn_count)
-            diag_sugg_print()
-            write(2, "\n", 1)
-            diag_span_of(wtt)
-            fatal_exit()
+            // Undefined function (fixup_resolve_name, codegen.kr): without
+            // this the placeholder call0 would reach its own (rounded) PC at
+            // runtime.
+            fixup_resolve_name(wtt)
         }
         i = i + 1
     }
@@ -3495,11 +3684,11 @@ fn resolve_addr_fixups_xtensa(uint64 str_start, uint64 data_start) {
 }
 
 // table_sel 2 = fn addrs. payload is the fn_addr("name") STRING-LITERAL
-// token (ir.kr:3438), whose text carries the surrounding quotes ("dbl" = 5
+// token (ir.kr:3716), whose text carries the surrounding quotes ("dbl" = 5
 // bytes), so fn_lookup — which byte-compares via tok_text_eq (length-first)
 // against the bare fn identifier ("dbl" = 3 bytes) — NEVER matches. Strip
 // the quotes and byte-scan fn_table directly. Ported from
-// resolve_fnaddr_fixups_riscv (ir_riscv.kr:2942). NO xt_remap: fn_table code
+// resolve_fnaddr_fixups_riscv (ir_riscv.kr:3370). NO xt_remap: fn_table code
 // offsets are final (code_start never moves — H1). Returns the named
 // function's code offset; loud-fails if undefined. Shared by the lx60
 // resolver above and the esp32 resolver below (pure extraction — the math
@@ -3543,9 +3732,7 @@ fn xt_fnaddr_code_off(uint64 payload) -> uint64 {
         }
         fi = fi + 1
     }
-    if found == 0 {
-        xt_err("error: xtensa: fn_addr references an undefined function\n")
-    }
+    if found == 0 { fnaddr_undefined_error(cg_source + name_start, name_len) }   // #460: named
     return target2
 }
 

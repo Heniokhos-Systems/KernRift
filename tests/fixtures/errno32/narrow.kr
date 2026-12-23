@@ -1,0 +1,21 @@
+// E13: 32-bit variables next to the same literals stay 32 bits wide (#461). 255 when all eight hold.
+fn lt(uint32 a) -> uint32 { uint32 k = 0; if a < 0 - 1 { k = 1 } return k }
+fn main() -> uint32 {
+    uint32 x = 0xFFFFFFFE
+    uint32 r = 0
+    if x == 0 - 2 { r = r + 1 }
+    if x == -2 { r = r + 2 }
+    int32 i = 0 - 2
+    if i == -2 { r = r + 4 }
+    if i < 0 - 1 { r = r + 8 }
+    uint64 c = r
+    if x == (c == 0 ? 5 : 0 - 2) { r = r + 16 }
+    if lt(5) == 1 { r = r + 32 }
+    x = 0 - 2
+    uint64 w = x
+    if w == 0xFFFFFFFE { r = r + 64 }
+    uint32 n = 0xFFFFFFFE
+    uint64 v = n - 0
+    if v == 0xFFFFFFFE { r = r + 128 }
+    return r
+}

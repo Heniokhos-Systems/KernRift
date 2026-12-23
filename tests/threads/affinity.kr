@@ -1,0 +1,204 @@
+// FT-L1 #439 step 3 rows: thread affinity on Linux (std/thread.kr). argv[1]:
+//   pin     threads_affinity_pin_each_cpu_<arch>: pin the caller to each CPU of the
+//           PROCESS affinity mask in turn; thr_current_cpu() must reach it (bounded
+//           retries) and thr_get_affinity(0) must return exactly that CPU; restore.
+//   bad     threads_affinity_bad_mask_<arch>: 0, 7 and 136 bytes, an empty mask, and
+//           a mask of nonexistent CPUs (bit 1000 only) -> THR_EINVAL; the caller's
+//           affinity is unchanged after each.
+//   tail    threads_affinity_get_tail_<arch>: a 128-byte buffer prefilled with 0xFF;
+//           thr_get_affinity returns 0, the process CPUs are set, every byte past
+//           what the kernel filled is 0.
+//   handle  threads_affinity_handle_<arch>: pin a LIVE spawned thread by handle (it
+//           reports the CPU it runs on); then a thread that has EXITED but is not
+//           joined (poll until its tid word's low 32 bits are 0): thr_set_affinity(h)
+//           must be THR_EINVAL and leave the CALLER's mask unchanged. Runs with the
+//           TEST-ONLY dirty-tid hook on, so a tid read without its 32-bit mask (and
+//           a slot never zeroed) would hand the kernel 0xFFFFFFFF00000000 -> pid 0,
+//           the caller.
+//   errmap  threads_affinity_errno_map_<arch>: the pure kernel-errno -> THR_E* map
+//           (ESRCH 3 and EFAULT 14 -> THR_EINVAL; EINVAL, EPERM, ENOSYS kept;
+//           anything else -> THR_EINVAL), so the header's list is exact.
+// Exit 42 = pass; other values name the failing check.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+static u64[16] orig
+static u64[16] m
+static u64[16] got
+static u64[8] state            // +0 go, +8 cpu seen, +16 release
+
+// exit_group itself (#440: the exit() builtin lowers to the thread-only exit,
+// 93, on Linux arm64, so a failing check with the handle leg's thread alive
+// would hang instead of reporting its code). Once #440 is fixed die() and
+// exit() are equivalent.
+fn die(u64 code) {
+    if get_arch_id() == 2 { syscall_raw(94, code, 0, 0, 0, 0, 0) }
+    syscall_raw(231, code, 0, 0, 0, 0, 0)
+}
+
+fn eq(u64 a, u64 b, u64 code) { if a != b { die(code) } }
+
+fn same(u64 a, u64 b) -> u64 {
+    u64 i = 0
+    while i < 16 {
+        if load64(a + i * 8) != load64(b + i * 8) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn one(u64 c) {
+    memset(m, 0, 128)
+    store64(m + (c / 64) * 8, 1 << (c % 64))
+}
+
+fn reach(u64 c) -> u64 {
+    u64 k = 0
+    while k < 200 {
+        if thr_current_cpu() == c { return 1 }
+        thr_yield()
+        k = k + 1
+    }
+    return 0
+}
+
+fn pin() {
+    eq(thr_get_affinity(0, orig, 128), 0, 10)
+    u64 n = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(orig + (c / 64) * 8) >> (c % 64)) & 1) != 0 {
+            one(c)
+            eq(thr_set_affinity(0, m, 128), 0, 11)
+            if reach(c) == 0 { die(12) }
+            eq(thr_get_affinity(0, got, 128), 0, 13)
+            if same(got, m) == 0 { die(14) }
+            n = n + 1
+        }
+        c = c + 1
+    }
+    if n < 2 { die(15) }
+    eq(thr_set_affinity(0, orig, 128), 0, 16)
+    eq(thr_get_affinity(0, got, 128), 0, 17)
+    if same(got, orig) == 0 { die(18) }
+    die(42)
+}
+
+fn bad() {
+    eq(thr_get_affinity(0, orig, 128), 0, 20)
+    one(0)
+    eq(thr_set_affinity(0, m, 0), THR_EINVAL, 21)
+    eq(thr_set_affinity(0, m, 7), THR_EINVAL, 22)
+    eq(thr_set_affinity(0, m, 136), THR_EINVAL, 23)
+    memset(m, 0, 128)
+    eq(thr_set_affinity(0, m, 128), THR_EINVAL, 24)
+    store64(m + (1000 / 64) * 8, 1 << (1000 % 64))
+    eq(thr_set_affinity(0, m, 128), THR_EINVAL, 25)
+    eq(thr_get_affinity(0, got, 128), 0, 26)
+    if same(got, orig) == 0 { die(27) }
+    eq(thr_get_affinity(0, got, 7), THR_EINVAL, 28)
+    die(42)
+}
+
+fn tail() {
+    // The reference: the raw syscall into a ZEROED buffer (independent of the
+    // library), and the highest CPU in it.
+    u64[16] ref
+    memset(ref, 0, 128)
+    if get_arch_id() == 1 { syscall_raw(204, 0, 128, ref, 0, 0, 0) }
+    if get_arch_id() == 2 { syscall_raw(123, 0, 128, ref, 0, 0, 0) }
+    u64 last = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(ref + (c / 64) * 8) >> (c % 64)) & 1) != 0 { last = c }
+        c = c + 1
+    }
+    memset(got, 0xFF, 128)
+    eq(thr_get_affinity(0, got, 128), 0, 30)
+    u64 cpus = 0
+    c = 0
+    while c < 1024 {
+        if ((load64(got + (c / 64) * 8) >> (c % 64)) & 1) != 0 { cpus = cpus + 1 }
+        c = c + 1
+    }
+    if cpus < 1 { die(31) }
+    // Every byte past the reference's highest CPU word must be 0 (the 0xFF
+    // prefill shows any byte the library did not clear).
+    u64 b = (last / 64 + 1) * 8
+    while b < 128 {
+        if load8(got + b) != 0 { die(32) }
+        b = b + 1
+    }
+    if cpus != thr_cpu_count() { die(33) }
+    die(42)
+}
+
+fn worker(u64 x) -> u64 {
+    atomic_store(state, 1)
+    while atomic_load(state + 16) == 0 { thr_yield() }
+    atomic_store(state + 8, thr_current_cpu() + 1)
+    return 7
+}
+
+fn quick(u64 x) -> u64 { return 9 }
+
+fn handle() {
+    _kr_thr_test_tid_dirty = 1
+    eq(thr_get_affinity(0, orig, 128), 0, 40)
+    // pick a CPU of the process mask other than the lowest, if there is one
+    u64 target = 0
+    u64 c = 0
+    while c < 1024 {
+        if ((load64(orig + (c / 64) * 8) >> (c % 64)) & 1) != 0 { target = c }
+        c = c + 1
+    }
+    u64 h = thr_spawn(fn_addr("worker"), 0, 0, 0)
+    if h == 0 { die(41) }
+    while atomic_load(state) == 0 { thr_yield() }
+    one(target)
+    eq(thr_set_affinity(h, m, 128), 0, 42)
+    memset(got, 0, 128)
+    eq(thr_get_affinity(h, got, 128), 0, 43)
+    if same(got, m) == 0 { die(44) }
+    atomic_store(state + 16, 1)
+    eq(thr_join(h), 7, 45)
+    eq(atomic_load(state + 8), target + 1, 46)
+    // exited but not joined
+    u64 h2 = thr_spawn(fn_addr("quick"), 0, 0, 0)
+    if h2 == 0 { die(47) }
+    u64 k = 0
+    while (atomic_load(h2 + 8) & 0xFFFFFFFF) != 0 {
+        thr_yield()
+        k = k + 1
+        if k > 10000000 { die(48) }
+    }
+    one(target)
+    eq(thr_set_affinity(h2, m, 128), THR_EINVAL, 49)
+    eq(thr_get_affinity(0, got, 128), 0, 50)
+    if same(got, orig) == 0 { die(51) }
+    eq(thr_join(h2), 9, 52)
+    die(42)
+}
+
+fn errmap() {
+    eq(_kr_thr_errno_map(22), THR_EINVAL, 60)
+    eq(_kr_thr_errno_map(1), THR_EPERM, 61)
+    eq(_kr_thr_errno_map(38), THR_ENOSYS, 62)
+    eq(_kr_thr_errno_map(3), THR_EINVAL, 63)
+    eq(_kr_thr_errno_map(14), THR_EINVAL, 64)
+    eq(_kr_thr_errno_map(12), THR_EINVAL, 65)
+    eq(_kr_thr_errno_map(0), THR_EINVAL, 66)
+    die(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { die(2) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 112 { pin() }
+    if c == 98 { bad() }
+    if c == 116 { tail() }
+    if c == 104 { handle() }
+    if c == 101 { errmap() }
+    die(3)
+}

@@ -1,0 +1,10 @@
+// FT-K1 (P2-K), row th_wine_bound_catches_stub, called leg: GetCurrentThread is called before `hello`. With
+// the import renamed (GetCurrentThreadX) Wine aborts on the call with status 1.
+import "../../std/win32.kr"
+
+fn main() {
+    u64 t = _kr_w32_GetCurrentThread()
+    if t == 7 { exit(9) }
+    println_str("hello")
+    exit(0)
+}

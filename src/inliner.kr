@@ -33,7 +33,7 @@ static uint64 inline_current_fn_tok = 0 // for recursion check
 // Per-call body-locals table for the rotation-shape inliner. Populated
 // by inline_try_call from the callee's VarDecl prefix before
 // clone-subst expands the Return expression. Each entry stores
-// (name_tok, init_expr_idx) so an Ident in the Return that names a
+// (name_tok, VarDecl node) so an Ident in the Return that names a
 // body-local gets recursively expanded (with param substitution
 // applied) instead of treated as a free variable.
 static uint64 INLINE_LOCALS_CAP = 8
@@ -62,13 +62,13 @@ fn inline_init() {
     memset(inline_flags_buf, 0, INLINE_TABLE_CAP)
 }
 
-fn inline_local_register(uint64 name_tok, uint64 init_expr) {
+fn inline_local_register(uint64 name_tok, uint64 decl) {
     if inline_locals_count >= INLINE_LOCALS_CAP { return }
     uint64 entry = inline_locals_buf + inline_locals_count * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
-    uint32 ie = init_expr
+    uint32 ie = decl
     unsafe { *(e4 as uint32) = ie }
     inline_locals_count = inline_locals_count + 1
 }
@@ -118,6 +118,7 @@ fn inline_arg_is_trivial(uint64 expr) -> uint64 {
     if wk == 32 { return 1 }   // Ident
     if wk == 46 { return 1 }   // FloatLitNode
     if wk == 49 { return 1 }   // SizeofLit
+    if wk == 58 { return inline_arg_is_trivial(ast_child(expr)) }   // IntCoerce
     return 0
 }
 
@@ -132,6 +133,7 @@ fn inline_kind_is_pure(uint64 kind) -> uint64 {
     if kind == 40 { return 1 }   // LogicalOr
     if kind == 46 { return 1 }   // FloatLitNode
     if kind == 49 { return 1 }   // SizeofLit
+    if kind == 58 { return 1 }   // IntCoerce
     return 0
 }
 
@@ -148,8 +150,8 @@ fn inline_expr_is_pure(uint64 expr) -> uint64 {
     if wk == 46 { return 1 }
     if wk == 49 { return 1 }
 
-    // UnaryOp: child = operand
-    if wk == 34 {
+    // UnaryOp / IntCoerce: child = operand
+    if wk == 34 || wk == 58 {
         uint32 ch = ast_child(expr)
         return inline_expr_is_pure(ch)
     }
@@ -182,8 +184,8 @@ fn inline_count_uses(uint64 expr, uint64 pname_tok) -> uint64 {
     if wk == 46 { return 0 }
     if wk == 49 { return 0 }
 
-    // UnaryOp.
-    if wk == 34 {
+    // UnaryOp / IntCoerce.
+    if wk == 34 || wk == 58 {
         uint32 ch = ast_child(expr)
         return inline_count_uses(ch, pname_tok)
     }
@@ -255,7 +257,7 @@ fn inline_is_rotation_shape(uint64 body, uint64 fn_node) -> uint64 {
     uint32 hi_tok = ast_data2(vd2)
     // VarDecl init = AND(SHR(x, n), 0xFFFFFFFF)
     uint32 init1 = ast_child(vd1)
-    if init1 == 0 || ast_kind(init1) != 33 { write(2, "[rot] init1 not BinOp\n", 22); return 0 }
+    if init1 == 0 || ast_kind(init1) != 33 { return 0 }
     uint64 op1_kind = tok_kind_at_raw(ast_data1(init1))
     if op1_kind != 23 { return 0 }
     uint32 lhs1 = ast_child(init1)
@@ -471,6 +473,45 @@ fn inline_param_index(uint64 fn_node, uint64 pname_tok) -> uint64 {
     return 0xFFFFFFFF
 }
 
+// #451: substitution drops the declared types, and on a 32-bit target a type is
+// a width: a call cuts a 64-bit argument down to a uint32 parameter, widens a
+// 32-bit one to a uint64 parameter, and does the same to its result. Wrap
+// `expr` so that the inlined copy converts where the call would have.
+// Floats and structs are not integers and pass through unchanged. So do a type
+// parameter, which has no width, and an alias of a 64-bit or float type that the
+// parser left as a name (p_wide_aliases retags the uses it recognises): better
+// not converted than cut.
+fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok) -> uint64 {
+    if target_word_size() != 4 || expr == 0 { return expr }
+    if kind >= 94 && kind <= 96 { return expr }
+    if kind == 1 && struct_lookup(type_tok) != 0xFFFFFFFF { return expr }
+    if kind == 1 {
+        if p_is_type_param(type_tok) != 0 { return expr }
+        uint64 ak = type_alias_kind(type_tok)
+        if ak == 83 || ak == 87 || (ak >= 94 && ak <= 96) { return expr }
+    }
+    uint64 w = ast_alloc(AstKind.IntCoerce)
+    if w == 0 { return 0 }
+    uint32 child = expr
+    ast_set_child(w, child)
+    ast_set_tok(w, ast_tok(expr))
+    if kind == 83 || kind == 87 { ast_set_data1(w, 1) }
+    if kind >= 84 && kind <= 87 { ast_set_data2(w, 1) }
+    return w
+}
+
+fn inline_coerce_to(uint64 expr, uint64 type_tok) -> uint64 {
+    if type_tok == 0 { return expr }
+    return inline_coerce(expr, tok_kind_at_raw(type_tok), type_tok)
+}
+
+fn inline_param_type(uint64 fn_node, uint64 idx) -> uint64 {
+    uint32 p = ast_child(fn_node)
+    while idx != 0 && p != 0 { p = ast_next(p)  idx = idx - 1 }
+    if p == 0 { return 0 }
+    return ast_data1(p)
+}
+
 // Deep-copy an arbitrary AST subtree. Used for cloning argument
 // expressions that get substituted into the body. Recurses through
 // child + data2 for binops/compares/etc., and walks `next`-linked
@@ -545,19 +586,22 @@ fn inline_clone_subst(uint64 expr, uint64 fn_node, uint64 args_first) -> uint64 
                 uint32 zero = 0
                 ast_set_next(c, zero)
             }
-            return c
+            return inline_coerce_to(c, inline_param_type(fn_node, pidx))
         }
         // Body-local (rotation-shape inliner only): recursively
         // clone-subst its init expression so its embedded params get
         // substituted too.
-        uint64 init = inline_local_lookup(wnt)
-        if init != 0 {
+        uint64 decl = inline_local_lookup(wnt)
+        if decl != 0 {
+            uint64 init = ast_child(decl)
             uint64 sub = inline_clone_subst(init, fn_node, args_first)
             if sub != 0 {
                 uint32 zero = 0
                 ast_set_next(sub, zero)
             }
-            return sub
+            uint64 lk = vardecl_resolved_kind(decl)
+            if lk == 0 { return sub }                // an inferred type is the value's own
+            return inline_coerce(sub, lk, ast_data1(decl))
         }
         // Free variable — copy as-is.
         uint64 idn = ast_alloc(32)
@@ -760,10 +804,8 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
             while wstmt != 0 {
                 if ast_kind(wstmt) == 10 {
                     uint32 vname = ast_data2(wstmt)
-                    uint32 vinit = ast_child(wstmt)
                     uint64 wvn = vname
-                    uint64 wvi = vinit
-                    inline_local_register(wvn, wvi)
+                    inline_local_register(wvn, wstmt)
                 }
                 uint32 nxt = ast_next(wstmt)
                 wstmt = nxt
@@ -773,6 +815,8 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
 
     // Build the substituted expression.
     uint64 new_expr = inline_clone_subst(body_expr, fn_node, wargs)
+    if new_expr == 0 { return 0 }
+    new_expr = inline_coerce_to(new_expr, ast_data2(fn_node))
     if new_expr == 0 { return 0 }
 
     // Mutate the Call node IN PLACE so its slot in any sibling chain

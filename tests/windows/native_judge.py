@@ -7,8 +7,8 @@ review findings 1 and 2). KernRift tree.
                                    native_judge_selftest)
 
 <out dir> holds what native_suite.sh wrote: suite.log (tests/run_tests.sh with
-KR_WINE=tests/windows/native_exec.sh), concurrent.txt (native_concurrent.sh)
-and hostrows.txt (native_hostrows.sh). The rules, none of which can pass
+KR_WINE=tests/windows/native_exec.sh), concurrent.txt (native_concurrent.sh),
+hostrows.txt (native_hostrows.sh) and handles.txt (native_handles.sh). The rules, none of which can pass
 vacuously:
   * the log must be complete: its last non-empty line must be the suite's
     `=== Results: P/T passed, F failed, S skipped ===` line (the
@@ -60,6 +60,7 @@ FAULT = re.compile(r"^\(rc=(\d+) stdout '([^']*)' want rc=(\d+) '([^']*)'; "
                    r"checker C0-C6 \+ C3b \+ C4b PASS\)$")
 CP932 = re.compile(r"ANSI code page is not 932")
 OVERRIDE = re.compile(r"^\( base image: rc=5 stdout 'armed\|', want rc other than 5 and 124, stdout 'armed\|';\)$")
+WINE_ONLY = re.compile(r"^\(the native runner starts no Wine\)$")
 RUNNER = 'wine runner: '
 ROW = re.compile(r'^(?:\s+[A-Za-z0-9_]+: (?:PASS|FAIL|SKIP)\b|FAIL: [A-Za-z0-9_]+)')
 
@@ -80,8 +81,13 @@ RULES = {
     # STATUS_ACCESS_VIOLATION (exit 5), as Windows must; under Wine it does
     # not (0 or 1, never 5), and that is what the row pins
     'override': lambda why: bool(OVERRIDE.match(why)),
+    # a row about Wine itself (its prefixes, its wineserver): natively no Wine
+    # runs, and the row SKIPs saying exactly that. The only class whose SKIP is
+    # judged by its reason (SKIP_RULES); any other reason, and any FAIL, is a FAIL
+    'wine-only': lambda why: False,
 }
-SCRIPTED = {'concurrent': 'concurrent.txt', 'hostrows': 'hostrows.txt'}
+SKIP_RULES = {'wine-only': lambda why: bool(WINE_ONLY.match(why))}
+SCRIPTED = {'concurrent': 'concurrent.txt', 'hostrows': 'hostrows.txt', 'handles': 'handles.txt'}
 
 # The known reds (tests/pe_unwind_known_reds.lst), each with the failure
 # reason it must report. The row text is run_tests.sh's own; natively the
@@ -189,6 +195,9 @@ def main(argv):
                     st, why = 'SKIP', '(%s: %s) native: %s' % (cls, proof, why)
                 else:
                     why = '(not the %s failure the reclassification allows) %s' % (cls, why)
+        if st == 'SKIP' and name in reclass and reclass[name][0] in SKIP_RULES \
+                and not SKIP_RULES[reclass[name][0]](why):
+            st, why = 'FAIL', '(not the %s skip the reclassification allows) %s' % (reclass[name][0], why)
         if st == 'SKIP' and name in corpus and name not in reclass:
             st, why = 'FAIL', '(a corpus row may not SKIP natively) ' + why
         if st == 'SKIP' and name in reclass and reclass[name][0] not in RULES:
@@ -238,6 +247,7 @@ def selftest():
         'cp932': "(rc=0 (the ANSI code page is not 932: single-byte) GetCPInfo(CP_ACP) said 'ok=1 max=01')",
         'override': "( base image: rc=5 stdout 'armed|', want rc other than 5 and 124, stdout 'armed|';)",
     }
+    good_skip = {'wine-only': '(the native runner starts no Wine)'}
 
     def run(mut, head=(RUNNER + 'native',)):
         d = tempfile.mkdtemp(prefix='njst')
@@ -245,7 +255,8 @@ def selftest():
             rows = []
             for n in corpus:
                 cls = reclass.get(n)
-                rows.append('  %s: FAIL %s' % (n, good_fail[cls]) if cls in good_fail else '  %s: PASS' % n)
+                rows.append('  %s: FAIL %s' % (n, good_fail[cls]) if cls in good_fail
+                            else '  %s: SKIP %s' % (n, good_skip[cls]) if cls in good_skip else '  %s: PASS' % n)
             rows.append('  some_linux_row: PASS')
             for r in reds:
                 rows.append('  %s: FAIL %s' % (r, red_why))
@@ -256,6 +267,7 @@ def selftest():
             open(os.path.join(d, 'suite.log'), 'w').write('\n'.join(rows) + '\n')
             open(os.path.join(d, 'concurrent.txt'), 'w').write('\n'.join(scripted) + '\n')
             open(os.path.join(d, 'hostrows.txt'), 'w').write('\n'.join(scripted) + '\n')
+            open(os.path.join(d, 'handles.txt'), 'w').write('\n'.join(scripted) + '\n')
             with contextlib.redirect_stdout(io.StringIO()):
                 return main(['native_judge.py', d])
         finally:
@@ -268,6 +280,7 @@ def selftest():
     fault = next(n for n, c in reclass.items() if c == 'fault')
     cp = next(n for n, c in reclass.items() if c == 'cp932')
     plain = next(n for n in corpus if n not in reclass)
+    wo = next(n for n, c in reclass.items() if c == 'wine-only')
     def sub(rows, name, new):
         return [new if (l.startswith('  %s: ' % name)) else l for l in rows]
     # a mutation adds its rows BEFORE the Results line, which must stay last,
@@ -304,6 +317,9 @@ def selftest():
         ('a fault row whose checker failed', 1, lambda r, s: (sub(r, fault,
             "  %s: FAIL (rc=5 stdout 'armed|f3|' want rc=5 'armed|f3|'; FAIL: no RtlVirtualUnwind type 1 walk "
             "starting in the image; checker: C3: FAIL x)" % fault), s)),
+        ('a wine-only row SKIPping for another reason', 1, lambda r, s: (sub(r, wo, '  %s: SKIP (no python3)' % wo), s)),
+        ('a wine-only row FAILing', 1, lambda r, s: (sub(r, wo, '  %s: FAIL (the native runner starts no Wine)' % wo), s)),
+        ('a wine-only row PASSing', 0, lambda r, s: (sub(r, wo, '  %s: PASS' % wo), s)),
         ('a CP932 row failing for another reason', 1, lambda r, s: (sub(r, cp, '  %s: FAIL (rc=3 crashed)' % cp), s)),
         ('a scripted row without its script result', 1, lambda r, s: (r, [])),
         ('a scripted row whose script FAILed', 1, lambda r, s: (r, [x.replace(': PASS', ': FAIL') for x in s])),

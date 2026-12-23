@@ -32,8 +32,9 @@ rps "New-Item -ItemType Directory -Force '$RD' | Out-Null; exit 0" > /dev/null |
 scp -q "${NATIVE_SSH_OPTS[@]}" "$EXE" "$NATIVE_HOST:$RDF/$NAME" < /dev/null || { cleanup; exit 2; }
 # three runs; each prints RUN <k> <LASTEXITCODE>, then the probe's own lines,
 # and the image base of the probe's module for the address mapping
-OUT=$(rps "Set-Location '$RD'; for (\$k=1; \$k -le 3; \$k++) { \$o=& '$RD\\$NAME' 2>&1; 'RUN ' + \$k + ' ' + \$LASTEXITCODE; \$o | ForEach-Object { 'P ' + \$_ } }; exit 0" | tr -d '\r')
-TRC=$?
+OUT=$(rps "Set-Location '$RD'; for (\$k=1; \$k -le 3; \$k++) { \$o=& '$RD\\$NAME' 2>&1; 'RUN ' + \$k + ' ' + \$LASTEXITCODE; \$o | ForEach-Object { 'P ' + \$_ } }; exit 0")
+TRC=$?   # the transport's status, not tr's (#547): no pipeline before it
+OUT=$(tr -d '\r' <<< "$OUT")
 cleanup
 [ "$TRC" = 0 ] || { echo "native_probe.sh: remote run failed ($TRC)" >&2; exit 2; }
 printf '%s\n' "$OUT"

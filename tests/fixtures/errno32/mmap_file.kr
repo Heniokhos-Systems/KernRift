@@ -1,0 +1,19 @@
+// E17: all six syscall arguments arrive (#463). Maps the second page of a two-page file, so the
+// descriptor (argument 5) and the page offset (argument 6) both matter. NR_MMAP and PG_OFF are
+// filled in by the suite.
+import "../../../std/io.kr"
+fn main() -> uint32 {
+    uint64 n = NR_MMAP
+    uint64 b = alloc(16)
+    store8(b, 0x41)
+    uint64 k1 = 11
+    uint64 k2 = 22
+    uint64 k3 = 33
+    uint64 fd = file_open("pages.dat", 0)
+    uint64 m = syscall_raw(n, 0, 4096, 1, 2, fd, PG_OFF)
+    if is_errno(m) != 0 { return 3 }
+    if load8(m) != 0x42 { return 4 }
+    // the registers of arguments 5 and 6 are this function's own again
+    if k1 + k2 * 2 + k3 * 3 != 154 || fd > 100 || load8(b) != 0x41 { return 5 }
+    return 42
+}

@@ -1,0 +1,9 @@
+// kr-w32-affinity-imports --minimal-imports: a program whose ONLY WinSock import is getsockopt, which sits near
+// the END of ws2_32's slot run (52 after the six kernel32 appends; 46 before) -- pins the upper end of
+// pe_note_iat_slot's ws2_32 range. Built, never run: the call has no socket.
+extern fn getsockopt(uint64 s, uint64 level, uint64 name, uint64 val, uint64 lenptr) -> int32
+fn main() {
+    u8[8] v
+    u8[8] n
+    exit(getsockopt(0, 0, 0, v, n) & 1)
+}

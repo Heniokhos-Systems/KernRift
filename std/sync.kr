@@ -1,0 +1,211 @@
+// KernRift std/sync.kr -- locks and other synchronisation objects in caller
+// memory. Nothing here allocates. Each object is a run of u64 words at an
+// 8-aligned address (pad it to 64 bytes yourself when false sharing matters);
+// zero-filled memory is an initialised spin, mutex, cond, sem (count 0) or once.
+//
+//   spin_relax()                    // from std/relax.kr: pause / yield
+//   spin_init(l)  spin_lock(l)  spin_trylock(l) -> u64  spin_unlock(l)   // SPIN_BYTES 16
+//   spin_lock_irqsave(l) -> flags  spin_unlock_irqrestore(l, flags)       // --target=none
+//   mutex_init(m) mutex_lock(m) mutex_trylock(m) -> u64 mutex_unlock(m)  // MUTEX_BYTES 8
+//   cond_init(c)  cond_wait(c, m)  cond_signal(c)  cond_broadcast(c)     // COND_BYTES 8
+//   sem_init(s, n) sem_wait(s) sem_trywait(s) -> u64 sem_post(s)         // SEM_BYTES 8
+//   barrier_init(b, n)  barrier_wait(b) -> u64                           // BARRIER_BYTES 24
+//   once(flag, fn_ptr, arg)                                               // ONCE_BYTES 8
+//
+// trylock/trywait return 1 on success, 0 otherwise. barrier_wait returns 1 in
+// exactly one of the n waiters of each round, 0 in the others.
+//
+// spin_*: a ticket lock (fair, FIFO). For short sections and bare metal only:
+// under a preemptive OS a ticket holder that is descheduled stalls every
+// waiter behind it. Hosted code uses mutex_*.
+// mutex_*: three states (0 unlocked, 1 locked, 2 locked with waiters); about
+// 100 tries with the spin hint, then parks (std/thread.kr's thr_park).
+// cond_*: a sequence counter. cond_wait reads it, unlocks the mutex and parks
+// on the value it read; signal/broadcast add 1 and wake. Spurious wakeups are
+// allowed, so loop on your predicate. On Linux the park compares the low 32
+// bits, so a waiter misses a wakeup only if exactly a multiple of 2^32 signals
+// land between its read and its park (accepted, as in glibc before 2.25).
+// sem_*: a counting semaphore. barrier_*: sense-reversing, reusable.
+// once: 0 not run, 1 running, 2 done; fn_ptr(arg) runs exactly once, and every
+// caller returns after it has finished.
+//
+// Memory ordering: a lock's acquire is an atomic RMW and its release an atomic
+// store or RMW, so the critical section's writes are visible to the next
+// holder on x86_64 and arm64. No protocol here stores one word and then loads
+// a different one without an RMW in between (the store->load rule).
+
+import "relax.kr"
+import "thread.kr"
+
+const u64 SPIN_BYTES = 16
+const u64 MUTEX_BYTES = 8
+const u64 COND_BYTES = 8
+const u64 SEM_BYTES = 8
+const u64 BARRIER_BYTES = 24
+const u64 ONCE_BYTES = 8
+
+// ---------------------------------------------------------- ticket lock
+// +0 next ticket, +8 now serving.
+
+fn spin_init(u64 l) {
+    atomic_store(l, 0)
+    atomic_store(l + 8, 0)
+}
+
+fn spin_lock(u64 l) {
+    u64 my = atomic_add(l, 1)
+    while atomic_load(l + 8) != my { spin_relax() }
+}
+
+fn spin_trylock(u64 l) -> u64 {
+    u64 s = atomic_load(l + 8)
+    if atomic_cas(l, s, s + 1) != 0 { return 1 }
+    return 0
+}
+
+fn spin_unlock(u64 l) {
+    // Only the holder writes `serving`: a pure publication.
+    atomic_store(l + 8, load64(l + 8) + 1)
+}
+
+// --target=none only (elsewhere the interrupt state is not touched and the
+// flags are 0): mask interrupts, then lock; restore them after unlocking.
+fn spin_lock_irqsave(u64 l) -> u64 {
+    u64 f = 0
+    if get_arch_id() == 9 { asm { "pushfq"; "pop rax"; "cli" } out(rax -> f) }
+    if get_arch_id() == 10 { asm { "mrs x0, daif"; "msr daifset, #2" } out(x0 -> f) }
+    spin_lock(l)
+    return f
+}
+
+fn spin_unlock_irqrestore(u64 l, u64 f) {
+    spin_unlock(l)
+    if get_arch_id() == 9 { asm { "push rax"; "popfq" } in(f -> rax) }
+    if get_arch_id() == 10 { asm { "msr daif, x0" } in(f -> x0) }
+}
+
+// ---------------------------------------------------------------- mutex
+
+fn mutex_init(u64 m) { atomic_store(m, 0) }
+
+fn mutex_trylock(u64 m) -> u64 {
+    if atomic_cas(m, 0, 1) != 0 { return 1 }
+    return 0
+}
+
+fn mutex_lock(u64 m) {
+    if atomic_cas(m, 0, 1) != 0 { return }
+    u64 k = 0
+    while k < 100 {
+        spin_relax()
+        if atomic_cas(m, 0, 1) != 0 { return }
+        k = k + 1
+    }
+    loop {
+        u64 c = atomic_load(m)
+        if c == 0 {
+            // Taken as "locked with waiters" (conservative: the next unlock
+            // wakes one, maybe needlessly).
+            if atomic_cas(m, 0, 2) != 0 { return }
+        } else if c == 1 {
+            atomic_cas(m, 1, 2)
+        }
+        thr_park(m, 2)
+    }
+}
+
+fn mutex_unlock(u64 m) {
+    u64 old = atomic_sub(m, 1)
+    if old != 1 {
+        loop {
+            u64 v = atomic_load(m)
+            if atomic_cas(m, v, 0) != 0 { break }
+        }
+        thr_wake(m, 1)
+    }
+}
+
+// ------------------------------------------------------------- condvar
+
+fn cond_init(u64 c) { atomic_store(c, 0) }
+
+fn cond_wait(u64 c, u64 m) {
+    u64 v = atomic_load(c)
+    mutex_unlock(m)
+    thr_park(c, v)
+    mutex_lock(m)
+}
+
+fn cond_signal(u64 c) {
+    atomic_add(c, 1)
+    thr_wake(c, 1)
+}
+
+fn cond_broadcast(u64 c) {
+    atomic_add(c, 1)
+    thr_wake(c, 0xFFFFFFFFFFFFFFFF)
+}
+
+// ----------------------------------------------------------- semaphore
+
+fn sem_init(u64 s, u64 n) { atomic_store(s, n) }
+
+fn sem_trywait(u64 s) -> u64 {
+    loop {
+        u64 v = atomic_load(s)
+        if v == 0 { return 0 }
+        if atomic_cas(s, v, v - 1) != 0 { return 1 }
+    }
+}
+
+fn sem_wait(u64 s) {
+    loop {
+        u64 v = atomic_load(s)
+        if v > 0 {
+            if atomic_cas(s, v, v - 1) != 0 { return }
+        } else {
+            thr_park(s, 0)
+        }
+    }
+}
+
+fn sem_post(u64 s) {
+    atomic_add(s, 1)
+    thr_wake(s, 1)
+}
+
+// ------------------------------------------------------------- barrier
+// +0 arrived count, +8 n, +16 sense (the round number).
+
+fn barrier_init(u64 b, u64 n) {
+    atomic_store(b, 0)
+    atomic_store(b + 8, n)
+    atomic_store(b + 16, 0)
+}
+
+fn barrier_wait(u64 b) -> u64 {
+    u64 s = atomic_load(b + 16)
+    u64 n = atomic_load(b + 8)
+    u64 old = atomic_add(b, 1)
+    if old == n - 1 {
+        atomic_cas(b, n, 0)
+        atomic_add(b + 16, 1)
+        thr_wake(b + 16, 0xFFFFFFFFFFFFFFFF)
+        return 1
+    }
+    while atomic_load(b + 16) == s { thr_park(b + 16, s) }
+    return 0
+}
+
+// ---------------------------------------------------------------- once
+
+fn once(u64 flag, u64 fn_ptr, u64 arg) {
+    if atomic_load(flag) == 2 { return }
+    if atomic_cas(flag, 0, 1) != 0 {
+        call_ptr(fn_ptr, arg)
+        atomic_cas(flag, 1, 2)
+        thr_wake(flag, 0xFFFFFFFFFFFFFFFF)
+        return
+    }
+    while atomic_load(flag) != 2 { thr_park(flag, 1) }
+}

@@ -1,0 +1,82 @@
+// FT-L1 H1/H2 stress row threads_spin_<arch>: ticket spin lock around a plain read-modify-write.
+// 4 threads, N rounds each (N = argv[1], decimal; the row passes a smaller N
+// under qemu). Exit 42 = correct. The row's _nolock_control deletes every line
+// tagged `// LOCK`, turns each `// NOLOCK: <code>` line into <code>, and requires the result to be wrong (exit != 42, or a
+// bounded timeout): that is what shows the primitive is what made it right.
+import "../../std/sync.kr"
+import "../../std/args.kr"
+
+static u64 N = 1000
+static u64 T = 4
+static u64[8] go
+static u64[8] cnt
+static u64[8] bad
+
+fn arg_n() -> u64 {
+    if sys_argc() < 2 { return 1000 }
+    u64 p = sys_arg(1)
+    u64 v = 0
+    u64 i = 0
+    loop {
+        u64 c = load8(p + i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// All threads leave the start line together.
+fn start_line() {
+    atomic_add(go, 1)
+    while atomic_load(go) < T { spin_relax() }
+}
+
+// The racy part every row protects: a plain read-modify-write with a pause
+// inside it, so an unprotected run loses updates.
+fn bump(u64 p) {
+    u64 v = load64(p)
+    u64 k = 0
+    while k < 8 { k = k + 1 }
+    store64(p, v + k - 7)
+}
+
+fn run_threads(u64 body) {
+    u64[4] hs
+    u64 i = 0
+    while i < T {
+        hs[i] = thr_spawn(body, i, 0, 0)
+        if hs[i] == 0 { exit(3) }
+        i = i + 1
+    }
+    i = 0
+    while i < T {
+        thr_join(hs[i])
+        i = i + 1
+    }
+}
+
+static u64[2] lk
+
+fn body(u64 id) -> u64 {
+    start_line()
+    u64 i = 0
+    while i < N {
+        spin_lock(lk)                 // LOCK
+        bump(cnt)
+        spin_unlock(lk)               // LOCK
+        i = i + 1
+    }
+    return 0
+}
+
+fn main() {
+    N = arg_n()
+    spin_init(lk)
+    run_threads(fn_addr("body"))
+    if load64(cnt) != N * T { exit(1) }
+    if spin_trylock(lk) != 1 { exit(4) }
+    if spin_trylock(lk) != 0 { exit(5) }
+    spin_unlock(lk)
+    exit(42)
+}

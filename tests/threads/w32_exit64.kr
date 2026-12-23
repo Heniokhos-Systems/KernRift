@@ -1,0 +1,31 @@
+// FT-L2 (P2-L) row threads_win_thr_exit_64_wine (and its mask mutant): 4
+// threads through thr_spawn; thread i calls thr_exit(0xC0FFEE0012345678 + i)
+// and thr_join must give back all 64 bits (the result lives in the handle, not
+// in the thread's 32-bit exit code). Every thread is joined before main exits
+// (#593). Prints `exit64=ok`, exit 42. 2 = a spawn returned 0; 3 = a wrong
+// result.
+import "../../std/thread.kr"
+
+fn body(u64 a) -> u64 {
+    thr_exit(0xC0FFEE0012345678 + a)
+    return 1
+}
+
+fn main() {
+    u64[4] hs
+    u64 i = 0
+    while i < 4 {
+        hs[i] = thr_spawn(fn_addr("body"), i, 0, 0)
+        if hs[i] == 0 { exit(2) }
+        i = i + 1
+    }
+    u64 bad = 0
+    i = 0
+    while i < 4 {
+        if thr_join(hs[i]) != 0xC0FFEE0012345678 + i { bad = 1 }
+        i = i + 1
+    }
+    if bad != 0 { exit(3) }
+    println_str("exit64=ok")
+    exit(42)
+}

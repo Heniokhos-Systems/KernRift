@@ -123,6 +123,13 @@ enum AstKind {
     // lowers this node to the parked value on every condition test.
     //   child = the real END expression
     ForEndHoist = 57
+
+    // The value of `child` converted to a declared integer type. The inliner
+    // puts it where a call would have converted: around a substituted argument,
+    // a body local and the result (inline_coerce). 32-bit targets only; on a
+    // 64-bit one every integer is one 64-bit slot and there is nothing to do.
+    //   data1 = 1 when the type is 64 bits wide, data2 = 1 when it is signed
+    IntCoerce = 58
 }
 
 // ---------------------------------------------------------------------------

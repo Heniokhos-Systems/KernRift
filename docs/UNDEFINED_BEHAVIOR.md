@@ -131,13 +131,13 @@ deliberately not unified:
 | Target | How failure is signalled | Test emitted |
 |---|---|---|
 | Linux, Android (x86_64, arm64) | `mmap` returns `-errno` | unsigned `> 0xFFFFFFFFFFFFF000` |
-| macOS (x86_64, arm64) | BSD ABI: **carry flag set, POSITIVE errno** | `jc` / `b.cs` |
+| macOS (x86_64, arm64) | BSD ABI: **carry flag set** (and a positive errno, already negated) | `jc` / `b.cs` |
 | Windows (x86_64, arm64) | `VirtualAlloc` returns NULL | `test`/`jz`, `cbz` |
-| Linux riscv32 | `mmap2` returns `-errno` in a **32-bit** register | unsigned `> 0xFFFFF000` |
+| Linux riscv32, arm32, x86 | `mmap2` returns `-errno` in a **32-bit** register | unsigned `> 0xFFFFF000` |
 
-Applying the Linux errno-range test on macOS would read a failure as success
-— `mmap` failure leaves `12` (`ENOMEM`) in `rax`/`x0` there, and `12` is not
-in the errno range — and the header store would then write to address 12.
+On macOS the kernel leaves a positive `12` (`ENOMEM`) in `rax`/`x0`. The code
+emitted after every trap there turns it into −errno (#164) and leaves the carry
+flag as the kernel set it, so the carry test is still the kernel's own answer.
 
 **What was executed, and what was only read.** Linux x86_64 and Linux arm64
 (under `qemu-aarch64-static`) were **run through both the IR and `--legacy`
@@ -165,7 +165,7 @@ their own documented failure modes.
 
 ## Optimizer guarantees
 
-The IR optimizer (`--O1`, default) performs:
+The IR optimizer (on by default, off with `--O0`) performs:
 
 - **Constant folding** — pure arithmetic on compile-time constants.
 - **DCE** — dead value elimination for pure ops. A memory read (`load*`, a

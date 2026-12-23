@@ -1,0 +1,88 @@
+// kr-w32-affinity-imports: calls the six kernel32 imports std/win32.kr declares for #439 / FT-K1 and prints
+//   cpus=<n> cur=<p> group=<g> lpi=<records|nosys> lcpus=<k|nosys> affinity=<ok|nosys>
+// n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); p / g = GetCurrentProcessorNumberEx; records / k = the
+// RelationProcessorCore records of GetLogicalProcessorInformationEx and the logical CPUs their group masks hold;
+// affinity = GetThreadGroupAffinity(GetCurrentThread()), SetThreadGroupAffinity to that same value, Get again: equal.
+// A call that FAILS is accepted only as "not implemented" -- it returned 0 and GetLastError() is 120
+// (ERROR_CALL_NOT_IMPLEMENTED) -- and printed `nosys`; the row accepts that only under Wine. Any other failure is a
+// non-zero exit naming it (3 LPI, 4 Get, 5 Set, 6 Get again, 7 the masks differ). Exit 0 otherwise.
+// Return rules (std/win32.kr): GetCurrentThread's HANDLE is NOT masked; the DWORD and BOOL results are masked;
+// GetCurrentProcessorNumberEx returns nothing.
+import "../../std/win32.kr"
+
+static u8[65536] lpi
+static u64[2] len
+static u64[2] pn
+static u64[2] ga
+static u64[2] ga2
+
+fn popc(u64 m) -> u64 {
+    u64 c = 0
+    while m != 0 {
+        c = c + (m & 1)
+        m = m >> 1
+    }
+    return c
+}
+
+fn nosys() -> u64 {
+    if (_kr_w32_GetLastError() & 0xFFFFFFFF) == 120 { return 1 }
+    return 0
+}
+
+fn main() {
+    u64 n = _kr_w32_GetActiveProcessorCount(0xFFFF) & 0xFFFFFFFF
+    _kr_w32_GetCurrentProcessorNumberEx(pn)
+    u64 grp = load16(pn)
+    u64 cur = load8(pn + 2)
+    print_str("cpus=")
+    print(n)
+    print_str(" cur=")
+    print(cur)
+    print_str(" group=")
+    print(grp)
+    store64(len, 65536)
+    if (_kr_w32_GetLogicalProcessorInformationEx(0, lpi, len) & 0xFFFFFFFF) == 0 {
+        if nosys() == 0 { exit(3) }
+        print_str(" lpi=nosys lcpus=nosys")
+    } else {
+        u64 l = load32(len)
+        u64 recs = 0
+        u64 lc = 0
+        u64 off = 0
+        while off + 8 <= l {
+            u64 sz = load32(lpi + off + 4)
+            if sz < 8 { off = l } else {
+                if load32(lpi + off) == 0 {
+                    recs = recs + 1
+                    u64 gc = load16(lpi + off + 30)
+                    u64 g = 0
+                    while g < gc {
+                        lc = lc + popc(load64(lpi + off + 32 + g * 16))
+                        g = g + 1
+                    }
+                }
+                off = off + sz
+            }
+        }
+        print_str(" lpi=")
+        print(recs)
+        print_str(" lcpus=")
+        print(lc)
+    }
+    u64 th = _kr_w32_GetCurrentThread()
+    if (_kr_w32_GetThreadGroupAffinity(th, ga) & 0xFFFFFFFF) == 0 {
+        if nosys() == 0 { exit(4) }
+        println_str(" affinity=nosys")
+        exit(0)
+    }
+    if (_kr_w32_SetThreadGroupAffinity(th, ga, 0) & 0xFFFFFFFF) == 0 {
+        if nosys() == 0 { exit(5) }
+        println_str(" affinity=nosys")
+        exit(0)
+    }
+    if (_kr_w32_GetThreadGroupAffinity(th, ga2) & 0xFFFFFFFF) == 0 { exit(6) }
+    if load64(ga) != load64(ga2) || load16(ga + 8) != load16(ga2 + 8) { exit(7) }
+    println_str(" affinity=ok")
+    exit(0)
+}

@@ -1,0 +1,52 @@
+// FT-L1 row threads_join_stack_reuse_<arch> (H6): spawn, join and respawn on ONE
+// caller-provided stack (argv[1] times, default 1000), checking each thread's
+// identity (thr_self, its TCB's self word and arg) and result, a canary below
+// the stack, one provider-allocated stack, and thr_cpu_count >= 1.
+// argv[2] = "dirty": the test-only hook _kr_thr_test_tid_dirty makes every new
+// handle's tid slot start with a dirty upper half (note section 3); thr_spawn's
+// zeroing store and thr_join's 32-bit mask must still get every join back.
+// Exit 42 = pass; 2 spawn failed; 3 wrong result; 4 canary; 5 identity;
+// 6 provider stack; 8 main's identity; 9 cpu count. A join that never returns
+// is the row's bounded timeout (its op-128 and double-mutant controls).
+import "../../std/thread.kr"
+import "../../std/args.kr"
+static u64[1] bad
+fn body(u64 i) -> u64 {
+    u64 me = thr_self()
+    if load64(me) != me { atomic_add(bad, 1) }
+    if load64(me + 24) != i { atomic_add(bad, 1) }
+    return i * 3 + 1
+}
+fn dec(u64 p) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    loop {
+        u64 c = load8(p + i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn main() {
+    u64 n = 1000
+    if sys_argc() > 1 { n = dec(sys_arg(1)) }
+    if sys_argc() > 2 { if load8(sys_arg(2)) == 100 { _kr_thr_test_tid_dirty = 1 } }
+    u64 stk = alloc(65536)
+    store64(stk, 0xC0FFEE)
+    u64 i = 0
+    while i < n {
+        u64 h = thr_spawn(fn_addr("body"), i, stk + 4096, 65536 - 4096)
+        if h == 0 { exit(2) }
+        if thr_join(h) != i * 3 + 1 { exit(3) }
+        i = i + 1
+    }
+    if load64(stk) != 0xC0FFEE { exit(4) }
+    if atomic_load(bad) != 0 { exit(5) }
+    u64 h2 = thr_spawn(fn_addr("body"), 7, 0, 0)
+    if thr_join(h2) != 22 { exit(6) }
+    if thr_self() != load64(thr_self()) { exit(8) }
+    if thr_cpu_count() < 1 { exit(9) }
+    exit(42)
+}

@@ -1,0 +1,4 @@
+fn bump(uint32 a) -> uint32 { return a + 1 }
+fn main() {
+    exit(bump(0))
+}

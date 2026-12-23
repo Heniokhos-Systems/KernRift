@@ -1,0 +1,44 @@
+// FT-L1 row threads_pool_latency_vs_threadmlr (H1): submit -> wait round trip
+// of a 1-worker pool, 1000 rounds; prints the median in ns. The row builds it
+// twice -- against std/thread.kr and, by changing only the import line, against
+// tests/threads/thread_mlr_baseline.kr -- and compares the best of 5 medians.
+import "../../std/thread.kr"
+static u64[8] sink
+
+fn noop(u64 a, u64 b, u64 c) { atomic_add(sink, 1) }
+
+fn main() {
+    u64 n = 1000
+    u64 s = alloc(n * 8)
+    thread_pool_init(1)
+    u64 f = fn_addr("noop")
+    u64 i = 0
+    while i < 100 {
+        thread_pool_submit(0, f, 0, 0, 0)
+        thread_pool_wait()
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        u64 t0 = time_ns()
+        thread_pool_submit(0, f, 0, 0, 0)
+        thread_pool_wait()
+        store64(s + i * 8, time_ns() - t0)
+        i = i + 1
+    }
+    // insertion sort, then the median
+    i = 1
+    while i < n {
+        u64 v = load64(s + i * 8)
+        u64 j = i
+        while j > 0 && load64(s + (j - 1) * 8) > v {
+            store64(s + j * 8, load64(s + (j - 1) * 8))
+            j = j - 1
+        }
+        store64(s + j * 8, v)
+        i = i + 1
+    }
+    println(load64(s + (n / 2) * 8))
+    thread_pool_shutdown()
+    exit(0)
+}
