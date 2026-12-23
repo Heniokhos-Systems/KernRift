@@ -97,6 +97,39 @@ call in an arm folded away by a compile-time OS branch still counts, because the
 (the IAT moved to +672 in the page) and nothing else does. The page now holds 71 of at most 72
 slots: the next import family needs a second `.idata` page.
 
+**`std/thread.kr`, `std/fiber.kr` on Windows x64 and arm64: provider W (FT-L2).** Threads,
+fibers, parking and the pool now run on Windows, replacing the single-threaded Windows fallback and
+the handle / `thr_spawn_on` limits described above. `thr_spawn` starts a `CreateThread` thread
+(on x64 through a `@naked` thunk that moves the parameter from `rcx` to `rdi`; on arm64 the entry
+itself), which ends in `ExitThread`; `thr_join` waits on the thread's HANDLE and closes it;
+`thr_self` reads one TLS index allocated at `thr_init`; `thr_park` / `thr_wake` use
+`WaitOnAddress` / `WakeByAddress*` on the low 32 bits; `thr_yield` is `SwitchToThread`; the pool
+runs on worker threads. The affinity calls take a live handle (an exited one is `THR_EINVAL`), and
+`thr_spawn_on`'s thread applies its mask copy itself. Fibers are OS fibers (`ConvertThreadToFiber`,
+`CreateFiber`, `SwitchToFiber`, `DeleteFiber`) with the same round-robin scheduler. Limits:
+- a program that parks (any `std/sync.kr` primitive, or the pool) needs Windows 8 or later;
+- Windows allocates every stack: `stack_bytes` (2 MiB when 0) is committed and a caller-provided
+  stack is accepted and not used; with no stack probes, only the committed part is safe;
+- IR only (`--legacy` is refused at `std/ctx.kr`, #143);
+- `thr_join` returns all 64 bits of a result, returned or passed to `thr_exit(rc)`; the process exit
+  code is 32 bits: when the last thread ends through `thr_exit(rc)` the process ends with `rc`'s low
+  32 bits, and 259 (`STILL_ACTIVE`) there reads as "still running" to anything that asks Windows;
+- affinity calls on a thread's own handle act on the calling thread, also before `thr_spawn` has
+  returned in the parent;
+- with no TLS index (`TlsAlloc` failed) the whole process runs serially;
+- Windows arm64 is checked by building and by the decoded shape of the entry, not run (no arm64
+  Windows host in the suite).
+Every Windows change is an arm that other targets drop, so their behaviour is unchanged; their
+code grows by the folded arms (#558). Measured, tip minus base (Linux = file size; Android and
+macOS = the compiler's code size), x86_64 / arm64: `pool_hello.kr` +80 / +64 bytes,
+`stress_mutex.kr` +72 / +48, `stress_cond.kr` +72 / +56, `spawn_on.kr` +72 / +56, `w32_fiber.kr`
++32 / +24; Android the same; macOS the same on x86_64 and +56 / +56 / +48 / +56 / +24 on arm64. With
+the arms removed, every non-Windows image of every `tests/threads` program is byte-identical to the
+base's. i386 Windows (id 15): behaviour and import table unchanged; the folded arms cost code
+(`pool_hello.kr` +168 bytes, `stress_mutex.kr` +144, `w32_fiber.kr` +72; #558). The Windows images
+carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 51712 (arm64),
+`stress_mutex.kr` +12800 / +12288, `w32_fiber.kr` +512 / +512.
+
 ### Fixed — standard library
 
 **`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
