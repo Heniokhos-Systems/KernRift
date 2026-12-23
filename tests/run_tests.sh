@@ -21997,7 +21997,7 @@ bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8;
 { bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
 { bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
   for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
-bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines"
+bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads, so do not shrink 60 s back toward 15-20 s
     local s=$1 o; shift
     o=$( export -f mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py 2> /dev/null
          timeout -k 2 "$s" bash -c '"$0" "$@"' "$@" 2> "$BP_D/err" )
@@ -22005,8 +22005,8 @@ bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines"
 }
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
-    BP_G=$(bp_run 10 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
-    BP_G=$(bp_run 10 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
+    BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
+    BP_G=$(bp_run 60 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
 done
 if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (10 images: malformed / no __text, no hang)"
 else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
@@ -22015,7 +22015,7 @@ for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<ba
             "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
             "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
     set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
-    BP_G=$(bp_run 15 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
+    BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
 done
 if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64)"
 else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
@@ -22041,14 +22041,14 @@ pkg = struct.pack("<HHII", 0x200, 288, 288 + len(body), 0x7F) + "p".encode("utf-
 pkg = pkg.ljust(288, b"\0") + body; files = pool(["f"])
 open(sys.argv[1] + "/cb_table", "wb").write(struct.pack("<HHII", 2, 12, 12 + len(files) + len(pkg), 1) + files + pkg)
 PY
-    # Python under a memory cap: a regressed guard must show as a FAIL here, not grow a list to many GB
+    # Python under a memory cap: a regressed guard must show as a FAIL here, not grow a list to many GB. Its 20 s bounds are hang-only too (#591): these helpers take 44-232 ms even at load 68
     for BP_F in mo_zero mo_trunc mo_bigns mo_seg16; do
         BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects; [ $BP_F = mo_seg16 ] && BP_W="cmdsize 16"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
-        BP_G=$( ulimit -v 1000000; bp_run 20 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
+        BP_G=$( ulimit -v 1000000; bp_run 60 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
     done
     for BP_C in "xml cb_xml|refused: xml chunk size" "table cb_table|refused: type chunk"; do
         set -- ${BP_C%%|*}

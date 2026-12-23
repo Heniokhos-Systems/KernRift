@@ -143,6 +143,12 @@ made. New row `s2_apk_rows_sign_under_ci` builds with `CI=1` and checks the APK 
 depends on `CI`: the compiler reads it in that one place, and every other APK build runs with the suite's key or
 passes `--apk-key=`.
 
+**The malformed-image helper rows no longer time out on a busy machine (#591).** `pe_helpers_bounded_on_malformed`
+runs the shell PE and Mach-O parsers under a time limit that exists only to catch a hang. The shell helpers fork `od`/`dd`
+for every field, and the slowest case (`pe_slot_name` on the 64-thunk image) took about 17 s at load 65 on 24 threads, past
+the old 15 s limit, so the row failed with rc 124 while several suites ran. All four limits are now 60 s. A lost cap
+still fails the row: it changes the output or runs for minutes.
+
 **The Wine helper rows SKIP where the helper starts no program (#585).** `tests/helpers/wine/wine` starts Wine only
 in bwrap's `/dev`, which has no GPU device, or, where bwrap does not work, on a host with no GPU device. Otherwise it
 refuses every start (126), and that is right. The Linux ARM64 runner has no working bwrap and has a GPU device node,
