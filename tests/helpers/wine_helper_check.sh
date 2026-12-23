@@ -1,17 +1,22 @@
 #!/bin/bash
-# wine_helper_check.sh [--prefix | --stop-waits] SCRATCH [WINE]: prints what is wrong
+# wine_helper_check.sh [--prefix | --starts | --stop-waits] SCRATCH [WINE]: prints what is wrong
 # with helpers/wine/wine and helpers/wine/wineserver, nothing when they are right.
 # Real Wine is not started: a stand-in says what it was given. With WINE, its
 # wineserver must be found (that one real call gets a prefix that is never created).
 #   (no option)    the display, GPU, bwrap and wineserver-lookup legs (row
 #                  no_display_no_gpu_for_pe_programs)
-#   --prefix       WINEPREFIX, the start log (KR_WINE_START_LOG), winemenubuilder and
-#                  kr_wine_prefix_stop's no-op legs (row wine_helper_refuses_home_prefix)
+#   --prefix       the WINEPREFIX refusals of both helpers, the wineserver helper never
+#                  writing the start log, and kr_wine_prefix_stop's legs: nothing here needs
+#                  the wine helper to start a program (row wine_helper_refuses_home_prefix)
+#   --starts       the legs where the wine helper starts the stand-in: winemenubuilder, the
+#                  start log (KR_WINE_START_LOG) and a --version prefix that is never created
+#                  (row wine_helper_starts_and_logs; it SKIPs where the helper starts nothing,
+#                  run_tests.sh's wine_box_probe, #585)
 #   --stop-waits   kr_wine_prefix_stop returns only after the prefix's wineserver has
 #                  gone (row wine_prefix_stop_waits)
 # The suite's own prefix root and start log are not this script's: each leg sets its own.
 unset KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
-MODE=""; case "${1-}" in --prefix|--stop-waits) MODE=$1; shift ;; esac
+MODE=""; case "${1-}" in --prefix|--starts|--stop-waits) MODE=$1; shift ;; esac
 D=$1; H=$(dirname "$(realpath -- "$0")")/wine
 bad() { echo "[$1]"; }
 mkdir -p "$D"
@@ -50,7 +55,7 @@ F
     exit 0
 fi
 
-if [ "$MODE" = --prefix ]; then
+if [ "$MODE" = --prefix ] || [ "$MODE" = --starts ]; then
     P="$D/pl"; R="$P/root"; mkdir -p "$P/bin" "$R"
     # The stand-in wine says what it was given; its wineserver says it ran. Both log
     # their start to $P/ran, so a leg can tell that nothing was started.
@@ -69,46 +74,50 @@ S
         out=$(env "${e[@]}" KR_WINE_REAL="$P/bin/stand-in" "$H/wine" "$@" 2>&1 < /dev/null); rc=$?
         [ "$rc" = "$wrc" ] && [[ $out == $wout ]] || bad "$name: rc $rc '${out:0:160}', want $wrc '$wout'"
     }
-    # the prefix rules: each of these is refused (126) by both helpers, and nothing is started
-    PH=$(getent passwd "$(id -u)" | cut -d: -f6); mkdir -p "$P/home" "$P/out" "$R/x"; ln -sfn "$P/out" "$R/lnk"
-    for c in "unset|-u WINEPREFIX" "empty|WINEPREFIX=" "relative|WINEPREFIX=pfx" \
-             "HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine" "under HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine/sub" \
-             "the passwd home's .wine, HOME elsewhere|HOME=$P/home WINEPREFIX=$PH/.wine" \
-             "outside the root|WINEPREFIX=$P/out/pfx KR_WINE_PREFIX_ROOT=$R" "a sibling of the root|WINEPREFIX=${R}2/pfx KR_WINE_PREFIX_ROOT=$R" \
-             "the root itself|WINEPREFIX=$R KR_WINE_PREFIX_ROOT=$R" "the root, with a slash|WINEPREFIX=$R/ KR_WINE_PREFIX_ROOT=$R" \
-             "through a symlink out of the root|WINEPREFIX=$R/lnk/pfx KR_WINE_PREFIX_ROOT=$R" \
-             "the template, the rows' root set|WINEPREFIX=$P/s/wine/tmpl/ready KR_WINE_PREFIX_ROOT=$P/s/wine/pfx"; do
-        IFS='|' read -r name vars <<< "$c"
-        for h in wine wineserver; do   # WINE-START-OK: the two helpers themselves, with the stand-in
-            : > "$P/ran"
-            # shellcheck disable=SC2086
-            out=$(env $vars KR_WINE_REAL="$P/bin/stand-in" KR_WINE_START_LOG="$P/refused.log" "$H/$h" -k < /dev/null 2>&1); rc=$?
-            [ "$rc" = 126 ] && [[ $out == *"not started: "*WINEPREFIX* ]] && [ ! -s "$P/ran" ] && [ ! -e "$P/refused.log" ] \
-                || bad "$h, prefix $name: rc $rc '${out:0:120}', ran '$(head -1 "$P/ran")'; want 126, refused, nothing started or logged"
-        done
-    done
-    # no exemption: a bare --version (no WINEPREFIX) is refused like anything else
-    : > "$P/ran"
-    pl "--version with no prefix" 126 "*not started: WINEPREFIX is unset*" -u WINEPREFIX KR_WINE_PREFIX_ROOT="$R" -- --version
-    [ ! -s "$P/ran" ] || bad "--version with no prefix: the stand-in was started"
-    # winemenubuilder: off, and the caller's own overrides are kept
-    pl "winemenubuilder, caller's overrides kept" 0 "wine x <winedbg.exe=d;winemenubuilder.exe=d>" \
-        WINEDLLOVERRIDES=winedbg.exe=d WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
-    pl "winemenubuilder, no caller overrides" 0 "wine x <winemenubuilder.exe=d>" \
-        -u WINEDLLOVERRIDES WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
-    # the start log: one line, the resolved prefix, per start
     L="$P/starts"; rm -f "$L"
-    pl "start log" 0 "wine x *" WINEPREFIX="$R/b/../a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- x
-    [ "$(cat "$L" 2> /dev/null)" = "$R/a" ] || bad "start log: '$(cat "$L" 2> /dev/null)', want '$R/a'"
-    # --version with a prefix that is never created: started, and the prefix is still absent
-    pl "--version, never-created prefix" 0 "wine --version *" WINEPREFIX="$R/.version" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- --version
-    [ ! -e "$R/.version" ] || bad "--version: the never-created prefix $R/.version exists"
-    [ "$(tail -1 "$L" 2> /dev/null)" = "$R/.version" ] || bad "--version: start log ends '$(tail -1 "$L" 2> /dev/null)', want '$R/.version'"
-    # a start log that cannot be written (a path under a regular file: ENOTDIR, even as root): not started
-    : > "$P/f"; : > "$P/ran"
-    pl "start log not writable" 126 "*cannot write the start log $P/f/log*" WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$P/f/log" -- x
-    [ ! -s "$P/ran" ] || bad "start log not writable: the stand-in was started: $(head -1 "$P/ran")"
-    # the wineserver helper never writes the start log
+    if [ "$MODE" = --prefix ]; then
+        # the prefix rules: each of these is refused (126) by both helpers, and nothing is started
+        PH=$(getent passwd "$(id -u)" | cut -d: -f6); mkdir -p "$P/home" "$P/out" "$R/x"; ln -sfn "$P/out" "$R/lnk"
+        for c in "unset|-u WINEPREFIX" "empty|WINEPREFIX=" "relative|WINEPREFIX=pfx" \
+                 "HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine" "under HOME's .wine|HOME=$P/home WINEPREFIX=$P/home/.wine/sub" \
+                 "the passwd home's .wine, HOME elsewhere|HOME=$P/home WINEPREFIX=$PH/.wine" \
+                 "outside the root|WINEPREFIX=$P/out/pfx KR_WINE_PREFIX_ROOT=$R" "a sibling of the root|WINEPREFIX=${R}2/pfx KR_WINE_PREFIX_ROOT=$R" \
+                 "the root itself|WINEPREFIX=$R KR_WINE_PREFIX_ROOT=$R" "the root, with a slash|WINEPREFIX=$R/ KR_WINE_PREFIX_ROOT=$R" \
+                 "through a symlink out of the root|WINEPREFIX=$R/lnk/pfx KR_WINE_PREFIX_ROOT=$R" \
+                 "the template, the rows' root set|WINEPREFIX=$P/s/wine/tmpl/ready KR_WINE_PREFIX_ROOT=$P/s/wine/pfx"; do
+            IFS='|' read -r name vars <<< "$c"
+            for h in wine wineserver; do   # WINE-START-OK: the two helpers themselves, with the stand-in
+                : > "$P/ran"
+                # shellcheck disable=SC2086
+                out=$(env $vars KR_WINE_REAL="$P/bin/stand-in" KR_WINE_START_LOG="$P/refused.log" "$H/$h" -k < /dev/null 2>&1); rc=$?
+                [ "$rc" = 126 ] && [[ $out == *"not started: "*WINEPREFIX* ]] && [ ! -s "$P/ran" ] && [ ! -e "$P/refused.log" ] \
+                    || bad "$h, prefix $name: rc $rc '${out:0:120}', ran '$(head -1 "$P/ran")'; want 126, refused, nothing started or logged"
+            done
+        done
+        # no exemption: a bare --version (no WINEPREFIX) is refused like anything else
+        : > "$P/ran"
+        pl "--version with no prefix" 126 "*not started: WINEPREFIX is unset*" -u WINEPREFIX KR_WINE_PREFIX_ROOT="$R" -- --version
+        [ ! -s "$P/ran" ] || bad "--version with no prefix: the stand-in was started"
+    else
+        # winemenubuilder: off, and the caller's own overrides are kept
+        pl "winemenubuilder, caller's overrides kept" 0 "wine x <winedbg.exe=d;winemenubuilder.exe=d>" \
+            WINEDLLOVERRIDES=winedbg.exe=d WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
+        pl "winemenubuilder, no caller overrides" 0 "wine x <winemenubuilder.exe=d>" \
+            -u WINEDLLOVERRIDES WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" -- x
+        # the start log: one line, the resolved prefix, per start
+        pl "start log" 0 "wine x *" WINEPREFIX="$R/b/../a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- x
+        [ "$(cat "$L" 2> /dev/null)" = "$R/a" ] || bad "start log: '$(cat "$L" 2> /dev/null)', want '$R/a'"
+        # --version with a prefix that is never created: started, and the prefix is still absent
+        pl "--version, never-created prefix" 0 "wine --version *" WINEPREFIX="$R/.version" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" -- --version
+        [ ! -e "$R/.version" ] || bad "--version: the never-created prefix $R/.version exists"
+        [ "$(tail -1 "$L" 2> /dev/null)" = "$R/.version" ] || bad "--version: start log ends '$(tail -1 "$L" 2> /dev/null)', want '$R/.version'"
+        # a start log that cannot be written (a path under a regular file: ENOTDIR, even as root): not started
+        : > "$P/f"; : > "$P/ran"
+        pl "start log not writable" 126 "*cannot write the start log $P/f/log*" WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$P/f/log" -- x
+        [ ! -s "$P/ran" ] || bad "start log not writable: the stand-in was started: $(head -1 "$P/ran")"
+        exit 0
+    fi
+    # --prefix goes on (--starts is done): the wineserver helper never writes the start log
     printf '%s\n' "$R/a" "done $R/a" > "$L"; cp "$L" "$L.before"
     for a in -k -w; do
         out=$(KR_WINE_REAL="$P/bin/stand-in" WINEPREFIX="$R/a" KR_WINE_PREFIX_ROOT="$R" KR_WINE_START_LOG="$L" "$H/wineserver" $a 2>&1); rc=$?

@@ -419,6 +419,37 @@ if [ -z "$KR_WINE_BAD" ] && [ -n "$(wine_path)" ]; then
     fi
 fi
 echo "wine runner: $WINE_RUNNER_IS"
+# wine_box_probe: empty (status 0) when helpers/wine/wine starts programs on
+# this host: in bwrap's /dev, which has no GPU device, or, where bwrap does not
+# work, as they are on a host with no GPU device. Otherwise the helper refuses
+# every start (126), and that is right: the first line of its refusal, status 1.
+# It asks the helper itself, with true as Wine and a prefix that is never
+# created, and logs nothing to the start log. Anything other than that refusal
+# is empty, so a row that SKIPs on the probe's word cannot hide another fault:
+# it runs and fails. Rows whose legs need the helper to start a program SKIP
+# when this is set (#585: the Linux ARM64 runner has no working bwrap and a
+# GPU device node); their legs that need no start are rows of their own.
+wine_box_probe() {
+    local out rc
+    out=$(env -u KR_WINE_START_LOG KR_WINE_REAL="$(type -P true)" KR_WINE_PREFIX_ROOT="$SUITE_TMP/wine/boxprobe" \
+          WINEPREFIX="$SUITE_TMP/wine/boxprobe/pfx" timeout 60 "$DIR/helpers/wine/wine" < /dev/null 2>&1); rc=$?
+    if [ "$rc" = 126 ] && [[ $out == *"not started: bwrap does not work here"* ]]; then
+        printf '%s\n' "$out" | grep -m1 'not started: bwrap does not work here'; return 1
+    fi
+    return 0
+}
+WINE_BOX_WHY=$(wine_box_probe)
+# One header line, so every log (the CI jobs' too) says which case this host is.
+if [ -n "$WINE_BOX_WHY" ]; then
+    echo "wine sandbox: none, and the helper starts no program here; the rows that need it SKIP (${WINE_BOX_WHY#*not started: })"
+elif bwrap --bind / / --dev /dev --bind-try /dev/shm /dev/shm --die-with-parent true > /dev/null 2>&1; then
+    echo "wine sandbox: bwrap (a /dev with no GPU device)"
+else
+    echo "wine sandbox: none needed: bwrap does not work, and there is no GPU device (/dev/dri, /dev/kfd, /dev/dxg, /dev/nvidia*)"
+fi
+wine_box_skip() {   # ROW: SKIP the row because the helper starts no program here (WINE_BOX_WHY set)
+    skip_row "$1" "the Wine helper starts no program on this host, rightly: bwrap does not work and there is a GPU device ($(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null | tr '\n' ' ' | sed 's/ $//'))"
+}
 T10_RUNNER=wine
 [ "$WINE_RUNNER_IS" = native ] && T10_RUNNER=native
 # Wine prefixes for the rows (#535). No row uses ~/.wine, nor a prefix of its
@@ -18593,19 +18624,32 @@ if [ -z "$WBP_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_box_probe_unit: PASS
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_box_probe_unit$WBP_WHY"; fi
 # wine_box_probe_unit end
 # The prefix rules of helpers/wine/wine and helpers/wine/wineserver (#535),
-# with a stand-in for Wine (helpers/wine_helper_check.sh --prefix): the helper
-# turns winemenubuilder off and keeps the caller's WINEDLLOVERRIDES; it logs
-# each start (the resolved WINEPREFIX) to KR_WINE_START_LOG, and does not start
-# Wine when that line cannot be written (126); a --version start in a prefix
-# that is never created leaves it uncreated; the wineserver helper never
-# writes the log; kr_wine_prefix_stop (helpers/wine/prefix.sh) stops with -k
-# then -w, and is a silent no-op with no prefix or no Wine.
+# with a stand-in for Wine (helpers/wine_helper_check.sh). Row
+# wine_helper_refuses_home_prefix (--prefix), on every host: both helpers
+# refuse (126) a prefix that is not a private one of the run, and start and
+# log nothing; the wineserver helper never writes the log; kr_wine_prefix_stop
+# (helpers/wine/prefix.sh) stops with -k then -w, and is a silent no-op with
+# no prefix or no Wine. Row wine_helper_starts_and_logs (--starts), where the
+# helper starts programs (wine_box_probe; #585): it turns winemenubuilder off
+# and keeps the caller's WINEDLLOVERRIDES; it logs each start (the resolved
+# WINEPREFIX) to KR_WINE_START_LOG, and does not start Wine when that line
+# cannot be written (126); a --version start in a prefix that is never
+# created leaves it uncreated.
 TOTAL=$((TOTAL + 1))
 WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
 WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --prefix "$WRH_D" 2>&1 | tr '\n' ' ')
 rm -rf "$WRH_D"
-if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_refuses_home_prefix: PASS"
+if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_refuses_home_prefix: PASS (12 prefixes refused by both helpers, nothing started or logged; the wineserver helper writes no log; kr_wine_prefix_stop -k then -w, a no-op without a prefix or Wine)"
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_refuses_home_prefix $WRH_WHY"; fi
+TOTAL=$((TOTAL + 1))
+if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_helper_starts_and_logs
+else
+    WRH_D=$(mktemp -d "$SUITE_TMP/wrh.XXXXXX")
+    WRH_WHY=$("$DIR/helpers/wine_helper_check.sh" --starts "$WRH_D" 2>&1 | tr '\n' ' ')
+    rm -rf "$WRH_D"
+    if [ -z "$WRH_WHY" ]; then PASS=$((PASS + 1)); echo "  wine_helper_starts_and_logs: PASS (winemenubuilder off, the caller's overrides kept; one start-log line per start; a --version prefix stays uncreated; an unwritable log starts nothing)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: wine_helper_starts_and_logs $WRH_WHY"; fi
+fi
 # kr_wine_prefix_stop returns only once the prefix's wineserver has gone, so
 # the rm -rf after it cannot race wineserver's registry save (#534): a stand-in
 # wineserver whose server lingers 0.5 s on -k must be dead when it returns.
@@ -18687,18 +18731,18 @@ fi
 # program running. helpers/proc_group.run_group, through helpers/wine/wine with
 # a stand-in for Wine that starts a child (a sleep, detached from its pipes)
 # and then exits at once or outlives a 2 s limit: the child dies either way, by
-# argv and by executable=; after the timeout, and from stop_wine(), the
-# stand-in wineserver beside it gets -k then -w for exactly the run's prefix.
-# check_options.py, run through the stand-in, leaves no child and stops the
-# prefix once, at its end; check_windows.py, check_options.py and
+# argv and by executable=; after the timeout the stand-in wineserver beside it
+# gets -k then -w for exactly the run's prefix. check_options.py, run through
+# the stand-in, leaves no child and stops the prefix once, at its end. These
+# legs need the helper to start programs: the row SKIPs where it starts none
+# (wine_box_probe, #585).
+# wine_runners_use_run_group (#532), on every host: stop_wine() gives the
+# stand-in wineserver -k then -w for the run's prefix, and nothing for another
+# runner or without WINEPREFIX; check_windows.py, check_options.py and
 # check_backup.py start every program through run_group and stop the prefix
 # at exit; run without -B, their import of proc_group writes no
 # helpers/__pycache__ into the checkout.
-TOTAL=$((TOTAL + 1))
-if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runner_kills_group "no python3"
-else
-    WRK_D=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
-    WRK_O=$(python3 -B - "$DIR" "$WRK_D" <<'WRKEOF' 2>&1
+WRK_PY=$(cat <<'WRKEOF'
 import os, re, shutil, subprocess, sys, time
 tests, d = sys.argv[1], sys.argv[2]
 helpers = os.path.join(tests, 'helpers')
@@ -18738,83 +18782,102 @@ def children(name):
             bad.append('%s: the child %d still runs' % (name, pid))
             os.kill(pid, 9)
 STOP = '-k %s|-w %s|' % (pfx, pfx)
-for mode in ('exit', 'sleep'):
-    for how in ('argv', 'executable='):
-        name = '%s, %s' % (mode, how)
-        reset()
-        env = dict(os.environ, WRK_MODE=mode)
-        argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
-        timed = False
-        try:
-            r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
-            if r.returncode != 0:
-                bad.append('%s: rc %d' % (name, r.returncode))
-        except subprocess.TimeoutExpired:
-            timed = True
-        if timed != (mode == 'sleep'):
-            bad.append('%s: timed out: %s' % (name, timed))
-        children(name)
-        got = read(log).replace('\n', '|')
-        if got != (STOP if mode == 'sleep' else ''):
-            bad.append('%s: the wineserver helper got %r, want %r' % (name, got, STOP if mode == 'sleep' else ''))
-reset()
-proc_group.stop_wine(helper)
-if read(log).replace('\n', '|') != STOP:
-    bad.append('stop_wine: the wineserver helper got %r, want %r' % (read(log), STOP))
-reset()
-proc_group.stop_wine('/bin/true')
-os.environ.pop('WINEPREFIX')
-proc_group.stop_wine(helper)
-if read(log):
-    bad.append('stop_wine for another runner, or with no WINEPREFIX: %r' % read(log))
-os.environ['WINEPREFIX'] = pfx
-# a runner through the stand-in: check_options.py with a ".exe" krc (its Wine mode)
-reset()
-r = subprocess.run([sys.executable, '-B', os.path.join(tests, 'check_options.py'), os.path.join(d, 'krc.exe'), d, helper],
-                   capture_output=True, text=True, timeout=120, env=dict(os.environ, WRK_MODE='exit'))
-if 'Traceback' in r.stderr:
-    bad.append('check_options.py: %s' % r.stderr.strip().split('\n')[-1][:120])
-children('check_options.py')
-if read(log).replace('\n', '|') != STOP:
-    bad.append('check_options.py: the wineserver helper got %r, want %r once, at its end' % (read(log), STOP))
-# the three runners: every start through run_group, the prefix stopped at exit
-for rel in ('apk/check_windows.py', 'check_options.py', 'apk/check_backup.py'):
-    src = open(os.path.join(tests, rel)).read()
-    why = []
-    if not re.search(r'^import proc_group', src, re.M):
-        why.append('does not import proc_group')
-    if not re.search(r'^atexit\.register\(proc_group\.stop_wine, ', src, re.M):
-        why.append('does not stop the prefix at exit')
-    if re.search(r'subprocess\.run\(\[\*\(?runner', src):
-        why.append('starts the runner with subprocess.run')
-    if not re.search(r'^def run\(.*\n(    .*\n)*?    r = proc_group\.run_group\(', src, re.M):
-        why.append('its run() does not use run_group')
-    # run without -B (the AL rows and test_so_apk.sh do), its import of proc_group
-    # must not write helpers/__pycache__ into the checkout: a copy of the runner and
-    # proc_group in the same layout, started with no arguments (it stops after the import)
-    s = os.path.join(d, 'pyc', rel.replace('/', '_'))
-    os.makedirs(os.path.join(s, 'tests', 'helpers')); os.makedirs(os.path.join(s, 'tests', 'apk'))
-    shutil.copy(os.path.join(tests, rel), os.path.join(s, 'tests', rel))
-    shutil.copy(os.path.join(helpers, 'proc_group.py'), os.path.join(s, 'tests', 'helpers'))
-    env = {k: v for k, v in os.environ.items() if k not in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX')}
-    r = subprocess.run([sys.executable, os.path.join(s, 'tests', rel)], capture_output=True, text=True, timeout=60, env=env)
-    if 'IndexError' not in r.stderr:
-        why.append('started with no arguments, it did not stop at sys.argv after the import: %r' % r.stderr.strip()[-120:])
-    if os.path.exists(os.path.join(s, 'tests', 'helpers', '__pycache__')):
-        why.append('imported without -B, proc_group writes helpers/__pycache__ into the checkout')
-    if why:
-        bad.append('%s: %s' % (rel, ', '.join(why)))
-print('FAIL: ' + '; '.join(bad) if bad else 'PASS (the child dies after a normal exit and after a timeout, by argv and '
-      'by executable=; -k then -w for the prefix after a timeout and from stop_wine; check_options.py through the '
-      'stand-in leaves nothing and stops once; the three runners use run_group and leave no helpers/__pycache__)')
+part = sys.argv[3]   # starts: the legs where the helper starts the stand-in; static: the rest
+if part == 'starts':
+    for mode in ('exit', 'sleep'):
+        for how in ('argv', 'executable='):
+            name = '%s, %s' % (mode, how)
+            reset()
+            env = dict(os.environ, WRK_MODE=mode)
+            argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
+            timed = False
+            try:
+                r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+                if r.returncode != 0:
+                    bad.append('%s: rc %d' % (name, r.returncode))
+            except subprocess.TimeoutExpired:
+                timed = True
+            if timed != (mode == 'sleep'):
+                bad.append('%s: timed out: %s' % (name, timed))
+            children(name)
+            got = read(log).replace('\n', '|')
+            if got != (STOP if mode == 'sleep' else ''):
+                bad.append('%s: the wineserver helper got %r, want %r' % (name, got, STOP if mode == 'sleep' else ''))
+    # a runner through the stand-in: check_options.py with a ".exe" krc (its Wine mode)
+    reset()
+    r = subprocess.run([sys.executable, '-B', os.path.join(tests, 'check_options.py'), os.path.join(d, 'krc.exe'), d, helper],
+                       capture_output=True, text=True, timeout=120, env=dict(os.environ, WRK_MODE='exit'))
+    if 'Traceback' in r.stderr:
+        bad.append('check_options.py: %s' % r.stderr.strip().split('\n')[-1][:120])
+    children('check_options.py')
+    if read(log).replace('\n', '|') != STOP:
+        bad.append('check_options.py: the wineserver helper got %r, want %r once, at its end' % (read(log), STOP))
+else:
+    reset()
+    proc_group.stop_wine(helper)
+    if read(log).replace('\n', '|') != STOP:
+        bad.append('stop_wine: the wineserver helper got %r, want %r' % (read(log), STOP))
+    reset()
+    proc_group.stop_wine('/bin/true')
+    os.environ.pop('WINEPREFIX')
+    proc_group.stop_wine(helper)
+    if read(log):
+        bad.append('stop_wine for another runner, or with no WINEPREFIX: %r' % read(log))
+    os.environ['WINEPREFIX'] = pfx
+    # the three runners: every start through run_group, the prefix stopped at exit
+    for rel in ('apk/check_windows.py', 'check_options.py', 'apk/check_backup.py'):
+        src = open(os.path.join(tests, rel)).read()
+        why = []
+        if not re.search(r'^import proc_group', src, re.M):
+            why.append('does not import proc_group')
+        if not re.search(r'^atexit\.register\(proc_group\.stop_wine, ', src, re.M):
+            why.append('does not stop the prefix at exit')
+        if re.search(r'subprocess\.run\(\[\*\(?runner', src):
+            why.append('starts the runner with subprocess.run')
+        if not re.search(r'^def run\(.*\n(    .*\n)*?    r = proc_group\.run_group\(', src, re.M):
+            why.append('its run() does not use run_group')
+        # run without -B (the AL rows and test_so_apk.sh do), its import of proc_group
+        # must not write helpers/__pycache__ into the checkout: a copy of the runner and
+        # proc_group in the same layout, started with no arguments (it stops after the import)
+        s = os.path.join(d, 'pyc', rel.replace('/', '_'))
+        os.makedirs(os.path.join(s, 'tests', 'helpers')); os.makedirs(os.path.join(s, 'tests', 'apk'))
+        shutil.copy(os.path.join(tests, rel), os.path.join(s, 'tests', rel))
+        shutil.copy(os.path.join(helpers, 'proc_group.py'), os.path.join(s, 'tests', 'helpers'))
+        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONDONTWRITEBYTECODE', 'PYTHONPYCACHEPREFIX')}
+        r = subprocess.run([sys.executable, os.path.join(s, 'tests', rel)], capture_output=True, text=True, timeout=60, env=env)
+        if 'IndexError' not in r.stderr:
+            why.append('started with no arguments, it did not stop at sys.argv after the import: %r' % r.stderr.strip()[-120:])
+        if os.path.exists(os.path.join(s, 'tests', 'helpers', '__pycache__')):
+            why.append('imported without -B, proc_group writes helpers/__pycache__ into the checkout')
+        if why:
+            bad.append('%s: %s' % (rel, ', '.join(why)))
+if bad:
+    print('FAIL: ' + '; '.join(bad))
+elif part == 'starts':
+    print('PASS (the child dies after a normal exit and after a timeout, by argv and by executable=; -k then -w for '
+          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once)')
+else:
+    print('PASS (stop_wine: -k then -w for the prefix, nothing for another runner or without WINEPREFIX; the three '
+          'runners use run_group and leave no helpers/__pycache__)')
 WRKEOF
 )
-    rm -rf "$WRK_D"
-    case "$WRK_O" in
-        PASS*) PASS=$((PASS + 1)); echo "  wine_runner_kills_group: ${WRK_O}" ;;
-        *) FAIL=$((FAIL + 1)); echo "FAIL: wine_runner_kills_group ($(printf '%s' "${WRK_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+wrk_row() {   # ROW PART: the script above, one of its two parts
+    local d o
+    d=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
+    o=$(python3 -B - "$DIR" "$d" "$2" <<< "$WRK_PY" 2>&1)
+    rm -rf "$d"
+    case "$o" in
+        PASS*) PASS=$((PASS + 1)); echo "  $1: $o" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($(printf '%s' "${o#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
     esac
-fi
+}
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runner_kills_group "no python3"
+elif [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_runner_kills_group
+else wrk_row wine_runner_kills_group starts; fi
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row wine_runners_use_run_group "no python3"
+else wrk_row wine_runners_use_run_group static; fi
 # wine_exit_stops_prefixes (#534, #532): the suite's EXIT trap and suite_abort
 # stop the wineserver of every registered Wine prefix (-k, then -w) while the
 # prefix still exists, before SUITE_TMP goes. wine_stop_all, the trap line and
@@ -18866,12 +18929,14 @@ else FAIL=$((FAIL + 1)); echo "FAIL: wine_exit_stops_prefixes$WES_WHY"; fi
 # `disable` pass, a changed or missing wine.inf does not; a held lock is waited
 # for, a stale one fails after WINE_TMPL_WAIT; rebuilds count up, also inside
 # $(...); f1_pe_leg clones per row; wine_prefix_new writes cur only through a
-# mktemp file in cur/.
-TOTAL=$((TOTAL + 1))
-WPN_D=$(mktemp -d "$SUITE_TMP/wpn.XXXXXX")
+# mktemp file in cur/. Every leg that builds the template starts the stand-in
+# through the helper, so this row SKIPs where the helper starts no program
+# (wine_box_probe, #585); the legs that start nothing (cur naming a removed
+# clone, the lock, the structural ones) are row wine_prefix_state_unit, on
+# every host.
 WPN_S=$(cat <<'WPNEOF'
 # wine_prefix_new_unit's sandbox: bash - TESTS SCRATCH. Prints PASS (...) or FAIL: ...
-DIR=$1; D=$2; RT="$DIR/run_tests.sh"; HW="$DIR/helpers/wine/wine"
+DIR=$1; D=$2; MODE=$3; RT="$DIR/run_tests.sh"; HW="$DIR/helpers/wine/wine"   # MODE: starts | state
 mkdir -p "$D"; D=$(cd "$D" && pwd -P)
 FNS=$(awk '/^WINE_TMPL_WAIT=/ { f = 1 } f { print } f && /^wine_starts_check\(\) \{/ { g = 1 } g && /^}$/ { exit }' "$RT")
 F1FN=$(sed -n '/^f1_pe_leg() {/,/^}/p' "$RT")
@@ -18929,144 +18994,166 @@ cur_only() {   # LEG: cur/ holds regular files named after the groups used, noth
 use() { GROUPS_USED="$GROUPS_USED$* "; }
 use G F1_a F1_rowA F1_rowB
 
-# one live clone (M5); then done and new gives G.2
-sbx; P1=$(wine_prefix_new G); out=$(wine_prefix_new G 2>&1); rc=$?
-[ "$P1" = "$ROOT/G.1" ] || B "one live clone: the first clone is '$P1', want $ROOT/G.1"
-[ $rc = 1 ] && [ "$(cat "$SUITE_TMP/wine/cur/G")" = "$ROOT/G.1" ] || B "one live clone: a second new without done gave rc $rc, cur/G '$(cat "$SUITE_TMP/wine/cur/G")'"
-wine_prefix_done G; P2=$(wine_prefix_new G)
-[ "$P2" = "$ROOT/G.2" ] && [ ! -e "$P1" ] || B "one live clone: after done, new gave '$P2' (want G.2), G.1 exists: $([ -e "$P1" ] && echo yes)"
-cur_only "one live clone"
-# an unlisted leftover (M5b)
-sbx; mkdir "$ROOT/G.1"; : > "$ROOT/G.1/keep"; out=$(wine_prefix_new G 2>&1); rc=$?
-[ $rc = 1 ] && [ -e "$ROOT/G.1/keep" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] || B "leftover: rc $rc, leftover kept: $([ -e "$ROOT/G.1/keep" ] && echo yes), cur/G: $(cat "$SUITE_TMP/wine/cur/G" 2> /dev/null)"
-cur_only "leftover"
-# the counter is anchored (M5c)
-sbx; mkdir -p "$SUITE_TMP/wine/tmpl"; printf '%s\n' "$ROOT/F1_a_b.3" "$ROOT/F1_a.x" "$ROOT/F1_a.3.old" "$ROOT/F1_aX9" > "$SUITE_TMP/wine/prefixes"
-P=$(wine_prefix_new F1_a); [ "$P" = "$ROOT/F1_a.1" ] || B "anchored counter: F1_a gave '$P', want $ROOT/F1_a.1"
-cur_only "anchored counter"
-# cur after done (M19a): nothing, and a start with it is refused
-sbx; wine_prefix_new G > /dev/null; wine_prefix_done G; : > "$D/ran"
-P=$(wine_prefix_cur G); rc=$?
-out=$(WINEPREFIX="$(wine_prefix_cur G)" "$HW" x.exe 2>&1); src=$?
-[ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$P" ] && [ $rc = 1 ] && [ $src = 126 ] && [ ! -s "$D/ran" ] \
-    || B "cur after done: cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), wine_prefix_cur '$P' rc $rc, start rc $src, ran '$(head -1 "$D/ran")'"
-cur_only "cur after done"
-# cur names a directory that is gone (M19b)
-sbx; printf '%s\n' "$ROOT/G.9" > "$SUITE_TMP/wine/cur/G"; P=$(wine_prefix_cur G); rc=$?
-[ -z "$P" ] && [ $rc = 1 ] || B "cur names a missing directory: wine_prefix_cur printed '$P', rc $rc"
-rm -f "$SUITE_TMP/wine/cur/G"
-# a rebuild that fails early (the update guard, before mkdir)
-sbx; P1=$(wine_prefix_new G); touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"
-out=$(wine_prefix_rebuild G 2>&1); rc=$?; P=$(wine_prefix_cur G); prc=$?
-[ $rc = 1 ] && [ ! -e "$P1" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ $prc = 1 ] && [[ $out == *"Wine was updated during this run"* ]] \
-    || B "failed rebuild: rc $rc, old clone $([ -e "$P1" ] && echo kept), cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), '${out:0:100}'"
-cur_only "failed rebuild"
-# a clone that fails partway (M19c, M19f): a cp that fails on its second call
-sbx; wine_template_ready; mkdir -p "$D/cpbin"; : > "$D/cpn"
-printf '#!/bin/bash\necho >> "%s"\n[ "$(wc -l < "%s")" -lt 2 ] || exit 1\nexec %q "$@"\n' "$D/cpn" "$D/cpn" "$(command -v cp)" > "$D/cpbin/cp"; chmod +x "$D/cpbin/cp"
-out=$(PATH="$D/cpbin:$PATH" wine_prefix_new G 2>&1); rc=$?
-left=$(cd "$SUITE_TMP/wine/pfx" && ls -d G.* 2> /dev/null)
-[ $rc = 1 ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$left" ] && ! grep -q "/G\." "$SUITE_TMP/wine/prefixes" \
-    || B "mid-clone failure: rc $rc, cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), left '$left', prefixes '$(tr '\n' ' ' < "$SUITE_TMP/wine/prefixes")'"
-cur_only "mid-clone failure"
-P=$(wine_prefix_new G); [ "$P" = "$ROOT/G.1" ] || B "mid-clone failure: the next new gave '$P', want the same n ($ROOT/G.1)"
-# the clone: hardlinks only for PE files; the rest copied and writable (M13, M13b, M13c)
-while IFS= read -r f; do
-    case "$f" in *.dll|*.exe|*.drv|*.sys|*.ocx|*.cpl|*.acm|*.ax) ;; *) B "clone: $f is hardlinked to the template" ;; esac
-done < <(find "$P" -type f -links +1)
-for f in system.reg user.reg userdef.reg .update-timestamp drive_c/windows/win.ini; do
-    [ "$(stat -c %h "$P/$f")" = 1 ] && [ -w "$P/$f" ] || B "clone: $f has $(stat -c %h "$P/$f") links, writable: $([ -w "$P/$f" ] && echo yes || echo no)"
-done
-[ "$(stat -c %h "$P/drive_c/windows/system32/kernel32.dll")" -gt 1 ] || B "clone: kernel32.dll is not hardlinked"
-# the build's environment (M15c)
-[ "$(head -1 "$D/env.log")" = "LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME=$SUITE_TMP/wine/home" ] || B "build environment: '$(head -1 "$D/env.log")'"
-# in-place write (M13e), and its root branch with a forced-writable file (M13l)
-inplace() {   # PROBE TEMPLATE-FILE CLONE-FILE TEMPLATE MANIFEST: the in-place write leg's verdict; PROBE is
-              # the file wine_tmpl_ro_effective is asked about (the template file, or a forced-writable one)
-    case "$(stat -c %A "$2")" in *w*) echo "FAIL: the template file $2 is not read-only ($(stat -c %A "$2"))"; return 1 ;; esac
-    if ! wine_tmpl_ro_effective "$1"; then echo "not applicable: uid $(id -u) bypasses a-w; only the update guard and the canary protect the template"; return 0; fi
-    if ( printf x >> "$3" ) 2> /dev/null; then echo "FAIL: an in-place write to $3 succeeded"; return 1; fi
-    wine_canary "$4" "$5" > /dev/null || { echo "FAIL: the template changed"; return 1; }
-    echo "EACCES"
-}
-TF="$SUITE_TMP/wine/tmpl/ready/drive_c/windows/system32/kernel32.dll"
-v=$(inplace "$TF" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
-case "$v" in EACCES) ;; "not applicable"*) NA=" (in-place write leg $v)" ;; *) B "in-place write: $v" ;; esac
-: > "$D/forced"; chmod u+w "$D/forced"
-v=$(inplace "$D/forced" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
-case "$v" in "not applicable"*) ;; *) B "forced-writable template file: '$v', want the not-applicable text" ;; esac
-# the canary sees an added and a removed file (M13g)
-wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null || B "canary: the untouched template differs from its manifest"
-: > "$SUITE_TMP/wine/tmpl/ready/added.txt"
-wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: an added file is not seen"
-rm -f "$SUITE_TMP/wine/tmpl/ready/added.txt"; chmod u+w "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini"; mv "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini" "$D/win.ini"
-wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: a removed file is not seen"
-# use after done (M19d): a start through a path saved before done is caught in the start log
-sbx; P=$(wine_prefix_new G); WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1; wine_prefix_done G
-WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1
-v=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$ROOT" "$WINE_RUNNER_IS" 1)
-[[ $v == FAIL:*"start after done: $P"* ]] || B "use after done: the start log check says '${v:0:120}'"
-v=$(head -n 2 "$SUITE_TMP/wine/starts" | wine_starts_check /dev/stdin "$SUITE_TMP/wine/prefixes" "$ROOT" "wine (x)" 1)
-[[ $v == FAIL:*"--version prefix, want exactly one"* ]] || B "the start log check without the header's line says '${v:0:120}'"
-# the symlink rule, one leg per home (M15d, M15e, M15f); /dev/null passes
-for c in "fake home|$D/s@/wine/home/x" "caller's home|$D/callerhome/x" "passwd home|$D/passwdhome/x" "nowhere|/dev/null"; do
-    sbx; t=${c#*|}; t=${t//@/$legs}; echo "link:$t" > "$D/mode"
-    out=$(wine_template_ready 2>&1); rc=$?
-    if [ "${c%%|*}" = nowhere ]; then [ $rc = 0 ] || B "symlink to /dev/null: rc $rc '${out:0:120}'"
-    else [ $rc = 1 ] && grep -q "is under the home" "$SUITE_TMP/wine/tmpl/failed" && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] \
-        || B "symlink into the ${c%%|*}: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"; fi
-done
-# a build that hangs (M13f): killed by the limit (a timeout that turns 300 s into 2), nothing partial, and later calls fail at once
-sbx; echo hang > "$D/mode"; mkdir -p "$D/tbin"
-printf '#!/bin/bash\n[ "$1" != 300 ] || { shift; set -- 2 "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" > "$D/tbin/timeout"; chmod +x "$D/tbin/timeout"
-out=$(PATH="$D/tbin:$PATH" wine_template_ready 2>&1); rc=$?
-t0=$(date +%s%N); x=$(wine_prefix_new G 2>&1); rc2=$?; ms=$((($(date +%s%N) - t0) / 1000000))
-[ $rc = 1 ] && [ -f "$SUITE_TMP/wine/tmpl/failed" ] && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] && [ -z "$(ls -d "$SUITE_TMP"/wine/tmpl/build.* 2> /dev/null)" ] \
-    && [ $rc2 = 1 ] && [ $ms -lt 1000 ] || B "hung build: rc $rc, then rc $rc2 in $ms ms; tmpl/ holds $(ls -A "$SUITE_TMP/wine/tmpl" | tr '\n' ' ')"
-# .update-timestamp: CRLF passes (every leg above), disable passes, a changed wine.inf is refused, no wine.inf fails naming the paths
-sbx; echo disable > "$D/mode"; wine_prefix_new G > /dev/null || B ".update-timestamp 'disable': refused"
-sbx; wine_template_ready; touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"; out=$(wine_prefix_new G 2>&1)
-[ $? = 1 ] && [[ $out == *"Wine was updated during this run"* ]] || B "a changed wine.inf: new was not refused: '${out:0:100}'"
-sbx; mv "$D/share/wine/wine.inf" "$D/wine.inf.away"; WINE_INF_SYS=("$D/no/wine.inf" "$D/no/wine/wine.inf")
-out=$(wine_template_ready 2>&1); rc=$?; WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf); mv "$D/wine.inf.away" "$D/share/wine/wine.inf"
-[ $rc = 1 ] && grep -q "no wine.inf found (searched .*$D/no/wine.inf $D/no/wine/wine.inf)" "$SUITE_TMP/wine/tmpl/failed" \
-    || B "no wine.inf: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
-# lock contention (M13i): a held lock is waited for, then ready is used; a lock never released fails after WINE_TMPL_WAIT
-sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; ( wine_template_ready ) & w=$!; sleep 0.5
-kill -0 $w 2> /dev/null || B "lock contention: the second caller did not wait"
-mkdir "$SUITE_TMP/wine/tmpl/ready"; wait $w; rc=$?
-[ $rc = 0 ] || B "lock contention: rc $rc once ready appeared"
-sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; out=$(timeout 10 bash -c "$(declare -f wine_template_ready wine_path); WINE_TMPL_WAIT=2; WINE_RUNNER_IS='$WINE_RUNNER_IS'; SUITE_TMP='$SUITE_TMP'; HW='$HW'; wine_template_ready" 2>&1); rc=$?
-[ $rc = 1 ] && grep -q "template lock held for more than 2 s" "$SUITE_TMP/wine/tmpl/failed" || B "a lock never released: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
-# rebuild names (M13j) and a rebuild inside $(...) (M13k)
-sbx; wine_prefix_new G > /dev/null
-for n in 2 3 4; do wine_prefix_rebuild G; [ "$(wine_prefix_cur G)" = "$ROOT/G.$n" ] && [ ! -e "$ROOT/G.$((n - 1))" ] || B "rebuild $n: cur '$(wine_prefix_cur G)'"; done
-x=$(wine_prefix_rebuild G; wine_prefix_cur G)
-[ "$x" = "$ROOT/G.5" ] && [ "$(wine_prefix_cur G)" = "$x" ] && [ -d "$x" ] && [ ! -e "$ROOT/G.4" ] || B "rebuild inside \$(...): got '$x', then cur '$(wine_prefix_cur G)'"
-cur_only "rebuilds"
-# F1 names its clone after the row (M13m), through the suite's own f1_pe_leg
-sbx; printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n' > "$D/bin/krc"; chmod +x "$D/bin/krc"
-KRC="$D/bin/krc"; TOTAL=0 PASS=0 FAIL=0; : > "$D/ran"
-wine_na() { :; }
-f1_pe_leg rowA "$D/x.kr" > /dev/null; f1_pe_leg rowB "$D/x.kr" > /dev/null
-got=$(xargs -r -n1 basename < "$D/ran" | tr '\n' ' ')
-[ "$got" = "F1_rowA.1 F1_rowB.1 " ] && [ -z "$(ls -A "$ROOT")" ] || B "F1 naming: the stand-in ran in '$got' (want F1_rowA.1 F1_rowB.1), left: $(ls -A "$ROOT" | tr '\n' ' ')"
-cur_only "F1 naming"
-# structural (M19e): wine_prefix_new makes its cur temp file with mktemp in cur/ and moves it onto cur/<group>; nothing else writes under cur/
-grep -qF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' <<< "$NEWFN" || B "structural: no mktemp \"\$SUITE_TMP/wine/cur/.\$g.XXXXXX\" in wine_prefix_new"
-grep -qF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"' <<< "$NEWFN" || B "structural: no mv onto cur/\$g in wine_prefix_new"
-other=$(grep -F 'wine/cur/' <<< "$NEWFN" | grep -vF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' | grep -vF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"')
-[ -z "$other" ] || B "structural: wine_prefix_new also writes under cur/: $(tr -s ' ' <<< "$other" | tr '\n' '|')"
+if [ "$MODE" = starts ]; then
+    # one live clone (M5); then done and new gives G.2
+    sbx; P1=$(wine_prefix_new G); out=$(wine_prefix_new G 2>&1); rc=$?
+    [ "$P1" = "$ROOT/G.1" ] || B "one live clone: the first clone is '$P1', want $ROOT/G.1"
+    [ $rc = 1 ] && [ "$(cat "$SUITE_TMP/wine/cur/G")" = "$ROOT/G.1" ] || B "one live clone: a second new without done gave rc $rc, cur/G '$(cat "$SUITE_TMP/wine/cur/G")'"
+    wine_prefix_done G; P2=$(wine_prefix_new G)
+    [ "$P2" = "$ROOT/G.2" ] && [ ! -e "$P1" ] || B "one live clone: after done, new gave '$P2' (want G.2), G.1 exists: $([ -e "$P1" ] && echo yes)"
+    cur_only "one live clone"
+    # an unlisted leftover (M5b)
+    sbx; mkdir "$ROOT/G.1"; : > "$ROOT/G.1/keep"; out=$(wine_prefix_new G 2>&1); rc=$?
+    [ $rc = 1 ] && [ -e "$ROOT/G.1/keep" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] || B "leftover: rc $rc, leftover kept: $([ -e "$ROOT/G.1/keep" ] && echo yes), cur/G: $(cat "$SUITE_TMP/wine/cur/G" 2> /dev/null)"
+    cur_only "leftover"
+    # the counter is anchored (M5c)
+    sbx; mkdir -p "$SUITE_TMP/wine/tmpl"; printf '%s\n' "$ROOT/F1_a_b.3" "$ROOT/F1_a.x" "$ROOT/F1_a.3.old" "$ROOT/F1_aX9" > "$SUITE_TMP/wine/prefixes"
+    P=$(wine_prefix_new F1_a); [ "$P" = "$ROOT/F1_a.1" ] || B "anchored counter: F1_a gave '$P', want $ROOT/F1_a.1"
+    cur_only "anchored counter"
+    # cur after done (M19a): nothing, and a start with it is refused
+    sbx; wine_prefix_new G > /dev/null; wine_prefix_done G; : > "$D/ran"
+    P=$(wine_prefix_cur G); rc=$?
+    out=$(WINEPREFIX="$(wine_prefix_cur G)" "$HW" x.exe 2>&1); src=$?
+    [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$P" ] && [ $rc = 1 ] && [ $src = 126 ] && [ ! -s "$D/ran" ] \
+        || B "cur after done: cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), wine_prefix_cur '$P' rc $rc, start rc $src, ran '$(head -1 "$D/ran")'"
+    cur_only "cur after done"
+fi
+if [ "$MODE" = state ]; then
+    # cur names a directory that is gone (M19b)
+    sbx; printf '%s\n' "$ROOT/G.9" > "$SUITE_TMP/wine/cur/G"; P=$(wine_prefix_cur G); rc=$?
+    [ -z "$P" ] && [ $rc = 1 ] || B "cur names a missing directory: wine_prefix_cur printed '$P', rc $rc"
+    rm -f "$SUITE_TMP/wine/cur/G"
+fi
+if [ "$MODE" = starts ]; then
+    # a rebuild that fails early (the update guard, before mkdir)
+    sbx; P1=$(wine_prefix_new G); touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"
+    out=$(wine_prefix_rebuild G 2>&1); rc=$?; P=$(wine_prefix_cur G); prc=$?
+    [ $rc = 1 ] && [ ! -e "$P1" ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ $prc = 1 ] && [[ $out == *"Wine was updated during this run"* ]] \
+        || B "failed rebuild: rc $rc, old clone $([ -e "$P1" ] && echo kept), cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), '${out:0:100}'"
+    cur_only "failed rebuild"
+    # a clone that fails partway (M19c, M19f): a cp that fails on its second call
+    sbx; wine_template_ready; mkdir -p "$D/cpbin"; : > "$D/cpn"
+    printf '#!/bin/bash\necho >> "%s"\n[ "$(wc -l < "%s")" -lt 2 ] || exit 1\nexec %q "$@"\n' "$D/cpn" "$D/cpn" "$(command -v cp)" > "$D/cpbin/cp"; chmod +x "$D/cpbin/cp"
+    out=$(PATH="$D/cpbin:$PATH" wine_prefix_new G 2>&1); rc=$?
+    left=$(cd "$SUITE_TMP/wine/pfx" && ls -d G.* 2> /dev/null)
+    [ $rc = 1 ] && [ ! -e "$SUITE_TMP/wine/cur/G" ] && [ -z "$left" ] && ! grep -q "/G\." "$SUITE_TMP/wine/prefixes" \
+        || B "mid-clone failure: rc $rc, cur/G $([ -e "$SUITE_TMP/wine/cur/G" ] && echo exists), left '$left', prefixes '$(tr '\n' ' ' < "$SUITE_TMP/wine/prefixes")'"
+    cur_only "mid-clone failure"
+    P=$(wine_prefix_new G); [ "$P" = "$ROOT/G.1" ] || B "mid-clone failure: the next new gave '$P', want the same n ($ROOT/G.1)"
+    # the clone: hardlinks only for PE files; the rest copied and writable (M13, M13b, M13c)
+    while IFS= read -r f; do
+        case "$f" in *.dll|*.exe|*.drv|*.sys|*.ocx|*.cpl|*.acm|*.ax) ;; *) B "clone: $f is hardlinked to the template" ;; esac
+    done < <(find "$P" -type f -links +1)
+    for f in system.reg user.reg userdef.reg .update-timestamp drive_c/windows/win.ini; do
+        [ "$(stat -c %h "$P/$f")" = 1 ] && [ -w "$P/$f" ] || B "clone: $f has $(stat -c %h "$P/$f") links, writable: $([ -w "$P/$f" ] && echo yes || echo no)"
+    done
+    [ "$(stat -c %h "$P/drive_c/windows/system32/kernel32.dll")" -gt 1 ] || B "clone: kernel32.dll is not hardlinked"
+    # the build's environment (M15c)
+    [ "$(head -1 "$D/env.log")" = "LC_ALL=C.UTF-8 LANG=C.UTF-8 HOME=$SUITE_TMP/wine/home" ] || B "build environment: '$(head -1 "$D/env.log")'"
+    # in-place write (M13e), and its root branch with a forced-writable file (M13l)
+    inplace() {   # PROBE TEMPLATE-FILE CLONE-FILE TEMPLATE MANIFEST: the in-place write leg's verdict; PROBE is
+                  # the file wine_tmpl_ro_effective is asked about (the template file, or a forced-writable one)
+        case "$(stat -c %A "$2")" in *w*) echo "FAIL: the template file $2 is not read-only ($(stat -c %A "$2"))"; return 1 ;; esac
+        if ! wine_tmpl_ro_effective "$1"; then echo "not applicable: uid $(id -u) bypasses a-w; only the update guard and the canary protect the template"; return 0; fi
+        if ( printf x >> "$3" ) 2> /dev/null; then echo "FAIL: an in-place write to $3 succeeded"; return 1; fi
+        wine_canary "$4" "$5" > /dev/null || { echo "FAIL: the template changed"; return 1; }
+        echo "EACCES"
+    }
+    TF="$SUITE_TMP/wine/tmpl/ready/drive_c/windows/system32/kernel32.dll"
+    v=$(inplace "$TF" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+    case "$v" in EACCES) ;; "not applicable"*) NA=" (in-place write leg $v)" ;; *) B "in-place write: $v" ;; esac
+    : > "$D/forced"; chmod u+w "$D/forced"
+    v=$(inplace "$D/forced" "$TF" "$P/drive_c/windows/system32/kernel32.dll" "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest")
+    case "$v" in "not applicable"*) ;; *) B "forced-writable template file: '$v', want the not-applicable text" ;; esac
+    # the canary sees an added and a removed file (M13g)
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null || B "canary: the untouched template differs from its manifest"
+    : > "$SUITE_TMP/wine/tmpl/ready/added.txt"
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: an added file is not seen"
+    rm -f "$SUITE_TMP/wine/tmpl/ready/added.txt"; chmod u+w "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini"; mv "$SUITE_TMP/wine/tmpl/ready/drive_c/windows/win.ini" "$D/win.ini"
+    wine_canary "$SUITE_TMP/wine/tmpl/ready" "$SUITE_TMP/wine/tmpl/manifest" > /dev/null && B "canary: a removed file is not seen"
+    # use after done (M19d): a start through a path saved before done is caught in the start log
+    sbx; P=$(wine_prefix_new G); WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1; wine_prefix_done G
+    WINEPREFIX="$P" "$HW" x.exe > /dev/null 2>&1
+    v=$(wine_starts_check "$SUITE_TMP/wine/starts" "$SUITE_TMP/wine/prefixes" "$ROOT" "$WINE_RUNNER_IS" 1)
+    [[ $v == FAIL:*"start after done: $P"* ]] || B "use after done: the start log check says '${v:0:120}'"
+    v=$(head -n 2 "$SUITE_TMP/wine/starts" | wine_starts_check /dev/stdin "$SUITE_TMP/wine/prefixes" "$ROOT" "wine (x)" 1)
+    [[ $v == FAIL:*"--version prefix, want exactly one"* ]] || B "the start log check without the header's line says '${v:0:120}'"
+    # the symlink rule, one leg per home (M15d, M15e, M15f); /dev/null passes
+    for c in "fake home|$D/s@/wine/home/x" "caller's home|$D/callerhome/x" "passwd home|$D/passwdhome/x" "nowhere|/dev/null"; do
+        sbx; t=${c#*|}; t=${t//@/$legs}; echo "link:$t" > "$D/mode"
+        out=$(wine_template_ready 2>&1); rc=$?
+        if [ "${c%%|*}" = nowhere ]; then [ $rc = 0 ] || B "symlink to /dev/null: rc $rc '${out:0:120}'"
+        else [ $rc = 1 ] && grep -q "is under the home" "$SUITE_TMP/wine/tmpl/failed" && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] \
+            || B "symlink into the ${c%%|*}: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"; fi
+    done
+    # a build that hangs (M13f): killed by the limit (a timeout that turns 300 s into 2), nothing partial, and later calls fail at once
+    sbx; echo hang > "$D/mode"; mkdir -p "$D/tbin"
+    printf '#!/bin/bash\n[ "$1" != 300 ] || { shift; set -- 2 "$@"; }\nexec %q "$@"\n' "$(command -v timeout)" > "$D/tbin/timeout"; chmod +x "$D/tbin/timeout"
+    out=$(PATH="$D/tbin:$PATH" wine_template_ready 2>&1); rc=$?
+    t0=$(date +%s%N); x=$(wine_prefix_new G 2>&1); rc2=$?; ms=$((($(date +%s%N) - t0) / 1000000))
+    [ $rc = 1 ] && [ -f "$SUITE_TMP/wine/tmpl/failed" ] && [ ! -e "$SUITE_TMP/wine/tmpl/ready" ] && [ -z "$(ls -d "$SUITE_TMP"/wine/tmpl/build.* 2> /dev/null)" ] \
+        && [ $rc2 = 1 ] && [ $ms -lt 1000 ] || B "hung build: rc $rc, then rc $rc2 in $ms ms; tmpl/ holds $(ls -A "$SUITE_TMP/wine/tmpl" | tr '\n' ' ')"
+    # .update-timestamp: CRLF passes (every leg above), disable passes, a changed wine.inf is refused, no wine.inf fails naming the paths
+    sbx; echo disable > "$D/mode"; wine_prefix_new G > /dev/null || B ".update-timestamp 'disable': refused"
+    sbx; wine_template_ready; touch -d '2026-02-03 04:05:06' "$D/share/wine/wine.inf"; out=$(wine_prefix_new G 2>&1)
+    [ $? = 1 ] && [[ $out == *"Wine was updated during this run"* ]] || B "a changed wine.inf: new was not refused: '${out:0:100}'"
+    sbx; mv "$D/share/wine/wine.inf" "$D/wine.inf.away"; WINE_INF_SYS=("$D/no/wine.inf" "$D/no/wine/wine.inf")
+    out=$(wine_template_ready 2>&1); rc=$?; WINE_INF_SYS=(/usr/share/wine/wine.inf /usr/share/wine/wine/wine.inf); mv "$D/wine.inf.away" "$D/share/wine/wine.inf"
+    [ $rc = 1 ] && grep -q "no wine.inf found (searched .*$D/no/wine.inf $D/no/wine/wine.inf)" "$SUITE_TMP/wine/tmpl/failed" \
+        || B "no wine.inf: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+fi
+if [ "$MODE" = state ]; then
+    # lock contention (M13i): a held lock is waited for, then ready is used; a lock never released fails after WINE_TMPL_WAIT
+    sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; ( wine_template_ready ) & w=$!; sleep 0.5
+    kill -0 $w 2> /dev/null || B "lock contention: the second caller did not wait"
+    mkdir "$SUITE_TMP/wine/tmpl/ready"; wait $w; rc=$?
+    [ $rc = 0 ] || B "lock contention: rc $rc once ready appeared"
+    sbx; mkdir "$SUITE_TMP/wine/tmpl/lock"; out=$(timeout 10 bash -c "$(declare -f wine_template_ready wine_path); WINE_TMPL_WAIT=2; WINE_RUNNER_IS='$WINE_RUNNER_IS'; SUITE_TMP='$SUITE_TMP'; HW='$HW'; wine_template_ready" 2>&1); rc=$?
+    [ $rc = 1 ] && grep -q "template lock held for more than 2 s" "$SUITE_TMP/wine/tmpl/failed" || B "a lock never released: rc $rc, failed '$(cat "$SUITE_TMP/wine/tmpl/failed" 2> /dev/null)'"
+fi
+if [ "$MODE" = starts ]; then
+    # rebuild names (M13j) and a rebuild inside $(...) (M13k)
+    sbx; wine_prefix_new G > /dev/null
+    for n in 2 3 4; do wine_prefix_rebuild G; [ "$(wine_prefix_cur G)" = "$ROOT/G.$n" ] && [ ! -e "$ROOT/G.$((n - 1))" ] || B "rebuild $n: cur '$(wine_prefix_cur G)'"; done
+    x=$(wine_prefix_rebuild G; wine_prefix_cur G)
+    [ "$x" = "$ROOT/G.5" ] && [ "$(wine_prefix_cur G)" = "$x" ] && [ -d "$x" ] && [ ! -e "$ROOT/G.4" ] || B "rebuild inside \$(...): got '$x', then cur '$(wine_prefix_cur G)'"
+    cur_only "rebuilds"
+    # F1 names its clone after the row (M13m), through the suite's own f1_pe_leg
+    sbx; printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n' > "$D/bin/krc"; chmod +x "$D/bin/krc"
+    KRC="$D/bin/krc"; TOTAL=0 PASS=0 FAIL=0; : > "$D/ran"
+    wine_na() { :; }
+    f1_pe_leg rowA "$D/x.kr" > /dev/null; f1_pe_leg rowB "$D/x.kr" > /dev/null
+    got=$(xargs -r -n1 basename < "$D/ran" | tr '\n' ' ')
+    [ "$got" = "F1_rowA.1 F1_rowB.1 " ] && [ -z "$(ls -A "$ROOT")" ] || B "F1 naming: the stand-in ran in '$got' (want F1_rowA.1 F1_rowB.1), left: $(ls -A "$ROOT" | tr '\n' ' ')"
+    cur_only "F1 naming"
+fi
+if [ "$MODE" = state ]; then
+    # structural (M19e): wine_prefix_new makes its cur temp file with mktemp in cur/ and moves it onto cur/<group>; nothing else writes under cur/
+    grep -qF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' <<< "$NEWFN" || B "structural: no mktemp \"\$SUITE_TMP/wine/cur/.\$g.XXXXXX\" in wine_prefix_new"
+    grep -qF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"' <<< "$NEWFN" || B "structural: no mv onto cur/\$g in wine_prefix_new"
+    other=$(grep -F 'wine/cur/' <<< "$NEWFN" | grep -vF 'mktemp "$SUITE_TMP/wine/cur/.$g.XXXXXX"' | grep -vF 'mv -f "$tmp" "$SUITE_TMP/wine/cur/$g"')
+    [ -z "$other" ] || B "structural: wine_prefix_new also writes under cur/: $(tr -s ' ' <<< "$other" | tr '\n' '|')"
+fi
 if [ -n "$bad" ]; then echo "FAIL: ${bad#; }"
-else echo "PASS ($legs sandboxes: one live clone, leftover, anchored counter, cur after done / gone, failed and mid-clone rebuilds, PE-only hardlinks, C.UTF-8 + fake HOME build, in-place write, canary file set, use after done, three homes, hung build, .update-timestamp, lock, rebuild names and \$(...), F1 naming, cur temp name$NA)"; fi
+elif [ "$MODE" = starts ]; then echo "PASS ($legs sandboxes: one live clone, leftover, anchored counter, cur after done, failed and mid-clone rebuilds, PE-only hardlinks, C.UTF-8 + fake HOME build, in-place write, canary file set, use after done, three homes, hung build, .update-timestamp, rebuild names and \$(...), F1 naming$NA)"
+else echo "PASS ($legs sandboxes: cur naming a removed clone, a held lock waited for, a stale one failed after WINE_TMPL_WAIT; wine_prefix_new writes cur only through a mktemp file in cur/)"; fi
 WPNEOF
 )
-WPN_O=$(bash -c "$WPN_S" wine_prefix_new_unit "$DIR" "$WPN_D/d" < /dev/null 2>&1)
-chmod -R u+w "$WPN_D" 2> /dev/null; rm -rf "$WPN_D"
-case "$WPN_O" in
-    PASS*) PASS=$((PASS + 1)); echo "  wine_prefix_new_unit: $(tail -1 <<< "$WPN_O")" ;;
-    *) FAIL=$((FAIL + 1)); echo "FAIL: wine_prefix_new_unit ($(printf '%s' "${WPN_O#FAIL: }" | tr '\n' '|' | cut -c1-700))" ;;
-esac
+wpn_row() {   # ROW MODE: the sandbox above, one of its two parts
+    local d o
+    d=$(mktemp -d "$SUITE_TMP/wpn.XXXXXX")
+    o=$(bash -c "$WPN_S" "$1" "$DIR" "$d/d" "$2" < /dev/null 2>&1)
+    chmod -R u+w "$d" 2> /dev/null; rm -rf "$d"
+    case "$o" in
+        PASS*) PASS=$((PASS + 1)); echo "  $1: $(tail -1 <<< "$o")" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: $1 ($(printf '%s' "${o#FAIL: }" | tr '\n' '|' | cut -c1-700))" ;;
+    esac
+}
+TOTAL=$((TOTAL + 1))
+if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip wine_prefix_new_unit
+else wpn_row wine_prefix_new_unit starts; fi
+TOTAL=$((TOTAL + 1))
+wpn_row wine_prefix_state_unit state
 # wine_group_stop_kills_orphans (#532), with real Wine: a Windows program's
 # child outlives a normal exit (`cmd /c start /b sleeper.exe` returns at once;
 # sleeper.exe busy-waits for 120 s), and wine_prefix_done ends it: afterwards
@@ -48266,6 +48353,12 @@ SKIP_ALLOW=''
 wine_starts_all_private|the native runner starts no Wine
 wine_rows_never_use_home|the native runner starts no Wine
 wine_template_untouched|the native runner starts no Wine"
+# Where the Wine helper starts no program (wine_box_probe, #585: bwrap does not
+# work and there is a GPU device), the rows that need it to start one SKIP.
+[ -z "$WINE_BOX_WHY" ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
+}wine_helper_starts_and_logs|the Wine helper starts no program on this host
+wine_runner_kills_group|the Wine helper starts no program on this host
+wine_prefix_new_unit|the Wine helper starts no program on this host"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue
