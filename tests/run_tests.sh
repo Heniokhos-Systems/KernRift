@@ -45212,14 +45212,16 @@ K10_WINE="$(wine_path)"
 TOTAL=$((TOTAL + 1))
 if [ -z "$K10_WINE" ]; then wine_na win_asm_x86_mem_roundtrip
 else
+    wine_prefix_new K10 > /dev/null   # the row's Wine prefix (#535), outside the row timeout
     for K10_M in ir legacy; do
         K10_L=""; [ $K10_M = legacy ] && K10_L=--legacy
         rm -f $A1_D/k10rt.exe
         ( cd $A1_D && timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $K10_L k10rt.kr -o k10rt.exe > k10rt.log 2>&1 )
         if [ ! -f $A1_D/k10rt.exe ]; then A1_BAD="$A1_BAD $K10_M: did not build ($(grep -m1 error $A1_D/k10rt.log | cut -c1-120));"; continue; fi
-        ( cd $A1_D && WINEPREFIX="$A1_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$K10_WINE" k10rt.exe < /dev/null > /dev/null 2>&1 ); K10_RC=$?
+        ( cd $A1_D && WINEPREFIX="$(wine_prefix_cur K10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$K10_WINE" k10rt.exe < /dev/null > /dev/null 2>&1 ); K10_RC=$?
         [ $K10_RC = 42 ] || A1_BAD="$A1_BAD $K10_M: exit $K10_RC (1-2 r12/r13, 3 rsp, 4 rbp);"
     done
+    wine_prefix_done K10
     TOTAL=$((TOTAL - 1)); a1_row win_asm_x86_mem_roundtrip "[r12]/[r13]/[rsp]/[rbp] round trips ran under Wine, IR and --legacy"
 fi
 # lang_doc_appendix_a_win64_first_arg_rdi / lang_doc_x86_mem_operand_forms.
@@ -46211,7 +46213,9 @@ else
         [ "$T10_RC" = 42 ] || TH_BAD="$TH_BAD w32_i386 exited $T10_RC, want 42 (9: thr_exit returned; 1-6: the numbered check of tests/threads/w32_i386.kr); wine output tail: $(t10_errtail);"
         case "$WINE_RUNNER_IS" in
             wine*)
-                (cd "$T10_D" && WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout 300 "$T10_WINE" th_w32_i386.exe > "$T10_D/win.out" 2> "$T10_D/win.mod")
+                (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout 300 "$T10_WINE" th_w32_i386.exe > "$T10_D/win.out" 2> "$T10_D/win.mod"); TH_RC=$?
+                # The scan means something only if this start ran the program (a refused start has no stub line either).
+                [ "$TH_RC" = 42 ] || TH_BAD="$TH_BAD the stub-scan run of w32_i386 exited $TH_RC, want 42: $(tail -c 120 "$T10_D/win.mod" | tr '\n' '|');"
                 grep -q 'No implementation' "$T10_D/win.mod" && TH_BAD="$TH_BAD stub import under Wine: $(grep -m1 'No implementation' "$T10_D/win.mod" | cut -c1-140);" ;;
         esac
     fi
@@ -46477,11 +46481,10 @@ pk_wine() {
     local t="$1" o="$2" e="$3" lt="$1" try rc r53=0; shift 3
     [ "$WINE_RUNNER_IS" = native ] && lt=$((t + 30))
     for try in 1 2 3; do
-        (cd "$T10_D" && NATIVE_TIMEOUT="$t" WINEPREFIX="$T10_D/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout -k 5 "$lt" "$T10_WINE" "$@" < /dev/null > "$o" 2> "$e"); rc=$?
+        (cd "$T10_D" && NATIVE_TIMEOUT="$t" WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=warn+module timeout -k 5 "$lt" "$T10_WINE" "$@" < /dev/null > "$o" 2> "$e"); rc=$?
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
-            r53=1; WINEPREFIX="$T10_D/pfx" "$(dirname "$T10_WINE")/wineserver" -k > /dev/null 2>&1
-            rm -rf "$T10_D/pfx"; mkdir -p "$T10_D/pfx"; continue
+            r53=1; wine_prefix_rebuild T10; continue
         fi
         return $rc
     done
