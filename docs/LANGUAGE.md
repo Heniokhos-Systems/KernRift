@@ -4175,7 +4175,9 @@ value; and that function never returns to Windows (it ends a thread with
 `ExitThread`, a fiber with `SwitchToFiber`), because with either backend it
 does not preserve `rsi`, `rdi` or `xmm6`–`xmm15` (#160). On Windows arm64 the
 first argument is `x0` for both ABIs, so the function can be passed directly;
-the no-return rule still applies.
+the no-return rule still applies. `std/thread.kr` and `std/fiber.kr` follow
+this rule: on x64 their start routines are the thunks `_kr_thr_win_start` and
+`_kr_fib_win_start`; a thread ends in `ExitThread`, a fiber in `fib_exit`.
 
 - The table gives each platform's ABI. KernRift's own code does **not**
   preserve `rsi`, `rdi` or `xmm6`–`xmm15` on Windows (#160); an inline-asm
@@ -4391,6 +4393,28 @@ imports exclusively. A `syscall_raw` reachable in a Windows build (a
 compile error naming its `file:line:col`. One inside the not-taken arm of a
 literal `if get_target_os() != 2 { ... }` is never lowered for Windows and
 compiles (the `--legacy` backend does not prune such arms and refuses it).
+
+The threads library (`std/thread.kr`, `std/fiber.kr` and `std/sync.kr` on
+them) runs on Windows x64 and arm64 through `CreateThread`, one TLS index,
+`WaitOnAddress` and OS fibers (the provider W of `std/thread.kr`'s header):
+
+- A program that parks — any `std/sync.kr` primitive, or the pool — needs
+  Windows 8 or later (`WaitOnAddress` lives in
+  `api-ms-win-core-synch-l1-2-0.dll`).
+- Windows allocates every thread's and every fiber's stack: `stack_bytes`
+  (2 MiB when 0) is committed, and a caller-provided stack is accepted and not
+  used. KernRift emits no stack probes, so only the committed part is safe.
+- The library is IR-only on Windows: `--legacy` is refused at `std/ctx.kr`'s
+  `@naked` functions (#143).
+- `thr_join` gives back all 64 bits of a thread's result, returned or passed
+  to `thr_exit(rc)`. The process exit code is 32 bits: when the last thread
+  ends through `thr_exit(rc)`, the process ends with the low 32 bits of `rc`,
+  and an exit code of 259 (`STILL_ACTIVE`) reads as "still running" to
+  anything that asks Windows for it.
+- A thread's affinity calls on its own handle (`thr_self()`) act on the
+  calling thread, even before `thr_spawn` has returned in the parent.
+- If `TlsAlloc` fails, the library runs serially for the whole process
+  (`thr_spawn` returns 0, the pool runs every job inline).
 
 ## Appendix C. `--emit=obj` section layout
 

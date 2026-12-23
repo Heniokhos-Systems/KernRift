@@ -1,7 +1,8 @@
 // FT-L1 #439 step 5 row threads_hybrid_fallback_builds: a program that calls the
 // whole #439 API (core types, affinity, thr_spawn_on), built as the default fat
-// binary and for --target=macos and --target=windows (no provider there: the
-// arms reach the _kr_thr_np_* fallbacks). It must build; it is not run.
+// binary, for --target=macos (no provider there: the arms reach the
+// _kr_thr_np_* fallbacks) and for --target=windows (provider W, FT-L2). It must
+// build; the suite does not run it.
 import "../../std/thread.kr"
 
 static u64[16] m

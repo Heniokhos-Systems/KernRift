@@ -1,14 +1,21 @@
 // KernRift std/thread.kr -- threads, parking, thread identity, and the
 // thread.mlr-compatible worker pool. No libc: raw clone/futex on Linux and
-// Android, cooperative fibers on bare metal.
+// Android, CreateThread / WaitOnAddress on Windows x64 and arm64, cooperative
+// fibers on bare metal.
 //
 //   thr_init()                                   // idempotent; every entry point calls it
 //   thr_bare_config(ncpu, smp_mode, stack_base, stack_bytes_per_cpu)  // --target=none
 //   thr_spawn(fn_ptr, arg, stack, stack_bytes) -> h   // 0 = not started
-//   thr_join(h) -> u64        // fn's return value (or thr_exit's rc); frees h
+//   thr_join(h) -> u64        // fn's return value (or thr_exit's rc), all 64 bits on every
+//                             // provider; frees h. On Windows the PROCESS exit code is 32
+//                             // bits: when the last thread ends through thr_exit(rc), the
+//                             // process ends with rc's low 32 bits, and 259 (STILL_ACTIVE)
+//                             // there reads as "still running" to anything that asks Windows
 //   thr_exit(rc)              // end the calling thread; never returns
 //   thr_yield()
-//   thr_self() -> u64         // the calling thread's TCB (its handle; main has a static one)
+//   thr_self() -> u64         // the calling thread's TCB (its handle; main has a static one).
+//                             // On Windows it calls TlsGetValue, which sets the last error
+//                             // to 0: read GetLastError before calling thr_self
 //   thr_cpu_count() -> u64    // >= 1
 //   thr_park(addr, expected)  // sleep while the low 32 bits of *addr equal expected's;
 //                             // spurious wakeups allowed -- callers loop on their condition
@@ -75,12 +82,21 @@
 //         -> a fiber (as thr_spawn; status 0), any other mask -> 0. None of it
 //         runs the Linux detection, so it fits a small fiber stack (the L12
 //         leg runs every query in 4 KiB; measured 2.3 / 2.6 KB x86_64 / arm64).
-//   Windows (3, 4) and macOS (5, 6) have no provider yet: thr_spawn returns 0,
-//   thr_join returns 0, thr_park and thr_wake return at once, thr_self is one
-//   static TCB, thr_cpu_count is 1 (Windows: the CPUs its topology call maps,
-//   see the table below -- although only one thread runs until FT-L2), and the
-//   pool runs every job inline. A fat build of a program that imports this file
-//   compiles for every slice.
+//   W  -- Windows x64 (3) and arm64 (4): CreateThread threads, entered through
+//         _kr_thr_win_start on x64 (it moves the parameter from rcx to rdi,
+//         the IR's first argument) and the entry itself on arm64; thr_self
+//         through one TLS index (TlsAlloc at thr_init); thr_park / thr_wake
+//         through WaitOnAddress / WakeByAddress* (4 bytes); the pool as on L.
+//         A thread ends in ExitThread. Parking needs Windows 8 or later
+//         (api-ms-win-core-synch-l1-2-0.dll, see std/win32_threads.kr).
+//         If TlsAlloc fails (TLS_OUT_OF_INDEXES), W is off for the process:
+//         every call is the no-provider one below (thr_spawn 0, the pool
+//         inline, thr_self the main TCB, park / wake return at once), so the
+//         program runs serially. #439 on W: the Windows row of the table below.
+//   macOS (5, 6) has no provider yet: thr_spawn returns 0, thr_join returns
+//   0, thr_park and thr_wake return at once, thr_self is one static TCB,
+//   thr_cpu_count is 1, and the pool runs every job inline. A fat build of a
+//   program that imports this file compiles for every slice.
 //   i386 Windows (--arch=x86 --target=windows, get_arch_id 15) has no provider
 //   either, and none of the Windows code: its PE32 writer routes no _kr_w32_
 //   externs, so every `get_target_os() == 2` arm opens an inner
@@ -94,7 +110,7 @@
 //   thr_hybrid 0, thr_set/get_affinity THR_ENOSYS, thr_current_cpu all ones,
 //   thr_spawn_on 0.
 //
-// HANDLES (provider L). A handle is a 128-byte, 64-aligned TCB block that
+// HANDLES (providers L and W). A handle is a 128-byte, 64-aligned TCB block that
 // thr_spawn allocates and thr_join frees, so JOIN EVERY HANDLE EXACTLY ONCE
 // (a second join is a use after free):
 //   +0 self  +8 tid (u64 slot; the kernel writes the low 32 bits at clone and
@@ -102,6 +118,12 @@
 //   +16 fn  +24 arg  +32 rc  +40 stack_alloc (0: the caller's stack)
 //   +48 stack_bytes  +56 block_alloc  +64 arm64 mode-B slot  +72 thr_spawn_on's
 //   mask copy (0: none)  +80 its size  +88 affinity status  +96..127 reserved
+// W uses the same block with these differences: +8 the thread's HANDLE
+// (thr_join waits on it and closes it), +40 always 0 (Windows owns the stack),
+// +48 the stack size committed, +64 unused, and +96 has two meanings: in a
+// spawned thread's handle it is the start parameter (a cell holding
+// _kr_thr_win_entry's address; the entry finds the handle at cell - 96); in
+// the MAIN TCB it is the encoded TLS index (0 = none, else the index + 1).
 // thr_join waits on the tid word with a SHARED futex wait (op 0): the kernel's
 // CLONE_CHILD_CLEARTID wake is shared, and a private waiter is never woken by
 // it. Every other wait in this library is private (op 128 / wake 129).
@@ -114,6 +136,11 @@
 // mprotect fails, the stack is leaked instead of freed. A
 // caller-provided stack is never freed, and is free to reuse once thr_join has
 // returned.
+// W: Windows allocates every thread's stack. stack_bytes (TP_STACK_SIZE, 2 MiB,
+// when 0) is its initial COMMIT, inside the reserve of the image's header
+// (8 MiB). A caller-provided stack is accepted and not used. Only the committed
+// part is safe: KR emits no stack probes, so a frame that skips past Windows'
+// guard page faults instead of growing the stack.
 //
 // IDENTITY. x86_64: arch_prctl(ARCH_SET_GS) points gs at the TCB, whose +0 is
 // itself, so thr_self is `mov rax, gs:[0]`. arm64: if TPIDR_EL0 reads 0 at
@@ -204,11 +231,21 @@
 //                    with the two-call pattern into an allocation freed at
 //                    once, whatever its size; CPUs past 1024 are not mapped);
 //                    thr_cpu_count() = the mapped CPUs =
-//                    thr_core_count(THR_CORE_ALL), although only one thread
-//                    runs until FT-L2; the CALLER's group affinity (h = 0; a
-//                    handle is THR_EINVAL until FT-L2; a mask over two groups
-//                    is THR_EINVAL); current CPU from
-//                    GetCurrentProcessorNumberEx; spawn_on 0 (no provider yet).
+//                    thr_core_count(THR_CORE_ALL); group affinity of the
+//                    caller (h = 0, or the caller's own handle, even
+//                    before thr_spawn returned in the parent) or of a LIVE
+//                    handle (a mask over two groups is THR_EINVAL); current
+//                    CPU from
+//                    GetCurrentProcessorNumberEx; spawn_on applies a copied
+//                    mask in the new thread, as on Linux.
+//                    A handle whose thread has exited (joined or not) is
+//                    THR_EINVAL, as is a failed liveness check: the call
+//                    first checks the thread with WaitForSingleObject(h, 0).
+//                    The check and the call are two steps, so a thread that
+//                    exits between them gets whatever Windows returns for
+//                    the call, mapped to THR_E*. A call concurrent with or
+//                    after thr_join on that handle is undefined, as on Linux
+//                    (the handle is freed).
 //                    If the topology call fails (or maps no CPU): the macOS
 //                    row, with thr_cpu_count() = 1
 //   i386 Windows     (id 15) the macOS row below, thr_cpu_count() = 1 (#556)
@@ -300,6 +337,7 @@ fn _kr_thr_alloc(u64 n) -> u64 {
     if get_arch_id() == 2 { return alloc(n) }
     if get_arch_id() == 7 { return alloc(n) }
     if get_arch_id() == 8 { return alloc(n) }
+    if get_target_os() == 2 { if get_arch_id() != 15 { return alloc(n) } }   // provider W; #556: not id 15
     return 0
 }
 
@@ -308,6 +346,7 @@ fn _kr_thr_dealloc(u64 p) {
     if get_arch_id() == 2 { dealloc(p) }
     if get_arch_id() == 7 { dealloc(p) }
     if get_arch_id() == 8 { dealloc(p) }
+    if get_target_os() == 2 { if get_arch_id() != 15 { dealloc(p) } }   // provider W; #556: not id 15
 }
 
 fn _kr_thr_now() -> u64 {
@@ -315,6 +354,7 @@ fn _kr_thr_now() -> u64 {
     if get_arch_id() == 2 { return time_ns() }
     if get_arch_id() == 7 { return time_ns() }
     if get_arch_id() == 8 { return time_ns() }
+    if get_target_os() == 2 { if get_arch_id() != 15 { return time_ns() } }   // provider W; #556: not id 15
     return 0
 }
 
@@ -408,6 +448,15 @@ fn thr_init() {
         _kr_thr_set_self(h)
     }
     if _kr_thr_provider_b0() != 0 { _kr_thr_bare_init_self() }
+    // Provider W: one TLS index for thr_self, kept encoded at the main TCB's +96
+    // (0 = none: every W op then takes the no-provider path).
+    if get_target_os() == 2 {
+        if get_arch_id() != 15 {
+            u64 t = _kr_w32_TlsAlloc() & 0xFFFFFFFF
+            store64(h + 96, _kr_thr_win_idx_enc(t))
+            if load64(h + 96) != 0 { _kr_w32_TlsSetValue(t, h) }
+        }
+    }
 }
 
 // Bare metal: IA32_GS_BASE / TPIDR_EL1 -> the per-CPU block, whose +0 the
@@ -696,6 +745,7 @@ fn thr_spawn(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes) -> u64 {
     thr_init()
     if _kr_thr_provider_l() != 0 { return _kr_thr_spawn_l(fn_ptr, arg, stack, stack_bytes, 0, 0) }
     if _kr_thr_provider_b0() != 0 { return _kr_thr_spawn_b0(fn_ptr, arg, stack, stack_bytes) }
+    if get_target_os() == 2 { if get_arch_id() != 15 { if _kr_thr_win_idx() != 0 { return _kr_thr_spawn_w(fn_ptr, arg, stack, stack_bytes, 0, 0) } } }   // provider W; #556: not id 15
     return 0
 }
 
@@ -703,6 +753,7 @@ fn thr_join(u64 h) -> u64 {
     if h == 0 { return 0 }
     if _kr_thr_provider_l() != 0 { return _kr_thr_join_l(h) }
     if _kr_thr_provider_b0() != 0 { return _kr_thr_join_b0(h) }
+    if get_target_os() == 2 { if get_arch_id() != 15 { return _kr_thr_join_w(h) } }   // provider W; #556: not id 15
     return 0
 }
 
@@ -713,9 +764,15 @@ fn thr_exit(u64 rc) {
         _kr_thr_exit_now(rc)
     }
     if _kr_thr_provider_b0() != 0 { fib_exit(rc) }
-    // No provider (Windows, macOS): the only thread is the process.
+    // Provider W ends only the calling thread; no provider (i386 Windows, macOS):
+    // the only thread is the process.
     if get_target_os() == 2 {
-        if get_arch_id() != 15 { exit(rc) }   // Windows x64/arm64: no provider yet
+        if get_arch_id() != 15 {              // Windows x64/arm64 (provider W): ExitThread
+            u64 t = thr_self()
+            if t != 0 { atomic_store(t + 32, rc) }
+            _kr_w32_ExitThread(rc & 0xFFFFFFFF)
+            loop { }
+        }
         exit(rc)                              // #556: id 15 (i386 PE32), one thread: the process ends
     }
     if get_arch_id() == 5 { exit(rc) }
@@ -725,6 +782,7 @@ fn thr_exit(u64 rc) {
 fn thr_yield() {
     if _kr_thr_provider_l() != 0 { _kr_thr_sys(24, 124, 0, 0, 0, 0, 0, 0) }
     if _kr_thr_provider_b0() != 0 { fib_yield() }
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_SwitchToThread() } }   // provider W; #556: not id 15
 }
 
 fn thr_self() -> u64 {
@@ -741,6 +799,7 @@ fn thr_self() -> u64 {
         asm { "mrs x0, tpidr_el1" } out(x0 -> blk)
         r = load64(blk)
     }
+    if get_target_os() == 2 { if get_arch_id() != 15 { if _kr_thr_win_idx() != 0 { r = _kr_w32_TlsGetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx())) } } }   // provider W; #556: not id 15
     return r
 }
 
@@ -753,6 +812,7 @@ fn thr_cpu_count() -> u64 {
 fn thr_park(u64 addr, u64 expected) {
     if _kr_thr_provider_l() != 0 { _kr_thr_futex_wait_private(addr, expected & 0xFFFFFFFF) }
     if _kr_thr_provider_b0() != 0 { _kr_thr_park_b0(addr, expected) }
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_thr_park_w(addr, expected) } }   // provider W; #556: not id 15
 }
 
 fn thr_wake(u64 addr, u64 n) {
@@ -761,6 +821,7 @@ fn thr_wake(u64 addr, u64 n) {
         if k > 0x7FFFFFFF { k = 0x7FFFFFFF }
         _kr_thr_futex_wake_private(addr, k)
     }
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_thr_wake_w(addr, n) } }   // provider W; #556: not id 15
 }
 
 // ------------------------------------------------ core types (#439, step 1)
@@ -1387,6 +1448,7 @@ fn thr_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 m
         if _kr_thr_mask_is_cpu0(mask, mask_bytes) == 0 { return 0 }
         return thr_spawn(fn_ptr, arg, stack, stack_bytes)
     }
+    if get_target_os() == 2 { if get_arch_id() != 15 { if _kr_thr_win_idx() != 0 { return _kr_thr_spawn_on_w(fn_ptr, arg, stack, stack_bytes, mask, mask_bytes) } } }   // provider W; #556: not id 15
     return _kr_thr_np_spawn_on(fn_ptr, arg, stack, stack_bytes, mask, mask_bytes)
 }
 
@@ -1398,6 +1460,7 @@ fn thr_affinity_status(u64 h) -> u64 {
     if h == 0 { return THR_EINVAL }
     if _kr_thr_provider_l() != 0 { return atomic_load(h + 88) }
     if _kr_thr_provider_b0() != 0 { return 0 }   // {0} needed no applying
+    if get_target_os() == 2 { if get_arch_id() != 15 { return atomic_load(h + 88) } }   // provider W; #556: not id 15
     return THR_ENOSYS
 }
 
@@ -1477,8 +1540,9 @@ fn _kr_thr_np_spawn_on(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask
 // CPU 0, 1, 2, ... (partial and unequal groups included); the same map turns a
 // mask into one GROUP_AFFINITY (a mask spanning two groups is THR_EINVAL: a
 // Windows thread belongs to one group) and a PROCESSOR_NUMBER back into a CPU.
-// Only the calling thread (h = 0) has a handle until FT-L2's provider; thr_spawn_on
-// returns 0 there.
+// The affinity calls take the caller (h = 0, or its own handle) or a live
+// handle of provider W (_kr_thr_win_target); thr_spawn_on's thread applies its
+// mask copy itself.
 //
 // NO STATIC OF ITS OWN: the compiler keeps every static of an imported file in
 // every image, so a Windows-only static would cost each Linux, Android, macOS
@@ -1713,25 +1777,27 @@ fn _kr_thr_topo_win() {
 
 fn _kr_thr_win_set_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
     if _kr_thr_mask_ok(mask, mask_bytes) == 0 { return THR_EINVAL }
-    if h != 0 { return THR_EINVAL }          // no thread provider yet (FT-L2)
+    u64 th = _kr_thr_win_target(h)
+    if th == 0 { return THR_EINVAL }
     _kr_thr_topo_init()
     u64[2] ga
     u64 r = _kr_thr_win_to_group(mask, mask_bytes, _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals, ga)
     if r != 0 { return r }
     u64 ok = 0
-    if get_target_os() == 2 { if get_arch_id() != 15 { ok = _kr_w32_SetThreadGroupAffinity(_kr_w32_GetCurrentThread(), ga, 0) & 0xFFFFFFFF } }   // #556: not id 15 (i386 PE32 routes no _kr_w32_ externs)
+    if get_target_os() == 2 { if get_arch_id() != 15 { ok = _kr_w32_SetThreadGroupAffinity(th, ga, 0) & 0xFFFFFFFF } }   // #556: not id 15 (i386 PE32 routes no _kr_w32_ externs)
     if ok != 0 { return 0 }
     return _kr_thr_win_errno(_kr_thr_win_lasterr())
 }
 
 fn _kr_thr_win_get_affinity(u64 h, u64 mask, u64 mask_bytes) -> u64 {
     if mask_bytes < 8 || mask_bytes > 128 || (mask_bytes % 8) != 0 { return THR_EINVAL }
-    if h != 0 { return THR_EINVAL }
+    u64 th = _kr_thr_win_target(h)
+    if th == 0 { return THR_EINVAL }
     _kr_thr_topo_init()
     u64[2] ga
     memset(ga, 0, 16)
     u64 ok = 0
-    if get_target_os() == 2 { if get_arch_id() != 15 { ok = _kr_w32_GetThreadGroupAffinity(_kr_w32_GetCurrentThread(), ga) & 0xFFFFFFFF } }   // #556: not id 15 (i386 PE32 routes no _kr_w32_ externs)
+    if get_target_os() == 2 { if get_arch_id() != 15 { ok = _kr_w32_GetThreadGroupAffinity(th, ga) & 0xFFFFFFFF } }   // #556: not id 15 (i386 PE32 routes no _kr_w32_ externs)
     if ok == 0 { return _kr_thr_win_errno(_kr_thr_win_lasterr()) }
     _kr_thr_win_from_group(ga, _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals, mask, mask_bytes)
     return 0
@@ -1743,6 +1809,151 @@ fn _kr_thr_win_current_cpu() -> u64 {
     store64(pn, 0)
     if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_GetCurrentProcessorNumberEx(pn) } }   // #556: not id 15 (i386 PE32 routes no _kr_w32_ externs)
     return _kr_thr_win_cpu_of(load16(pn), load8(pn + 2), _kr_thr_win_ncpu(_kr_thr_topo_online), _kr_thr_topo_vals)
+}
+
+// ------------------------------------------------- provider W (FT-L2)
+// Windows x64 (3) and arm64 (4): CreateThread threads, one TLS index for
+// thr_self, WaitOnAddress parking. Every function here is reached only from a
+// `get_target_os() == 2` arm, so no other slice keeps any of it (i386 Windows
+// included: there every such arm opens `if get_arch_id() != 15`). Every
+// _kr_w32_ call sits in such an arm too, so each function here still compiles
+// for every target when something keeps it (fn_addr, a direct call; the
+// std_arch_table_matches_docs row keeps them all). On Windows the folded arm
+// leaves a jump after the entry's ExitThread call and one over its dead
+// else-path; threads_win_arm64_builds' decoder follows both.
+
+// The TLS index as kept at the main TCB's +96 (pure): 0 = none
+// (TLS_OUT_OF_INDEXES, 0xFFFFFFFF), else the index + 1. Only these two
+// helpers add or subtract the 1.
+fn _kr_thr_win_idx_enc(u64 t) -> u64 {
+    if t == 0xFFFFFFFF { return 0 }
+    return t + 1
+}
+
+fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v - 1 }
+
+// The encoded TLS index (0: none). thr_init has run.
+fn _kr_thr_win_idx() -> u64 { return load64(_kr_thr_main_tcb + 96) }
+
+// The x64 start routine: Windows passes the parameter (the handle's +96 cell)
+// in rcx; the KR entry takes its first argument in rdi. The cell holds the
+// entry's address. arm64 passes x0, which is already the KR first argument,
+// so the arm64 start is the entry itself and this thunk is never referenced
+// there (the arch 3 start selection in _kr_thr_spawn_w).
+@naked
+fn _kr_thr_win_start() {
+    if get_arch_id() == 3 { asm { "mov rdi, rcx"; "mov rax, [rcx]"; "jmp rax" } }
+}
+
+// A new thread's first KR function (cell = h + 96). It never returns: the
+// thread ends in ExitThread, followed by a branch to itself (#160: no return
+// into Windows' start code).
+fn _kr_thr_win_entry(u64 cell) {
+    u64 h = cell - 96
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_TlsSetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()), h) } }   // #556: not id 15
+    if load64(h + 72) != 0 { _kr_thr_win_apply_copy(h) }
+    u64 rc = call_ptr(load64(h + 16), load64(h + 24))
+    atomic_store(h + 32, rc)
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_ExitThread(rc & 0xFFFFFFFF) } }   // #556: not id 15
+    loop { }
+}
+
+// thr_spawn_on's apply, in the new thread before its user function: its own
+// mask copy (+72, +80) to itself, the outcome at +88. The refuse hook
+// (TEST-ONLY) hands it an empty mask instead (THR_EINVAL).
+fn _kr_thr_win_apply_copy(u64 h) {
+    u64 mc = load64(h + 72)
+    u64[16] empty
+    if _kr_thr_test_spawn_on_refuse != 0 {
+        memset(empty, 0, 128)
+        mc = empty
+    }
+    atomic_store(h + 88, _kr_thr_win_set_affinity(0, mc, load64(h + 80)))
+}
+
+// mc / mb as in _kr_thr_spawn_l. The caller's stack is not used: Windows
+// allocates every thread's stack (stack_bytes committed, TP_STACK_SIZE when 0).
+// 0 = not started (nothing kept, except the copy, which the caller frees).
+fn _kr_thr_spawn_w(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mc, u64 mb) -> u64 {
+    u64 blk = _kr_thr_alloc(192)
+    if blk == 0 { return 0 }
+    u64 h = (blk + 63) & 0xFFFFFFFFFFFFFFC0
+    memset(h, 0, 128)
+    store64(h, h)
+    store64(h + 16, fn_ptr)
+    store64(h + 24, arg)
+    store64(h + 56, blk)
+    if mc != 0 {
+        store64(h + 72, mc)
+        store64(h + 80, mb)
+        store64(h + 88, THR_AFF_PENDING)   // before the thread starts: never read as final early
+    }
+    u64 bytes = stack_bytes
+    if bytes == 0 { bytes = TP_STACK_SIZE }
+    store64(h + 48, bytes)
+    store64(h + 96, fn_addr("_kr_thr_win_entry"))
+    u64 st = fn_addr("_kr_thr_win_entry")
+    if get_arch_id() == 3 { st = fn_addr("_kr_thr_win_start") }
+    u64 t = 0
+    if get_target_os() == 2 { if get_arch_id() != 15 { t = _kr_w32_CreateThread(0, bytes, st, h + 96, 0, 0) } }   // #556: not id 15
+    if t == 0 {
+        _kr_thr_dealloc(blk)
+        return 0
+    }
+    store64(h + 8, t)
+    return h
+}
+
+fn _kr_thr_join_w(u64 h) -> u64 {
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_WaitForSingleObject(load64(h + 8), 0xFFFFFFFF) } }   // #556: not id 15
+    u64 rc = atomic_load(h + 32)
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_CloseHandle(load64(h + 8)) } }   // #556: not id 15
+    u64 mc = load64(h + 72)
+    if mc != 0 { _kr_thr_dealloc(mc) }   // thr_spawn_on's mask copy
+    _kr_thr_dealloc(load64(h + 56))
+    return rc
+}
+
+fn _kr_thr_spawn_on_w(u64 fn_ptr, u64 arg, u64 stack, u64 stack_bytes, u64 mask, u64 mask_bytes) -> u64 {
+    u64 mc = _kr_thr_alloc(mask_bytes)
+    if mc == 0 { return 0 }
+    memcpy(mc, mask, mask_bytes)
+    u64 h = _kr_thr_spawn_w(fn_ptr, arg, stack, stack_bytes, mc, mask_bytes)
+    if h == 0 { _kr_thr_dealloc(mc) }
+    return h
+}
+
+// One WaitOnAddress on the low 32 bits; a spurious return is allowed (the
+// callers loop on their condition).
+fn _kr_thr_park_w(u64 addr, u64 expected) {
+    u64[1] cmp
+    store64(cmp, expected & 0xFFFFFFFF)
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_WaitOnAddress(addr, cmp, 4, 0xFFFFFFFF) } }   // #556: not id 15
+}
+
+// n = 1 wakes one; any other n wakes all ("up to n").
+fn _kr_thr_wake_w(u64 addr, u64 n) {
+    if get_target_os() == 2 {
+        if get_arch_id() != 15 {
+            if n == 1 { _kr_w32_WakeByAddressSingle(addr) } else { _kr_w32_WakeByAddressAll(addr) }
+        }
+    }
+}
+
+// The thread an affinity call acts on: h = 0 or the caller's own handle, the
+// caller (GetCurrentThread's pseudo-handle: a new thread can run before
+// _kr_thr_spawn_w has stored its HANDLE at +8); else h's HANDLE while its
+// thread is alive. 0 (THR_EINVAL for the caller) when the thread has exited
+// (WAIT_OBJECT_0) or the check failed (WAIT_FAILED).
+fn _kr_thr_win_target(u64 h) -> u64 {
+    u64 th = 0
+    if get_target_os() == 2 { if get_arch_id() != 15 { th = _kr_w32_GetCurrentThread() } }   // #556: not id 15
+    if h == 0 { return th }
+    if h == thr_self() { return th }   // own handle: +8 may not be written yet
+    u64 w = 0xFFFFFFFF
+    if get_target_os() == 2 { if get_arch_id() != 15 { w = _kr_w32_WaitForSingleObject(load64(h + 8), 0) & 0xFFFFFFFF } }   // #556: not id 15
+    if w != 0x102 { return 0 }
+    return load64(h + 8)   // WAIT_TIMEOUT: alive, its HANDLE
 }
 
 // -------------------------------------------------------------- the pool
@@ -1790,7 +2001,39 @@ fn thread_pool_init(u64 n) {
     if n > TP_MAX { n = TP_MAX }
     if tp_n >= n { return }
     thr_init()
+    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_tp_init_w(n); return } }   // provider W; #556: not id 15
     if _kr_thr_provider_l() == 0 { return }
+    if _kr_tp_state == 0 {
+        _kr_tp_h = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_fn = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a0 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a1 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_a2 = _kr_thr_alloc(TP_MAX * 8)
+        _kr_tp_state = _kr_thr_alloc(TP_MAX * 8)
+        if _kr_tp_h == 0 || _kr_tp_fn == 0 || _kr_tp_a0 == 0 || _kr_tp_a1 == 0 || _kr_tp_a2 == 0 || _kr_tp_state == 0 {
+            // An allocation failed: give back what was taken and stay at
+            // tp_n = 0, so every submit runs inline (wid >= tp_n).
+            _kr_tp_free_arrays()
+            return
+        }
+    }
+    u64 worker = fn_addr("_kr_tp_worker")
+    u64 i = tp_n
+    while i < n {
+        atomic_store(_kr_tp_state + i * 8, 0)
+        u64 h = thr_spawn(worker, i, 0, TP_STACK_SIZE)
+        if h == 0 { break }
+        store64(_kr_tp_h + i * 8, h)
+        i = i + 1
+    }
+    tp_n = i
+}
+
+// Provider W's pool init (thread_pool_init's W arm): the same slot arrays and
+// spawn loop as thread_pool_init's tail, line for line
+// (threads_win_arms_only_in_provider_functions compares them).
+fn _kr_tp_init_w(u64 n) {
+    if _kr_thr_win_idx() == 0 { return }
     if _kr_tp_state == 0 {
         _kr_tp_h = _kr_thr_alloc(TP_MAX * 8)
         _kr_tp_fn = _kr_thr_alloc(TP_MAX * 8)

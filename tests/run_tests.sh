@@ -45901,7 +45901,8 @@ for TH_A in x86_64 arm64; do
 done
 
 # ---- #439 step 5: the no-provider fallback, RUN on Linux through its helpers
-# (tests/threads/noprov.kr), and the fallback slices built (hybrid_all.kr).
+# (tests/threads/noprov.kr), and the fat, macOS (fallback) and Windows
+# (provider W) builds of hybrid_all.kr.
 for TH_A in x86_64 arm64; do
     TH_R=threads_affinity_no_provider_unit_$TH_A; TOTAL=$((TOTAL + 1))
     or_runner $TH_A "$TH_R" || continue
