@@ -192,3 +192,23 @@ diff_ir_legacy_stdout_win
 wine_exit_stops_prefixes$WES_WHY
 wine_group_stop_kills_orphans$WGS_WHY
 wine_rows_never_use_home$WNH_WHY
+# FT-L2 (P2-L, provider W): the std/thread.kr and std/fiber.kr functions its rows name (row
+# threads_win_arms_only_in_provider_functions' allow-list, the mutants' edit sites) and its two
+# helpers (tests/helpers/strip_win_arms.py, tests/helpers/win_entry_shape.py)
+_kr_fib_win_start
+_kr_thr_win_alloc
+_kr_thr_win_apply_copy
+_kr_thr_win_current_cpu
+_kr_thr_win_entry
+_kr_thr_win_free
+_kr_thr_win_get_affinity
+_kr_thr_win_glpi
+_kr_thr_win_idx
+_kr_thr_win_idx_dec
+_kr_thr_win_idx_enc
+_kr_thr_win_lasterr
+_kr_thr_win_set_affinity
+_kr_thr_win_start
+_kr_thr_win_target
+strip_win_arms
+win_entry_shape

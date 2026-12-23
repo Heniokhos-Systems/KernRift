@@ -16,7 +16,8 @@
 # native_reclass.lst reclassifies the row AND its failure reason is the one the
 # class allows (fault rows: exit code and stdout as wanted, checker PASS, only
 # the Wine-trace clause failed; CP932 rows: "ANSI code page is not 932"; ...),
-# and the per-row scripts (native_concurrent.sh, native_hostrows.sh) replace
+# and the per-row scripts (native_concurrent.sh, native_hostrows.sh,
+# native_handles.sh) replace
 # their rows and must PASS. The reclass list names each skipped row's native
 # proof (cdb_chain.sh, native_probe.sh).
 # KRC_RAW is the bare compiler, as `make test` sets it (the lexer/import rows
@@ -43,5 +44,6 @@ printf '#!/bin/bash\nexec "%s/build/krc2" --arch=x86_64 "$@"\n' "$TREE" > "$OUT/
 "$HERE/native_exec.sh" --end-session || echo "native_suite.sh: session cleanup failed" >&2
 timeout -k 60 4070 bash "$HERE/native_concurrent.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/concurrent.txt" 2>&1
 bash "$HERE/native_hostrows.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/hostrows.txt" 2>&1
+bash "$HERE/native_handles.sh" "$TREE/build/krc2" "$TREE/tests/threads" > "$OUT/handles.txt" 2>&1
 fi
 python3 -B "$HERE/native_judge.py" "$OUT"

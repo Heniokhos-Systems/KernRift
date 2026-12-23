@@ -1,0 +1,53 @@
+// FT-L2 (P2-L) row threads_win_pool_wine (and the admit mutant): pool_hello's
+// job (6 workers, 10 rounds of 100 increments each) on provider W, and every
+// job records the thr_self() it ran on. Prints
+// `pool=ok counter=6000 distinct=<k>`, exit 42. 2 = tp_n is 0 (the pool ran
+// inline); 3 = the counter is not 6000; 4 = fewer than 2 distinct thr_self
+// values among the jobs.
+import "../../std/thread.kr"
+
+static u64[1] counter
+static u64[64] who
+
+fn bump(u64 start, u64 end, u64 slot) {
+    u64 i = start
+    while i < end {
+        atomic_add(counter, 1)
+        i = i + 1
+    }
+    store64(who + slot * 8, thr_self())
+}
+
+fn main() {
+    thread_pool_init(6)
+    if tp_n == 0 { exit(2) }
+    u64 r = 0
+    while r < 10 {
+        u64 w = 0
+        while w < 6 {
+            thread_pool_submit(w, fn_addr("bump"), w * 100, w * 100 + 100, r * 6 + w)
+            w = w + 1
+        }
+        thread_pool_wait()
+        r = r + 1
+    }
+    thread_pool_shutdown()
+    if atomic_load(counter) != 6000 { exit(3) }
+    u64 k = 0
+    u64 i = 0
+    while i < 60 {
+        u64 j = 0
+        u64 seen = 0
+        while j < i {
+            if load64(who + j * 8) == load64(who + i * 8) { seen = 1 }
+            j = j + 1
+        }
+        if seen == 0 { k = k + 1 }
+        i = i + 1
+    }
+    if k < 2 { exit(4) }
+    print_str("pool=ok counter=6000 distinct=")
+    print(k)
+    println_str("")
+    exit(42)
+}

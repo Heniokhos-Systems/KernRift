@@ -21,7 +21,8 @@
 // 200 + 8192, the scratch 8-aligned), grow on every call (gives
 // up after three sized calls, nothing left allocated), an error other than
 // 122, a size of 0, a failed allocation, and a grow followed by another error
-// (80-99).
+// (80-99). Provider W's TLS index encoding (_kr_thr_win_idx_enc / _dec, FT-L2):
+// enc(0) = 1, enc(5) = 6, enc(TLS_OUT_OF_INDEXES) = 0, dec(enc(0)) = 0 (110-113).
 // Exit 42 = pass; other values name the failing check.
 import "../../std/thread.kr"
 
@@ -313,5 +314,10 @@ fn main() {
     eq(_kr_thr_win_errno(5), THR_EPERM, 61)
     eq(_kr_thr_win_errno(50), THR_ENOSYS, 62)
     eq(_kr_thr_win_errno(6), THR_EINVAL, 63)
+    // provider W's TLS index encoding (FT-L2): 0 = none
+    eq(_kr_thr_win_idx_enc(0), 1, 110)
+    eq(_kr_thr_win_idx_enc(5), 6, 111)
+    eq(_kr_thr_win_idx_enc(0xFFFFFFFF), 0, 112)
+    eq(_kr_thr_win_idx_dec(_kr_thr_win_idx_enc(0)), 0, 113)
     die(42)
 }

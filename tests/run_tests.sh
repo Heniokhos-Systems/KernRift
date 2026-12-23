@@ -45967,7 +45967,7 @@ for TH_A in x86_64 arm64; do
         if ! th_build $TH_A "$DIR/threads/w32_topo_unit.kr" $TH_D/wu_$TH_A; then th_fail $TH_R "tests/threads/w32_topo_unit.kr does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"
         else
             TH_RC=$(th_exec $TH_A $TH_D/wu_$TH_A 30)
-            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a 24-byte cache record, a Size-0 stop; a 48-byte cache record, a GroupCount past the Size, a record past len and 17 x 64 CPUs, each stopped by its guard), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL, the 16-word CPU count and any-CPU test, the two-call read against a fake GLPIEx (grow once, grow every time, other error, size 0, failed alloc, grow then error)"
+            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "record walk + dense numbering (5 CPUs over 2 groups, a 24-byte cache record, a Size-0 stop; a 48-byte cache record, a GroupCount past the Size, a record past len and 17 x 64 CPUs, each stopped by its guard), the (group, bit) words and the CPU count, EfficiencyClass -> PERF/EFF, mask <-> GROUP_AFFINITY (two groups / unmapped -> EINVAL), PROCESSOR_NUMBER -> CPU, GetLastError 87/5/50/other -> EINVAL/EPERM/ENOSYS/EINVAL, the 16-word CPU count and any-CPU test, the two-call read against a fake GLPIEx (grow once, grow every time, other error, size 0, failed alloc, grow then error), provider W's TLS index encoding (TLS_OUT_OF_INDEXES -> 0, t -> t + 1, and back)"
             else th_fail $TH_R "exit $TH_RC, want 42 (the failing check is numbered in tests/threads/w32_topo_unit.kr)"; fi
         fi
     fi
@@ -46593,6 +46593,678 @@ else
     rm -f "$T10_D"/w32_stub_*.exe
 fi
 rm -rf "$PK_D"
+
+# --- FT-L2 (P2-L): provider W, the threads library on Windows x64 / arm64 ------------------------------------------
+# std/thread.kr and std/fiber.kr run on Windows x64 (get_arch_id 3) and arm64 (4): CreateThread threads entered
+# through a thunk (x64) that moves the parameter from rcx to rdi, one TLS index for thr_self (encoded at the main
+# TCB's +96: 0 = none, then every op is the no-provider one), WaitOnAddress parking, the pool, affinity by handle,
+# thr_spawn_on, and OS fibers. Programs in tests/threads/w32_*.kr (one result line, exit 42), the reused stress
+# programs and pool_cycles.kr. Every Wine row runs x64 through pk_wine (the T10 prefix, warn+module, the 53-retry,
+# NATIVE_TIMEOUT) and th_wine_bound; natively each is a G-WIN row. A mutant builds against a copy of std/ and
+# tests/threads with one exact-once edit (pl_mutant; row 54 makes a second one in its copy). The Linux rows (the
+# unit's enc/dec mutants, the rr literal, the cost budget, the arm shape rows, the decoder's selftest,
+# strip_win_arms_selftest) build and run on this host.
+PL_D=$SUITE_TMP/ft_p2l; rm -rf "$PL_D"; mkdir -p "$PL_D"
+PL_SHAPE="$DIR/helpers/win_entry_shape.py"
+PL_STRIP="$DIR/helpers/strip_win_arms.py"
+PL_RR=ABCACACAC   # row 34's pinned literal, taken from Linux (rows 36-37 pin it there)
+PL_OK=""          # the rows of this block that passed so far (pl_run, pl_stress)
+# pl_pre ROW...: 0 when every ROW passed earlier in this block; else 1 and PL_PREW names the first that did not. A
+# control whose red result ("not 42") would also hold for a program that never works needs its green row first.
+pl_pre() { local r; for r in "$@"; do case " $PL_OK " in *" $r "*) ;; *) PL_PREW="$r did not pass in this run, so a failing control proves nothing"; return 1 ;; esac; done; return 0; }
+pl_berr() { grep -m1 error "$PL_D/err" | cut -c1-140; }
+# pl_mutant NAME FILE OLD NEW: a copy of std/ and tests/threads at $PL_D/m_NAME with OLD replaced by NEW in FILE
+# (python escapes; exactly once). 1 (PL_MWHY says why) when OLD does not occur exactly once, or when an edited line
+# whose code (a trailing // comment dropped) ends in the token `return` is followed by a next non-blank line that is
+# not `}`: that parses as `return <next line>` or not at all (#589), so such a mutant would test something else.
+pl_mutant() {
+    rm -rf "$PL_D/m_$1"; mkdir -p "$PL_D/m_$1/std" "$PL_D/m_$1/tests"
+    cp "$DIR"/../std/*.kr "$PL_D/m_$1/std/"; cp -r "$DIR/threads" "$PL_D/m_$1/tests/"
+    if [ ! -f "$PL_D/m_$1/$2" ]; then PL_MWHY="$2 is not in the copy"; return 1; fi
+    PL_MWHY=$(python3 -I - "$PL_D/m_$1/$2" "$3" "$4" <<'PLPY'
+import re, sys
+p, a, b = sys.argv[1], sys.argv[2].encode().decode('unicode_escape'), sys.argv[3].encode().decode('unicode_escape')
+s = open(p).read()
+n = s.count(a)
+if n != 1:
+    print('the edit site occurs %d times in %s (want exactly 1)' % (n, p.split('/m_', 1)[1]))
+    sys.exit(1)
+lo = s.count('\n', 0, s.index(a))
+t = s.replace(a, b)
+L = t.split('\n')
+for k in range(lo, min(lo + b.count('\n') + 1, len(L))):
+    if re.search(r'(^|[\s;{])return$', L[k].split('//', 1)[0].rstrip()):
+        j = k + 1
+        while j < len(L) and L[j].strip() == '':
+            j += 1
+        if j >= len(L) or not L[j].strip().startswith('}'):
+            print('#589: edited line %d ends in a bare return, and the next code line is not }' % (k + 1))
+            sys.exit(1)
+open(p, 'w').write(t)
+PLPY
+)
+}
+# pl_exec TREE SRC SECS [ARGS...]: TREE/tests/threads/SRC.kr (TREE empty: this tree) built for Windows x64 and run
+# through pk_wine with SECS as the bound. Sets PL_RC (the status), PL_OUT (stdout, no CRs) and PL_STUBW (empty, or
+# Wine's line for a stubbed import); 1 when it does not build.
+pl_exec() {
+    local tree="${1:-$DIR/..}" src="$2" secs="$3"; shift 3
+    rm -f "$T10_D/pl.exe"
+    PL_RC=build; PL_OUT=""; PL_STUBW=""
+    if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$tree/tests/threads/$src.kr" -o "$T10_D/pl.exe" > "$PL_D/err" 2>&1 || [ ! -s "$T10_D/pl.exe" ]; then return 1; fi
+    pk_wine "$secs" "$T10_D/pl.out" "$T10_D/pl.err" pl.exe "$@"; PL_RC=$?
+    PL_OUT=$(tr -d '\r' < "$T10_D/pl.out")
+    th_wine_bound "$T10_D/pl.err" || PL_STUBW=$(grep -a -m1 'No implementation' "$T10_D/pl.err" | cut -c1-120)
+    rm -f "$T10_D/pl.exe"
+    return 0
+}
+pl_got() { printf '%s' "$PL_OUT" | tr '\n' ' ' | head -c 100; }
+pl_why() { printf 'rc=%s%s, got '"'"'%s'"'"'%s' "$PL_RC" "$([ "$PL_RC" = 124 ] && printf ' (the bound killed it)')" "$(pl_got)" "${PL_STUBW:+; an import was stubbed: $PL_STUBW}"; }
+# pl_run ROW SRC RC WANT SECS TEXT [ARGS...]: status RC, a stdout line matching the ERE WANT (none when WANT is
+# empty), no stubbed import
+pl_run() {
+    local row="$1" src="$2" rc="$3" want="$4" secs="$5" text="$6"; shift 6
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    if ! pl_exec "" "$src" "$secs" "$@"; then t10_bad "$row" "build: $(pl_berr)"; return; fi
+    if [ "$PL_RC" = "$rc" ] && { [ -z "$want" ] || printf '%s\n' "$PL_OUT" | grep -qxE -- "$want"; } && [ -z "$PL_STUBW" ]; then t10_ok "$row" "$text"; PL_OK="$PL_OK $row"
+    else t10_bad "$row" "$(pl_why), want status $rc${want:+ and a line '$want'}"; fi
+}
+# pl_mut ROW NAME FILE OLD NEW SRC SECS [ARGS...]: the row's mutant made and SRC run from it; 0 when it ran
+# (PL_RC / PL_OUT / PL_STUBW set), else the row is counted and FAILed and 1 is returned
+pl_mut() {
+    local row="$1" name="$2" file="$3" old="$4" new="$5" src="$6" secs="$7"; shift 7
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return 1; fi
+    if ! pl_mutant "$name" "$file" "$old" "$new"; then t10_bad "$row" "the mutant could not be made: $PL_MWHY"; return 1; fi
+    if ! pl_exec "$PL_D/m_$name" "$src" "$secs" "$@"; then t10_bad "$row" "the mutant does not build: $(pl_berr)"; rm -rf "$PL_D/m_$name"; return 1; fi
+    rm -rf "$PL_D/m_$name"
+    return 0
+}
+
+# Rows 1-2: the thread argument, all 64 bits, through the x64 thunk; without its `mov rdi, rcx` the KR entry reads a
+# wrong cell (wrong values, or a crash).
+pl_run threads_win_arg_value_wine w32_arg 42 'arg=ok' 20 \
+    "8 threads, arg 0x5A5A000000000000 + i, each returns arg * 3 + 1: thr_join gave all 64 bits back"
+if pl_mut threads_win_arg_value_thunk_mutant_red_wine thunk std/thread.kr '"mov rdi, rcx"; ' '' w32_arg 20; then
+    if [ "$PL_RC" != 42 ]; then t10_ok threads_win_arg_value_thunk_mutant_red_wine "the thunk without mov rdi, rcx: $(pl_why), which threads_win_arg_value_wine rejects"
+    else t10_bad threads_win_arg_value_thunk_mutant_red_wine "the thunk without mov rdi, rcx still gave every value back ($(pl_why))"; fi
+fi
+# Rows 3-4: the pool runs its jobs on >= 2 threads; without the W admit arm it runs them inline (tp_n 0).
+pl_run threads_win_pool_wine w32_pool 42 'pool=ok counter=6000 distinct=[0-9]+' 30 \
+    "6 workers x 10 rounds: counter=6000, tp_n > 0, the jobs ran on >= 2 distinct thr_self values"
+if pl_mut threads_win_pool_admit_mutant_red_wine admit std/thread.kr '_kr_tp_init_w(n); return' 'return' w32_pool 30; then
+    if [ "$PL_RC" = 2 ]; then t10_ok threads_win_pool_admit_mutant_red_wine "without the W admit: status 2 (tp_n 0, every job inline), which threads_win_pool_wine rejects"
+    else t10_bad threads_win_pool_admit_mutant_red_wine "without the W admit: $(pl_why), want status 2 (tp_n 0)"; fi
+fi
+# Rows 5-7: the sync.kr stress programs (argv[1] = N), 4 threads each, and their unsynchronised controls. Wine counts
+# (T0c): N = 20000, stress_once 5000 (its 4 x N once-cells cost ~1 ms each under Wine).
+pl_stress() {   # ROW PROGRAMS...
+    local row="$1" p n w="" t=""; shift
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na "$row"; return; fi
+    for p in "$@"; do
+        n=20000; [ "$p" = once ] && n=5000
+        if ! pl_exec "" "stress_$p" 60 $n; then w="$w stress_$p does not build: $(pl_berr);"; continue; fi
+        if [ "$PL_RC" = 42 ] && [ -z "$PL_STUBW" ]; then t="$t $p x$n: 42;"; else w="$w stress_$p: $(pl_why), want 42 (codes in tests/threads/stress_$p.kr);"; fi
+    done
+    if [ -z "$w" ]; then t10_ok "$row" "4 threads each:$t"; PL_OK="$PL_OK $row"; else t10_bad "$row" "$w"; fi
+}
+pl_stress threads_win_mutex_cond_wine mutex cond spin
+pl_stress threads_win_sem_barrier_once_wine sem barrier once
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_nolock_controls_wine
+elif ! pl_pre threads_win_mutex_cond_wine threads_win_sem_barrier_once_wine; then t10_bad threads_win_nolock_controls_wine "$PL_PREW"
+else
+    PL_W=""; PL_T=""
+    rm -rf "$PL_D/nl"; mkdir -p "$PL_D/nl/tests/threads"; cp -r "$DIR/../std" "$PL_D/nl/std"
+    for PL_P in spin mutex cond sem barrier once; do
+        PL_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$PL_P.kr")
+        if [ "$PL_CN" -lt 1 ]; then PL_W="$PL_W stress_$PL_P.kr has no '// LOCK' lines;"; continue; fi
+        sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
+        PL_N=20000; [ $PL_P = once ] && PL_N=5000
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do
+            pl_exec "$PL_D/nl" "stress_$PL_P" 20 $PL_N || { PL_W="$PL_W the $PL_P control does not build: $(pl_berr);"; break; }
+            PL_K=$((PL_K + 1))
+        done
+        if [ "$PL_RC" = build ]; then :
+        elif [ "$PL_RC" != 42 ]; then PL_T="$PL_T $PL_P: status $PL_RC on run $PL_K;"
+        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5;"; fi
+    done
+    rm -rf "$PL_D/nl"
+    if [ -z "$PL_W" ]; then t10_ok threads_win_nolock_controls_wine "each stress program without its lock lines gives a wrong result or the bound within 5 runs:$PL_T"
+    else t10_bad threads_win_nolock_controls_wine "$PL_W"; fi
+fi
+# Rows 8-9: thr_park compares the low 32 bits (WaitOnAddress size 4); with size 8 every park returns at once.
+pl_run threads_win_park_low32_wine w32_park 42 'park=ok n=[0-3]' 20 \
+    "the word 0x0000000100000005: main slept >= 150 ms in at most 3 parks until the worker set the low half to 6 and woke it"
+if pl_mut threads_win_park_size8_mutant_red_wine park8 std/thread.kr '_kr_w32_WaitOnAddress(addr, cmp, 4, 0xFFFFFFFF)' '_kr_w32_WaitOnAddress(addr, cmp, 8, 0xFFFFFFFF)' w32_park 20; then
+    if [ "$PL_RC" = 5 ] && printf '%s\n' "$PL_OUT" | grep -qx 'park=spin n=10000'; then t10_ok threads_win_park_size8_mutant_red_wine "WaitOnAddress size 8: every park returned at once, park=spin n=10000, status 5 -- threads_win_park_low32_wine rejects it"
+    else t10_bad threads_win_park_size8_mutant_red_wine "WaitOnAddress size 8: $(pl_why), want status 5 and park=spin n=10000"; fi
+fi
+# Rows 10-11: 1000 spawn / join cycles, a caller stack passed every other cycle (accepted, not used); without the
+# join's WaitForSingleObject the result is read too early or the block freed under the thread.
+pl_run threads_win_join_reuse_wine w32_join_reuse 42 'join_reuse=ok n=1000' 60 \
+    "1000 spawn/join cycles: every result back, every thread saw its identity, the caller's stack untouched"
+if pl_mutant joinnowait std/thread.kr '    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_WaitForSingleObject(load64(h + 8), 0xFFFFFFFF) } }   // #556: not id 15\n' ''; then
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na threads_win_join_nowait_mutant_red_wine
+    else
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_joinnowait" w32_join_reuse 60 || break; PL_K=$((PL_K + 1)); done
+        if [ "$PL_RC" = build ]; then t10_bad threads_win_join_nowait_mutant_red_wine "the mutant does not build: $(pl_berr)"
+        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_join_nowait_mutant_red_wine "join without WaitForSingleObject: status $PL_RC on run $PL_K (a wrong result or a crash)"
+        else t10_bad threads_win_join_nowait_mutant_red_wine "join without WaitForSingleObject passed 5 runs of 5"; fi
+    fi
+else TOTAL=$((TOTAL + 1)); t10_bad threads_win_join_nowait_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
+rm -rf "$PL_D/m_joinnowait"
+# Rows 12-13: 100 x pool init / submit / wait / shutdown; without shutdown's joins, the arrays are freed under
+# parked workers (a crash) or a job runs after shutdown.
+pl_run threads_win_shutdown_cycles_wine pool_cycles 42 '' 60 \
+    "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown"
+if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_join(load64(_kr_tp_h + i * 8))\n        i = i + 1\n    }\n' ''; then
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
+    elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
+    else
+        PL_K=0; PL_RC=42
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 || break; PL_K=$((PL_K + 1)); done
+        if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
+        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: status $PL_RC on run $PL_K (the canary or a crash)"
+        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins passed 5 runs of 5"; fi
+    fi
+else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
+rm -rf "$PL_D/m_nojoin"
+# Row 14: KR emits no stack probes, so a thread may touch only its committed stack. The worker's 6 x u8[4096] frame:
+# from the x64 disassembly, its prologue's `sub rsp, imm` (imm >= 0x5000, the only such sub in the image) and, as its
+# first store, the `rep stos` of the first-declared array at the lowest `lea ...(%rsp)` of the six. Green leg: the
+# default 2 MiB commit runs it. Control leg, native only: a 1-page commit must fault (status 5, 0xC0000005's low byte)
+# before big=ok; Wine commits whole stacks, so it cannot fault there.
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_big_frame
+elif [ -n "$(peu_missing llvm-objdump)" ]; then skip_row threads_win_big_frame "needs llvm-objdump"
+elif ! krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/threads/w32_big_frame.kr" -o "$PL_D/big.exe" > "$PL_D/err" 2>&1; then t10_bad threads_win_big_frame "build: $(pl_berr)"
+else
+    PL_W=$(llvm-objdump -d "$PL_D/big.exe" 2>&1 | python3 -I -c '
+import re, sys
+L = sys.stdin.read().splitlines()
+subs = [k for k, l in enumerate(L) if re.search(r"\bsubq\s+\$0x([0-9a-f]+), %rsp", l) and int(re.search(r"\$0x([0-9a-f]+)", l).group(1), 16) >= 0x5000]
+if len(subs) != 1:
+    print("%d subs of rsp >= 0x5000 (want 1)" % len(subs)); sys.exit()
+leas, first = {}, None
+for l in L[subs[0] + 1:]:
+    if re.search(r"\bretq\b", l):
+        break
+    m = re.search(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\), %(\w+)", l)
+    if m:
+        leas[m.group(2)] = int(m.group(1), 16)
+    if first is None and (re.search(r"\bstos", l) or re.search(r"\bmov\w*\s+[^,]+, -?(0x[0-9a-f]+)?\(", l)):
+        first = l
+body = []
+for l in L[subs[0] + 1:]:
+    if re.search(r"\bretq\b", l):
+        break
+    body.append(l)
+alll = [int(x, 16) for x in re.findall(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\)", "\n".join(body))]   # the worker only, up to its retq
+if first is None or not re.search(r"rep\s+stosb", first):
+    print("the first store below the pushes is not a rep stos: %s" % (first or "none").strip()); sys.exit()
+lo = min(alll) if alll else None
+src = None
+for l in L[subs[0] + 1:]:
+    m = re.search(r"leaq\s+(-?0x[0-9a-f]+)\(%rsp\), %\w+", l)
+    if m:
+        src = int(m.group(1), 16)
+    if re.search(r"rep\s+stosb", l):
+        break
+if src != lo:
+    print("the first rep stos fills 0x%x(%%rsp), the lowest lea is 0x%x" % (src or 0, lo or 0))
+')
+    if [ -n "$PL_W" ]; then t10_bad threads_win_big_frame "frame asserts: $PL_W"
+    else
+        cp "$PL_D/big.exe" "$T10_D/big.exe"
+        pk_wine 30 "$T10_D/pl.out" "$T10_D/pl.err" big.exe; PL_RC=$?; PL_OUT=$(tr -d '\r' < "$T10_D/pl.out"); PL_STUBW=""
+        th_wine_bound "$T10_D/pl.err" || PL_STUBW=$(grep -a -m1 'No implementation' "$T10_D/pl.err" | cut -c1-120)
+        if [ "$PL_RC" != 42 ] || ! printf '%s\n' "$PL_OUT" | grep -qx 'big=ok' || [ -n "$PL_STUBW" ]; then t10_bad threads_win_big_frame "green leg: $(pl_why), want 42 and big=ok"
+        elif [ "$WINE_RUNNER_IS" = native ]; then
+            pk_wine 30 "$T10_D/pl.out" "$T10_D/pl.err" big.exe control; PL_RC=$?; PL_OUT=$(tr -d '\r' < "$T10_D/pl.out")
+            if [ "$PL_RC" = 5 ] && ! printf '%s\n' "$PL_OUT" | grep -qx 'big=ok'; then t10_ok threads_win_big_frame "green leg + frame and first-store asserts; the 1-page control faulted (status 5) before big=ok"
+            else t10_bad threads_win_big_frame "control leg (1-page commit): status $PL_RC, got '$(pl_got)', want status 5 without big=ok"; fi
+        else
+            t10_ok threads_win_big_frame "green leg + frame and first-store asserts; the 1-page control is native-only by design (Wine commits whole stacks) and is judged in the native run"   # tripwire: not a skip -- the control is native-only by design (Wine cannot fault it); the native run holds its evidence
+        fi
+        rm -f "$T10_D/big.exe"
+    fi
+fi
+# Rows 15-16: thr_self is the thread's handle (its TLS slot), main's static TCB on main; without the entry's
+# TlsSetValue every worker reads 0.
+pl_run threads_win_self_wine w32_self 42 'self=ok' 20 \
+    "thr_self() = each worker's handle; on main, the main TCB before and after"
+if pl_mut threads_win_self_no_tlsset_mutant_red_wine notls std/thread.kr '    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_TlsSetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()), h) } }   // #556: not id 15\n' '' w32_self 20; then
+    if [ "$PL_RC" = 4 ]; then t10_ok threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: status 4 (a worker's thr_self is not its handle)"
+    else t10_bad threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: $(pl_why), want status 4"; fi
+fi
+# Rows 17-18: no TLS index (all taken first) -> provider W stays off, every answer is today's no-provider one, and
+# the encoded index reads 0 (a declared guard: green before provider W too). Its proof: thr_init storing the raw
+# TlsAlloc result (0xFFFFFFFF, not 0) turns the provider on, and thr_spawn starts a thread.
+pl_run threads_win_tls_unavailable_wine w32_tls_exhaust 42 'w=0' 20 \
+    "TlsAlloc exhausted first (at <= 1088): thr_spawn 0, the pool inline (counter=6000), thr_self = the main TCB, park returns, w=0"
+if pl_mut threads_win_tls_no_enc_mutant_red_wine noenc std/thread.kr 'store64(h + 96, _kr_thr_win_idx_enc(t))' 'store64(h + 96, t)' w32_tls_exhaust 20; then
+    if [ "$PL_RC" = 2 ]; then t10_ok threads_win_tls_no_enc_mutant_red_wine "the raw TlsAlloc result kept: status 2 (thr_spawn started a thread), which threads_win_tls_unavailable_wine rejects"
+    else t10_bad threads_win_tls_no_enc_mutant_red_wine "the raw TlsAlloc result kept: $(pl_why), want status 2"; fi
+fi
+# Rows 19-20: the TLS index encoding's unit checks (tests/threads/w32_topo_unit.kr 110-113, run by the existing
+# threads_w32_topo_helpers_unit_* rows), and a mutant of each helper (Linux x86_64).
+for PL_V in "enc|threads_w32_idx_enc_mutant_red|    if t == 0xFFFFFFFF { return 0 }\n    return t + 1\n|    return t\n|110" \
+            "dec|threads_w32_idx_dec_mutant_red|fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v - 1 }|fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v }|113"; do
+    IFS='|' read -r PL_M PL_R PL_O PL_N PL_X <<< "$PL_V"
+    TOTAL=$((TOTAL + 1))
+    if ! or_runner x86_64 "$PL_R"; then continue; fi
+    if ! pl_mutant "u$PL_M" std/thread.kr "$PL_O" "$PL_N"; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the mutant could not be made: $PL_MWHY)"; continue; fi
+    rm -f "$PL_D/u"
+    if ! krc_raw --arch=x86_64 --target=linux "$PL_D/m_u$PL_M/tests/threads/w32_topo_unit.kr" -o "$PL_D/u" > "$PL_D/err" 2>&1; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the unit does not build against the mutant: $(pl_berr))"
+    else
+        chmod +x "$PL_D/u"; ( ulimit -c 0; timeout -k 2 20 $OR_R "$PL_D/u" > /dev/null 2>&1 ); PL_RC=$?
+        if [ "$PL_RC" = "$PL_X" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (the $PL_M mutant: the unit exits $PL_RC, its check $PL_X)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the $PL_M mutant: the unit exits $PL_RC, want $PL_X)"; fi
+    fi
+    rm -rf "$PL_D/m_u$PL_M" "$PL_D/u"
+done
+# Rows 21-26 (#440): a return from main and exit() end the PROCESS with other threads alive; thr_exit and
+# ExitThread end only the caller, and the process ends with the last thread's code. The variants swap exit for
+# ExitThread (a marked line): the process must then outlive the bound (124).
+pl_run threads_win_exit_main_returns_wine w32_exit_main 42 'exit_main=returning' 10 \
+    "main returned 42 while a worker parked and another spun on thr_yield: the process ended, status 42"
+if pl_mut threads_win_exit_main_exitthread_variant_red_wine exitmain tests/threads/w32_exit_main.kr '    return 42   // @@exit-main\n' '    _kr_w32_ExitThread(42)   // @@exit-main\n    return 42\n' w32_exit_main 10; then
+    if [ "$PL_RC" = 124 ]; then t10_ok threads_win_exit_main_exitthread_variant_red_wine "main ending in ExitThread(42): the workers kept the process alive until the 10 s bound (124)"
+    else t10_bad threads_win_exit_main_exitthread_variant_red_wine "main ending in ExitThread(42): $(pl_why), want 124 (still alive at the bound)"; fi
+fi
+pl_run threads_win_exit_from_worker_wine w32_exit_worker 7 '' 10 \
+    "a worker's exit(7) while main parks for ever: the process ended, status 7"
+if pl_mut threads_win_exit_from_worker_exitthread_variant_red_wine exitworker tests/threads/w32_exit_worker.kr '    exit(7)   // @@exit-worker\n' '    _kr_w32_ExitThread(7)   // @@exit-worker\n' w32_exit_worker 10; then
+    if [ "$PL_RC" = 124 ]; then t10_ok threads_win_exit_from_worker_exitthread_variant_red_wine "the worker ending in ExitThread(7): main parked on until the 10 s bound (124)"
+    else t10_bad threads_win_exit_from_worker_exitthread_variant_red_wine "the worker ending in ExitThread(7): $(pl_why), want 124"; fi
+fi
+pl_run threads_win_thr_exit_main_wine w32_thr_exit 9 '' 10 \
+    "main thr_exit(1), a worker 300 ms later thr_exit(9): only threads ended, the process with the last one's 9"
+if pl_mut threads_win_thr_exit_exitprocess_mutant_red_wine threxit std/thread.kr '            _kr_w32_ExitThread(rc & 0xFFFFFFFF)\n            loop { }\n' '            exit(rc)\n            loop { }\n' w32_thr_exit 10; then
+    if [ "$PL_RC" = 1 ]; then t10_ok threads_win_thr_exit_exitprocess_mutant_red_wine "thr_exit's W arm calling exit (ExitProcess): main's thr_exit(1) ended the process, status 1"
+    else t10_bad threads_win_thr_exit_exitprocess_mutant_red_wine "thr_exit's W arm calling exit: $(pl_why), want status 1"; fi
+fi
+# Rows 50-51: thr_join gives back all 64 bits of a thr_exit(rc) (the result lives in the handle, at +32; only the
+# process exit code is 32 bits). The mutant stores rc's low 32 bits there.
+pl_run threads_win_thr_exit_64_wine w32_exit64 42 'exit64=ok' 20 \
+    "4 threads end in thr_exit(0xC0FFEE0012345678 + i): thr_join gave all 64 bits back"
+if pl_mut threads_win_thr_exit_64_mask_mutant_red_wine exit64 std/thread.kr '            if t != 0 { atomic_store(t + 32, rc) }\n' '            if t != 0 { atomic_store(t + 32, rc & 0xFFFFFFFF) }\n' w32_exit64 20; then
+    if [ "$PL_RC" = 3 ]; then t10_ok threads_win_thr_exit_64_mask_mutant_red_wine "thr_exit's W arm keeping rc's low 32 bits: a wrong result (status 3)"
+    else t10_bad threads_win_thr_exit_64_mask_mutant_red_wine "thr_exit's W arm keeping rc's low 32 bits: $(pl_why), want status 3"; fi
+fi
+# Rows 27-28: affinity by handle. While the thread lives, its HANDLE is used (WaitForSingleObject(h, 0) =
+# WAIT_TIMEOUT); once it has exited, THR_EINVAL. The mutant acts on GetCurrentThread() instead: main's mask moves.
+pl_run threads_win_affinity_handle_wine w32_rows 42 'handle=ok cpus=[0-9]+' 60 \
+    "a parked worker pinned to each mapped CPU through its handle (get = exactly {c}), main's mask unchanged; after its exit both calls are THR_EINVAL" handle
+if pl_mut threads_win_affinity_handle_mutant_red_wine handle std/thread.kr '    return load64(h + 8)   // WAIT_TIMEOUT: alive, its HANDLE\n' '    return th   // WAIT_TIMEOUT: alive, its HANDLE\n' w32_rows 60 handle; then
+    if [ "$PL_RC" = 73 ]; then t10_ok threads_win_affinity_handle_mutant_red_wine "a handle acting on GetCurrentThread(): main's own mask changed (status 73)"
+    else t10_bad threads_win_affinity_handle_mutant_red_wine "a handle acting on GetCurrentThread(): $(pl_why), want status 73"; fi
+fi
+# Rows 52-54: a thread's affinity calls on its own handle act on GetCurrentThread(), so they work before
+# _kr_thr_spawn_w has stored the HANDLE at +8 (the thread can run first). Made deterministic by a copy that never
+# stores it: there the calls must still succeed (row 53), and fail once the own-handle line is gone too (row 54).
+pl_run threads_win_affinity_own_handle_wine w32_rows 42 'own=ok' 30 \
+    "a worker's first act: get and set affinity on thr_self(), both 0" own
+if pl_mut threads_win_affinity_own_handle_nostore_wine nostore std/thread.kr '    store64(h + 8, t)\n' '' w32_rows 30 own; then
+    if [ "$PL_RC" = 42 ] && printf '%s\n' "$PL_OUT" | grep -qx 'own=ok'; then t10_ok threads_win_affinity_own_handle_nostore_wine "the HANDLE never stored at +8: the calls on thr_self() still succeed (GetCurrentThread)"; PL_OK="$PL_OK threads_win_affinity_own_handle_nostore_wine"
+    else t10_bad threads_win_affinity_own_handle_nostore_wine "the HANDLE never stored at +8: $(pl_why), want 42 and own=ok"; fi
+fi
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_affinity_own_handle_noself_mutant_red_wine
+elif ! pl_pre threads_win_affinity_own_handle_nostore_wine; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "$PL_PREW"
+elif ! pl_mutant noself std/thread.kr '    store64(h + 8, t)\n' ''; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant could not be made: $PL_MWHY"
+elif ! PL_MWHY=$(python3 -I - "$PL_D/m_noself/std/thread.kr" <<'PLPY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+a = '    if h == thr_self() { return th }'
+if s.count(a) != 1:
+    print('the own-handle line occurs %d times (want exactly 1)' % s.count(a))
+    sys.exit(1)
+open(p, 'w').write(''.join(l for l in s.splitlines(True) if not l.startswith(a)))
+PLPY
+); then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant could not be made: $PL_MWHY"
+elif ! pl_exec "$PL_D/m_noself" w32_rows 30 own; then t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "the mutant does not build: $(pl_berr)"
+elif [ "$PL_RC" = 81 ]; then t10_ok threads_win_affinity_own_handle_noself_mutant_red_wine "no HANDLE at +8 and no own-handle line: get on thr_self() is THR_EINVAL (status 81)"
+else t10_bad threads_win_affinity_own_handle_noself_mutant_red_wine "no HANDLE at +8 and no own-handle line: $(pl_why), want status 81"; fi
+rm -rf "$PL_D/m_noself"
+# Row 30 (row 29 is threads_spawn_on_windows_wine, mode spawnon, in the #439 block): without the entry's apply the
+# status stays PENDING.
+if pl_mut threads_win_spawn_on_noapply_mutant_red_wine noapply std/thread.kr '    if load64(h + 72) != 0 { _kr_thr_win_apply_copy(h) }\n' '' w32_rows 60 spawnon; then
+    if [ "$PL_RC" = 41 ]; then t10_ok threads_win_spawn_on_noapply_mutant_red_wine "the entry without its +72 apply: the status was still PENDING when the function ran (status 41)"
+    else t10_bad threads_win_spawn_on_noapply_mutant_red_wine "the entry without its +72 apply: $(pl_why), want status 41"; fi
+fi
+# Rows 31-41: std/fiber.kr on Windows fibers (tests/threads/w32_fiber.kr's modes).
+pl_run threads_win_fiber_pingpong_wine w32_fiber 42 'fiber=pingpong ok' 20 \
+    "fibers A and B and main: 1000 fib_switch rounds each way, the log abab..., fib_rc 11 and 13" pingpong
+pl_run threads_win_fiber_finishes_scheduler_survives_wine w32_fiber 42 'fiber=finish ok' 20 \
+    "a fiber that returns 17: fib_run came back, fib_rc 17, its record reused after fib_free" finish
+if pl_mut threads_win_fiber_entry_returns_mutant_red_wine fibret std/fiber.kr '    fib_exit(_kr_fib_entry(r))\n    loop { }\n' '    _kr_fib_entry(r)\n' w32_fiber 20 finish; then
+    if [ "$PL_RC" != 42 ] || ! printf '%s\n' "$PL_OUT" | grep -qx 'fiber=finish ok'; then t10_ok threads_win_fiber_entry_returns_mutant_red_wine "the fiber entry returning into Windows: $(pl_why) -- threads_win_fiber_finishes_scheduler_survives_wine rejects it"
+    else t10_bad threads_win_fiber_entry_returns_mutant_red_wine "the fiber entry returning into Windows still printed fiber=finish ok with 42"; fi
+fi
+pl_run threads_win_fiber_round_robin_wine w32_fiber 42 "rr=$PL_RR" 20 \
+    "A, B, C log and yield 4 steps, B exits after its first: rr=$PL_RR, the Linux literal" rr
+for PL_V in "threads_win_fiber_rr_record0_mutant_red_wine|rr0|    if r == 0 { r = _kr_fib_tab }\n|    r = _kr_fib_tab\n|fib_exit always picks record 0" \
+            "threads_win_fiber_rr_wrong_cell_mutant_red_wine|rrcell|CreateFiber(bytes, st, r + 56)|CreateFiber(bytes, st, _kr_fib_rec(1) + 56)|every CreateFiber gets record 1's cell"; do
+    IFS='|' read -r PL_R PL_M PL_O PL_N PL_X <<< "$PL_V"
+    if pl_mut "$PL_R" "$PL_M" std/fiber.kr "$PL_O" "$PL_N" w32_fiber 20 rr; then
+        # a finished run (42) with another log: the mutant changes the order, it does not just break the program
+        PL_G=$(printf '%s\n' "$PL_OUT" | grep -xE 'rr=[A-C]+' | head -1)
+        if [ "$PL_RC" = 42 ] && [ -n "$PL_G" ] && [ "$PL_G" != "rr=$PL_RR" ]; then t10_ok "$PL_R" "$PL_X: $(pl_why), not rr=$PL_RR"
+        else t10_bad "$PL_R" "$PL_X: $(pl_why), want status 42 and an rr= log other than rr=$PL_RR"; fi
+    fi
+done
+# Rows 36-37: the same rr mode on Linux pins the literal (a declared guard: green before provider W); its proof
+# is row 35's mutant, which must change the Linux log too.
+for PL_A in x86_64 arm64; do
+    PL_R=threads_fiber_round_robin_log_linux_$PL_A; TOTAL=$((TOTAL + 1))
+    if ! or_runner $PL_A "$PL_R"; then continue; fi
+    PL_W=""; PL_G=""; PL_GM=""
+    if ! krc_raw --arch=$PL_A --target=linux "$DIR/threads/w32_fiber.kr" -o "$PL_D/fl" > "$PL_D/err" 2>&1; then PL_W="build: $(pl_berr)"
+    else chmod +x "$PL_D/fl"; PL_G=$(timeout -k 2 20 $OR_R "$PL_D/fl" rr 2>&1); PL_RC=$?
+        [ "$PL_RC" = 42 ] && [ "$PL_G" = "rr=$PL_RR" ] || PL_W="rc=$PL_RC, got '$PL_G', want rr=$PL_RR"
+    fi
+    if [ -z "$PL_W" ]; then
+        if ! pl_mutant rrl std/fiber.kr '    if r == 0 { r = _kr_fib_tab }\n' '    r = _kr_fib_tab\n'; then PL_W="the proof mutant could not be made: $PL_MWHY"
+        elif ! krc_raw --arch=$PL_A --target=linux "$PL_D/m_rrl/tests/threads/w32_fiber.kr" -o "$PL_D/flm" > "$PL_D/err" 2>&1; then PL_W="the proof mutant does not build: $(pl_berr)"
+        else chmod +x "$PL_D/flm"; PL_GM=$(timeout -k 2 20 $OR_R "$PL_D/flm" rr 2>&1); [ "$PL_GM" != "rr=$PL_RR" ] || PL_W="the record-0 mutant still logs rr=$PL_RR"; fi
+        rm -rf "$PL_D/m_rrl"
+    fi
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (rr=$PL_RR; the record-0 mutant logs '$(printf '%s' "$PL_GM" | head -c 40)')"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_W)"; fi
+    rm -f "$PL_D/fl" "$PL_D/flm"
+done
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_fiber_explicit_exit_wine
+elif ! pl_exec "" w32_fiber 20 explicit; then t10_bad threads_win_fiber_explicit_exit_wine "build: $(pl_berr)"
+elif [ "$PL_RC" = 42 ] && printf '%s\n' "$PL_OUT" | grep -qx 'fiber=explicit ok' && ! printf '%s\n' "$PL_OUT" | grep -qx 'after-exit' && [ -z "$PL_STUBW" ]; then
+    t10_ok threads_win_fiber_explicit_exit_wine "fib_exit(77) mid-function: fib_rc 77, and the line after it never ran (no after-exit, the flag clear)"
+else t10_bad threads_win_fiber_explicit_exit_wine "$(pl_why), want 42 with fiber=explicit ok and no after-exit"; fi
+if pl_mut threads_win_fiber_explicit_exit_mutant_red_wine fibexit std/fiber.kr '    if r == me { loop { } }\n    _kr_fib_go(r)\n' '    if r == me { loop { } }\n    if me != 0 { return }\n    _kr_fib_go(r)\n' w32_fiber 20 explicit; then
+    PL_W=""; PL_WR=$PL_RC
+    printf '%s\n' "$PL_OUT" | grep -qx 'after-exit' || PL_W="the Windows build printed no after-exit ($(pl_why))"
+    if ! pl_mutant fibexitl std/fiber.kr '    if r == me { loop { } }\n    _kr_fib_go(r)\n' '    if r == me { loop { } }\n    if me != 0 { return }\n    _kr_fib_go(r)\n' \
+       || ! krc_raw --arch=x86_64 --target=linux "$PL_D/m_fibexitl/tests/threads/w32_fiber.kr" -o "$PL_D/fe" > "$PL_D/err" 2>&1; then PL_W="$PL_W; the Linux build failed: $PL_MWHY $(pl_berr)"
+    elif ! arch_runner x86_64; then PL_W="$PL_W; the Linux leg cannot run here: $ARCH_NORUN"
+    else chmod +x "$PL_D/fe"; PL_GL=$( ( ulimit -c 0; timeout -k 2 20 $ARCH_RUNNER "$PL_D/fe" explicit ) 2>/dev/null); PL_LR=$?
+        printf '%s\n' "$PL_GL" | grep -qx 'after-exit' || PL_W="$PL_W; the Linux build printed no after-exit (rc $PL_LR)"; fi
+    rm -rf "$PL_D/m_fibexitl" "$PL_D/fe"
+    if [ -z "$PL_W" ]; then t10_ok threads_win_fiber_explicit_exit_mutant_red_wine "fib_exit returning into the fiber: after-exit printed on Windows (status $PL_WR) and on Linux (rc $PL_LR)"
+    else t10_bad threads_win_fiber_explicit_exit_mutant_red_wine "$PL_W"; fi
+fi
+pl_run threads_win_fiber_create_fails_wine w32_fiber 42 'fiber=cfail ok' 20 \
+    "fib_create with stack_bytes 0xFFFFFFFFFFFF0000 returned 0; the next fib_create got the same record and ran" cfail
+if pl_mut threads_win_fiber_create_fails_mutant_red_wine cfail std/fiber.kr '                    if p == 0 { return 0 }\n' '                    store64(r + 16, 1)\n                    if p == 0 { return 0 }\n' w32_fiber 20 cfail; then
+    if [ "$PL_RC" = 3 ]; then t10_ok threads_win_fiber_create_fails_mutant_red_wine "the record marked runnable before the CreateFiber check: the next create got another record (status 3)"
+    else t10_bad threads_win_fiber_create_fails_mutant_red_wine "the record marked before the check: $(pl_why), want status 3"; fi
+fi
+# Rows 42-44: Windows arm64 builds (never run: no arm64 Windows runner) and the entries' shape on both arches:
+# tests/helpers/win_entry_shape.py on tests/threads/w32_shape.kr's images (see its header: the entry calls, the
+# tails `call; [add rsp, 0x20;]` then a dead end (`jmp .`, or a folded arm's jump to it), no path that returns before
+# them, and arm64's CreateThread start operand).
+pl_shape() {   # TREE ARCH -> PL_SO (the decoder's output), status of the decoder; 3 when it does not build
+    rm -f "$PL_D/shape.exe"
+    krc_raw --arch=$2 --target=windows --emit=pe "$1/tests/threads/w32_shape.kr" -o "$PL_D/shape.exe" > "$PL_D/err" 2>&1 || { PL_SO="build: $(pl_berr)"; return 3; }
+    PL_SO=$(python3 -I "$PL_SHAPE" "$PL_D/shape.exe" 2>&1)
+}
+PL_NEED=$(peu_missing python3 llvm-objdump)
+TOTAL=$((TOTAL + 1))
+if [ -n "$PL_NEED" ]; then skip_row threads_win_arm64_builds "needs $PL_NEED"
+else
+    PL_W=""
+    for PL_A in x86_64 arm64; do pl_shape "$DIR/.." $PL_A || PL_W="$PL_W $PL_A: $(printf '%s\n' "$PL_SO" | grep -E '^FAIL|^build|^shape' | tr '\n' ' ');"; done
+    for PL_F in w32_arg w32_fiber; do
+        krc_raw --arch=arm64 --target=windows --emit=pe "$DIR/threads/$PL_F.kr" -o "$PL_D/a.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/a.exe" ] || PL_W="$PL_W $PL_F does not build for arm64: $(pl_berr);"
+    done
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_arm64_builds: PASS (w32_shape x64 + arm64: the entries end call / [add rsp, 0x20] / a dead end (jmp ., or a jump to it), no path returns first, arm64's CreateThread starts the entry; w32_arg and w32_fiber build for arm64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_arm64_builds ($PL_W)"; fi
+fi
+for PL_V in "threads_win_arm64_noexit_mutant_red|noexit|    if get_target_os() == 2 { if get_arch_id() != 15 { _kr_w32_ExitThread(rc & 0xFFFFFFFF) } }   // #556: not id 15\n    loop { }\n||(1)|x86_64 arm64|the thread entry without its ExitThread and loop" \
+            "threads_win_arm64_thunk_mutant_red|thunk64|    u64 st = fn_addr(\"_kr_thr_win_entry\")\n|    u64 st = fn_addr(\"_kr_thr_win_start\")\n|(6)|arm64|the arm64 start pointing at the empty thunk"; do
+    IFS='|' read -r PL_R PL_M PL_O PL_N PL_X PL_AS PL_T <<< "$PL_V"
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$PL_NEED" ]; then skip_row "$PL_R" "needs $PL_NEED"; continue; fi
+    if ! pl_mutant "$PL_M" std/thread.kr "$PL_O" "$PL_N"; then FAIL=$((FAIL + 1)); echo "FAIL: $PL_R (the mutant could not be made: $PL_MWHY)"; continue; fi
+    PL_W=""; PL_G=""
+    for PL_A in $PL_AS; do
+        pl_shape "$PL_D/m_$PL_M" $PL_A; PL_RC=$?
+        if [ $PL_RC = 1 ] && printf '%s\n' "$PL_SO" | grep -q "^FAIL: $PL_X"; then PL_G="$PL_G $PL_A: $(printf '%s\n' "$PL_SO" | grep -m1 "^FAIL: $PL_X" | cut -c7-110);"
+        else PL_W="$PL_W $PL_A: decoder status $PL_RC, want a FAIL of check $PL_X ($(printf '%s\n' "$PL_SO" | tail -1));"; fi
+    done
+    rm -rf "$PL_D/m_$PL_M"
+    if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS ($PL_T: threads_win_arm64_builds' decoder fails it --$PL_G)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_W)"; fi
+done
+# Row 44b (a declared guard; proof: its mutant legs): the decoder's own --selftest on synthetic arm64 lists (a
+# dead end must be an unconditional branch to itself after the call in the same function, a chain may pass only
+# through unconditional jumps of that function, at or above its start; rule (6)(b) does not apply after a
+# `b .+4`, which falls through). Each leg drops one of those rules from a copy of the decoder, and the copy's
+# selftest must fail.
+TOTAL=$((TOTAL + 1))
+PL_W=""
+PL_G=$(python3 -I -B "$PL_SHAPE" --selftest 2>&1) || PL_W="$PL_W --selftest: $(printf '%s\n' "$PL_G" | grep -m3 '^FAIL' | tr '\n' ' ');"
+for PL_V in 'the b .+4 exception| and ins[j - 1][1] != 0x14000001:|:' \
+            'the dead end after the call|return lo < addr|return True' \
+            'the same-function range| or not (start <= addr < hi):|:' \
+            'the unconditional-only rule|kinds[k][0] != '"'"'jmp'"'"' or |' \
+            'the lower bound of the range|start <= addr < hi|addr < hi'; do
+    IFS='|' read -r PL_N PL_O PL_X <<< "$PL_V"
+    rm -rf "$PL_D/sh"; mkdir -p "$PL_D/sh"
+    if ! python3 -I - "$PL_SHAPE" "$PL_D/sh/w.py" "$PL_O" "$PL_X" <<'PLPY'
+import sys
+s = open(sys.argv[1]).read()
+if s.count(sys.argv[3]) != 1:
+    sys.exit(1)
+open(sys.argv[2], 'w').write(s.replace(sys.argv[3], sys.argv[4]))
+PLPY
+    then PL_W="$PL_W without $PL_N: the edit site is not in the decoder exactly once;"; continue; fi
+    python3 -I -B "$PL_D/sh/w.py" --selftest > "$PL_D/sh/o" 2>&1 && PL_W="$PL_W without $PL_N: the selftest still passed;"
+done
+rm -rf "$PL_D/sh"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_entry_shape_selftest: PASS ($(tail -1 <<< "$PL_G"); without the b .+4 exception, the dead end after the call, the same-function range, the unconditional-only rule or the lower bound of the range, it fails)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_entry_shape_selftest ($PL_W)"; fi
+# Row 45 (a declared guard): --legacy stays refused for the library on Windows (ctx.kr's @naked, reported first
+# because thread.kr imports it), and a program holding only the thunk's shape is refused at its own line; both
+# build under IR (the proof that the refusal is not a generic failure).
+TOTAL=$((TOTAL + 1))
+printf '%s\n' '// the provider W thunk shape alone' '@naked' 'fn start() {' \
+    '    if get_arch_id() == 3 { asm { "mov rdi, rcx"; "mov rax, [rcx]"; "jmp rax" } }' '}' \
+    'fn main() { exit(fn_addr("start") & 0) }' > "$PL_D/thunk6.kr"
+PL_W=""
+for PL_A in x86_64 arm64; do
+    rm -f "$PL_D/l.exe"
+    PL_G=$(krc_raw --legacy --arch=$PL_A --target=windows --emit=pe "$DIR/threads/w32_arg.kr" -o "$PL_D/l.exe" 2>&1)
+    printf '%s\n' "$PL_G" | grep -qE 'std/ctx\.kr:[0-9]+:[0-9]+: error: legacy @naked on Windows requires the legacy-naked fix: its lowering cannot be described by an unwind record \(#143\); build without --legacy' && [ ! -e "$PL_D/l.exe" ] \
+        || PL_W="$PL_W w32_arg $PL_A --legacy: '$(printf '%s\n' "$PL_G" | grep -m1 error | cut -c1-120)' (or an image was written);"
+    krc_raw --arch=$PL_A --target=windows --emit=pe "$DIR/threads/w32_arg.kr" -o "$PL_D/l.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/l.exe" ] || PL_W="$PL_W w32_arg $PL_A IR: $(pl_berr);"
+done
+rm -f "$PL_D/l.exe"
+PL_G=$(krc_raw --legacy --arch=x86_64 --target=windows --emit=pe "$PL_D/thunk6.kr" -o "$PL_D/l.exe" 2>&1)
+printf '%s\n' "$PL_G" | grep -qE 'thunk6\.kr:3:[0-9]+: error: legacy @naked on Windows' && [ ! -e "$PL_D/l.exe" ] || PL_W="$PL_W the thunk shape --legacy: '$(printf '%s\n' "$PL_G" | grep -m1 error | cut -c1-120)';"
+krc_raw --arch=x86_64 --target=windows --emit=pe "$PL_D/thunk6.kr" -o "$PL_D/l.exe" > "$PL_D/err" 2>&1 && [ -s "$PL_D/l.exe" ] || PL_W="$PL_W the thunk shape IR: $(pl_berr);"
+rm -f "$PL_D/l.exe" "$PL_D/thunk6.kr"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  threads_win_legacy_refused: PASS (--legacy on Windows: w32_arg refused at std/ctx.kr's @naked (#143), x64 and arm64; the thunk shape refused at its own line 3; all of them build under IR)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_legacy_refused ($PL_W)"; fi
+# Rows 46a/b/c: the Linux cost of the Windows arms. Each program built with this tree's std and with
+# strip_win_arms.py of it (every inner `get_arch_id() != 15` arm, and an outer arm left empty, removed); the
+# difference (the arm cost) must stay <= the ceiling pinned at FT-L2's base: the base's arm cost + 96 bytes. The
+# ceilings are not re-pinned: G-COST proved strip(base) == strip(tip), so arm(tip) - arm(base) is the growth.
+pl_cost() {   # TREE ARCH [LOWER] -> PL_CW (empty when every program is within its ceiling - LOWER), PL_CT (the numbers)
+    local p c x y
+    PL_CW=""; PL_CT=""
+    rm -rf "$PL_D/cs"; mkdir -p "$PL_D/cs/tests"
+    if ! python3 -I "$PL_STRIP" --tree "$1/std" "$PL_D/cs/std" 2> "$PL_D/err"; then PL_CW="strip refused: $(head -1 "$PL_D/err")"; return; fi
+    cp -r "$1/tests/threads" "$PL_D/cs/tests/"
+    for p in pool_hello:96 stress_mutex:96 stress_cond:96 spawn_on:104 w32_fiber:96; do
+        c=$((${p#*:} - ${3:-0})); p=${p%%:*}
+        rm -f "$PL_D/c1" "$PL_D/c2"
+        krc_raw --arch=$2 --target=linux "$1/tests/threads/$p.kr" -o "$PL_D/c1" > "$PL_D/err" 2>&1 || { PL_CW="$PL_CW $p does not build: $(pl_berr);"; continue; }
+        krc_raw --arch=$2 --target=linux "$PL_D/cs/tests/threads/$p.kr" -o "$PL_D/c2" > "$PL_D/err" 2>&1 || { PL_CW="$PL_CW $p (stripped) does not build: $(pl_berr);"; continue; }
+        x=$(stat -c %s "$PL_D/c1"); y=$(stat -c %s "$PL_D/c2")
+        PL_CT="$PL_CT $p $((x - y))/$c;"
+        [ $((x - y)) -le "$c" ] || PL_CW="$PL_CW $p: arm cost $((x - y)) B > ceiling $c B;"
+    done
+    rm -rf "$PL_D/cs" "$PL_D/c1" "$PL_D/c2"
+}
+for PL_A in x86_64 arm64; do
+    PL_R=threads_linux_cost_budget_$PL_A; TOTAL=$((TOTAL + 1))
+    pl_cost "$DIR/.." $PL_A
+    if [ -z "$PL_CW" ]; then PASS=$((PASS + 1)); echo "  $PL_R: PASS (arm cost / ceiling in bytes:$PL_CT)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $PL_R ($PL_CW)"; fi
+done
+# Row 47: (a) every function of thread.kr / fiber.kr / sync.kr holding a `get_target_os() == 2`,
+# `get_arch_id() == 3` or `get_arch_id() == 4` line is on the allow-list below (design section 5's provider
+# functions, #439's topology ones, the thunks and the W-only helpers), and none of the tiny helpers
+# inlined today holds one; (b) _kr_tp_init_w's lines after its admit line equal thread_pool_init's after its admit
+# arm and guard (no drift between the two pool inits).
+PL_ALLOW="thr_init thr_spawn thr_join thr_exit thr_yield thr_self thr_cpu_count thr_park thr_wake _kr_thr_alloc _kr_thr_dealloc _kr_thr_now
+thr_set_affinity thr_get_affinity thr_current_cpu thr_spawn_on thr_affinity_status thread_pool_init _kr_thr_win_lasterr _kr_thr_win_glpi
+_kr_thr_win_alloc _kr_thr_win_free _kr_thr_topo_init _kr_thr_win_set_affinity _kr_thr_win_get_affinity _kr_thr_win_current_cpu
+_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target
+_kr_fib_start fib_create _kr_fib_go fib_free _kr_fib_win_start _kr_thr_cpuid thr_core_count thr_core_mask thr_core_type thr_hybrid"
+pl_shape_row() {   # STD-DIR -> PL_AW (a), PL_BW (b): empty when they hold
+    python3 -I - "$1" "$PL_ALLOW" <<'PLPY'
+import re, sys
+d, allow = sys.argv[1], set(sys.argv[2].split())
+deny = {'_kr_thr_x86', '_kr_thr_a64', '_kr_thr_provider_l', '_kr_thr_provider_b0', '_kr_thr_sys', '_kr_thr_set_self',
+        '_kr_thr_futex_wait_private', '_kr_thr_futex_wake_private', '_kr_thr_futex_wait_shared'}
+arm = re.compile(r'get_target_os\(\)\s*==\s*2|get_arch_id\(\)\s*==\s*[34]\b')
+a, funcs = [], {}
+for f in ('thread.kr', 'fiber.kr', 'sync.kr'):
+    cur = None
+    for l in open('%s/%s' % (d, f)):
+        m = re.match(r'fn\s+(\w+)', l)
+        if m:
+            cur = m.group(1)
+            funcs[cur] = []
+        if cur and (not funcs[cur] or funcs[cur][-1] != '}'):   # a function's lines end at its column-0 }
+            funcs[cur].append(l.rstrip('\n'))
+        code = l.split('//', 1)[0]
+        if cur and arm.search(code):
+            if cur in deny or cur.startswith('_kr_thr_futex_'):
+                a.append('%s holds an arm (a tiny helper inlined today)' % cur)
+            elif cur not in allow:
+                a.append('%s holds an arm and is not on the allow-list' % cur)
+print('A:' + '; '.join(sorted(set(a))))
+w = funcs.get('_kr_tp_init_w')
+t = funcs.get('thread_pool_init')
+if not w or not t:
+    print('B:_kr_tp_init_w or thread_pool_init is missing')
+else:
+    wi = [i for i, l in enumerate(w) if '_kr_thr_win_idx() == 0' in l]
+    ti = [i for i, l in enumerate(t) if '_kr_thr_provider_l() == 0 { return }' in l]
+    if len(wi) != 1 or len(ti) != 1:
+        print('B:the admit lines are not found exactly once')
+    elif w[wi[0] + 1:] != t[ti[0] + 1:]:
+        k = next((i for i, (x, y) in enumerate(zip(w[wi[0] + 1:], t[ti[0] + 1:])) if x != y), None)
+        print('B:the tails differ%s' % ('' if k is None else ' at line %d after the admit: %r vs %r' % (k + 1, w[wi[0] + 1 + k].strip(), t[ti[0] + 1 + k].strip())))
+    else:
+        print('B:')
+PLPY
+}
+TOTAL=$((TOTAL + 1))
+PL_G=$(pl_shape_row "$DIR/../std"); PL_AW=$(printf '%s\n' "$PL_G" | sed -n 's/^A://p'); PL_BW=$(printf '%s\n' "$PL_G" | sed -n 's/^B://p')
+if [ -z "$PL_AW" ] && [ -z "$PL_BW" ] && [ -n "$PL_G" ]; then PASS=$((PASS + 1)); echo "  threads_win_arms_only_in_provider_functions: PASS (every Windows / arch-3 / arch-4 arm sits in an allow-listed function, none in the inlined helpers; _kr_tp_init_w's tail = thread_pool_init's)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_win_arms_only_in_provider_functions (${PL_AW:+(a) $PL_AW }${PL_BW:+(b) $PL_BW}$([ -n "$PL_G" ] || printf 'the check did not print'))"; fi
+# Row 46c: one W arm in _kr_thr_x86 (inlined today) must be caught by the budget or by row 47 (a). The budget
+# leg alone is proved live by the same tree with every ceiling lowered by 97 (below any arm cost): it must report
+# a program over budget, whatever row 47 says; its line is printed with the others.
+TOTAL=$((TOTAL + 1))
+if ! pl_mutant x86arm std/thread.kr 'fn _kr_thr_x86() -> u64 {\n' 'fn _kr_thr_x86() -> u64 {\n    if get_target_os() == 2 { if get_arch_id() != 15 { return 0 } }   // #556: not id 15\n'; then
+    FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (the mutant could not be made: $PL_MWHY)"
+else
+    pl_cost "$PL_D/m_x86arm" x86_64 97; PL_LW=$PL_CW
+    pl_cost "$PL_D/m_x86arm" x86_64; PL_G=$(pl_shape_row "$PL_D/m_x86arm/std" | sed -n 's/^A://p')
+    if [ -z "$PL_LW" ] || printf '%s' "$PL_LW" | grep -q 'build\|refused'; then FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (the budget leg with every ceiling lowered by 97 did not report a program over budget: ${PL_LW:-nothing})"
+    elif [ -n "$PL_CW" ] || [ -n "$PL_G" ]; then PASS=$((PASS + 1)); echo "  threads_linux_cost_budget_mutant_red: PASS (an arm in _kr_thr_x86: budget ${PL_CW:-held ($PL_CT)}; budget with every ceiling - 97:$PL_LW row 47 (a): ${PL_G:-held})"
+    else FAIL=$((FAIL + 1)); echo "FAIL: threads_linux_cost_budget_mutant_red (an arm in _kr_thr_x86 passed both the budget ($PL_CT) and row 47 (a))"; fi
+fi
+rm -rf "$PL_D/m_x86arm"
+# Row 48: 100 + 1000 spawn / join cycles between the A and B markers (correctness; natively,
+# tests/windows/native_handles.sh reads the process's HandleCount at A and B and judges this row: delta <= 32).
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_handles_wine
+elif ! pl_exec "" w32_handles 60; then t10_bad threads_win_handles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" = 42 ] && [ "$(printf '%s\n' "$PL_OUT" | grep -xE 'A|B' | tr -d '\n')" = AB ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_handles_wine "1100 spawn/join cycles, the A and B markers, 42 (the handle count is judged natively by native_handles.sh)"
+else t10_bad threads_win_handles_wine "$(pl_why), want 42 with the A and B markers"; fi
+# Row 49 (a declared guard; proof: its refusal legs): strip_win_arms.py itself. (a) its built-in snippets (each rule,
+# and each refusal, by name); the refusals again through the command line (exit 2, the reason on stderr); (b) on this
+# tree's thread.kr / fiber.kr / sync.kr it removes exactly as many inner arms as there are `get_arch_id() != 15`
+# openings on code lines; (c) the stripped std builds pool_hello and w32_fiber for Linux x86_64; (d) every change
+# it made is the removal of one balanced arm (an inner one, or an outer one left empty), nothing else.
+TOTAL=$((TOTAL + 1))
+PL_W=""; PL_T=""
+PL_G=$(python3 -I "$PL_STRIP" --selftest 2>&1) || PL_W="$PL_W --selftest: $(printf '%s\n' "$PL_G" | grep -m2 '^FAIL' | tr '\n' ' ');"
+for PL_V in 'else|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { g() } else { h() } }\n}\n' \
+            'unbalanced|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { g() }\n}\n' \
+            'changes the pairing|fn f() {\n    if get_target_os() == 2 { if get_arch_id() != 15 { print_str("}") } }\n}\n' \
+            'not nested|fn f() {\n    if get_arch_id() != 15 { g() }\n}\n'; do
+    printf "${PL_V#*|}" > "$PL_D/r.kr"
+    python3 -I "$PL_STRIP" "$PL_D/r.kr" "$PL_D/r2.kr" 2> "$PL_D/r.err"; PL_RC=$?
+    [ $PL_RC = 2 ] && grep -q "${PL_V%%|*}" "$PL_D/r.err" || PL_W="$PL_W the '${PL_V%%|*}' refusal: status $PL_RC ($(head -1 "$PL_D/r.err"));"
+done
+rm -f "$PL_D/r.kr" "$PL_D/r2.kr" "$PL_D/r.err"
+for PL_F in thread fiber sync; do
+    PL_C=$(python3 -I "$PL_STRIP" --count "$DIR/../std/$PL_F.kr" 2>&1)
+    PL_O=$(grep -v '^[[:space:]]*//' "$DIR/../std/$PL_F.kr" | sed 's#//.*##' | grep -o 'if get_arch_id() != 15 {' | wc -l)
+    PL_T="$PL_T $PL_F.kr $PL_C;"
+    [ "${PL_C%% *}" = "arms=$PL_O" ] || PL_W="$PL_W $PL_F.kr: the tool says '$PL_C', $PL_O openings on code lines;"
+    PL_X=$(python3 -I -B - "$DIR/../std/$PL_F.kr" "$PL_STRIP" <<'PLPY'   # -B: no helpers/__pycache__ in the checkout
+import difflib, importlib.util, re, sys
+spec = importlib.util.spec_from_file_location('sw', sys.argv[2]); sw = importlib.util.module_from_spec(spec); spec.loader.exec_module(sw)
+src = open(sys.argv[1]).read()
+out = sw.strip(src)[0]
+A, B = src.split('\n'), out.split('\n')
+OPEN = re.compile(r'if\s+get_arch_id\(\)\s*!=\s*15\s*\{|if\s+get_target_os\(\)\s*==\s*2\s*\{')
+def removable(a, b):
+    # b is a with zero or more balanced arm spans removed, each opening with one of the two arm heads
+    i = j = 0
+    while i < len(a):
+        if j < len(b) and a[i] == b[j]:
+            i += 1; j += 1; continue
+        m = OPEN.match(a, i)
+        if not m:
+            return False
+        d, k = 0, m.end() - 1
+        while k < len(a):
+            if a[k] == '{': d += 1
+            elif a[k] == '}':
+                d -= 1
+                if d == 0: break
+            k += 1
+        if d != 0:
+            return False
+        i = k + 1
+    return j == len(b)
+for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, A, B, autojunk=False).get_opcodes():
+    if tag == 'equal':
+        continue
+    if tag == 'insert' or not removable('\n'.join(A[i1:i2]), '\n'.join(B[j1:j2])):
+        print('lines %d-%d: not just arm removals' % (i1 + 1, i2))
+        break
+PLPY
+)
+    [ -z "$PL_X" ] || PL_W="$PL_W $PL_F.kr extent: $PL_X;"
+done
+rm -rf "$PL_D/ss"; mkdir -p "$PL_D/ss/tests"
+if python3 -I "$PL_STRIP" --tree "$DIR/../std" "$PL_D/ss/std" 2> "$PL_D/err"; then
+    cp -r "$DIR/threads" "$PL_D/ss/tests/"
+    for PL_F in pool_hello w32_fiber; do
+        krc_raw --arch=x86_64 --target=linux "$PL_D/ss/tests/threads/$PL_F.kr" -o "$PL_D/ss/o" > "$PL_D/err" 2>&1 || PL_W="$PL_W the stripped std does not build $PL_F: $(pl_berr);"
+    done
+else PL_W="$PL_W --tree refused: $(head -1 "$PL_D/err");"; fi
+rm -rf "$PL_D/ss"
+if [ -z "$PL_W" ]; then PASS=$((PASS + 1)); echo "  strip_win_arms_selftest: PASS (snippets and the 4 command-line refusals;$PL_T every change a whole arm; pool_hello and w32_fiber build stripped)"
+else FAIL=$((FAIL + 1)); echo "FAIL: strip_win_arms_selftest ($PL_W)"; fi
+rm -rf "$PL_D"
 
 # --- #440: exit() ends the process (exit_group) ----------------------------
 # On Linux/Android, exit(), a return from main and a --debug trap must end the

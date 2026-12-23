@@ -1,0 +1,34 @@
+// FT-L2 (P2-L) row threads_win_big_frame: a worker whose frame holds 6 x
+// u8[4096] (the touched one declared first), started by thr_spawn(f, 0, 0, 0)
+// -- the default 2 MiB commit -- returns 42 through join and prints `big=ok`.
+// argv[1] = "control": the same worker with stack_bytes 0x1000 (one committed
+// page); natively it must fault (KR emits no stack probes) before `big=ok`.
+// Exit 42 = pass; 2 = the spawn returned 0; 3 = a wrong result.
+import "../../std/thread.kr"
+import "../../std/args.kr"
+
+fn big(u64 a) -> u64 {
+    u8[4096] b0
+    u8[4096] b1
+    u8[4096] b2
+    u8[4096] b3
+    u8[4096] b4
+    u8[4096] b5
+    b0[0] = 42
+    b1[0] = 1
+    b2[0] = 1
+    b3[0] = 1
+    b4[0] = 1
+    b5[0] = 1
+    return b0[0]
+}
+
+fn main() {
+    u64 sb = 0
+    if sys_argc() > 1 { if load8(sys_arg(1)) == 99 { sb = 0x1000 } }
+    u64 h = thr_spawn(fn_addr("big"), 0, 0, sb)
+    if h == 0 { exit(2) }
+    if thr_join(h) != 42 { exit(3) }
+    println_str("big=ok")
+    exit(42)
+}

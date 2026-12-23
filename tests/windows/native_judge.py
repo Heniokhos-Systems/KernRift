@@ -7,8 +7,8 @@ review findings 1 and 2). KernRift tree.
                                    native_judge_selftest)
 
 <out dir> holds what native_suite.sh wrote: suite.log (tests/run_tests.sh with
-KR_WINE=tests/windows/native_exec.sh), concurrent.txt (native_concurrent.sh)
-and hostrows.txt (native_hostrows.sh). The rules, none of which can pass
+KR_WINE=tests/windows/native_exec.sh), concurrent.txt (native_concurrent.sh),
+hostrows.txt (native_hostrows.sh) and handles.txt (native_handles.sh). The rules, none of which can pass
 vacuously:
   * the log must be complete: its last non-empty line must be the suite's
     `=== Results: P/T passed, F failed, S skipped ===` line (the
@@ -87,7 +87,7 @@ RULES = {
     'wine-only': lambda why: False,
 }
 SKIP_RULES = {'wine-only': lambda why: bool(WINE_ONLY.match(why))}
-SCRIPTED = {'concurrent': 'concurrent.txt', 'hostrows': 'hostrows.txt'}
+SCRIPTED = {'concurrent': 'concurrent.txt', 'hostrows': 'hostrows.txt', 'handles': 'handles.txt'}
 
 # The known reds (tests/pe_unwind_known_reds.lst), each with the failure
 # reason it must report. The row text is run_tests.sh's own; natively the
@@ -267,6 +267,7 @@ def selftest():
             open(os.path.join(d, 'suite.log'), 'w').write('\n'.join(rows) + '\n')
             open(os.path.join(d, 'concurrent.txt'), 'w').write('\n'.join(scripted) + '\n')
             open(os.path.join(d, 'hostrows.txt'), 'w').write('\n'.join(scripted) + '\n')
+            open(os.path.join(d, 'handles.txt'), 'w').write('\n'.join(scripted) + '\n')
             with contextlib.redirect_stdout(io.StringIO()):
                 return main(['native_judge.py', d])
         finally:

@@ -1,0 +1,52 @@
+// FT-L2 (P2-L) row threads_win_join_reuse_wine (and the no-wait mutant): 1000
+// spawn / join cycles. Every other cycle passes a caller stack, which provider
+// W accepts and does not use: the whole buffer must still hold its pattern at
+// the end. Each thread checks its identity (thr_self()'s +0 is itself, +24 its
+// arg) and returns i * 3 + 1. Prints `join_reuse=ok n=1000`, exit 42.
+// 2 = a spawn returned 0; 3 = a wrong result; 4 = the caller's buffer was
+// touched; 5 = a thread saw a wrong identity; 6 = main's thr_self changed.
+import "../../std/thread.kr"
+
+static u64[1] bad
+static u64[2048] stk
+
+fn body(u64 i) -> u64 {
+    u64 me = thr_self()
+    if me == 0 { atomic_add(bad, 1) }
+    if me != 0 {
+        if load64(me) != me { atomic_add(bad, 1) }
+        if load64(me + 24) != i { atomic_add(bad, 1) }
+    }
+    return i * 3 + 1
+}
+
+fn main() {
+    u64 m0 = thr_self()
+    u64 k = 0
+    while k < 2048 {
+        store64(stk + k * 8, 0xC0FFEE00 + k)
+        k = k + 1
+    }
+    u64 i = 0
+    while i < 1000 {
+        u64 s = 0
+        u64 sb = 0
+        if (i & 1) != 0 {
+            s = stk
+            sb = 16384
+        }
+        u64 h = thr_spawn(fn_addr("body"), i, s, sb)
+        if h == 0 { exit(2) }
+        if thr_join(h) != i * 3 + 1 { exit(3) }
+        i = i + 1
+    }
+    k = 0
+    while k < 2048 {
+        if load64(stk + k * 8) != 0xC0FFEE00 + k { exit(4) }
+        k = k + 1
+    }
+    if atomic_load(bad) != 0 { exit(5) }
+    if thr_self() != m0 { exit(6) }
+    println_str("join_reuse=ok n=1000")
+    exit(42)
+}

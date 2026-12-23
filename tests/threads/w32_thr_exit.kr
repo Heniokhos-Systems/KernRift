@@ -1,0 +1,18 @@
+// FT-L2 (P2-L) row threads_win_thr_exit_main_wine (#440; and the ExitProcess
+// mutant): main calls thr_exit(1), which ends only main's thread; a worker,
+// 300 ms later, calls thr_exit(9). It is the last thread, so the process ends
+// with ITS code: status 9. (Without provider W, thr_exit(1) on main ends the
+// process: status 1.)
+import "../../std/thread.kr"
+
+fn late(u64 x) -> u64 {
+    u64 t0 = time_ns()
+    while time_ns() - t0 < 300000000 { thr_yield() }
+    thr_exit(9)
+    return 0
+}
+
+fn main() {
+    thr_spawn(fn_addr("late"), 0, 0, 0)
+    thr_exit(1)
+}

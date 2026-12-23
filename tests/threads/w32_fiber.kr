@@ -1,0 +1,165 @@
+// FT-L2 (P2-L) std/fiber.kr on provider W (Windows fibers); also built for
+// Linux (the rr literal rows and the cost rows: every fiber arm compiled in).
+// Every stack is a static buffer: Linux uses it, Windows ignores it (the OS
+// allocates each fiber's stack, stack_bytes committed). argv[1]:
+//   pingpong  fibers A and B and main: 1000 fib_switch rounds each way (A logs
+//             a, B logs b); A returns 11, B 13 (neither 42 nor equal). Prints
+//             `fiber=pingpong ok`, exit 42. 2 = fib_create 0; 3 = the log;
+//             4 = a fib_rc; 5 = not done.
+//   finish    a fiber that RETURNS 17 (no fib_exit); fib_run comes back to
+//             main; fib_done, fib_rc = 17; after fib_free the next fib_create
+//             reuses its record and runs. `fiber=finish ok`, exit 42.
+//             2 = fib_create 0; 3 = done/rc; 4 = the record was not reused;
+//             5 = the second fiber did not run.
+//   rr        fibers A, B, C, each logging its letter and yielding, 4 steps;
+//             B fib_exits after its first step. Prints `rr=<log>`, exit 42
+//             (the rows compare the log with their pinned literal). 2 = fib_create 0.
+//   explicit  a fiber calls fib_exit(77) mid-function; the line after it
+//             writes `after-exit` FIRST, then sets a flag. Main checks fib_rc 77
+//             and the flag clear: `fiber=explicit ok`, exit 42. 2 = fib_create
+//             0; 3 = rc; 4 = the flag is set.
+//   cfail     fib_create with stack_bytes 0xFFFFFFFFFFFF0000 returns 0 (the OS
+//             refuses the stack); the next fib_create with a normal size returns
+//             the SAME record (it stayed free) and runs. `fiber=cfail ok`, exit
+//             42. 2 = the first create did not fail; 3 = another record;
+//             4 = it did not run.
+import "../../std/fiber.kr"
+import "../../std/args.kr"
+
+static u8[65536] st1
+static u8[65536] st2
+static u8[65536] st3
+static u8[4096] lg
+static u64[1] ln
+static u64[1] fa
+static u64[1] fb
+static u64[1] flag
+
+fn put(u64 c) {
+    store8(lg + load64(ln), c)
+    store64(ln, load64(ln) + 1)
+}
+
+fn ping(u64 x) -> u64 {
+    u64 i = 0
+    while i < 1000 {
+        put(97)
+        fib_switch(load64(fb))
+        i = i + 1
+    }
+    return 11
+}
+
+fn pong(u64 x) -> u64 {
+    u64 i = 0
+    while i < 1000 {
+        put(98)
+        fib_switch(load64(fa))
+        i = i + 1
+    }
+    return 13
+}
+
+fn pingpong() {
+    store64(fa, fib_create(fn_addr("ping"), 0, st1, 65536))
+    store64(fb, fib_create(fn_addr("pong"), 0, st2, 65536))
+    if load64(fa) == 0 || load64(fb) == 0 { exit(2) }
+    fib_switch(load64(fa))
+    fib_run()
+    if load64(ln) != 2000 { exit(3) }
+    u64 i = 0
+    while i < 2000 {
+        u64 want = 97
+        if (i & 1) != 0 { want = 98 }
+        if load8(lg + i) != want { exit(3) }
+        i = i + 1
+    }
+    if fib_done(load64(fa)) == 0 || fib_done(load64(fb)) == 0 { exit(5) }
+    if fib_rc(load64(fa)) != 11 || fib_rc(load64(fb)) != 13 { exit(4) }
+    println_str("fiber=pingpong ok")
+    exit(42)
+}
+
+fn seventeen(u64 x) -> u64 { return 17 }
+
+fn mark(u64 x) -> u64 {
+    store64(flag, 1)
+    return 5
+}
+
+fn finish() {
+    u64 f = fib_create(fn_addr("seventeen"), 0, st1, 65536)
+    if f == 0 { exit(2) }
+    fib_run()
+    if fib_done(f) == 0 || fib_rc(f) != 17 { exit(3) }
+    fib_free(f)
+    u64 g = fib_create(fn_addr("mark"), 0, st2, 65536)
+    if g != f { exit(4) }
+    fib_run()
+    if load64(flag) != 1 || fib_rc(g) != 5 { exit(5) }
+    println_str("fiber=finish ok")
+    exit(42)
+}
+
+fn stepper(u64 c) -> u64 {
+    u64 i = 0
+    while i < 4 {
+        put(c)
+        if c == 66 { fib_exit(5) }
+        fib_yield()
+        i = i + 1
+    }
+    return 0
+}
+
+fn rr() {
+    u64 a = fib_create(fn_addr("stepper"), 65, st1, 65536)
+    u64 b = fib_create(fn_addr("stepper"), 66, st2, 65536)
+    u64 c = fib_create(fn_addr("stepper"), 67, st3, 65536)
+    if a == 0 || b == 0 || c == 0 { exit(2) }
+    fib_run()
+    store8(lg + load64(ln), 0)
+    print_str("rr=")
+    print_str(lg)
+    println_str("")
+    exit(42)
+}
+
+fn quits(u64 x) -> u64 {
+    fib_exit(77)
+    write(1, "after-exit\n", 11)
+    store64(flag, 1)
+    return 0
+}
+
+fn explicit() {
+    u64 f = fib_create(fn_addr("quits"), 0, st1, 65536)
+    if f == 0 { exit(2) }
+    fib_run()
+    if fib_rc(f) != 77 { exit(3) }
+    if load64(flag) != 0 { exit(4) }
+    println_str("fiber=explicit ok")
+    exit(42)
+}
+
+fn cfail() {
+    if fib_create(fn_addr("mark"), 0, st1, 0xFFFFFFFFFFFF0000) != 0 { exit(2) }
+    u64 g = fib_create(fn_addr("mark"), 0, st2, 65536)
+    if g != _kr_fib_rec(1) { exit(3) }
+    fib_run()
+    if load64(flag) != 1 { exit(4) }
+    println_str("fiber=cfail ok")
+    exit(42)
+}
+
+fn main() {
+    if sys_argc() < 2 { exit(9) }
+    u64 a = sys_arg(1)
+    u64 c = load8(a)
+    if c == 112 { pingpong() }
+    if c == 102 { finish() }
+    if c == 114 { rr() }
+    if c == 101 { explicit() }
+    if c == 99 { cfail() }
+    exit(9)
+}

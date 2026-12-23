@@ -1,0 +1,64 @@
+// FT-L2 (P2-L) row threads_win_tls_unavailable_wine (a declared guard; its
+// proof is the no-enc mutant): before any std/thread.kr call, TlsAlloc until it
+// fails (bounded at 4096; prints `exhausted at <k>`). thr_init then finds no
+// TLS index, so provider W stays off and every answer is the no-provider one:
+// thr_spawn 0, the pool inline (tp_n 0, counter 6000), thr_self the main TCB,
+// a park on a word that already differs returns. Then it prints
+// `w=<the main TCB's +96>` (the encoded index: must be 0). Exit 42.
+// 2 = thr_spawn did not return 0; 3 = tp_n is not 0; 4 = the counter is not
+// 6000; 5 = thr_self is not the main TCB; 6 = no failure within 1088 TlsAllocs.
+import "../../std/thread.kr"
+
+static u64[1] counter
+static u64[1] word
+
+fn bump(u64 start, u64 end, u64 c) {
+    u64 i = start
+    while i < end {
+        atomic_add(counter, 1)
+        i = i + 1
+    }
+}
+
+fn never(u64 x) -> u64 { return 0 }
+
+fn main() {
+    u64 k = 0
+    if get_target_os() == 2 {
+        while k < 4096 {
+            if (_kr_w32_TlsAlloc() & 0xFFFFFFFF) == 0xFFFFFFFF { break }
+            k = k + 1
+        }
+    }
+    print_str("exhausted at ")
+    print(k)
+    println_str("")
+    if k > 1088 { exit(6) }
+    u64 hn = thr_spawn(fn_addr("never"), 0, 0, 0)
+    if hn != 0 {
+        thr_join(hn)    // before exiting: see w32_self.kr (Wine and a thread still ending)
+        exit(2)
+    }
+    thread_pool_init(6)
+    if tp_n != 0 { exit(3) }
+    u64 r = 0
+    while r < 10 {
+        u64 w = 0
+        while w < 6 {
+            thread_pool_submit(w, fn_addr("bump"), 0, 100, 0)
+            w = w + 1
+        }
+        thread_pool_wait()
+        r = r + 1
+    }
+    thread_pool_shutdown()
+    if atomic_load(counter) != 6000 { exit(4) }
+    if thr_self() != ((_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0) { exit(5) }
+    atomic_store(word, 6)
+    thr_park(word, 5)
+    thr_wake(word, 1)
+    print_str("w=")
+    print(load64(thr_self() + 96))
+    println_str("")
+    exit(42)
+}

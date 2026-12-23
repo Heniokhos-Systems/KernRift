@@ -1,0 +1,18 @@
+// FT-L2 (P2-L) row threads_win_arm64_builds (build and shape only; never run):
+// one thr_spawn + thr_join and one fib_create + fib_run, and nothing else that
+// calls ExitThread or fib_exit directly, so the image's only ExitThread
+// reference is the thread entry's and its only direct call followed by a
+// branch to itself is the fiber entry's (the row's decoder relies on both).
+import "../../std/thread.kr"
+
+static u8[65536] st
+
+fn body(u64 a) -> u64 { return a + 1 }
+
+fn main() {
+    u64 h = thr_spawn(fn_addr("body"), 41, 0, 0)
+    u64 r = thr_join(h)
+    u64 f = fib_create(fn_addr("body"), 1, st, 65536)
+    fib_run()
+    exit(r + fib_rc(f) - 2)
+}
