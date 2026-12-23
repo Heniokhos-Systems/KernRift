@@ -184,6 +184,10 @@ wine_stop_all
 wine_template_ready
 wine_tmpl_fail
 wine_tmpl_ro_effective
+# #585: the probe of whether the Wine helper starts programs here, and the
+# skip_row call of the rows that need it to
+wine_box_probe
+wine_box_skip
 wineboot
 winemenubuilder
 diff_ir_legacy_stdout_win
