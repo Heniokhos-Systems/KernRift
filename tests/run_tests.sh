@@ -20827,12 +20827,39 @@ pe_rva_off() {   # <file> <rva> -> file offset
     local s; s=$(pe_section "$1" "$2"); [ -z "$s" ] && return 1
     set -- $s "$2"; echo $(( $3 + $4 - $1 ))
 }
+# #596: pe_section re-reads the table per lookup (8 tools per section), so walking N thunks cost ~17*N tools. The
+# walkers load it once instead: pe_secs_load fills the CALLER's `local PS_N; local -a PS_VA PS_SZ PS_RP` (dynamic
+# scope) with one od, under pe_section's #548 bounds (else PS_N=0: every lookup fails); per section, in table order,
+# va, size = max(virtual, raw), rawptr. pe_secs_off maps an RVA as pe_rva_off does (first section holding it wins).
+pe_secs_load() {   # <file>
+    local f="$1" lf nsec osz sh i v
+    PS_N=0; PS_VA=(); PS_SZ=(); PS_RP=()
+    lf=$(pe_lfanew "$f"); nsec=$(pe_u "$f" $((lf + 6)) 2); osz=$(pe_u "$f" $((lf + 20)) 2)
+    sh=$((lf + 24 + osz))
+    [ "${nsec:-0}" -le 96 ] && [ $((sh + 40 * ${nsec:-0})) -le "$(pe_fsize "$f")" ] && [ "${nsec:-0}" -gt 0 ] || return 0
+    v=($(od -An -v -tu4 -j "$sh" -N $((40 * nsec)) "$f"))
+    [ ${#v[@]} -eq $((10 * nsec)) ] || return 0
+    for ((i = 0; i < nsec; i++)); do
+        PS_VA[i]=${v[i * 10 + 3]}; PS_RP[i]=${v[i * 10 + 5]}; PS_SZ[i]=${v[i * 10 + 2]}
+        [ "${v[i * 10 + 4]}" -gt "${PS_SZ[i]}" ] && PS_SZ[i]=${v[i * 10 + 4]}
+    done
+    PS_N=$nsec
+}
+pe_secs_off() {   # <rva> -> file offset from pe_secs_load's table, or nothing and status 1 (no section holds it)
+    local i
+    case "$1" in '' | *[!0-9]*) return 1 ;; esac
+    for ((i = 0; i < PS_N; i++)); do
+        if [ "$1" -ge "${PS_VA[i]}" ] && [ "$1" -lt $((PS_VA[i] + PS_SZ[i])) ]; then echo $((PS_RP[i] + $1 - PS_VA[i])); return 0; fi
+    done
+    return 1
+}
 pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
     # #548: the descriptor list must end (a null descriptor) inside the file, else <bad-eof>; a krc image imports
     # from at most 3 DLLs and has 57 IAT slots in all (format_pe.kr), so more than 16 descriptors or 64 thunks in
     # one (mi_names' ILT walk stops at 64 too) is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
-    local f="$1" d k oft ft j e o size
-    size=$(pe_fsize "$f")
+    # #596: a thunk (FirstThunk) or ILT (OriginalFirstThunk) entry that no section holds is <bad>, as a name RVA is.
+    local f="$1" d k oft ft j e o t size PS_N; local -a PS_VA PS_SZ PS_RP
+    size=$(pe_fsize "$f"); pe_secs_load "$f"
     for ((k = 0; ; k++)); do
         [ $k -lt 16 ] || { echo "<bad-cap>"; return; }
         d=$(($2 + k * 20))
@@ -20841,11 +20868,13 @@ pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
         [ "$oft" = "0" ] && [ "$ft" = "0" ] && break
         for ((j = 0; ; j++)); do
             [ $j -lt 64 ] || { echo "<bad-cap>"; return; }
-            e=$(pe_u "$f" "$(pe_rva_off "$f" $((ft + j * 8)))" 8)
+            t=$(pe_secs_off $((ft + j * 8))) || { echo "<bad>"; return; }
+            e=$(pe_u "$f" "$t" 8)
             { [ -z "$e" ] || [ "$e" = "0" ]; } && break
             [ $((ft + j * 8)) = "$3" ] || continue
-            e=$(pe_u "$f" "$(pe_rva_off "$f" $((oft + j * 8)))" 8)
-            o=$(pe_rva_off "$f" "$e") || { echo "<bad>"; return; }
+            t=$(pe_secs_off $((oft + j * 8))) || { echo "<bad>"; return; }
+            e=$(pe_u "$f" "$t" 8)
+            o=$(pe_secs_off "$e") || { echo "<bad>"; return; }
             dd if="$f" bs=1 skip=$((o + 2)) count=48 2>/dev/null | tr '\0' '\n' | sed -n 1p
             return
         done
@@ -21577,15 +21606,16 @@ rm -rf "$WSR_DIR"
 MI_DIR=$SUITE_TMP/krc_mi_$$; rm -rf "$MI_DIR"; mkdir -p "$MI_DIR"
 mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separated
     # #548: <bad-eof> when the list runs to EOF without its null descriptor, <bad-cap> past 16 (as pe_slot_name)
-    local f="$1" idt d nm o out="" size
-    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
+    local f="$1" idt d nm o out="" size PS_N; local -a PS_VA PS_SZ PS_RP
+    pe_secs_load "$f"
+    idt=$(pe_secs_off "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
     size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
         [ $(((d - idt) / 20)) -lt 16 ] || { echo "<bad-cap>"; return; }
         [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
-        o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
+        o=$(pe_secs_off "$nm") || { echo "<bad>"; return; }
         out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
     done
     echo "${out# }"
@@ -21655,22 +21685,25 @@ done
 # std/win32_threads.kr, which std/win32.kr imports. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
 # of its descriptor, hint/name read back by NAME -- never a slot number).
 mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
-    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors
-    local f="$1" want="$2" idt d nm o oft k e out="" size
-    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
+    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors;
+    # #596: 4 when the matching descriptor's OriginalFirstThunk lies in no section
+    local f="$1" want="$2" idt d nm o oft k e t out="" size PS_N; local -a PS_VA PS_SZ PS_RP
+    pe_secs_load "$f"
+    idt=$(pe_secs_off "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
     size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
         [ $(((d - idt) / 20)) -lt 16 ] || return 3
         [ $((d + 20)) -le "$size" ] || return 2
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
-        o=$(pe_rva_off "$f" "$nm") || return
+        o=$(pe_secs_off "$nm") || return
         [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)" = "$want" ] || continue
         oft=$(pe_u "$f" "$d" 4)
+        t=$(pe_secs_off "$oft") || return 4
         for ((k = 0; k < 64; k++)); do
-            e=$(pe_u "$f" $(( $(pe_rva_off "$f" "$oft") + k * 8 )) 4)
+            e=$(pe_u "$f" $((t + k * 8)) 4)
             [ "$e" = 0 ] && break
-            o=$(pe_rva_off "$f" $((e + 2))) || return
+            o=$(pe_secs_off $((e + 2))) || return
             out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
         done
     done
@@ -22271,7 +22304,15 @@ bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8;
 { bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
 { bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
   for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
-bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads, so do not shrink 60 s back toward 15-20 s
+bp_imp1() {   # OFT FT -> one DLL "AAAA" (Name 0x1100) with OFT / FT as given and the null descriptor; at 0x1080 one thunk
+    # (hint/name 0x1200 = "Fn") then a null one. 0x9000 lies outside every section (#596)
+    bp_pe 1 4096; bp_le 4 "$1"; bp_z 8; bp_le 4 $((0x1100)); bp_le 4 "$2"; bp_z 108
+    bp_le 8 $((0x1200)); bp_z 120; printf 'AAAA'; bp_z 252; bp_z 2; printf 'Fn'; bp_z 3580
+}
+bp_imp1 $((0x1080)) $((0x1080)) > "$BP_D/pe_imp_ok"      # both thunk arrays inside .idata
+bp_imp1 $((0x1080)) $((0x9000)) > "$BP_D/pe_ft_out"      # FirstThunk outside every section
+bp_imp1 $((0x9000)) $((0x1080)) > "$BP_D/pe_oft_out"     # OriginalFirstThunk outside every section
+bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads before #596 (1093 tools) and 1.2 s at load 48 after it (141 tools; 8.4 s before at that load). 60 s only catches a hang: do not shrink it
     # #616: `trap "" PIPE` runs the helpers with SIGPIPE ignored, as the GitHub runner starts the whole suite. There a
     # writer whose reader has exited prints "tr: write error: Broken pipe" instead of dying, so one early-exiting reader
     # (`dd bs=1 | tr | head -1` was one) adds a stderr line at random and these rows fail. Under CI the trap changes
@@ -22290,7 +22331,7 @@ bp_err() {   # -> "; stderr '<first 3 lines>'" of the LAST bp_run (BP_D/err is s
     x=$(head -n 3 "$BP_D/err"); x=${x//$'\n'/ / }; printf "; stderr '%s'" "${x:0:200}"
 }
 # Every function bp_run exports (they all run under the stderr-counting rows below); bp_helpers_no_early_exit_reader reads the same list
-BP_FNS="mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py bp_sigign_probe"
+BP_FNS="mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_secs_load pe_secs_off pe_slot_name mi_dlls mi_names s1_layout_py bp_sigign_probe"
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
     BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0'$(bp_err)]"
@@ -22301,14 +22342,50 @@ else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|ou
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<bad-cap>|0" "mi_dlls pe_unterm|0|<bad-cap>|0" \
             "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
-            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
+            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0" \
+            "pe_slot_name pe_imp_ok 512 4224|0|Fn|0" "mi_names pe_imp_ok AAAA|0|Fn|0" "mi_dlls pe_imp_ok|0|AAAA|0" \
+            "pe_slot_name pe_ft_out 512 36864|0|<bad>|0" "pe_slot_name pe_oft_out 512 4224|0|<bad>|0" "mi_names pe_oft_out AAAA|4||0"; do
     set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
     BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}'$(bp_err)]"
 done
 # #616: the helpers above ran with SIGPIPE ignored (read from a child's /proc/self/status, not from any tool's message)
 BP_G=$(bp_run 60 bp_sigign_probe); [ "$BP_G" = "0|1|0" ] || BP_WHY="$BP_WHY [bp_sigign_probe: '$BP_G', want '0|1|0' (SIGPIPE ignored under bp_run)$(bp_err)]"
-if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64; SIGPIPE ignored)"
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64; thunk / ILT outside every section; SIGPIPE ignored)"
 else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+# #596: the PE helpers' cost follows the entries they walk, not entries x section-table reads: pe_secs_load reads the
+# table once and pe_secs_off maps RVAs from it. A PATH shim counts every od/dd/tr/wc/sed/awk/head a helper starts:
+# pe_slot_name on pe_thunks (64 thunks walked, 2 tools each: pe_u) <= 3*64+30; on a real krc PE (w32_affinity.kr,
+# x86_64), mi_names kernel32.dll and mi_dlls (5 tools per name / DLL: pe_u, then dd | tr | sed for the string)
+# <= 6 per entry + 30. Outputs: as the bp_ list above and the mi_* rows pin.
+TOTAL=$((TOTAL + 1)); BP_WHY=""; BP_SH=$BP_D/shim; mkdir -p "$BP_SH"
+for BP_T in od dd tr wc sed awk head; do
+    BP_P=$(command -v "$BP_T") || { BP_WHY="$BP_WHY [no $BP_T on PATH]"; continue; }
+    printf '#!/bin/sh\necho %s >> "$BP_CNT"\nexec %s "$@"\n' "$BP_T" "$BP_P" > "$BP_SH/$BP_T"; chmod +x "$BP_SH/$BP_T"
+done
+bp_count() {   # FN ARGS... -> "rc|stdout|stderr lines|tools started": bp_run's form, the counting shim first on PATH
+    local o; : > "$BP_D/cnt"
+    o=$( export -f $BP_FNS 2> /dev/null; export BP_CNT="$BP_D/cnt" PATH="$BP_SH:$PATH"
+         timeout -k 2 60 bash -c 'trap "" PIPE; "$0" "$@"' "$@" 2> "$BP_D/err" )
+    echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')|$(wc -l < "$BP_D/cnt" | tr -d ' ')"
+}
+BP_G=$(bp_count pe_slot_name "$BP_D/pe_thunks" 512 1); BP_X=${BP_G##*|}; BP_M="pe_slot_name pe_thunks $BP_X"
+{ [ "${BP_G%|*}" = "0|<bad-cap>|0" ] && [ "$BP_X" -le 222 ]; } || BP_WHY="$BP_WHY [pe_slot_name pe_thunks: $BP_X execs (bound 222), '${BP_G%|*}' want '0|<bad-cap>|0'$(bp_err)]"
+if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/w32_affinity.kr" -o "$BP_D/w.exe" > "$BP_D/b.err" 2>&1 || [ ! -s "$BP_D/w.exe" ]; then
+    BP_WHY="$BP_WHY [build w32_affinity.kr: $(grep -m1 error "$BP_D/b.err" | cut -c1-120)]"
+else
+    for BP_C in "mi_names kernel32.dll" "mi_dlls"; do
+        set -- $BP_C; BP_G=$(bp_count "$1" "$BP_D/w.exe" "${@:2}"); BP_X=${BP_G##*|}; BP_O=${BP_G#*|}; BP_O=${BP_O%|*|*}
+        BP_E=$(set -- $BP_O; echo $#); BP_M="$BP_M, ${BP_C%% *} $BP_X for $BP_E"
+        { [ "${BP_G%%|*}" = 0 ] && [ "${BP_G%|*}" = "0|$BP_O|0" ] && [ "$BP_E" -gt 0 ] && [ "$BP_X" -le $((6 * BP_E + 30)) ]; } \
+            || BP_WHY="$BP_WHY [${BP_C%% *} w32_affinity: $BP_X execs for $BP_E entries (bound $((6 * BP_E + 30))), '${BP_G%|*}'$(bp_err)]"
+        case "${BP_C%% *}" in
+            mi_names) for BP_T in GetCurrentThread GetActiveProcessorCount ExitProcess; do case " $BP_O " in *" $BP_T "*) ;; *) BP_WHY="$BP_WHY [mi_names w32_affinity: no $BP_T in '$BP_O']" ;; esac; done ;;
+            mi_dlls) [ "${BP_O%% *}" = kernel32.dll ] || BP_WHY="$BP_WHY [mi_dlls w32_affinity: '$BP_O', want kernel32.dll first]" ;;
+        esac
+    done
+fi
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_exec_bound: PASS (tools started: $BP_M)"
+else FAIL=$((FAIL + 1)); echo "  pe_helpers_exec_bound: FAIL ($BP_WHY)"; fi
 # #616: no function bp_run exports may end a pipe in a reader that exits before EOF: head in any form, grep with
 # -q/-m/-l/-L anywhere in its options, sed with a q command, awk ... exit, dd count=, read -- also behind any number of
 # { or ( and behind VAR=, command, env, exec, nice, stdbuf, timeout. With SIGPIPE ignored the writer then prints an
