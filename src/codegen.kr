@@ -902,6 +902,31 @@ fn emit_x86_darwin_errno_fixup() {
     emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
+// #618: the argument set-up of macOS time_ns, shared by BOTH x86_64 backends.
+// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
+// uint64_t *mach_absolute_time), and XNU copies mach_absolute_time out to the
+// third pointer when it is non-NULL. With rdi = &tv already set, this zeroes
+// the 16-byte timeval with its own immediates (so a failed call leaves zeros,
+// and the 4 padding bytes after the int32 tv_usec are defined), then sets
+// rsi = rdx = 0. The tv zeros deliberately do not come from rdx: the suite's
+// mutants patch each of the three steps on its own (tests/helpers/macho_time_ns.py).
+fn emit_x86_darwin_gtod_args() {
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)               // mov qword [rdi], 0
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8); emit_u32_le(0) // mov qword [rdi+8], 0
+    emit_byte(0x31); emit_byte(0xF6)                                                // xor esi, esi (tzp)
+    emit_byte(0x31); emit_byte(0xD2)                                                // xor edx, edx (mach time)
+}
+
+// #618: right after the gettimeofday trap (and its #164 fixup): rdx = -1 when
+// the call succeeded (rax == 0), else 0. time_ns ANDs its result with rdx, so a
+// failed call returns 0 rather than whatever the timeval holds. Works with
+// either errno convention: success is rax == 0, failure is non-zero.
+fn emit_x86_darwin_gtod_mask() {
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax       (CF = rax != 0)
+    emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)       // sbb rdx, rdx  (-1 on failure)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)       // not rdx       (-1 on success)
+}
+
 // ---------------------------------------------------------------------------
 // alloc()/dealloc() failure guards — shared by BOTH x86_64 backends
 // ---------------------------------------------------------------------------
@@ -11441,11 +11466,14 @@ fn gen_expr_node(uint64 node) {
             } else if target_os == 1 {
                 // macOS x86_64: gettimeofday(rdi=&tv, rsi=0) via syscall 0x2000074
                 // timeval: tv_sec(8) + tv_usec(4 on macOS x86_64 = int32)
+                // #618: gettimeofday's third argument (mach_absolute_time,
+                // written when non-NULL) is zeroed; see emit_x86_darwin_gtod_args.
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xEC, 16) // sub rsp, 16
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)  // mov rdi, rsp (&tv)
-                emit_byte(0x31); emit_byte(0xF6)                   // xor esi, esi (NULL tz)
+                emit_x86_darwin_gtod_args()                        // zero tv; NULL tz; NULL mach time
                 emit_mov_rax_imm(0x2000074)                        // mov eax, gettimeofday
                 emit_x86_syscall_insn("time_ns")                   // syscall
+                emit_x86_darwin_gtod_mask()                        // rdx = success ? -1 : 0
                 emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24) // mov rax, [rsp] (sec)
                 emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)  // imul rax, rax, 1e9
                 emit_u32_le(1000000000)
@@ -11455,6 +11483,7 @@ fn gen_expr_node(uint64 node) {
                 emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)
                 emit_u32_le(1000)
                 emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
+                emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)  // and rax, rdx (#618: failure -> 0)
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 2 {
                 // Windows x86_64: QueryPerformanceCounter(&counter),
@@ -12785,6 +12814,7 @@ fn asm_looks_x86(uint64 sptr, uint64 slen) -> uint64 {
     if asm_contains(sptr, slen, "sfence", 6) != 0 { return 1 }
     if asm_contains(sptr, slen, "lfence", 6) != 0 { return 1 }
     if asm_contains(sptr, slen, "mfence", 6) != 0 { return 1 }
+    if asm_contains(sptr, slen, "crc32 ", 6) != 0 { return 1 }
     return 0
 }
 
@@ -12801,6 +12831,7 @@ fn asm_looks_a64(uint64 sptr, uint64 slen) -> uint64 {
     if asm_contains(sptr, slen, "ldp ", 4) != 0 { return 1 }
     if asm_contains(sptr, slen, "xzr", 3) != 0 { return 1 }
     if asm_contains(sptr, slen, "blr ", 4) != 0 { return 1 }
+    if asm_contains(sptr, slen, "crc32c", 6) != 0 { return 1 }
     return 0
 }
 
@@ -13582,6 +13613,7 @@ fn asm_emit_x86(uint64 str_tok) {
         }
     }
     if asm_match(sptr, 0, "swapgs", 6) != 0 && slen == 6 { emit_byte(0x0F); emit_byte(0x01); emit_byte(0xF8); return }
+    if asm_match(sptr, 0, "crc32 ", 6) != 0 { asm_x86_crc32(sptr, slen)  return }    // CRC32C, asm_x86_crc32 (end of file)
     // Unrecognized mnemonic — hard error. Use raw hex ("0x48 0xD3 0xE0")
     // for instructions not in the built-in table.
     uint64 wmsg_8998 = "error: unrecognized asm instruction '"
@@ -14455,6 +14487,8 @@ fn asm_emit_a64(uint64 str_tok) {
     // Supervisor call: svc #N (imm16). It used to add up every decimal digit of
     // the rest of the string (`svc #0x80` was svc #80, #273).
     if asm_match(sptr, 0, "svc ", 4) != 0 { asm_a64_imm16(sptr, slen, 4, 0xD4000001)  return }
+    if asm_match(sptr, 0, "crc32cb ", 8) != 0 { asm_a64_crc32c(sptr, slen, 8, 0x1AC05000, 0)  return }    // asm_a64_crc32c (end of file)
+    if asm_match(sptr, 0, "crc32cx ", 8) != 0 { asm_a64_crc32c(sptr, slen, 8, 0x9AC05C00, 1)  return }
     // MSR sysreg, xN
     if asm_match(sptr, 0, "msr ", 4) != 0 {
         uint64 sreg = 0
@@ -23085,8 +23119,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1931 (asm listing) and
-// main.kr:6159 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1951 (asm listing) and
+// main.kr:6210 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -23416,7 +23450,7 @@ fn leg_cs_backstop(uint64 node, uint64 arch) {
 // Unknown mnemonics count as writing their first register.
 // ---------------------------------------------------------------------------
 fn asm_wc_none() -> uint64 { return "|b|bl|br|blr|cbz|cbnz|tbz|tbnz|ret|eret|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|at|sys|hint|msr|smc|hvc|brk|svc|hlt|cmp|cmn|tst|ccmp|ccmn|prfm|prfum|str|strb|strh|stur|sturb|sturh|stp|stnp|stlr|stlrb|stlrh|stllr|stllrb|stllrh|braa|brab|braaz|brabz|blraa|blrab|blraaz|blrabz|retaa|retab|eretaa|eretab|cfp|cpp|dvp|setf8|setf16|" }
-fn asm_wc_first() -> uint64 { return "|mov|movz|movk|movn|mvn|mrs|and|ands|orr|orn|eor|eon|bic|bics|bfi|bfxil|bfm|sbfm|ubfm|sbfx|ubfx|lsl|lsr|asr|ror|add|adds|sub|subs|neg|negs|adc|adcs|sbc|sbcs|mul|madd|msub|smull|umull|smulh|umulh|sdiv|udiv|csel|csinc|csinv|csneg|cset|csetm|cinc|adr|adrp|ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldurb|ldurh|ldursb|ldursh|ldursw|ldar|ldarb|ldarh|ldxr|ldxrb|ldxrh|ldaxr|ldaxrb|ldaxrh|ldapr|cas|casa|casl|casal|clz|cls|rbit|rev|rev16|rev32|sysl|" }
+fn asm_wc_first() -> uint64 { return "|mov|movz|movk|movn|mvn|mrs|and|ands|orr|orn|eor|eon|bic|bics|bfi|bfxil|bfm|sbfm|ubfm|sbfx|ubfx|lsl|lsr|asr|ror|add|adds|sub|subs|neg|negs|adc|adcs|sbc|sbcs|mul|madd|msub|smull|umull|smulh|umulh|sdiv|udiv|csel|csinc|csinv|csneg|cset|csetm|cinc|adr|adrp|ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldurb|ldurh|ldursb|ldursh|ldursw|ldar|ldarb|ldarh|ldxr|ldxrb|ldxrh|ldaxr|ldaxrb|ldaxrh|ldapr|cas|casa|casl|casal|clz|cls|rbit|rev|rev16|rev32|sysl|crc32cb|crc32cx|" }
 fn asm_wc_both() -> uint64 { return "|ldp|ldnp|ldpsw|ldxp|ldaxp|" }
 fn asm_wc_status() -> uint64 { return "|stxr|stxrb|stxrh|stlxr|stlxrb|stlxrh|stxp|stlxp|" }
 // prefix families (every size/order suffix): the first register is only read
@@ -23940,7 +23974,7 @@ fn asm_unsupported(uint64 sptr, uint64 slen, uint64 what, uint64 hint) {
 // of that function; tests/helpers/asm_write_class_cover.py fails when the two
 // differ. Used only to word the refusal of an accepted mnemonic's unsupported
 // operation or option.
-fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|" }
+fn asm_a64_accepted() -> uint64 { return "|nop|wfi|wfe|sev|yield|isb|dsb|dmb|dc|ic|tlbi|msr|smc|hvc|brk|ret|eret|svc|mrs|mov|movz|movk|and|orr|eor|bic|orn|add|sub|br|blr|ldr|str|stp|ldp|crc32cb|crc32cx|" }
 
 // Reached only when no accepted form matched (asm_emit_a64, just before its
 // `unrecognized` error): an accepted mnemonic with an unsupported operation or
@@ -24148,4 +24182,127 @@ fn asm_x86_unsupported(uint64 sptr, uint64 slen, uint64 what) {
     uint64 h = "  use raw hex bytes for it, e.g. asm { \"0x0F 0x01 0xD0\" }\n"
     write(2, h, str_len(h))
     fatal_exit()
+}
+
+// ===========================================================================
+// CRC32C IN INLINE ASM: x86_64 `crc32` (SSE4.2) and arm64 `crc32cb` /
+// `crc32cx` (the CRC extension, mandatory from ARMv8.1). ApexRift checksums
+// every filesystem block with CRC32C; the table-driven version costs about
+// 7.8 us per 4 KiB under KVM, over its 25% budget against a real NVMe read,
+// and the instruction is about 20x faster. Both polynomials here are
+// Castagnoli's (0x1EDC6F41): x86's crc32 is CRC32C only, and arm64's crc32b /
+// crc32x (the IEEE polynomial) are NOT these and are not encoded.
+// Kept at the end of the file so the cited line numbers above stay put.
+// ===========================================================================
+
+// An 8-bit register name at src+off, exactly `n` chars: al cl dl bl spl bpl
+// sil dil r8b..r15b. Returns 0-15, or 0xFFFF. ah/ch/dh/bh are not here: they
+// exist only WITHOUT a REX prefix, and every form that takes this table
+// (crc32 r64, r8) carries REX.W, under which the same ModRM codes 4-7 name
+// spl/bpl/sil/dil instead -- accepting `ah` would assemble `spl`.
+fn asm_x86_reg8(uint64 src, uint64 off, uint64 n) -> uint64 {
+    if n == 2 {
+        if asm_match(src, off, "al", 2) != 0 { return 0 }
+        if asm_match(src, off, "cl", 2) != 0 { return 1 }
+        if asm_match(src, off, "dl", 2) != 0 { return 2 }
+        if asm_match(src, off, "bl", 2) != 0 { return 3 }
+        return 0xFFFF
+    }
+    if n == 3 {
+        if asm_match(src, off, "spl", 3) != 0 { return 4 }
+        if asm_match(src, off, "bpl", 3) != 0 { return 5 }
+        if asm_match(src, off, "sil", 3) != 0 { return 6 }
+        if asm_match(src, off, "dil", 3) != 0 { return 7 }
+        if asm_match(src, off, "r8b", 3) != 0 { return 8 }
+        if asm_match(src, off, "r9b", 3) != 0 { return 9 }
+        return 0xFFFF
+    }
+    if n == 4 && asm_match(src, off, "r1", 2) != 0 && asm_match(src, off + 3, "b", 1) != 0 {
+        uint64 d = load8(src + off + 2)
+        if d >= 48 && d <= 53 { return 10 + (d - 48) }
+    }
+    return 0xFFFF
+}
+
+// `crc32 <r64>, <r8>` -- F2 REX.W 0F 38 F0 /r, and `crc32 <r64>, <r64>` --
+// F2 REX.W 0F 38 F1 /r (Intel SDM, CRC32; checked against llvm-mc by the
+// suite row x86_crc32_encoding_llvm). The source width picks the opcode, the
+// way the register name spells it, as llvm-mc and GNU as read Intel syntax.
+// The destination is ModRM.reg (REX.R), the source ModRM.rm (REX.B). The F2
+// is a mandatory prefix and so comes BEFORE the REX byte: a REX that is not
+// immediately before the opcode is ignored by the CPU.
+//
+// REX.W IS ALWAYS EMITTED. It makes the destination 64-bit (the CRC lands in
+// the low 32 bits, the upper 32 are zeroed); without it the r/m64 form is the
+// r/m32 one and reads only half of each 8-byte word.
+//
+// Refused, located: 32/16-bit registers, ah/ch/dh/bh, a memory operand, a
+// missing, extra or space-before-comma operand (`mov`'s spelling rules).
+fn asm_x86_crc32(uint64 sptr, uint64 slen) {
+    uint64 comma = 6
+    while comma < slen && load8(sptr + comma) != 44 { comma = comma + 1 }
+    if comma >= slen { asm_x86_unsupported(sptr, slen, "this crc32 operand form (write crc32 r64, r8 or crc32 r64, r64)") }
+    uint64 dst = asm_x86_reg(sptr, 6, comma - 6)
+    uint64 si = comma + 1
+    while si < slen && load8(sptr + si) == 32 { si = si + 1 }
+    uint64 n = slen - si
+    if n == 2 && load8(sptr + si + 1) == 104 {
+        uint64 h = load8(sptr + si)
+        if h == 97 || h == 98 || h == 99 || h == 100 {
+            asm_x86_unsupported(sptr, slen, "a high-byte source (ah, bh, ch, dh cannot be encoded beside the REX.W prefix crc32 r64 needs; that encoding is spl, bpl, sil, dil)")
+        }
+    }
+    uint64 src = asm_x86_reg(sptr, si, n)
+    uint64 op = 0xF1
+    if src == 0xFFFF {
+        src = asm_x86_reg8(sptr, si, n)
+        op = 0xF0
+    }
+    if dst == 0xFFFF || src == 0xFFFF { asm_x86_unsupported(sptr, slen, "this crc32 operand form (write crc32 r64, r8 or crc32 r64, r64: a 64-bit destination, no memory operand)") }
+    uint64 rex = 0x48
+    if dst >= 8 { rex = rex | 0x04 }
+    if src >= 8 { rex = rex | 0x01 }
+    emit_byte(0xF2)
+    emit_byte(rex)
+    emit_byte(0x0F); emit_byte(0x38); emit_byte(op)
+    emit_byte(0xC0 | ((dst & 7) << 3) | (src & 7))
+}
+
+// One crc32c register operand at off: a w register (w0-w30, wzr) when want_x
+// is 0, an x register (x0-x30, xzr) when it is 1. Register 31 is the zero
+// register in every field of these instructions, so sp/wsp are refused, and
+// so are the fp/lr aliases (as everywhere in this assembler). Returns 0-31
+// with a64_tok_len set; every refusal is located.
+fn asm_a64_crcreg(uint64 sptr, uint64 off, uint64 slen, uint64 want_x) -> uint64 {
+    a64_tok_len = 0
+    uint64 e = off
+    while e < slen && asm_a64_namech(load8(sptr + e)) != 0 { e = e + 1 }
+    uint64 r = 0xFF
+    if e > off { r = a64_name_parse(sptr, off, e - off) }
+    if r == 0xFF && a64_np_regish != 0 { asm_a64_name_fatal(sptr, slen, off, e - off) }
+    uint64 ok = 0
+    if want_x == 0 && (a64_np_kind == 2 || a64_np_kind == 6) { ok = 1 }
+    if want_x != 0 && (a64_np_kind == 1 || a64_np_kind == 5) { ok = 1 }
+    if r == 0xFF || ok == 0 {
+        asm_a64_form_fatal(sptr, slen, "crc32cb takes wD, wN, wM and crc32cx takes wD, wN, xM (w0-w30 or wzr, x0-x30 or xzr); an operand here is not that register")
+    }
+    a64_tok_len = e - off
+    return r
+}
+
+// `crc32cb wD, wN, wM` -- 0x1AC05000 | Rm<<16 | Rn<<5 | Rd (sf=0, sz=00) and
+// `crc32cx wD, wN, xM` -- 0x9AC05C00 | ... (sf=1, sz=11): Arm ARM C6.2,
+// CRC32C<sz>; checked against llvm-mc by a64_crc32c_encoding_llvm. The
+// result is 32 bits written to wD, so xD's upper half is zeroed.
+fn asm_a64_crc32c(uint64 sptr, uint64 slen, uint64 off, uint64 base, uint64 src_x) {
+    uint64 o = asm_a64_ws(sptr, off, slen)
+    uint64 rd = asm_a64_crcreg(sptr, o, slen, 0)
+    o = asm_a64_want(sptr, o + a64_tok_len, slen, 44)
+    if o == 0xFFFFFFFF { asm_a64_form_fatal(sptr, slen, "crc32c takes three registers, comma separated") }
+    uint64 rn = asm_a64_crcreg(sptr, o, slen, 0)
+    o = asm_a64_want(sptr, o + a64_tok_len, slen, 44)
+    if o == 0xFFFFFFFF { asm_a64_form_fatal(sptr, slen, "crc32c takes three registers, comma separated") }
+    uint64 rm = asm_a64_crcreg(sptr, o, slen, src_x)
+    asm_a64_end(sptr, slen, o + a64_tok_len)
+    emit_a64(base | (rm << 16) | (rn << 5) | rd)
 }

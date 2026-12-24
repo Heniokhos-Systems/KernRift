@@ -22148,6 +22148,8 @@ PY
         BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects; [ $BP_F = mo_seg16 ] && BP_W="cmdsize 16"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_time_ns.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
+        { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_time_ns $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
         BP_G=$( ulimit -v 1000000; bp_run 60 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
@@ -22157,7 +22159,7 @@ PY
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1 ); BP_RC=$?
         [ $BP_RC = 1 ] && [ "$BP_O" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [check_backup $1: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 '${BP_C#*|}']"
     done
-    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
+    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / macho_time_ns / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
     else FAIL=$((FAIL + 1)); echo "  parser_py_helpers_bounded_on_malformed: FAIL (124 = hung:$BP_WHY)"; fi
 fi
 rm -rf "$BP_D"
@@ -32355,8 +32357,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5519 and arm64 through the one at
-# src/main.kr:5534 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5570 and arm64 through the one at
+# src/main.kr:5585 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -32394,7 +32396,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9408) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9433) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -40498,6 +40500,201 @@ else
 fi
 rm -rf "$R7_D"
 
+# CRC32C IN INLINE ASM (x86_64 `crc32`, arm64 `crc32cb` / `crc32cx`). ApexRift
+# checksums every filesystem block with CRC32C, and the table version costs
+# about 7.8 us per 4 KiB under KVM -- over its 25% budget against a real NVMe
+# read. The instruction does the same work about 20x faster. Its forms here:
+#   x86_64: crc32 r64, r8   F2 REX.W 0F 38 F0 /r   (crc32 rax, bl)
+#           crc32 r64, r64  F2 REX.W 0F 38 F1 /r   (crc32 rax, rbx)
+#   arm64:  crc32cb wD, wN, wM   and   crc32cx wD, wN, xM
+# x86_crc32_encoding_llvm / a64_crc32c_encoding_llvm: every string below is
+# assembled by krc and by llvm-mc (the x86 twin is written from llvm-mc's
+# bytes at run time, tests/helpers/x86_asm_llvm_twin.py; arm64 reuses
+# a64_asm_reference.py). Both sides cover r8-r15 / w16-w30 and register 31.
+CRC_D=$(mktemp -d)
+cat > $CRC_D/x86.txt <<'CRCENC'
+crc32 rax, al
+crc32 rcx, bl
+crc32 rdx, spl
+crc32 rbx, bpl
+crc32 rsi, sil
+crc32 rdi, dil
+crc32 rbp, dl
+crc32 rsp, r13b
+crc32 r8, al
+crc32 rax, r8b
+crc32 r12, cl
+crc32 r9, r11b
+crc32 r15, r15b
+crc32 rax, rax
+crc32 rax, rcx
+crc32 rcx, rdx
+crc32 rbx, rsp
+crc32 rsp, rbp
+crc32 rbp, rsi
+crc32 rdi, r8
+crc32 r8, rdi
+crc32 r9, r10
+crc32 r12, r13
+crc32 r13, r12
+crc32 r14, rbx
+crc32 r15, r15
+crc32 rax,rbx
+CRCENC
+cat > $CRC_D/a64.txt <<'CRCENC'
+crc32cb w0, w1, w2
+crc32cb w3, w4, w5
+crc32cb w15, w16, w8
+crc32cb w9, w18, w17
+crc32cb w20, w21, w22
+crc32cb w30, w29, w28
+crc32cb w1, w0, w30
+crc32cb wzr, w0, wzr
+crc32cx w0, w1, x2
+crc32cx w7, w6, x30
+crc32cx w15, w16, x8
+crc32cx w9, w18, x17
+crc32cx w19, w20, x21
+crc32cx w30, w29, x28
+crc32cx w0, w0, xzr
+crc32cx w2, wzr, x0
+CRCENC
+for CRC_P in "x86_crc32_encoding_llvm|x86|x86_asm_llvm_twin.py" "a64_crc32c_encoding_llvm|a64|a64_asm_reference.py"; do
+    CRC_N=${CRC_P%%|*}; CRC_R=${CRC_P#*|}; CRC_H=${CRC_R#*|}; CRC_R=${CRC_R%%|*}
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-mc > /dev/null 2>&1; then
+        skip_row $CRC_N "needs python3 and llvm-mc (the independent encoder)"; continue
+    fi
+    CRC_O=$(timeout 900 python3 -B "$DIR/helpers/$CRC_H" $CRC_D/$CRC_R.txt $CRC_D/ref_$CRC_R "$KRC" 2>&1); CRC_RC=$?
+    CRC_WANT=$(grep -c . $CRC_D/$CRC_R.txt)
+    if [ $CRC_RC = 0 ] && [ "$(grep -c '^ok ' <<< "$CRC_O")" = "$CRC_WANT" ]; then PASS=$((PASS + 1)); echo "  $CRC_N: PASS ($(tail -1 <<< "$CRC_O"))"
+    else echo "FAIL: $CRC_N (rc=$CRC_RC: $(grep -v '^ok ' <<< "$CRC_O" | tr '\n' ' ' | cut -c1-400))"; FAIL=$((FAIL + 1)); fi
+done
+# x86_crc32_refusals / a64_crc32c_refusals: a form neither encoding models is
+# refused, never assembled as something else -- ah..bh (no encoding beside a
+# REX prefix), 32/16-bit registers, a memory operand, a missing or extra
+# operand; on arm64 the wrong register width in any field, sp/wsp, w31.
+CRC_F="--arch=x86_64 --freestanding --target=none --asm-strict --emit=image --load-addr=0x400000 --stack-top=0x3F0000"
+CRC_A="--arch=arm64 --freestanding --target=none --asm-strict --emit=image --load-addr=0x400000 --stack-top=0x3F0000"
+crc_refused() {   # flags, then the strings; sets crc_acc (accepted count) and crc_n
+    local fl="$1"; shift
+    crc_acc=0; crc_n=0
+    for crc_i in "$@"; do
+        crc_n=$((crc_n + 1))
+        printf 'fn main() -> uint64 {\n    asm { "%s" }\n    return 0\n}\n' "$crc_i" > "$CRC_D/bad.kr"
+        if $KRC $fl "$CRC_D/bad.kr" -o "$CRC_D/bad.bin" > "$CRC_D/bad.out" 2>&1; then crc_acc=$((crc_acc + 1)); echo "    accepted: $crc_i"
+        elif ! grep -q "bad.kr:2:.*crc32" "$CRC_D/bad.out"; then crc_acc=$((crc_acc + 1)); echo "    refused, but not located at the string: $crc_i"; fi
+    done
+}
+TOTAL=$((TOTAL + 1))
+crc_refused "$CRC_F" "crc32 rax, ah" "crc32 rax, bh" "crc32 eax, bl" "crc32 rax, eax" "crc32 rax, ax" "crc32 rax, [rsi]" \
+    "crc32 al, rax" "crc32 rax" "crc32 rax, bl, cl" "crc32 rax, r16" "crc32 rax , rbx" "crc32 [rax], bl"
+if [ "$crc_acc" = 0 ]; then PASS=$((PASS + 1)); echo "  x86_crc32_refusals: PASS ($crc_n unmodelled forms refused, located)"
+else FAIL=$((FAIL + 1)); echo "FAIL: x86_crc32_refusals ($crc_acc of $crc_n accepted or refused blind)"; fi
+TOTAL=$((TOTAL + 1))
+crc_refused "$CRC_A" "crc32cb x0, w1, w2" "crc32cb w0, x1, w2" "crc32cb w0, w1, x2" "crc32cx w0, w1, w2" "crc32cx x0, w1, x2" \
+    "crc32cx w0, x1, x2" "crc32cb wsp, w1, w2" "crc32cb w0, w1" "crc32cb w0, w1, w2, w3" "crc32cb w31, w1, w2" "crc32cx w0, w1, sp" "crc32cb w0, w1, #2"
+if [ "$crc_acc" = 0 ]; then PASS=$((PASS + 1)); echo "  a64_crc32c_refusals: PASS ($crc_n unmodelled forms refused, located)"
+else FAIL=$((FAIL + 1)); echo "FAIL: a64_crc32c_refusals ($crc_acc of $crc_n accepted or refused blind)"; fi
+# crc32_wrong_arch_hint: each architecture's form in the other's build is
+# refused with the architecture hint, not as an unknown mnemonic.
+TOTAL=$((TOTAL + 1))
+crc_h=0
+printf 'fn main() -> uint64 {\n    asm { "crc32 rax, bl" }\n    return 0\n}\n' > "$CRC_D/w.kr"
+$KRC $CRC_A "$CRC_D/w.kr" -o "$CRC_D/w.bin" > "$CRC_D/w.out" 2>&1 || { grep -q 'LOOKS LIKE x86_64 ASSEMBLY' "$CRC_D/w.out" && crc_h=$((crc_h + 1)); }
+printf 'fn main() -> uint64 {\n    asm { "crc32cx w0, w1, x2" }\n    return 0\n}\n' > "$CRC_D/w.kr"
+$KRC $CRC_F "$CRC_D/w.kr" -o "$CRC_D/w.bin" > "$CRC_D/w.out" 2>&1 || { grep -q 'LOOKS LIKE arm64 ASSEMBLY' "$CRC_D/w.out" && crc_h=$((crc_h + 1)); }
+if [ "$crc_h" = 2 ]; then PASS=$((PASS + 1)); echo "  crc32_wrong_arch_hint: PASS (both refused with the architecture hint)"
+else FAIL=$((FAIL + 1)); echo "FAIL: crc32_wrong_arch_hint ($crc_h of 2 refused with the hint)"; fi
+# crc32c_check_value_runs_x86_64 / _arm64: the instructions COMPUTE CRC32C
+# through in()/out(): "123456789" as one 8-byte step ("12345678") and one
+# byte step ("9") from ~0 must give the standard check value 0xE3069283 after
+# the final inversion (exit 42). A swapped opcode (F0/F1), a dropped REX.W or
+# a crc32b/crc32cb mix-up gives a different value.
+cat > $CRC_D/run_x86.kr <<'CRCRUN'
+fn main() {
+    uint64 c = 0xFFFFFFFF
+    uint64 w = 0x3837363534333231
+    asm { "crc32 rax, rcx" } in(c -> rax, w -> rcx) out(rax -> c)
+    uint64 b = 0x39
+    asm { "crc32 rax, cl" } in(c -> rax, b -> rcx) out(rax -> c)
+    c = c ^ 0xFFFFFFFF
+    if c == 0xE3069283 { exit(42) }
+    exit(1)
+}
+CRCRUN
+cat > $CRC_D/run_a64.kr <<'CRCRUN'
+fn main() {
+    uint64 c = 0xFFFFFFFF
+    uint64 w = 0x3837363534333231
+    asm { "crc32cx w0, w0, x1" } in(c -> x0, w -> x1) out(x0 -> c)
+    uint64 b = 0x39
+    asm { "crc32cb w0, w0, w1" } in(c -> x0, b -> x1) out(x0 -> c)
+    c = c ^ 0xFFFFFFFF
+    if c == 0xE3069283 { exit(42) }
+    exit(1)
+}
+CRCRUN
+for CRC_P in "x86_64|x86" "arm64|a64"; do
+    CRC_ARCH=${CRC_P%%|*}; CRC_S=${CRC_P#*|}; CRC_N=crc32c_check_value_runs_$CRC_ARCH
+    TOTAL=$((TOTAL + 1))
+    if ! arch_runner $CRC_ARCH; then skip_row $CRC_N "$ARCH_NORUN"; continue; fi
+    if [ "$CRC_ARCH" = x86_64 ] && [ -z "$ARCH_RUNNER" ] && ! grep -qw sse4_2 /proc/cpuinfo 2> /dev/null; then
+        skip_row $CRC_N "this CPU has no SSE4.2 (CPUID.1:ECX bit 20)"; continue
+    fi
+    for CRC_M in "" "--legacy"; do
+        rm -f $CRC_D/run_$CRC_S
+        $KRC --arch=$CRC_ARCH $CRC_M $CRC_D/run_$CRC_S.kr -o $CRC_D/run_$CRC_S > $CRC_D/run.out 2>&1
+        CRC_RC=$( ( timeout -k 5 "$RUN_TEST_TIMEOUT" $ARCH_RUNNER $CRC_D/run_$CRC_S > /dev/null 2>&1; echo $? ) 2> /dev/null )
+        [ "$CRC_RC" = 42 ] || break
+    done
+    if [ "$CRC_RC" = 42 ]; then PASS=$((PASS + 1)); echo "  $CRC_N: PASS (CRC32C(\"123456789\") == 0xE3069283, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $CRC_N (${CRC_M:-IR}: exit $CRC_RC, want 42; $(head -1 $CRC_D/run.out | cut -c1-160))"; fi
+done
+# crc32_listing_names_forms: --emit=asm names both x86 forms (crc32 r64, r8 with the REX byte names
+# spl/bpl/sil/dil and r8b-r15b; crc32 r64, r64) and arm64 crc32cb / crc32cx (wzr/xzr for register 31),
+# bytes and text pinned, IR and --legacy. crc32x (the IEEE polynomial, bit 12 clear), written as raw
+# hex, stays an unnamed word.
+cat > $CRC_D/lst_x86.kr <<'CRCLST'
+fn main() {
+    asm { "crc32 rax, rcx"; "crc32 rax, cl"; "crc32 r15, r12b"; "crc32 r9, r10"; "crc32 rsp, spl"; "crc32 rdi, dil"; "crc32 r8, bpl"; "crc32 rbx, sil" }
+    exit(0)
+}
+CRCLST
+cat > $CRC_D/lst_a64.kr <<'CRCLST'
+fn main() {
+    asm { "crc32cb w0, w1, w2"; "crc32cx w2, wzr, x0"; "crc32cb wzr, w30, wzr"; "crc32cx w30, w29, x30"; "0x9AC04C00" }
+    exit(0)
+}
+CRCLST
+cat > $CRC_D/lst_want.txt <<'CRCLST'
+f2 48 0f 38 f1 c1  crc32 rax, rcx
+f2 48 0f 38 f0 c1  crc32 rax, cl
+f2 4d 0f 38 f0 fc  crc32 r15, r12b
+f2 4d 0f 38 f1 ca  crc32 r9, r10
+f2 48 0f 38 f0 e4  crc32 rsp, spl
+f2 48 0f 38 f0 ff  crc32 rdi, dil
+f2 4c 0f 38 f0 c5  crc32 r8, bpl
+f2 48 0f 38 f0 de  crc32 rbx, sil
+1ac25020  crc32cb w0, w1, w2
+9ac05fe2  crc32cx w2, wzr, x0
+1adf53df  crc32cb wzr, w30, wzr
+9ade5fbe  crc32cx w30, w29, x30
+9ac04c00
+CRCLST
+TOTAL=$((TOTAL + 1))
+crc_lw=""
+for CRC_M in "" "--legacy"; do
+    rm -f $CRC_D/lst_x86.s $CRC_D/lst_a64.s
+    $KRC --arch=x86_64 --target=linux $CRC_M --emit=asm $CRC_D/lst_x86.kr -o $CRC_D/lst_x86.s > /dev/null 2>&1
+    $KRC --arch=arm64 --target=linux $CRC_M --emit=asm $CRC_D/lst_a64.kr -o $CRC_D/lst_a64.s > /dev/null 2>&1
+    { grep ' f2 ' $CRC_D/lst_x86.s 2> /dev/null; grep -A4 ': 1ac25020' $CRC_D/lst_a64.s 2> /dev/null; } | sed 's/^ *[0-9a-f]*: //; s/ *$//' > $CRC_D/lst_got.txt
+    cmp -s $CRC_D/lst_got.txt $CRC_D/lst_want.txt || crc_lw="$crc_lw ${CRC_M:-IR}: $(diff $CRC_D/lst_want.txt $CRC_D/lst_got.txt | grep '^[<>]' | head -2 | tr '\n' ' ');"
+done
+if [ -z "$crc_lw" ]; then PASS=$((PASS + 1)); echo "  crc32_listing_names_forms: PASS (8 x86 and 4 arm64 crc32 lines named, crc32x raw word unnamed, IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "FAIL: crc32_listing_names_forms ($(cut -c1-400 <<< "$crc_lw"))"; fi
+rm -rf "$CRC_D"
+
 # std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
 # small -- KernRift gives every expression its own frame slot and never reuses one, so the single
 # 94-call function had a 14432-byte frame, too big for a 16 KiB interrupt stack. The split must not
@@ -47618,6 +47815,115 @@ for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
     if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
+
+# --- #618: macOS time_ns passes gettimeofday's THIRD argument -----------------
+# Darwin's gettimeofday is (tp, tzp, uint64_t *mach_absolute_time) and XNU writes
+# the third pointer when it is non-NULL; time_ns left rdx / x2 holding whatever
+# the previous call put there (iDroid faulted at 0xb; real XNU wrote 8 bytes into
+# it). tests/helpers/macho_time_ns.py decodes the emitted sequence (its header
+# defines every field). gtod.kr has exactly 3 time_ns() calls and one write right
+# before the first, in the same basic block. Real macOS: run_macos.sh (mac_time_ns_*).
+TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
+TN_H="$DIR/helpers/macho_time_ns.py"
+TN_GOOD="gtod=3 gtod_raw=0 arg3_zero=3 arg3_unwritten=0 tv_zeroed=3 usec32=3 masked=3 sentinel_arg3=1"
+tn_build() {   # tn_build OUT FLAGS... -> TN_E: why it did not build ("" when it did)
+    local o=$1 e; shift
+    rm -f "$o"
+    e=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC "$@" "$DIR/macos_errno/gtod.kr" -o "$o" 2>&1)
+    if [ -s "$o" ]; then TN_E=""; else TN_E="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; fi
+}
+tn_scan() { python3 -I "$TN_H" "$1" 2>&1; }
+tn_row() {     # tn_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$TN_NA" ]; then skip_row "$1" "$TN_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+TN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || TN_NA="needs python3, llvm-objdump and llvm-mc"
+
+# The sequence in each backend's macOS image: IR, --legacy, and the -c object (legacy).
+for TN_A in x86_64 arm64; do for TN_B in ir legacy obj; do
+    TN_W=""; TN_O=""
+    if [ -z "$TN_NA" ]; then
+        TN_F=--emit=macho; [ $TN_B = legacy ] && TN_F="--legacy --emit=macho"; [ $TN_B = obj ] && TN_F="--target=macos -c"
+        tn_build $TN_D/i --arch=$TN_A $TN_F
+        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
+    fi
+    tn_row macos_time_ns_${TN_A}_$TN_B "$TN_W" "$TN_O"
+done; done
+
+# A fat binary: both macOS slices carry it, no other slice has a gettimeofday trap.
+TN_W=""; TN_S=""
+if [ -z "$TN_NA" ]; then
+    rm -rf $TN_D/f.krbo $TN_D/sl
+    tn_build $TN_D/f.krbo
+    if [ -n "$TN_E" ]; then TN_W="$TN_E"
+    elif ! python3 -I "$DIR/helpers/krbo_slices.py" $TN_D/f.krbo $TN_D/sl > /dev/null 2>&1; then TN_W="krbo_slices.py failed"
+    else
+        for TN_P in mac-x64 mac-arm64 linux-x64 linux-arm64 android-x64 android-arm64 win-x64 win-arm64; do
+            TN_O=$(tn_scan $TN_D/sl/$TN_P)
+            case "$TN_P $TN_O" in "mac-x64 $TN_GOOD"|"mac-arm64 $TN_GOOD") TN_S="$TN_S $TN_P" ;;
+                mac-*) TN_W="$TN_W $TN_P: $TN_O;" ;;
+                *" gtod=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
+                *) TN_W="$TN_W $TN_P: $TN_O;" ;; esac
+        done
+    fi
+fi
+tn_row macos_time_ns_fat_slices "$TN_W" "the sequence in the two macOS slices, no gettimeofday elsewhere:$TN_S"
+
+# Control: Linux and Android never trap into gettimeofday.
+TN_W=""; TN_C=0
+if [ -z "$TN_NA" ]; then
+    for TN_T in linux android; do for TN_A in x86_64 arm64; do for TN_B in "" --legacy; do
+        tn_build $TN_D/c --arch=$TN_A --target=$TN_T $TN_B
+        if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_E;"; continue; fi
+        TN_O=$(tn_scan $TN_D/c)
+        case "$TN_O" in "gtod=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
+    done; done; done
+fi
+tn_row linux_no_time_ns_gtod "$TN_W" "$TN_C Linux and Android images: no gettimeofday trap"
+
+# Mutants: each in-place patch must turn exactly its own field red. arg3 also
+# leaves arg 3 unwritten in the window (arg3_unwritten = 3): that IS the old
+# behaviour. x86_64 has no same-length 64-bit tv_usec load: --mutate usec must
+# refuse (exit 2); the helper's --selftest carries that mutant as a buffer.
+for TN_A in x86_64 arm64; do
+    TN_W=""; TN_N=0
+    if [ -z "$TN_NA" ]; then
+        for TN_B in "" --legacy; do
+            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
+            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
+            for TN_K in arg3 tv usec mask; do
+                rm -f $TN_D/m1
+                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
+                if [ $TN_A = x86_64 ] && [ $TN_K = usec ]; then
+                    [ $TN_RC = 2 ] && [ ! -e $TN_D/m1 ] || TN_W="$TN_W $TN_B usec: rc $TN_RC, want 2 and no output;"
+                    TN_N=$((TN_N + 1)); continue
+                fi
+                case $TN_K in
+                    arg3) TN_X2="${TN_GOOD/arg3_zero=3 arg3_unwritten=0/arg3_zero=0 arg3_unwritten=3}" ;;
+                    tv)   TN_X2="${TN_GOOD/tv_zeroed=3/tv_zeroed=0}" ;;
+                    usec) TN_X2="${TN_GOOD/usec32=3/usec32=0}" ;;
+                    mask) TN_X2="${TN_GOOD/masked=3/masked=0}" ;;
+                esac
+                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
+                TN_O=$(tn_scan $TN_D/m1)
+                [ "$TN_O" = "$TN_X2" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"
+            done
+        done
+    fi
+    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only"
+done
+
+TN_W=""; TN_O=""
+if [ -z "$TN_NA" ]; then
+    TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
+    # The exact count: a dropped or short-circuited case must turn this red.
+    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 64" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 64'"
+fi
+tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
 
 # krc reads its own environment (HOME, for the stdlib search path) from the
 # initial stack: macOS has no /proc, so there HOME was never found (#164).

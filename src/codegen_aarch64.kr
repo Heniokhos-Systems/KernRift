@@ -510,6 +510,26 @@ fn emit_a64_svc_word(uint64 word, uint64 what) {
     if target_os == 1 { emit_a64(0xDA803400) }              // cneg x0, x0, hs
 }
 
+// #618: the argument set-up of macOS time_ns, shared by BOTH arm64 backends.
+// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
+// uint64_t *mach_absolute_time); XNU copies mach_absolute_time out to the third
+// pointer when it is non-NULL. With x0 = &tv already set: zero the 16-byte
+// timeval (a failed call leaves zeros), x1 = tzp = 0, x2 = 0, x16 = 116.
+fn emit_a64_darwin_gtod_args() {
+    emit_a64(0xA9007C1F)                    // stp xzr, xzr, [x0]
+    emit_a64(0xD2800001)                    // mov x1, #0  (tzp)
+    emit_a64(0xD2800002)                    // mov x2, #0  (mach_absolute_time)
+    emit_a64(0xD2800E90)                    // mov x16, #116 (gettimeofday)
+}
+
+// #618: right after the trap (and its #164 cneg): x2 = -1 when the call
+// succeeded (x0 == 0), else 0; time_ns ANDs its result with x2, so a failed
+// call returns 0. cneg leaves NZCV alone, so nothing sits between cmp and csetm.
+fn emit_a64_darwin_gtod_mask() {
+    emit_a64(0xF100001F)                    // cmp x0, #0
+    emit_a64(0xDA9F13E2)                    // csetm x2, eq
+}
+
 // SVC #0 (supervisor call, Linux syscall) / SVC #0x80 (macOS)
 fn emit_a64_svc(uint64 what) {
     if target_os == 1 {
@@ -4841,15 +4861,17 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x9B007D20)                   // mul x0, x9, x0
                 emit_a64(0x8B0A0000)                   // add x0, x0, x10
             } else if target_os == 1 {
-                // macOS arm64: gettimeofday(x0=&tv, x1=NULL), nr in x16
-                // timeval: tv_sec(8) + tv_usec(8) on 64-bit
+                // macOS arm64: gettimeofday(x0=&tv, x1=NULL, x2=NULL), nr in x16
+                // timeval: tv_sec(8) + tv_usec(int32, then 4 bytes padding).
+                // #618: x2 (mach_absolute_time, written when non-NULL) is
+                // zeroed, the timeval too, and a failed call returns 0.
                 emit_a64(0xD10043FF)                   // sub sp, sp, #16
                 emit_a64(0x910003E0)                   // add x0, sp, #0 (&tv)
-                emit_a64_mov_imm(1, 0)                 // x1 = NULL (tz)
-                emit_a64_mov_imm(16, 116)              // x16 = gettimeofday
+                emit_a64_darwin_gtod_args()            // zero tv, x1 = x2 = 0, x16 = 116
                 emit_a64_svc_word(0xD4001001, "time_ns")                   // svc #0x80
+                emit_a64_darwin_gtod_mask()            // x2 = success ? -1 : 0
                 emit_a64_ldr(9, 31, 0)                 // x9 = tv_sec
-                emit_a64_ldr(10, 31, 8)                // x10 = tv_usec
+                emit_a64_ldr32(10, 31, 8)              // w10 = tv_usec (int32, #618)
                 emit_a64(0x910043FF)                   // add sp, sp, #16
                 emit_a64_mov_imm(0, 1000000000)        // x0 = 1e9
                 emit_a64(0x9B007D20)                   // mul x0, x9, x0
@@ -4857,6 +4879,7 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64_mov_imm(11, 1000)             // x11 = 1000
                 emit_a64(0x9B0B7D4A)                   // mul x10, x10, x11
                 emit_a64(0x8B0A0000)                   // add x0, x0, x10
+                emit_a64(0x8A020000)                   // and x0, x0, x2 (#618: failure -> 0)
             } else if target_os == 2 {
                 // Windows arm64: QueryPerformanceFrequency(&freq) and
                 // QueryPerformanceCounter(&counter) through the IAT,
