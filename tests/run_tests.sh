@@ -35373,6 +35373,15 @@ fi
 # from those packages: a good one and one per refusal, each read-only and with a gpg / curl on PATH that
 # record a call and fail. No row signs, downloads or writes outside SUITE_TMP.
 # One function, so its working names stay local and no suite global is clobbered; the counters are global.
+# pkr_k_why RAW PATH (#613): RAW is the value of KRC_RAW, PATH the binary the rows will use. Nothing for a
+# readable ELF; otherwise the one line saying which variable is wrong and how (row pkg_rows_krc_raw_message).
+pkr_k_why() {
+    local who
+    if [ -n "$1" ]; then who="KRC_RAW ($2)"; else who="KRC_RAW is unset and \$KRC ($2)"; fi
+    if [ ! -f "$2" ] || [ ! -r "$2" ]; then echo "$who does not exist or cannot be read"; return 1; fi
+    if [ "$(head -c 4 -- "$2" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then echo "$who is not an ELF"; return 1; fi
+    return 0
+}
 pkr_rows() {
 local a b d f k l n o p r t u v w x kv k0 k1 leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
 PKR="$SUITE_TMP/pkgrows"; mkdir -p "$PKR"
@@ -35387,7 +35396,7 @@ case "$(uname -m)" in
 esac
 # the compiler binary itself: under `make test` $KRC is the build/krc-test wrapper script, not an ELF
 PKR_K="${KRC_RAW:-$KRC}"
-PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+PKR_VER=""
 # PATH shims: gpg / gpgv / curl that record the call and fail (check-only must need none of them)
 mkdir -p "$PKR/shim"
 for t in gpg gpgv curl; do printf '#!/bin/sh\ntouch "%s/called.%s"\nexit 1\n' "$PKR" "$t" > "$PKR/shim/$t"; chmod +x "$PKR/shim/$t"; done
@@ -35398,15 +35407,17 @@ pkr_stub() {   # <e_machine as a printf octal escape> <tag>: a 64-byte ELF64 hea
 PKR_D="$PKR/dist"; PKR_BRC=1; PKR_BCALLED=""
 if [ -z "$PKR_WHY" ]; then
     mkdir -p "$PKR_D" "$PKR/out"
+    # Checked before the binary is run or copied (#613). Never a fallback to some build/ compiler: on a
+    # complaint nothing runs, PKR_BRC stays 1 and every row fails with this line.
+    pkr_k_why "${KRC_RAW-}" "$PKR_K" > "$PKR/build.err"
+    if [ -s "$PKR/build.err" ]; then
+        : > "$PKR/build.out"
+    else
+    PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
     cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
     { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
     pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
     chmod +x "$PKR_D"/*
-    if [ "$(head -c 4 "$PKR_K" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
-        # never a fallback to some build/ compiler: the rows fail, saying why
-        echo "no bare compiler binary: KRC_RAW is unset and \$KRC ($PKR_K) is not an ELF" > "$PKR/build.err"
-        : > "$PKR/build.out"
-    else
     (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
     PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
     fi
@@ -35417,7 +35428,8 @@ TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_control_provides "$PKR_WHY"
 else
     pkr_bad=""
-    [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"
+    if [ ! -f "$PKR_D/krc-linux-$PKR_HX" ]; then pkr_bad="build-deb.sh --local not run: $(head -1 "$PKR/build.err")"
+    else [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"; fi
     [ -n "$pkr_bad" ] || [ -z "$PKR_BCALLED" ] || pkr_bad="build-deb.sh --local called: $PKR_BCALLED(a local build downloads nothing)"
     for a in amd64 arm64; do
         [ -n "$pkr_bad" ] && break
@@ -35436,7 +35448,9 @@ TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_layout_kr_wrapper "$PKR_WHY"
 else
     pkr_bad=""; pkr_nstd=$(ls "$PKR_ROOT"/std/*.kr | wc -l)
+    [ -f "$PKR_D/krc-linux-$PKR_HX" ] || pkr_bad="build-deb.sh --local not run: $(head -1 "$PKR/build.err")"
     for p in amd64:x86_64 arm64:arm64; do
+        [ -z "$pkr_bad" ] || break
         a=${p%%:*}; x="$PKR/x_$a"; f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
         rm -rf "$x"; dpkg-deb -x "$f" "$x" 2> /dev/null || { pkr_bad="$a: cannot extract $(basename "$f")"; break; }
         cmp -s "$x/usr/bin/kr" "$PKR_ROOT/packaging/kr.sh" || { pkr_bad="$a: usr/bin/kr is not packaging/kr.sh"; break; }
@@ -35460,6 +35474,9 @@ fi
 
 TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_arch_check_refuses "$PKR_WHY"
+elif [ ! -f "$PKR_D/krc-linux-x86_64" ]; then
+    # pkr_k_why refused the compiler (#613), so there is no stub dist/ to doctor
+    FAIL=$((FAIL + 1)); echo "FAIL: deb_arch_check_refuses (no stub dist/: $(head -1 "$PKR/build.err"))"
 else
     # an x86-64 binary (e_machine 62) in the arm64 slot: refused, and no package of either arch written
     mkdir -p "$PKR/dist2" "$PKR/out2"; cp "$PKR_D"/* "$PKR/dist2/"
@@ -35505,8 +35522,9 @@ if [ -z "$PKR_FWHY" ]; then
     mkdir -p "$PKR_G/debs"
     { pkr_reldeb "$PKR_L_amd64" "$PKR_G/debs/kernrift_${PKR_VER}_amd64.deb" \
       && pkr_reldeb "$PKR_L_arm64" "$PKR_G/debs/kernrift_${PKR_VER}_arm64.deb" && pkr_index "$PKR_G"; } \
-        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages"
-    (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
+        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages$( [ "$PKR_BRC" = 0 ] || printf ' (%s)' "$(head -1 "$PKR/build.err")")"
+    # no stub dist/ when pkr_k_why refused the compiler (#613): nothing to sum, and every row fails on PKR_FWHY
+    [ -n "$PKR_FWHY" ] || (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
 fi
 pkr_fixture() {   # <name>: a copy of the good repo
     rm -rf "$PKR/repo_$1"; cp -a "$PKR_G" "$PKR/repo_$1"
@@ -35843,6 +35861,43 @@ else
 fi
 chmod -R u+w "$PKR" 2> /dev/null
 }
+# pkg_rows_krc_raw_message (#613): the packaging rows run the bare compiler
+# binary, PKR_K = ${KRC_RAW:-$KRC}. When it was not an ELF they all said
+# "KRC_RAW is unset" even with KRC_RAW set (to a script, say), and a missing
+# one was run and copied first, so cp and exec errors reached the log. The
+# helper pkr_k_why RAW PATH prints nothing for a readable ELF and otherwise the
+# one line saying which variable is wrong and how; pkr_rows writes that line,
+# and only that line, into build.err, before it runs or copies anything.
+TOTAL=$((TOTAL + 1)); PKM_WHY=""
+PKM="$SUITE_TMP/pkr_k_why"; mkdir -p "$PKM"
+printf '#!/bin/sh\necho krc 0.0.0\n' > "$PKM/script"; chmod +x "$PKM/script"
+{ printf '\177ELF\002\001\001'; head -c 57 /dev/zero; } > "$PKM/elf"
+if ! declare -F pkr_k_why > /dev/null; then
+    PKM_WHY="$PKM_WHY [pkr_k_why is not defined]"
+else
+    for pkm_c in "|$PKM/script|KRC_RAW is unset and \$KRC ($PKM/script) is not an ELF" \
+                 "|$PKM/missing|KRC_RAW is unset and \$KRC ($PKM/missing) does not exist or cannot be read" \
+                 "$PKM/script|$PKM/script|KRC_RAW ($PKM/script) is not an ELF" \
+                 "$PKM/missing|$PKM/missing|KRC_RAW ($PKM/missing) does not exist or cannot be read" \
+                 "$PKM/elf|$PKM/elf|"; do
+        pkm_raw=${pkm_c%%|*}; pkm_rest=${pkm_c#*|}; pkm_path=${pkm_rest%%|*}; pkm_want=${pkm_rest#*|}
+        pkm_got=$(pkr_k_why "$pkm_raw" "$pkm_path")
+        [ "$pkm_got" = "$pkm_want" ] || PKM_WHY="$PKM_WHY [pkr_k_why '$pkm_raw' '$pkm_path' said '$pkm_got', want '$pkm_want']"
+    done
+fi
+# Static: in pkr_rows exactly one command writes stdout into build.err, and it
+# is the pkr_k_why call (stderr redirects such as the build's own are not it).
+pkm_sel=$(declare -f pkr_rows | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ *;$//' \
+    | grep -E '(^|[^0-9&])>>? ?"\$PKR/build\.err"')
+pkm_want='pkr_k_why "${KRC_RAW-}" "$PKR_K" > "$PKR/build.err"'
+[ "$(printf '%s\n' "$pkm_sel" | grep -c .)" = 1 ] && [ "$pkm_sel" = "$pkm_want" ] \
+    || PKM_WHY="$PKM_WHY [pkr_rows writes stdout into build.err from: $(printf '%s' "$pkm_sel" | tr '\n' '|'); want only: $pkm_want]"
+rm -rf "$PKM"
+if [ -z "$PKM_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  pkg_rows_krc_raw_message: PASS (pkr_k_why names KRC_RAW or \$KRC when it cannot be read or is not an ELF, and says nothing for an ELF; it is the only stdout writer of build.err in pkr_rows)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: pkg_rows_krc_raw_message$PKM_WHY"
+fi
 pkr_rows
 
 # The built runner binary, when present, must agree too. Built by `make kr-runner`.
