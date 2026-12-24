@@ -143,7 +143,7 @@ for A in x86 arm32 riscv32; do
             # the first differing case by name
             N="$(grep -o '^[0-9]*' "$TMP/out" | head -n 1 || true)"
             NAME=""; if [ -n "$N" ]; then NAME="$(grep "^$((N / 100)) " "$TMP/t$I.names" || true)"; fi
-            BAD="$BAD [t$I rc $RC: $(tr '\n' ' ' < "$TMP/out" | head -c 200)<$NAME>]"
+            BAD="$BAD [t$I rc $RC: $(tr '\n' ' ' < "$TMP/out" | { head -c 200; cat > /dev/null; })<$NAME>]"
         fi
     done
     if [ -z "$BAD" ]; then ok "T1_$A (inlined = called: $CASES functions, $FILES programs)"

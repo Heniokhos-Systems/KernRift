@@ -3906,12 +3906,12 @@ PY
 }
 fp_check_pos() {   # <check> <arch> <serial> <log> <extra ok-reason>
     if fp_ok "$3" "$4" "$2"; then ok "$1" "$(fp_state "$3"); 10500 FPOK in ${FP_WAITED} ticks${5:+; $5}"
-    else bad "$1" "serial '$(tr -d '\r' < "$3" | tr '\n' '|' | head -c 160)', first log lines: $(grep -m3 -E 'check_exception|Taking exception|ESR|from EL' "$4" 2>/dev/null | tr '\n' ' ' | head -c 200)"; fi
+    else bad "$1" "serial '$(tr -d '\r' < "$3" | tr '\n' '|' | { head -c 160; cat > /dev/null; })', first log lines: $(grep -m3 -E 'check_exception|Taking exception|ESR|from EL' "$4" 2>/dev/null | tr '\n' ' ' | { head -c 200; cat > /dev/null; })"; fi
 }
 fp_check_red() {   # <check> <arch> <serial> <log> <vector|EL>
     local why
     if why=$(fp_red "$3" "$4" "$5" "$2"); then ok "$1" "trapped as required ($( [ "$2" = x86 ] && echo "new 0x$5 ... Triple fault" || echo "EC 0x7 from EL$5"), ${FP_WAITED} ticks)"
-    else bad "$1" "$why; serial '$(tr -d '\r' < "$3" | tr '\n' '|' | head -c 120)'"; fi
+    else bad "$1" "$why; serial '$(tr -d '\r' < "$3" | tr '\n' '|' | { head -c 120; cat > /dev/null; })'"; fi
 }
 leg11() {
     echo "--- L11: a float in a bare boot (F1, #340) ---"
@@ -3927,7 +3927,7 @@ leg11() {
         fp_boot x86 "$WORK/l11_mb.txt" "$WORK/l11_mb.log" - -kernel "$xi" || true
         st=$(fp_state "$WORK/l11_mb.txt"); cr4=$(fp_field "$st" cr4)
         if [ -n "$cr4" ] && [ $(( cr4 & 0x600 )) = $(( 0x600 )) ]; then fp_check_pos L11_fp_x86_multiboot x86 "$WORK/l11_mb.txt" "$WORK/l11_mb.log"
-        else bad L11_fp_x86_multiboot "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_mb.txt" | tr '\n' '|' | head -c 120)'"; fi
+        else bad L11_fp_x86_multiboot "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_mb.txt" | tr '\n' '|' | { head -c 120; cat > /dev/null; })'"; fi
         for c in ts em; do
             if ! python3 "$BOOT/make_x86_cr0_trapper.py" $c "$xi" "$X86_LOAD" "$WORK/cr0_$c.bin" 2>"$WORK/cr0_$c.err"; then
                 bad "L11_fp_x86_cr0_$c" "trapper refused: $(cat "$WORK/cr0_$c.err")"; continue
@@ -3975,7 +3975,7 @@ p=bytes.fromhex(sys.argv[3]); i=d.find(p,s,s+512); print(i if i>=0 and d.find(p,
         fp_boot x86 "$WORK/l11_rv.txt" "$WORK/l11_rv.log" - -bios "$ri" || true
         st=$(fp_state "$WORK/l11_rv.txt"); cr4=$(fp_field "$st" cr4)
         if [ -n "$cr4" ] && [ $(( cr4 & 0x600 )) = $(( 0x600 )) ]; then fp_check_pos L11_fp_x86_reset_vector x86 "$WORK/l11_rv.txt" "$WORK/l11_rv.log"
-        else bad L11_fp_x86_reset_vector "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_rv.txt" | tr '\n' '|' | head -c 120)'"; fi
+        else bad L11_fp_x86_reset_vector "CR4 lacks OSFXSR|OSXMMEXCPT: '$st'; serial '$(tr -d '\r' < "$WORK/l11_rv.txt" | tr '\n' '|' | { head -c 120; cat > /dev/null; })'"; fi
         off=$(python3 -c "
 import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.find(p); print(i if 0<=i<1024 and d.find(p,i+1,1024)<0 else -1)" "$ri")
         if [ "$off" -lt 0 ] || ! img_patch "$ri" "$WORK/rv_nofx.img" "hexwas:$off:0d20060000:0d20000000" 2>"$WORK/p.err"; then
@@ -4042,7 +4042,7 @@ import sys; d=open(sys.argv[1],'rb').read(); p=bytes.fromhex('0d20060000'); i=d.
         case "$smp" in "$p1 c"|"$p2 c") ;; *) okp=0 ;; esac
     done <<< "$(printf '%s' "$FP_QMP" | tr '|' '\n')"
     if [ -s "$WORK/l11_el3.txt" ]; then
-        bad L11_fp_a64_el3_refused "the entry ran at EL3: serial '$(tr -d '\r' < "$WORK/l11_el3.txt" | tr '\n' '|' | head -c 120)'"
+        bad L11_fp_a64_el3_refused "the entry ran at EL3: serial '$(tr -d '\r' < "$WORK/l11_el3.txt" | tr '\n' '|' | { head -c 120; cat > /dev/null; })'"
     elif [ "$s3" != 3 ] || [ "$okp" != 1 ]; then
         bad L11_fp_a64_el3_refused "QMP samples '$FP_QMP', want pc in {$p1,$p2} with x9 = c in all three"
     else

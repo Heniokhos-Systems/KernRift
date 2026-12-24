@@ -3499,7 +3499,7 @@ if [ "$tlj_rc" != "0" ] && printf '%s' "$tlj_out" | grep -qF "tlj_$$.kr:2:1: err
    && printf '%s' "$tlj_out" | grep -qx "1 parse error(s)"; then
     PASS=$((PASS + 1)); echo "  toplevel_junk_one_error_per_run: PASS (foo bar baz is one error)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: toplevel_junk_one_error_per_run (exit $tlj_rc: $(printf '%s' "$tlj_out" | tr '\n' '|' | head -c 300))"
+    FAIL=$((FAIL + 1)); echo "FAIL: toplevel_junk_one_error_per_run (exit $tlj_rc: $(printf '%s' "$tlj_out" | tr '\n' '|' | { head -c 300; cat > /dev/null; }))"
 fi
 rm -f "$TLJ_SRC" "$TLJ_BIN"
 
@@ -13244,7 +13244,7 @@ f1_pe_leg() {    # ROW FILE: the x86_64 IR Windows PE under $KR_WINE (natively o
     if [ "$F1_RC" = 0 ] && [ "$(tr -d '\r' < "$F1_D/out")" = "OK" ]; then
         PASS=$((PASS + 1)); echo "  $1: PASS"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$F1_RC stdout '$(tr -d '\r' < "$F1_D/out" | tr '\n' ' ' | head -c 40)', want OK and 0)"
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$F1_RC stdout '$(tr -d '\r' < "$F1_D/out" | tr '\n' ' ' | { head -c 40; cat > /dev/null; })', want OK and 0)"
     fi
     wine_prefix_done "F1_$1"
     rm -rf "$F1_D"
@@ -14423,7 +14423,7 @@ tc_hr() {   # WANT-RC WANT-GREP LEG-NAME  (env set by the caller)
     TC_O=$(KR_CAP_SRC_DIR="${TC_SRC:-$TC_HD/src}" KR_CAP_PIN_FILE="$TC_HD/caps.txt" KR_PIN_CACHE_DIR="$TC_HD/nocache" \
            timeout 60 bash "$TC_H" "$TC_HD/krc" "$TC_HD/dummy.kr" 2>&1); TC_R=$?
     if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qE "$2"; then
-        TC_WHY="$TC_WHY [$3: rc $TC_R want $1, output lacks /$2/: $(printf '%s' "$TC_O" | tr '\n' '|' | head -c 200)]"
+        TC_WHY="$TC_WHY [$3: rc $TC_R want $1, output lacks /$2/: $(printf '%s' "$TC_O" | tr '\n' '|' | { head -c 200; cat > /dev/null; })]"
     fi
 }
 : > "$TC_HD/dummy.kr"
@@ -17916,7 +17916,7 @@ else
         PASS=$((PASS + 1)); echo "  uart16550_provider_prints_on_serial: PASS (banner, computed 5000000016 and serial_putsn on COM1)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: uart16550_provider_prints_on_serial ($uprov_bad)"
-        printf '    log: %s\n' "$(printf '%s' "$uprov_log" | tr '\n' '|' | head -c 200)"
+        printf '    log: %s\n' "$(printf '%s' "$uprov_log" | tr '\n' '|' | { head -c 200; cat > /dev/null; })"
     fi
     rm -f $SUITE_TMP/uprov_$$.img $SUITE_TMP/uprov_$$.log
 fi
@@ -17977,7 +17977,7 @@ else
         PASS=$((PASS + 1)); echo "  console_readline_wipes_the_rest: PASS (erased bytes gone, dst[1..64) all 0)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: console_readline_wipes_the_rest"
-        printf '    log: %s\n' "$(printf '%s' "$krrl_log" | tr '\n' '|' | head -c 200)"
+        printf '    log: %s\n' "$(printf '%s' "$krrl_log" | tr '\n' '|' | { head -c 200; cat > /dev/null; })"
     fi
     rm -f $SUITE_TMP/krrl_$$.img $SUITE_TMP/krrl_$$.log
 fi
@@ -18017,7 +18017,7 @@ else
     if printf '%s' "$usu_log" | grep -q "SERIAL-PLUS-UART-OK" && printf '%s' "$usu_log" | grep -q "^A$"; then
         PASS=$((PASS + 1)); echo "  uart16550_beside_serial_import: PASS (one serial.kr, both entry points working)"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL: uart16550_beside_serial_import (log: $(printf '%s' "$usu_log" | tr '\n' '|' | head -c 120))"
+        FAIL=$((FAIL + 1)); echo "FAIL: uart16550_beside_serial_import (log: $(printf '%s' "$usu_log" | tr '\n' '|' | { head -c 120; cat > /dev/null; }))"
     fi
     rm -f $SUITE_TMP/usu_$$.img $SUITE_TMP/usu_$$.log
 fi
@@ -20674,7 +20674,7 @@ pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
             [ $((ft + j * 8)) = "$3" ] || continue
             e=$(pe_u "$f" "$(pe_rva_off "$f" $((oft + j * 8)))" 8)
             o=$(pe_rva_off "$f" "$e") || { echo "<bad>"; return; }
-            dd if="$f" bs=1 skip=$((o + 2)) count=48 2>/dev/null | tr '\0' '\n' | head -1
+            dd if="$f" bs=1 skip=$((o + 2)) count=48 2>/dev/null | tr '\0' '\n' | sed -n 1p
             return
         done
     done
@@ -21414,7 +21414,7 @@ mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separ
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
         o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
-        out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)"
+        out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
     done
     echo "${out# }"
 }
@@ -21493,13 +21493,13 @@ mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
         o=$(pe_rva_off "$f" "$nm") || return
-        [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | head -1)" = "$want" ] || continue
+        [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)" = "$want" ] || continue
         oft=$(pe_u "$f" "$d" 4)
         for ((k = 0; k < 64; k++)); do
             e=$(pe_u "$f" $(( $(pe_rva_off "$f" "$oft") + k * 8 )) 4)
             [ "$e" = 0 ] && break
             o=$(pe_rva_off "$f" $((e + 2))) || return
-            out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | head -1)"
+            out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
         done
     done
     echo "${out# }"
@@ -21962,7 +21962,7 @@ macho_imports() {   # <macho> -> "<count>[ <ordinal>:<name>...]" from LC_DYLD_CH
             for ((k = 0; k < ic; k++)); do
                 w=$(mo_u "$f" $((d + io + k * 4)) 4); no=$((d + so + (w >> 9)))
                 [ "$no" -lt "$mo_size" ] || { echo "malformed"; return; }
-                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$no count=64 2>/dev/null | tr '\0' '\n' | head -1)"
+                out="$out $((w & 0xFF)):$(dd if="$f" bs=1 skip=$no count=64 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
             done
             echo "$out"; return
         fi
@@ -22100,15 +22100,29 @@ bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8;
 { bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
   for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
 bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads, so do not shrink 60 s back toward 15-20 s
+    # #616: `trap "" PIPE` runs the helpers with SIGPIPE ignored, as the GitHub runner starts the whole suite. There a
+    # writer whose reader has exited prints "tr: write error: Broken pipe" instead of dying, so one early-exiting reader
+    # (`dd bs=1 | tr | head -1` was one) adds a stderr line at random and these rows fail. Under CI the trap changes
+    # nothing (the signal is already ignored and bash cannot un-ignore it); on a host started with SIG_DFL it makes such
+    # a regression show here too. bp_sigign_probe proves the trap took effect; bp_helpers_no_early_exit_reader pins the code.
     local s=$1 o; shift
-    o=$( export -f mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py 2> /dev/null
-         timeout -k 2 "$s" bash -c '"$0" "$@"' "$@" 2> "$BP_D/err" )
+    o=$( export -f $BP_FNS 2> /dev/null
+         timeout -k 2 "$s" bash -c 'trap "" PIPE; "$0" "$@"' "$@" 2> "$BP_D/err" )
     echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')"
 }
+bp_sigign_probe() {   # -> 1 when this process's children start with SIGPIPE (13, SigIgn bit 12) ignored, else 0
+    local v; v=$(awk '/^SigIgn:/ { print $2 }' /proc/self/status); echo $(( (0x${v:-0} >> 12) & 1 ))
+}
+bp_err() {   # -> "; stderr '<first 3 lines>'" of the LAST bp_run (BP_D/err is shared: call it right after that bp_run), or nothing
+    local x; [ -s "$BP_D/err" ] || return 0
+    x=$(head -n 3 "$BP_D/err"); x=${x//$'\n'/ / }; printf "; stderr '%s'" "${x:0:200}"
+}
+# Every function bp_run exports (they all run under the stderr-counting rows below); bp_helpers_no_early_exit_reader reads the same list
+BP_FNS="mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py bp_sigign_probe"
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
-    BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0']"
-    BP_G=$(bp_run 60 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0']"
+    BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0'$(bp_err)]"
+    BP_G=$(bp_run 60 mo_text "$BP_D/$BP_F"); [ "$BP_G" = "0||0" ] || BP_WHY="$BP_WHY [mo_text $BP_F: '$BP_G', want '0||0'$(bp_err)]"
 done
 if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  macho_helpers_bounded_on_malformed: PASS (10 images: malformed / no __text, no hang)"
 else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
@@ -22117,10 +22131,28 @@ for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<ba
             "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
             "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
     set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
-    BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}']"
+    BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}'$(bp_err)]"
 done
-if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64)"
+# #616: the helpers above ran with SIGPIPE ignored (read from a child's /proc/self/status, not from any tool's message)
+BP_G=$(bp_run 60 bp_sigign_probe); [ "$BP_G" = "0|1|0" ] || BP_WHY="$BP_WHY [bp_sigign_probe: '$BP_G', want '0|1|0' (SIGPIPE ignored under bp_run)$(bp_err)]"
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64; SIGPIPE ignored)"
 else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+# #616: no function bp_run exports may end a pipe in a reader that exits before EOF (head in any form, grep -q / -m,
+# sed Nq, awk ... exit): with SIGPIPE ignored the writer then prints an EPIPE line at random, and the rows above count
+# stderr lines. Reads the live bodies (declare -f: no comments, no self-match), not the file text.
+TOTAL=$((TOTAL + 1)); BP_WHY=""
+BP_EARLY='\|[[:space:]]*\{?[[:space:]]*(head([^a-z_]|$)|grep[[:space:]]+(-[a-zA-Z]*[qm]|--quiet|--silent|--max-count)|sed[[:space:]]+(-n[[:space:]]+)?['"'"'"]?[0-9]*q|awk[[:space:]][^|]*[^a-z_]exit([^a-z_]|$))'
+for BP_N in $BP_FNS; do declare -F "$BP_N" > /dev/null || BP_WHY="$BP_WHY [$BP_N: not a defined function]"; done
+BP_X=$(declare -f $BP_FNS 2> /dev/null | grep -E "$BP_EARLY"); BP_X=${BP_X//$'\n'/ / }
+[ -z "$BP_X" ] || BP_WHY="$BP_WHY [early-exit reader: ${BP_X:0:300}]"
+# the pattern itself: each bad shape counts 1, each safe one 0 (the first bad one is the line #616 fixed)
+for BP_M in "1|dd if=\"\$f\" bs=1 count=48 2>/dev/null | tr '\\0' '\\n' | head -1" "1|x=\$(tr a b < f |head -n1)" "1|tr a b < f | head -c 9" \
+            "1|tr a b < f | { head -c 9; }" "1|od f | grep -q x" "1|od f | grep -m1 x" "1|od f | sed 1q" "1|od f | sed -n '2q'" "1|od f | awk '{ print; exit }'" \
+            "0|dd if=\"\$f\" bs=1 count=48 2>/dev/null | tr '\\0' '\\n' | sed -n 1p" "0|od -An -tu4 f | tr -d ' \\n'" "0|dd if=f bs=1 | tr -d '\\0'" "0|grep -q x f" "0|x=\$(head -n 3 f)"; do
+    BP_G=$(printf '%s\n' "${BP_M#*|}" | grep -cE "$BP_EARLY"); [ "$BP_G" = "${BP_M%%|*}" ] || BP_WHY="$BP_WHY [pattern counts $BP_G, want ${BP_M%%|*}: ${BP_M#*|}]"
+done
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  bp_helpers_no_early_exit_reader: PASS ($(set -- $BP_FNS; echo $#) exported helpers; pattern: 9 bad shapes caught, 5 safe ones not)"
+else FAIL=$((FAIL + 1)); echo "  bp_helpers_no_early_exit_reader: FAIL ($BP_WHY)"; fi
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 if ! command -v python3 > /dev/null 2>&1; then skip_row parser_py_helpers_bounded_on_malformed "no python3"
 else
@@ -41363,7 +41395,7 @@ ALI_WINE="$(wine_path)"
 [ -z "$ALI_WINE" ] || wine_prefix_new ALI > /dev/null   # the group's Wine prefix (#535), outside any row timeout
 ali_check() {   # <row> <rc> <stdout file>
     if [ "$2" = "0" ] && [ "$(tr -d '\r' < "$3")" = "OK" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
-    else FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$2 -- the failing check's number -- stdout '$(tr -d '\r' < "$3" | head -c 40)')"; fi
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$2 -- the failing check's number -- stdout '$(tr -d '\r' < "$3" | { head -c 40; cat > /dev/null; })')"; fi
 }
 TOTAL=$((TOTAL + 1))
 if "$DIR/../build/krc2" --arch="$RUN_ARCH" "$ALI_FX" -o "$ALI_D/a" > "$ALI_D/b.log" 2>&1; then
@@ -42977,7 +43009,7 @@ else
         if [ "$T10_RC" = "0" ] && [ "$T11_GOT" = "$T11_EPIPE" ]; then
             t10_ok sys_send_epipe_windows_wine "rc=0, $T11_Q Wine-specific -104 line(s) read as -32$(t10_note)"
         else
-            t10_bad sys_send_epipe_windows_wine "rc=$T10_RC got '$(tr -d '\r' < "$T10_D/win.out" | tr '\n' '|' | head -c 80)'; wine output tail: $(t10_errtail)"
+            t10_bad sys_send_epipe_windows_wine "rc=$T10_RC got '$(tr -d '\r' < "$T10_D/win.out" | tr '\n' '|' | { head -c 80; cat > /dev/null; })'; wine output tail: $(t10_errtail)"
         fi
     else
         t10_bad sys_send_epipe_windows_wine "build: $(grep -m1 error "$T10_D/w.log" | cut -c1-120)"
@@ -43113,7 +43145,7 @@ else
     done
     kill "$T12_QP" 2>/dev/null; wait "$T12_QP" 2>/dev/null
     if grep -aq 'NONE OK' "$T10_D/none.ser" 2>/dev/null; then t10_ok std_none_runs_x86_64 "serial: NONE OK"
-    else t10_bad std_none_runs_x86_64 "serial: '$(tr -d '\r' < "$T10_D/none.ser" 2>/dev/null | tr '\n' '|' | head -c 80)'"; fi
+    else t10_bad std_none_runs_x86_64 "serial: '$(tr -d '\r' < "$T10_D/none.ser" 2>/dev/null | tr '\n' '|' | { head -c 80; cat > /dev/null; })'"; fi
 fi
 # time.kr's none arm reads the time_ns builtin, so without a supplied clock
 # the build is refused AT time_ns ("there is no OS clock"), not at a
@@ -43259,10 +43291,10 @@ else
     t10_wine "$T10_D/peu.out" "$T10_D/peu.err" peu_base.exe; PEU_RC=$?
     PEU_BRC=$PEU_RC
     [ "$PEU_RC" != 5 ] && [ "$PEU_RC" != 124 ] && cmp -s "$T10_D/peu.out" "$T10_D/peu_armed.want" \
-        || PEU_WHY="$PEU_WHY base image: rc=$PEU_RC stdout '$(tr '\n' '|' < "$T10_D/peu.out" | head -c 60)', want rc other than 5 and 124, stdout 'armed|';"
+        || PEU_WHY="$PEU_WHY base image: rc=$PEU_RC stdout '$(tr '\n' '|' < "$T10_D/peu.out" | { head -c 60; cat > /dev/null; })', want rc other than 5 and 124, stdout 'armed|';"
     t10_wine "$T10_D/peu.out" "$T10_D/peu.err" peu_proto.exe; PEU_RC=$?
     [ "$PEU_RC" = 5 ] && cmp -s "$T10_D/peu.out" "$T10_D/peu_armed.want" \
-        || PEU_WHY="$PEU_WHY prototype image: rc=$PEU_RC$([ "$PEU_RC" = 124 ] && printf ' (timed out: winedbg?)') stdout '$(tr '\n' '|' < "$T10_D/peu.out" | head -c 60)', want rc=5 'armed|';"
+        || PEU_WHY="$PEU_WHY prototype image: rc=$PEU_RC$([ "$PEU_RC" = 124 ] && printf ' (timed out: winedbg?)') stdout '$(tr '\n' '|' < "$T10_D/peu.out" | { head -c 60; cat > /dev/null; })', want rc=5 'armed|';"
     if [ -z "$PEU_WHY" ]; then pe_row_ok wine_crash_override_does_not_mask "base rc=$PEU_BRC (not the fault status), prototype rc=5, stdout exactly 'armed'$(t10_note)"
     else pe_row_bad wine_crash_override_does_not_mask "$PEU_WHY"; fi
 fi
@@ -43627,7 +43659,7 @@ PEURCEOF
         cp "$T10_D/peu_rc.exe" "$T10_D/peu_rc_w.exe"
         t10_wine "$T10_D/win.out" "$T10_D/win.err" ./peu_rc_w.exe; PEU_RRC=$?
         if [ "$PEU_RRC" = 0 ] && [ "$(tr -d '\r' < "$T10_D/win.out")" = "$(printf '95\n998\n610')" ]; then PEU_RUN=", Wine prints 95/998/610$(t10_note)"
-        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | head -c 40)' $(t10_errtail);"; fi
+        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | { head -c 40; cat > /dev/null; })' $(t10_errtail);"; fi
     else
         PEU_RUN=" (no Wine: static checks only)"
     fi
@@ -43679,7 +43711,7 @@ else
         cp "$T10_D/peu_dt.exe" "$T10_D/peu_dt_w.exe"
         t10_wine "$T10_D/win.out" "$T10_D/win.err" ./peu_dt_w.exe; PEU_RRC=$?
         if [ "$PEU_RRC" = 1 ] && [ "$(tr -d '\r' < "$T10_D/win.out")" = "$(printf '3\n7\n15')" ]; then PEU_RUN=", Wine prints 3/7/15 and the trap exits 1$(t10_note)"
-        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | head -c 40)' $(t10_errtail);"; fi
+        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | { head -c 40; cat > /dev/null; })' $(t10_errtail);"; fi
     else
         PEU_RUN=" (no Wine: static checks only)"
     fi
@@ -43827,7 +43859,7 @@ else
         cp "$T10_D/peu_wl.exe" "$T10_D/peu_wl_w.exe"
         t10_wine "$T10_D/win.out" "$T10_D/win.err" ./peu_wl_w.exe; PEU_RRC=$?
         if [ "$PEU_RRC" = 0 ] && [ "$(tr -d '\r' < "$T10_D/win.out")" = 65 ]; then PEU_RUN=", Wine prints 65$(t10_note)"
-        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | head -c 40)' $(t10_errtail);"; fi
+        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | { head -c 40; cat > /dev/null; })' $(t10_errtail);"; fi
     fi
     if [ -z "$PEU_WHY" ]; then pe_row_ok win_legacy_folded_outgoing_x86_64 "stamp/six/ten/add6/add10/spawn folded (no body RSP write, no frame pointer); say/main keep per-call areas and RBP; C0-C6 + C3b + C4b PASS$PEU_RUN"
     else pe_row_bad win_legacy_folded_outgoing_x86_64 "$PEU_WHY"; fi
@@ -43853,7 +43885,7 @@ else
         cp "$T10_D/peu_dl.exe" "$T10_D/peu_dl_w.exe"
         t10_wine "$T10_D/win.out" "$T10_D/win.err" ./peu_dl_w.exe; PEU_RRC=$?
         if [ "$PEU_RRC" = 1 ] && [ "$(tr -d '\r' < "$T10_D/win.out")" = "$(printf '3\n7\n15')" ]; then PEU_RUN=", Wine prints 3/7/15 and the trap exits 1$(t10_note)"
-        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | head -c 40)' $(t10_errtail);"; fi
+        else PEU_WHY="$PEU_WHY Wine rc=$PEU_RRC out='$(tr -d '\r' < "$T10_D/win.out" | tr '\n' ' ' | { head -c 40; cat > /dev/null; })' $(t10_errtail);"; fi
     fi
     if [ -z "$PEU_WHY" ]; then pe_row_ok pe_unwind_debug_windows_x86_64_legacy "bc (bounds trap) and ar folded, main keeps RBP; C0-C6 + C3b + C4b PASS$PEU_RUN"
     else pe_row_bad pe_unwind_debug_windows_x86_64_legacy "$PEU_WHY"; fi
@@ -46333,7 +46365,7 @@ TH_BAD=""
 [ "$TH_GCTL" = 0 ] || TH_BAD="$TH_BAD control copy not made (thr_cpu_count's Windows arm not found once);"
 case "$TH_GN" in ''|*[!0-9]*) TH_BAD="$TH_BAD checker did not run: $(printf '%s' "$TH_GOUT" | head -c 120);" ;; 0) TH_BAD="$TH_BAD no get_target_os() == 2 arm found;" ;; esac
 [ -z "$TH_GBAD" ] || TH_BAD="$TH_BAD arms without the inner get_arch_id() != 15 arm: $TH_GBAD;"
-printf '%s\n' "$TH_COUT" | grep -qx "gate_ctl.kr:$TH_CLINE" || TH_BAD="$TH_BAD control: the ungated thr_cpu_count arm (gate_ctl.kr:$TH_CLINE) was not reported (got '$(printf '%s' "$TH_COUT" | tr '\n' ' ' | head -c 80)');"
+printf '%s\n' "$TH_COUT" | grep -qx "gate_ctl.kr:$TH_CLINE" || TH_BAD="$TH_BAD control: the ungated thr_cpu_count arm (gate_ctl.kr:$TH_CLINE) was not reported (got '$(printf '%s' "$TH_COUT" | tr '\n' ' ' | { head -c 80; cat > /dev/null; })');"
 if [ -z "$TH_BAD" ]; then th_pass $TH_R "$TH_GN get_target_os() == 2 arms in thread.kr/fiber.kr/sync.kr, each opens the get_arch_id() != 15 arm; the copy with thr_cpu_count's arm ungated is reported at that line"
 else th_fail $TH_R "$TH_BAD"; fi
 # threads_win32_i386_builds_and_runs_serial: tests/threads/w32_i386.kr (the
@@ -46369,7 +46401,7 @@ else
         t10_wine "$T10_D/win.out" "$T10_D/win.err" th_pool_hello.exe; T10_RC=$?
         TH_GOT=$(tr -d '\r' < "$T10_D/win.out")
         if [ "$T10_RC" != 0 ] || ! printf '%s\n' "$TH_GOT" | grep -q '^counter=6000  expected=6000$' || ! printf '%s\n' "$TH_GOT" | grep -qx PASS; then
-            TH_BAD="$TH_BAD pool_hello rc=$T10_RC, got '$(printf '%s' "$TH_GOT" | tr '\n' ' ' | head -c 80)';"
+            TH_BAD="$TH_BAD pool_hello rc=$T10_RC, got '$(printf '%s' "$TH_GOT" | tr '\n' ' ' | { head -c 80; cat > /dev/null; })';"
         fi
     fi
     rm -f "$T10_D/th_w32_i386.exe" "$T10_D/th_pool_hello.exe" "$T10_D/win.mod"
@@ -46660,7 +46692,7 @@ pk_wine_row() {
     pk_wine "$t" "$T10_D/win.out" "$T10_D/win.err" pk.exe; rc=$?
     got=$(tr -d '\r' < "$T10_D/win.out")
     if [ "$rc" = 0 ] && printf '%s\n' "$got" | grep -qxF "$want" && th_wine_bound "$T10_D/win.err"; then t10_ok "$row" "$text"
-    else t10_bad "$row" "rc=$rc$([ "$rc" = 124 ] && printf ' (timed out after %s s)' "$t"), got '$(printf '%s' "$got" | tr '\n' ' ' | head -c 80)', want '$want'$(th_wine_bound "$T10_D/win.err" || printf '; an import was stubbed: %s' "$(grep -a -m1 'No implementation' "$T10_D/win.err" | cut -c1-120)")"; fi
+    else t10_bad "$row" "rc=$rc$([ "$rc" = 124 ] && printf ' (timed out after %s s)' "$t"), got '$(printf '%s' "$got" | tr '\n' ' ' | { head -c 80; cat > /dev/null; })', want '$want'$(th_wine_bound "$T10_D/win.err" || printf '; an import was stubbed: %s' "$(grep -a -m1 'No implementation' "$T10_D/win.err" | cut -c1-120)")"; fi
     rm -f "$T10_D/pk.exe"
 }
 pk_wine_row win32_thread_create_join_wine w32_create_join 60 "rc=1122334455667788" \
@@ -46678,7 +46710,7 @@ else
         pk_wine 60 "$T10_D/win.out" "$T10_D/win.err" pk.exe; PK_RC=$?
         PK_G=$(tr -d '\r' < "$T10_D/win.out")
         if [ "$PK_RC" = 0 ] && printf '%s\n' "$PK_G" | grep -qx 'rc=0000000000000000'; then t10_ok "$PK_N" "read before the wait: rc=0000000000000000, which win32_thread_create_join_wine's check rejects"
-        else t10_bad "$PK_N" "rc=$PK_RC, got '$(printf '%s' "$PK_G" | tr '\n' ' ' | head -c 80)', want rc=0000000000000000 (the thread is still asleep)"; fi
+        else t10_bad "$PK_N" "rc=$PK_RC, got '$(printf '%s' "$PK_G" | tr '\n' ' ' | { head -c 80; cat > /dev/null; })', want rc=0000000000000000 (the thread is still asleep)"; fi
     fi
     rm -f "$T10_D/pk.exe"
 fi
@@ -46804,7 +46836,7 @@ pl_exec() {
     rm -f "$T10_D/pl.exe"
     return 0
 }
-pl_got() { printf '%s' "$PL_OUT" | tr '\n' ' ' | head -c 100; }
+pl_got() { printf '%s' "$PL_OUT" | tr '\n' ' ' | { head -c 100; cat > /dev/null; }; }
 pl_why() { printf 'rc=%s%s, got '"'"'%s'"'"'%s' "$PL_RC" "$([ "$PL_RC" = 124 ] && printf ' (the bound killed it)')" "$(pl_got)" "${PL_STUBW:+; an import was stubbed: $PL_STUBW}"; }
 # pl_run ROW SRC RC WANT SECS TEXT [ARGS...]: status RC, a stdout line matching the ERE WANT (none when WANT is
 # empty), no stubbed import
@@ -47859,7 +47891,7 @@ peu_wine_fault() {
     if [ "$(grep -c ': PASS' <<< "$ck")" = 9 ]; then ck="checker C0-C6 + C3b + C4b PASS"
     else ck="checker: $( { grep -m1 -e FAIL -e error <<< "$ck" || head -1 <<< "$ck"; } | cut -c1-160)"; fi
     if [ "$rc" = 5 ] && [ "$got" = "$want" ] && [[ "$ch" == walk* ]] && [ "$ck" = "checker C0-C6 + C3b + C4b PASS" ]; then pe_row_ok "$row" "rc=5, $ch, $ck$(t10_note)"
-    else pe_row_bad "$row" "rc=$rc stdout '$(tr '\n' '|' <<< "$got" | head -c 40)' want rc=5 '$(tr '\n' '|' <<< "$want")'; $ch; $ck"; fi
+    else pe_row_bad "$row" "rc=$rc stdout '$(tr '\n' '|' <<< "$got" | { head -c 40; cat > /dev/null; })' want rc=5 '$(tr '\n' '|' <<< "$want")'; $ch; $ck"; fi
 }
 peu_wine_fault pe_unwind_nested_fault_windows_wine pe_unwind_nested_fault "$(printf 'armed\nf3')" f3,f2,f1,main
 peu_wine_fault pe_unwind_stack_args_fault_windows_wine pe_unwind_stack_args_fault "$(printf 'armed\nf3')" f3,f2,main
@@ -49003,7 +49035,7 @@ else
         if [ "$T10_RC" = "$wrc" ] && [ "$got" = "$want" ] && { [ -z "$werr" ] || [ "$gerr" = "$werr" ]; }; then
             t10_ok "$row" "rc=$T10_RC$(t10_note)"
         else
-            t10_bad "$row" "rc=$T10_RC got '$(printf '%s' "$got" | tr '\n' '|' | head -c 40)' want '$want' rc=$wrc; wine output tail: $(t10_errtail)"
+            t10_bad "$row" "rc=$T10_RC got '$(printf '%s' "$got" | tr '\n' '|' | { head -c 40; cat > /dev/null; })' want '$want' rc=$wrc; wine output tail: $(t10_errtail)"
         fi
     }
     t12_wine net_loopback_windows_wine "$T10_FX/net_loopback.kr" "OK" 0
@@ -49085,7 +49117,7 @@ else
         t10_wine "$T10_D/win.out" "$T10_D/win.err" "$f.exe" "$@"; T10_RC=$?
         got=$(tr -d '\r' < "$T10_D/win.out")
         if [ "$T10_RC" = "0" ] && [ "$got" = "$want" ]; then t10_ok "$row" "rc=0$(t10_note)"
-        else t10_bad "$row" "rc=$T10_RC got '$(printf '%s' "$got" | tr '\n' '|' | head -c 60)' want '$want'; wine output tail: $(t10_errtail)"; fi
+        else t10_bad "$row" "rc=$T10_RC got '$(printf '%s' "$got" | tr '\n' '|' | { head -c 60; cat > /dev/null; })' want '$want'; wine output tail: $(t10_errtail)"; fi
     }
     s1b_wine sys_getenv_windows_wine sys_getenv "OK"
     rm -rf "$T10_D/s1bfs-w"; mkdir -p "$T10_D/s1bfs-w"
@@ -49302,7 +49334,7 @@ nif_judge() {
     if [ "$rc" = "0" ] && [ -n "$n" ] && [ "$n" -ge 1 ] && [ "$n" = "$lines" ] && [ -z "$x" ] && grep -qx '127.0.0.1 255.0.0.0 0.0.0.0 5' "$full"; then
         t10_ok "${p}loopback" "count $n, lo is 127.0.0.1/255.0.0.0 flags 5 (UP|LOOPBACK), every record's flags within bits 0..2"
     else
-        t10_bad "${p}loopback" "rc=$rc count '$n' over $lines lines${x:+, flags outside bits 0..2: $x}: $(tr '\n' '|' < "$full" | head -c 160)"
+        t10_bad "${p}loopback" "rc=$rc count '$n' over $lines lines${x:+, flags outside bits 0..2: $x}: $(tr '\n' '|' < "$full" | { head -c 160; cat > /dev/null; })"
     fi
     TOTAL=$((TOTAL + 1))
     if [ "$os" = "windows" ]; then
@@ -49332,10 +49364,10 @@ nif_judge() {
     fi
     TOTAL=$((TOTAL + 1))
     why=""
-    [ "$(tr -d '\r' < "$z")" = "count 0" ] || why="$why max=0 printed '$(tr '\n' '|' < "$z" | head -c 60)'"
+    [ "$(tr -d '\r' < "$z")" = "count 0" ] || why="$why max=0 printed '$(tr '\n' '|' < "$z" | { head -c 60; cat > /dev/null; })'"
     if [ -n "$nm1" ]; then
         x=$(printf 'count %s\n' "$nm1"; sed -n "2,$((nm1 + 1))p" "$full")
-        [ "$(cat "$tr")" = "$x" ] || why="$why max=$nm1 printed '$(tr '\n' '|' < "$tr" | head -c 120)' want '$(printf '%s' "$x" | tr '\n' '|' | head -c 120)'"
+        [ "$(cat "$tr")" = "$x" ] || why="$why max=$nm1 printed '$(tr '\n' '|' < "$tr" | { head -c 120; cat > /dev/null; })' want '$(printf '%s' "$x" | tr '\n' '|' | { head -c 120; cat > /dev/null; })'"
     fi
     x="max 0 is count 0"
     if [ -n "$nm1" ]; then x="max $nm1 of $n is the first $nm1, $x"; else x="$x; only '$n' interface(s), no n-1 half"; fi
@@ -49408,7 +49440,7 @@ for NIF_A in x86_64 arm64; do
     if [ "$NIF_RC" = "0" ] && [ "$NIF_CNT" = "3" ] && [ "$NIF_GOT" = "$NIF_WANT" ] && [ "$NIF_MINE" = "$NIF_IPS" ]; then
         t10_ok "$NIF_ROW" "via $NIF_NS: lo carries /8, /24 and /16, each with its own mask"
     else
-        t10_bad "$NIF_ROW" "via $NIF_NS: rc '$NIF_RC' count '$NIF_CNT' got '$NIF_GOT' want '$NIF_WANT'; ip says '$NIF_IPS'; raw: $(tr '\n' '|' < "$T10_D/nif-ns" | head -c 200)"
+        t10_bad "$NIF_ROW" "via $NIF_NS: rc '$NIF_RC' count '$NIF_CNT' got '$NIF_GOT' want '$NIF_WANT'; ip says '$NIF_IPS'; raw: $(tr '\n' '|' < "$T10_D/nif-ns" | { head -c 200; cat > /dev/null; })"
     fi
 done
 # THE BROADCAST ORACLE, without a host (#211). The Linux broadcast rows above
@@ -49475,7 +49507,7 @@ for NIF_A in x86_64 arm64; do
         && [ "$NIF_DW" = "10.3.0.1/255.255.255.0:0.0.0.0 10.5.0.1/255.255.255.0:10.5.0.77 " ]; then
         t10_ok "$NIF_ROW" "via $NIF_NS: a dummy device's /24s read broadcast 0.0.0.0 (no brd), 10.4.0.255 (brd +) and 10.5.0.77, as ip reports"
     else
-        t10_bad "$NIF_ROW" "via $NIF_NS: sh rc $NIF_SRC, rc '$NIF_RC' count '$NIF_CNT' got '$NIF_GOT' want '$NIF_WANT'; ip says '$NIF_IPS'; kernel oracle '$NIF_KW' want '3:'; directed oracle '$NIF_DW'; raw: $(tr '\n' '|' < "$T10_D/nif-ns" | head -c 200)"
+        t10_bad "$NIF_ROW" "via $NIF_NS: sh rc $NIF_SRC, rc '$NIF_RC' count '$NIF_CNT' got '$NIF_GOT' want '$NIF_WANT'; ip says '$NIF_IPS'; kernel oracle '$NIF_KW' want '3:'; directed oracle '$NIF_DW'; raw: $(tr '\n' '|' < "$T10_D/nif-ns" | { head -c 200; cat > /dev/null; })"
     fi
 done
 # _kr_sys_w32_ifrec on synthetic INTERFACE_INFO entries: flag bits 0..2 only
@@ -50413,7 +50445,7 @@ rm -rf "$SAB_R"
 if [ -z "$sab_why" ]; then
     PASS=$((PASS + 1)); echo "  suite_abort_removes_every_tmp_name: PASS (SUITE_TMP with uprov_<pid>.img/.log, krgz_out_<pid>.gz and a uprov_<pid>.d dir removed although a writer kept re-creating it after SUITE_ABORT_HOOK TERMed it; a sibling outside it kept; exit 130)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_every_tmp_name ($sab_why output: $(printf '%s' "$sab_out" | tr '\n' '|' | head -c 160))"
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_every_tmp_name ($sab_why output: $(printf '%s' "$sab_out" | tr '\n' '|' | { head -c 160; cat > /dev/null; }))"
 fi
 
 # --- Running out of stack is a clean error ------------------------------------

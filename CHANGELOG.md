@@ -298,6 +298,23 @@ wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two
 
 ### Tests / infrastructure
 
+**`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
+with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.
+The PE and Mach-O name decoders (`pe_slot_name`, `mi_dlls`, `mi_names`, `macho_imports`) read each name with
+`dd bs=1 | tr '\0' '\n' | head -1`. `head` exits at the first line, and `tr` sometimes wrote again after that. One
+CI log had 89 such lines. The row counts the helpers' stderr lines, so it failed whenever one landed on its
+`pe_unterm` images: locally 12/60 runs with SIGPIPE ignored, 0/60 without. The decoders now end in `sed -n 1p`,
+which reads to EOF and prints the same bytes. The same `tr … | head` shape built failure text in 47 more places
+(`run_tests.sh`, `32bit_errno.sh`, `32bit_inline.sh`, `target_none/boot_gate.sh`, `helpers/pe_unwind_selftest.sh`).
+Those now read `{ head -c N; cat > /dev/null; }`, which keeps head's exact bytes and drains the rest. A bash
+substring would count characters, not bytes, in a UTF-8 locale. The malformed-image rows run their helpers under
+`trap "" PIPE`. In CI that changes nothing, but a host started with SIGPIPE at its default now sees such a regression
+too. `pe_helpers_bounded_on_malformed` also checks that SIGPIPE really is ignored there (`bp_sigign_probe` reads
+SigIgn from a child's `/proc/self/status`). A failure now prints the first stderr lines. New row
+`bp_helpers_no_early_exit_reader` reads the live bodies (`declare -f`) of every helper those rows export and
+refuses an early-exiting reader (`head`, `grep -q`/`-m`, `sed Nq`, `awk … exit`). It fails if a listed name is not
+defined, and it checks its own pattern on 9 bad shapes and 5 safe ones.
+
 **Wine rows never use `~/.wine` (#535, #421).** Every Wine row of the suite ran in the caller's own
 `~/.wine` and could change it. Each Wine group now runs in a private prefix, cloned (PE files
 hardlinked, the rest copied) from one template that the run builds with `wineboot` under a fake `HOME`;

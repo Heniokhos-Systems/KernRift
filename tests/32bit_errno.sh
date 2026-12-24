@@ -54,7 +54,7 @@ run_one() {
     chmod +x "$TMP/prog"
     RC=0
     (cd "$TMP" && timeout 60 $(emu "$a") ./prog) > "$TMP/out" 2> /dev/null || RC=$?
-    OUT="$(tr '\n' ' ' < "$TMP/out" | head -c 300)"
+    OUT="$(tr '\n' ' ' < "$TMP/out" | { head -c 300; cat > /dev/null; })"
 }
 
 # row NAME SOURCE WANT_RC WANT_OUT ARCHES [FLAGS]: WANT_OUT "-" is not compared

@@ -71,7 +71,7 @@ expect() {
     line=$(grep -m1 "^$r: " <<< "$out")
     case "$line" in
         "$r: $want"*) N=$((N + 1)); echo "  case $c: $r $want as required${line#"$r: $want"}" ;;
-        *) fail "$c" "want $r $want, got: $(tr '\n' '|' <<< "$out" | head -c 300)" || return 0 ;;
+        *) fail "$c" "want $r $want, got: $(tr '\n' '|' <<< "$out" | { head -c 300; cat > /dev/null; })" || return 0 ;;
     esac
 }
 
@@ -556,7 +556,7 @@ expect_all() {
     autolst "$@"
     out=$(python3 "$CHK" --rules $ALLR "${LARGS[@]}" 2>&1)
     if grep -q ': FAIL' <<< "$out" || [ "$(grep -c ': PASS' <<< "$out")" != "$(tr ',' '\n' <<< "$ALLR" | wc -l)" ]; then
-        fail "$c" "want C1..C6 PASS, got: $(grep -v ': PASS' <<< "$out" | tr '\n' '|' | head -c 400)" || return 0
+        fail "$c" "want C1..C6 PASS, got: $(grep -v ': PASS' <<< "$out" | tr '\n' '|' | { head -c 400; cat > /dev/null; })" || return 0
     fi
     N=$((N + 1)); echo "  case $c: C1..C6 PASS as required"
 }
@@ -567,10 +567,10 @@ expect_only() {
     autolst "$@"
     out=$(python3 "$CHK" --rules $ALLR --verbose "${LARGS[@]}" 2>&1)
     if ! grep -q "^$r: FAIL" <<< "$out" || ! grep -qE "$g" <<< "$out"; then
-        fail "$c" "want $r FAIL matching '$g', got: $(tr '\n' '|' <<< "$out" | head -c 400)" || return 0
+        fail "$c" "want $r FAIL matching '$g', got: $(tr '\n' '|' <<< "$out" | { head -c 400; cat > /dev/null; })" || return 0
     fi
     local others; others=$(grep ': FAIL' <<< "$out" | grep -v "^$r: FAIL")
-    [ -z "$others" ] || { fail "$c" "only $r may fail, also: $(tr '\n' '|' <<< "$others" | head -c 300)" || return 0; }
+    [ -z "$others" ] || { fail "$c" "only $r may fail, also: $(tr '\n' '|' <<< "$others" | { head -c 300; cat > /dev/null; })" || return 0; }
     N=$((N + 1)); echo "  case $c: $r FAIL as required, every other rule PASS"
 }
 if [ "$PART" = optc ]; then
@@ -1067,7 +1067,7 @@ out=$(python3 "$CHK" --rules C6 --verbose --arch x86_64 "$W/wine_jmp.obj" --list
 if grep -q '^C6: FAIL' <<< "$out" && grep -q 'C6 problem: b: wine rule at +0x5: ' <<< "$out" \
    && ! grep -q 'C6 problem: b: native rule at +0x5: ' <<< "$out"; then
     N=$((N + 1)); echo "  case wine_only_epilogue_jmp: at the jmp (+0x5) C6 fails under the Wine rule only, as required"
-else fail wine_only_epilogue_jmp "want a Wine-only C6 problem at +0x5, got: $(tr '\n' '|' <<< "$out" | head -c 400)"; fi
+else fail wine_only_epilogue_jmp "want a Wine-only C6 problem at +0x5, got: $(tr '\n' '|' <<< "$out" | { head -c 400; cat > /dev/null; })"; fi
 
 # SAVE_NONVOL before SET_FPREG (the shape spec section 4.2 gives the legacy
 # backend). wine-9.0 computes the establisher frame from the frame register
@@ -1104,7 +1104,7 @@ if [ "$(grep -c ': PASS' <<< "$out")" = 6 ] && grep -q '^C6: FAIL' <<< "$out" \
    && grep -q '^C3: FAIL' <<< "$out" && grep -q 's1: SAVE_NONVOL store at +0x6 comes before SET_FPREG' <<< "$out" \
    && [ "$(grep -c 'C6 problem' <<< "$out")" = 1 ] && grep -q 'C6 problem: s1: wine rule at +0xb: R12 restored' <<< "$out"; then
     N=$((N + 1)); echo "  case save_nonvol_before_set_fpreg: C3 FAIL (amended order, ruling (b)), C6 FAIL at exactly +0xb under the Wine rule (wine-9.0 frame rule), C1 C2 C3b C4 C4b C5 PASS"
-else fail save_nonvol_before_set_fpreg "got: $(tr '\n' '|' <<< "$out" | head -c 500)"; fi
+else fail save_nonvol_before_set_fpreg "got: $(tr '\n' '|' <<< "$out" | { head -c 500; cat > /dev/null; })"; fi
 
 # the legacy x64 prologue of ruling (b): the r12 save FOLLOWS SET_FPREG, as
 # [rsp+d] and as [rbp+d] -- every rule passes, C6 under both rule sets
@@ -1161,7 +1161,7 @@ out=$(python3 "$CHK" --rules C3 --arch x86_64 "$W/alloc_after_fp.obj" --listing 
 case "$out" in
     "C3: FAIL s3: prologue instruction at +0x4 (sub) follows SET_FPREG and is not a SAVE_NONVOL store"*)
         N=$((N + 1)); echo "  case neg_c3_alloc_after_set_fpreg: C3 FAIL as required" ;;
-    *) fail neg_c3_alloc_after_set_fpreg "got: $(tr '\n' '|' <<< "$out" | head -c 300)" ;;
+    *) fail neg_c3_alloc_after_set_fpreg "got: $(tr '\n' '|' <<< "$out" | { head -c 300; cat > /dev/null; })" ;;
 esac
 
 # alignment (phase-2 review, M2): a frame that CALLS must keep RSP 16-aligned
@@ -1288,9 +1288,9 @@ else fail escape_hatch_needs_oracle "rc=$rc: $out"; fi
 out=$(python3 "$CHK" --rules C6 --verbose --arch x86_64 "$OR/nest8_uw.exe" --listing "$OR/nest8_uw.asm" --oracle --code-end 32c 2>&1)
 if grep -q '^C6: FAIL' <<< "$out" && grep -q 'C6 problem: f2: native rule at +0x98: ' <<< "$out"; then
     N=$((N + 1)); echo "  case proto_static_rsp_nest8_uw: C6 FAIL, incl. f2+0x98 (= +0x11a9, the RetAddr-0x10 frame cdb measured)"
-else fail proto_static_rsp_nest8_uw "want C6 FAIL at f2+0x98, got: $(grep -v problem <<< "$out" | tr '\n' '|' | head -c 300)"; fi
+else fail proto_static_rsp_nest8_uw "want C6 FAIL at f2+0x98, got: $(grep -v problem <<< "$out" | tr '\n' '|' | { head -c 300; cat > /dev/null; })"; fi
 out=$(python3 "$CHK" --rules C3,C4,C4b,C5,C6 --arch x86_64 "$OR/nest8_fp.exe" --listing "$OR/nest8_fp.asm" --oracle --code-end 33f --functions f3,f2 2>&1)
 if [ "$(grep -c ': PASS (restricted to 2 functions by --functions (--oracle)' <<< "$out")" = 5 ]; then
     N=$((N + 1)); echo "  case proto_frame_pointer_nest8_fp: C3..C6 PASS, each saying it was restricted to f3 and f2 (main is split by the prototype's pre-prologue argv block)"
-else fail proto_frame_pointer_nest8_fp "got: $(tr '\n' '|' <<< "$out" | head -c 400)"; fi
+else fail proto_frame_pointer_nest8_fp "got: $(tr '\n' '|' <<< "$out" | { head -c 400; cat > /dev/null; })"; fi
 echo "selftest: $N cases behaved"
