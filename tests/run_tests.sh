@@ -47249,6 +47249,69 @@ if pl_mut threads_win_self_no_tlsset_mutant_red_wine notls std/thread.kr '    if
     if [ "$PL_RC" = 4 ]; then t10_ok threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: status 4 (a worker's thr_self is not its handle)"
     else t10_bad threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: $(pl_why), want status 4"; fi
 fi
+# #615 rows: thr_self reads the TLS slot from the TEB (_kr_thr_win_tls_get), not through TlsGetValue, which sets the
+# last error to 0. lasterr: CloseHandle(0) fails with ERROR_INVALID_HANDLE (6; probed on Wine, and checked natively),
+# thr_self, GetLastError still 6. Its mutant puts the TlsGetValue call back (status 5). expansion: 64 TLS indices
+# taken first, so KR's index is >= 64 and thr_self reads TlsExpansionSlots (TEB +0x1780); the program exits 6 when
+# the index is < 64, so the row cannot pass on the TlsSlots path. Its mutants are the likely mistakes: no split at
+# 64 (TlsSlots read for every index), no `- 64`, and the expansion path answering the main TCB.
+pl_run threads_win_self_lasterr_wine w32_self_lasterr 42 'lasterr=6' 20 \
+    "CloseHandle(0) set the last error to 6; thr_self left it at 6"
+if pl_mut threads_win_self_lasterr_tlsget_mutant_red_wine tlsget std/thread.kr 'r = _kr_thr_win_tls_get(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' 'r = _kr_w32_TlsGetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' w32_self_lasterr 20; then
+    if [ "$PL_RC" = 5 ]; then t10_ok threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: status 5 (the last error became 0), which threads_win_self_lasterr_wine rejects"
+    else t10_bad threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: $(pl_why), want status 5"; fi
+fi
+# Status 42 is reached only after `expansion=ok`; the line required here is the index, so a run whose index is
+# below 64 (exit 6) or missing fails twice over.
+pl_run threads_win_self_expansion_wine w32_self_expansion 42 'idx=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})' 20 \
+    "64 TLS indices taken first: KR's index >= 64; thr_self = the main TCB in main and each worker's handle"
+# pl_exp_mut ROW NAME OLD NEW TEXT: an expansion mutant; any status but 42 is the red it must give.
+pl_exp_mut() {
+    if pl_mut "$1" "$2" std/thread.kr "$3" "$4" w32_self_expansion 20; then
+        if [ "$PL_RC" != 42 ]; then t10_ok "$1" "$5: $(pl_why), which threads_win_self_expansion_wine rejects"
+        else t10_bad "$1" "$5: still status 42 ($(pl_why))"; fi
+    fi
+}
+pl_exp_mut threads_win_self_expansion_nosplit_mutant_red_wine nosplit 'if idx < 64 { return load64(teb + 0x1480 + idx * 8) }' 'if idx < 2000 { return load64(teb + 0x1480 + idx * 8) }' "no split at 64: TlsSlots read for every index"
+pl_exp_mut threads_win_self_expansion_nominus64_mutant_red_wine nominus64 'return load64(e + (idx - 64) * 8)' 'return load64(e + idx * 8)' "the expansion slot read without - 64"
+pl_exp_mut threads_win_self_expansion_tcb_mutant_red_wine tcb 'return load64(e + (idx - 64) * 8)' 'return (_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0' "the expansion path answering the main TCB"
+# The TEB read's shape on both arches (#615; arm64 has no Windows runner, so this is its only coverage -- the
+# arm64 path is never executed). A PE image has no function symbols, so the whole .text is read: x64
+# `mov rax, gs:[0x30]` (65 48 8b 04 25 30 00 00 00) and the 0x1480 / 0x1780 offsets; arm64 `mov x0, x18`
+# (aa1203e0) and #0x1480 / #0x1780; and on both, no call through TlsGetValue's IAT slot (thr_self was its only
+# caller), decoded by tests/helpers/win_iat_call_count.py.
+TOTAL=$((TOTAL + 1))
+TEB_WHY=""; TEB_NOTE=""
+if ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row threads_teb_read_disasm_615 "llvm-objdump not installed (the row disassembles both arches' .text)"
+else
+for _ta in x86_64 arm64; do
+    rm -f "$PL_D/teb_$_ta.exe"
+    if ! krc_raw --arch=$_ta --target=windows --emit=pe "$DIR/threads/w32_self.kr" -o "$PL_D/teb_$_ta.exe" > "$PL_D/err" 2>&1; then
+        TEB_WHY="$TEB_WHY $_ta: build failed ($(pl_berr));"; continue
+    fi
+    _td="$(llvm-objdump -d "$PL_D/teb_$_ta.exe" 2>/dev/null)"
+    if [ $_ta = x86_64 ]; then
+        printf '%s\n' "$_td" | grep -q '65 48 8b 04 25 30 00 00 00' || TEB_WHY="$TEB_WHY x86_64: no mov rax, gs:[0x30];"
+        # an immediate or a displacement only: `<.text+0x1480>` jump labels must not count
+        printf '%s\n' "$_td" | grep -qE '\$0x1480\b|[[:space:],]0x1480\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1480 operand;"
+        printf '%s\n' "$_td" | grep -qE '\$0x1780\b|[[:space:],]0x1780\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1780 operand;"
+    else
+        printf '%s\n' "$_td" | grep -q 'aa1203e0' || TEB_WHY="$TEB_WHY arm64: no mov x0, x18 (aa1203e0);"
+        printf '%s\n' "$_td" | grep -q '#0x1480' || TEB_WHY="$TEB_WHY arm64: no #0x1480;"
+        printf '%s\n' "$_td" | grep -q '#0x1780' || TEB_WHY="$TEB_WHY arm64: no #0x1780;"
+    fi
+    _tc="$(python3 -B -I "$DIR/helpers/win_iat_call_count.py" --arch $_ta "$PL_D/teb_$_ta.exe" TlsGetValue 2>&1)"
+    case "$_tc" in
+        "imported=0 calls=0") TEB_NOTE="$TEB_NOTE $_ta: TlsGetValue not imported;" ;;
+        "imported=1 calls=0") ;;
+        *) TEB_WHY="$TEB_WHY $_ta: TlsGetValue still called ($_tc);" ;;
+    esac
+    rm -f "$PL_D/teb_$_ta.exe"
+done
+if [ -z "$TEB_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_teb_read_disasm_615: PASS (x64 gs:[0x30], arm64 x18, +0x1480/+0x1780, no TlsGetValue call;${TEB_NOTE:- TlsGetValue imported but uncalled})"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_teb_read_disasm_615 ($TEB_WHY )"; fi
+fi
 # Rows 17-18: no TLS index (all taken first) -> provider W stays off, every answer is today's no-provider one, and
 # the encoded index reads 0 (a declared guard: green before provider W too). Its proof: thr_init storing the raw
 # TlsAlloc result (0xFFFFFFFF, not 0) turns the provider on, and thr_spawn starts a thread.

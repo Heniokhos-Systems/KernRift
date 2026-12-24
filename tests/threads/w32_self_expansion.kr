@@ -1,0 +1,53 @@
+// #615 row threads_win_self_expansion_wine (and its mutants): with 64 TLS
+// indices taken before any std/thread.kr call, thr_init's index is >= 64, so
+// thr_self reads TlsExpansionSlots (TEB +0x1780), not TlsSlots (+0x1480).
+// Prints `idx=<decoded index>`; then, as w32_self.kr, thr_self is the main TCB
+// in main and each worker's handle in 4 workers. Prints `expansion=ok`, exit 42.
+// 2 = a spawn returned 0; 3 = main's thr_self is not the main TCB; 4 = a
+// worker's thr_self is not its handle; 6 = the index is < 64 (the row would
+// not test the expansion path); 8 = a TlsAlloc failed before 64.
+import "../../std/thread.kr"
+
+static u64[4] seen
+
+fn body(u64 i) -> u64 {
+    store64(seen + i * 8, thr_self())
+    return 0
+}
+
+fn main() {
+    if get_target_os() == 2 {
+        u64 k = 0
+        while k < 64 {
+            if (_kr_w32_TlsAlloc() & 0xFFFFFFFF) == 0xFFFFFFFF { exit(8) }
+            k = k + 1
+        }
+        u64 m0 = thr_self()
+        u64 idx = _kr_thr_win_idx_dec(_kr_thr_win_idx())
+        print_str("idx=")
+        println(idx)
+        if idx < 64 { exit(6) }
+        if m0 != ((_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0) { exit(3) }
+        u64[4] hs
+        u64 i = 0
+        while i < 4 {
+            hs[i] = thr_spawn(fn_addr("body"), i, 0, 0)
+            if hs[i] == 0 { exit(2) }
+            i = i + 1
+        }
+        i = 0
+        while i < 4 {
+            thr_join(hs[i])
+            i = i + 1
+        }
+        i = 0
+        while i < 4 {
+            if load64(seen + i * 8) != hs[i] { exit(4) }
+            i = i + 1
+        }
+        if thr_self() != m0 { exit(3) }
+        println_str("expansion=ok")
+        exit(42)
+    }
+    exit(1)
+}

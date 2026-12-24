@@ -216,3 +216,6 @@ _kr_thr_win_start
 _kr_thr_win_target
 strip_win_arms
 win_entry_shape
+# #615: the TEB-read helper named in a comment, and its IAT call counter (tests/helpers/win_iat_call_count.py)
+_kr_thr_win_tls_get
+win_iat_call_count
