@@ -53,7 +53,7 @@ def main(argv):
     wd, krc_cmd = argv[2], argv[3]
     os.makedirs(wd, exist_ok=True)
     if not strings:
-        print('x86_asm_reference: no strings in %s' % argv[1])
+        print('x86_asm_llvm_twin: no strings in %s' % argv[1])
         return 2
     bad = 0
     for s in strings:

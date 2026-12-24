@@ -1217,6 +1217,26 @@ fn write_x86_reg64(uint64 fd, uint64 r) {
     }
 }
 
+// x86_64 8-bit register name under a REX prefix (0..15): al cl dl bl spl
+// bpl sil dil r8b..r15b (with REX, codes 4-7 are never ah..bh).
+fn write_x86_reg8_rex(uint64 fd, uint64 r) {
+    uint8[4] rb
+    if r == 0 { write(fd, "al", 2) }
+    else if r == 1 { write(fd, "cl", 2) }
+    else if r == 2 { write(fd, "dl", 2) }
+    else if r == 3 { write(fd, "bl", 2) }
+    else if r == 4 { write(fd, "spl", 3) }
+    else if r == 5 { write(fd, "bpl", 3) }
+    else if r == 6 { write(fd, "sil", 3) }
+    else if r == 7 { write(fd, "dil", 3) }
+    else {
+        write(fd, "r", 1)
+        uint64 rl = fmt_uint(rb, r)
+        write(fd, rb, rl)
+        write(fd, "b", 1)
+    }
+}
+
 // Decode and print an x86_64 memory operand from a ModR/M byte.
 // `bp_modrm` points to the ModR/M byte; SIB/disp bytes follow.
 // `rex_xb` carries two REX bits: bit 0 is REX.B (the r/m or SIB base
@@ -2030,6 +2050,17 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 else if wi == 0xD503205F { write(fd, "wfe", 3) }
                 else if wi == 0xD503209F { write(fd, "sev", 3) }
                 else if wi == 0xD503203F { write(fd, "yield", 5) }
+                // CRC32C (asm_a64_crc32c): crc32cb wD, wN, wM (sf=0, sz=00) and
+                // crc32cx wD, wN, xM (sf=1, sz=11). crc32b/crc32x (the IEEE
+                // polynomial, bit 12 clear) are not these and stay unnamed.
+                else if (wi & 0xFFE0FC00) == 0x1AC05000 || (wi & 0xFFE0FC00) == 0x9AC05C00 {
+                    if (wi & 0x80000000) != 0 { write(fd, "crc32cx ", 8) } else { write(fd, "crc32cb ", 8) }
+                    write_a64_wreg(fd, rd)
+                    write(fd, ", ", 2)
+                    write_a64_wreg(fd, rn)
+                    write(fd, ", ", 2)
+                    if (wi & 0x80000000) != 0 { write_a64_xzr(fd, rm) } else { write_a64_wreg(fd, rm) }
+                }
                 else if wi == 0xD5033FDF { write(fd, "isb", 3) }
                 else if wi == 0xD5033BBF { write(fd, "dmb ish", 7) }
                 else if wi == 0xD5033B9F { write(fd, "dsb ish", 7) }
@@ -2573,6 +2604,26 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     write_hex8(fd, b0)
                     write(fd, "                 ret", 20)
                     pos = pos + 1
+                } else if b0 == 0xF2 && pos + 6 <= fn_end && (x86_lb(bp + 1) & 0xF8) == 0x48 && x86_lb(bp + 2) == 0x0F && x86_lb(bp + 3) == 0x38 && (x86_lb(bp + 4) & 0xFE) == 0xF0 && (x86_lb(bp + 5) & 0xC0) == 0xC0 {
+                    // CRC32C (asm_x86_crc32): crc32 r64, r8 (F2 REX.W 0F 38 F0 /r)
+                    // and crc32 r64, r64 (F1), register operands only -- the two
+                    // forms the inline assembler emits. A byte source with REX
+                    // names spl/bpl/sil/dil, never ah..bh.
+                    uint64 cr_i = 0
+                    while cr_i < 6 {
+                        write_hex8(fd, x86_lb(bp + cr_i))
+                        if cr_i < 5 { write(fd, " ", 1) }
+                        cr_i = cr_i + 1
+                    }
+                    uint64 cr_rex = x86_lb(bp + 1)
+                    uint64 cr_m = x86_lb(bp + 5)
+                    write(fd, "  crc32 ", 8)
+                    write_x86_reg64(fd, ((cr_m >> 3) & 7) | (((cr_rex >> 2) & 1) << 3))
+                    write(fd, ", ", 2)
+                    uint64 cr_src = (cr_m & 7) | ((cr_rex & 1) << 3)
+                    if x86_lb(bp + 4) == 0xF1 { write_x86_reg64(fd, cr_src) }
+                    else { write_x86_reg8_rex(fd, cr_src) }
+                    pos = pos + 6
                 } else if vex_len != 0 && x86_insn_kind != 0 && pos + vex_len <= fn_end {
                     // VEX (C4/C5), EVEX (62), XOP (8F map 8-A): not decoded,
                     // but the line holds exactly the instruction's bytes, so

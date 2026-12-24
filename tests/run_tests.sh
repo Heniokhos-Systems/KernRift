@@ -32355,8 +32355,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5519 and arm64 through the one at
-# src/main.kr:5534 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5570 and arm64 through the one at
+# src/main.kr:5585 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -40649,6 +40649,48 @@ for CRC_P in "x86_64|x86" "arm64|a64"; do
     if [ "$CRC_RC" = 42 ]; then PASS=$((PASS + 1)); echo "  $CRC_N: PASS (CRC32C(\"123456789\") == 0xE3069283, IR and --legacy)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $CRC_N (${CRC_M:-IR}: exit $CRC_RC, want 42; $(head -1 $CRC_D/run.out | cut -c1-160))"; fi
 done
+# crc32_listing_names_forms: --emit=asm names both x86 forms (crc32 r64, r8 with the REX byte names
+# spl/bpl/sil/dil and r8b-r15b; crc32 r64, r64) and arm64 crc32cb / crc32cx (wzr/xzr for register 31),
+# bytes and text pinned, IR and --legacy. crc32x (the IEEE polynomial, bit 12 clear), written as raw
+# hex, stays an unnamed word.
+cat > $CRC_D/lst_x86.kr <<'CRCLST'
+fn main() {
+    asm { "crc32 rax, rcx"; "crc32 rax, cl"; "crc32 r15, r12b"; "crc32 r9, r10"; "crc32 rsp, spl"; "crc32 rdi, dil"; "crc32 r8, bpl"; "crc32 rbx, sil" }
+    exit(0)
+}
+CRCLST
+cat > $CRC_D/lst_a64.kr <<'CRCLST'
+fn main() {
+    asm { "crc32cb w0, w1, w2"; "crc32cx w2, wzr, x0"; "crc32cb wzr, w30, wzr"; "crc32cx w30, w29, x30"; "0x9AC04C00" }
+    exit(0)
+}
+CRCLST
+cat > $CRC_D/lst_want.txt <<'CRCLST'
+f2 48 0f 38 f1 c1  crc32 rax, rcx
+f2 48 0f 38 f0 c1  crc32 rax, cl
+f2 4d 0f 38 f0 fc  crc32 r15, r12b
+f2 4d 0f 38 f1 ca  crc32 r9, r10
+f2 48 0f 38 f0 e4  crc32 rsp, spl
+f2 48 0f 38 f0 ff  crc32 rdi, dil
+f2 4c 0f 38 f0 c5  crc32 r8, bpl
+f2 48 0f 38 f0 de  crc32 rbx, sil
+1ac25020  crc32cb w0, w1, w2
+9ac05fe2  crc32cx w2, wzr, x0
+1adf53df  crc32cb wzr, w30, wzr
+9ade5fbe  crc32cx w30, w29, x30
+9ac04c00
+CRCLST
+TOTAL=$((TOTAL + 1))
+crc_lw=""
+for CRC_M in "" "--legacy"; do
+    rm -f $CRC_D/lst_x86.s $CRC_D/lst_a64.s
+    $KRC --arch=x86_64 --target=linux $CRC_M --emit=asm $CRC_D/lst_x86.kr -o $CRC_D/lst_x86.s > /dev/null 2>&1
+    $KRC --arch=arm64 --target=linux $CRC_M --emit=asm $CRC_D/lst_a64.kr -o $CRC_D/lst_a64.s > /dev/null 2>&1
+    { grep ' f2 ' $CRC_D/lst_x86.s 2> /dev/null; grep -A4 ': 1ac25020' $CRC_D/lst_a64.s 2> /dev/null; } | sed 's/^ *[0-9a-f]*: //; s/ *$//' > $CRC_D/lst_got.txt
+    cmp -s $CRC_D/lst_got.txt $CRC_D/lst_want.txt || crc_lw="$crc_lw ${CRC_M:-IR}: $(diff $CRC_D/lst_want.txt $CRC_D/lst_got.txt | grep '^[<>]' | head -2 | tr '\n' ' ');"
+done
+if [ -z "$crc_lw" ]; then PASS=$((PASS + 1)); echo "  crc32_listing_names_forms: PASS (8 x86 and 4 arm64 crc32 lines named, crc32x raw word unnamed, IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "FAIL: crc32_listing_names_forms ($(cut -c1-400 <<< "$crc_lw"))"; fi
 rm -rf "$CRC_D"
 
 # std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
