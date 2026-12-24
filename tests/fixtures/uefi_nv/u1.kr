@@ -7,10 +7,13 @@
 //   3 handler fn_addr only in a constant-pruned arm        -> not a boundary (main calls it directly)
 //   4 helper  never named by fn_addr                       -> not a boundary
 //   5 cb7     fn_addr target reading its 7th argument      -> boundary: the stack-argument load is base's + 0x10
+//                                                             + the xmm save area
 //   6 tw7     cb7's twin, called directly only             -> not a boundary: the same load as base
+//   7 fl      fn_addr target with no call and eight live   -> boundary that calls nothing: it saves only the xmm6-15
+//             f64 values (xmm homes past xmm6, xmm8+ too)     homes it uses (every other boundary calls: all ten)
 //   - dead    not emitted
-//   7 main    the entry firmware calls, reading its 5th    -> boundary: the Win64 stack-argument load (the other
-//             (Win64 stack) parameter                         offset formula) is base's + 0x10
+//   8 main    the entry firmware calls, reading its 5th    -> boundary: the Win64 stack-argument load (the other
+//             (Win64 stack) parameter                         offset formula) is base's + 0x10 + the save area
 static uint64 g_zero = 0
 static uint64 u1_sink = 0
 fn cb(u64 n) -> u64 {
@@ -45,8 +48,31 @@ fn tw7(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g) -> u64 {
     if g == 0 { return a ^ b ^ c ^ d ^ e ^ f }
     return tw7(a, b, c, d, e, f, g - 1) * g
 }
+fn fl(u64 n) -> u64 {
+    f64 a = 1.5
+    f64 b = 2.25
+    f64 c = 3.125
+    f64 d = 4.0625
+    f64 e = 5.03125
+    f64 f = 6.015625
+    f64 g = 7.0078125
+    f64 h = 8.00390625
+    u64 i = 0
+    while i < n {
+        a = a + b * c
+        b = b + c * d
+        c = c + d * e
+        d = d + e * f
+        e = e + f * g
+        f = f + g * h
+        g = g + h * a
+        h = h + a * b
+        i = i + 1
+    }
+    return f64_to_int(a + b + c + d + e + f + g + h)
+}
 fn main(uint64 image_handle, uint64 system_table, uint64 p3, uint64 p4, uint64 p5) -> uint64 {
-    u64 p = fn_addr("cb") + fn_addr("cb7")
+    u64 p = fn_addr("cb") + fn_addr("cb7") + fn_addr("fl")
     if g_zero != 0 { p = p + fn_addr("rt") }
     if get_target_os() == 2 { p = p + fn_addr("handler") }
     u1_sink = p + dtgt(image_handle & 3) + handler(system_table & 3) + helper(5) + rt(2)

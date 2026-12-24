@@ -16327,25 +16327,27 @@ fi
 rm -f "$U7_T"
 
 # uefi_nv_listing_x64 (#160 row U1): under --emit=uefi the functions a Win64
-# caller can enter -- the entry and the fn_addr targets -- keep rsi and rdi:
-# `push rsi; push rdi` after every other callee-saved push but rbp (after r15,
-# before rbp: rt's asm block makes it push them all) and the pops mirrored
-# right before its ret. tests/fixtures/uefi_nv/u1.kr: functions 0 cb (fn_addr
-# target), 1 rt (fn_addr behind a run-time test), 5 main (the entry) are
-# boundaries; 2 dtgt (fn_addr only in a DCE-dead function), 3 handler (fn_addr
-# only in a constant-pruned `get_target_os() == 2` arm) and 4 helper are not.
-# 5 cb7 (an fn_addr target) and 7 main read a STACK argument -- cb7 its 7th
-# (the SysV-internal offset formula), main its 5th (the Win64 one, the UEFI
-# entry): their two extra pushes move every incoming-argument load 0x10 up, so
-# each such load (an rsp displacement at or above base's frame + pushes + the
-# return address) must be base's + 0x10; 6 tw7, cb7's twin that no fn_addr
-# names, must keep base's.
+# caller can enter -- the entry and the fn_addr targets -- keep the Microsoft
+# x64 ABI's nonvolatiles that KernRift code treats as volatile: rsi and rdi
+# (`push rsi; push rdi` after every other callee-saved push but rbp, popped in
+# mirror before the ret) and xmm6-15 (movaps to a 16-aligned save area at the
+# top of the frame right after `sub rsp`, back before `add rsp`; all ten when
+# the function calls, else the ones it uses). tests/fixtures/uefi_nv/u1.kr:
+# boundaries 0 cb, 1 rt (fn_addr behind a run-time test; its asm block makes
+# it push every callee-saved register), 5 cb7 (reads its 7th, stack,
+# argument), 7 fl (calls nothing: only its xmm homes), 8 main (the entry, reads
+# its 5th, Win64 stack, parameter); not boundaries 2 dtgt (fn_addr only in a
+# DCE-dead function), 3 handler (fn_addr only in a constant-pruned
+# `get_target_os() == 2` arm), 4 helper and 6 tw7 (cb7's twin).
 # A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
-# order) and prints their frames and their instructions modulo displacements
-# (--norm); tests/fixtures/uefi_nv/u1_base_norm.txt holds the base compiler's
-# (b89c3ebc; like U5's pins, always regenerated from the BASE compiler, never
-# this branch's). The non-boundaries must match it exactly; a boundary must
-# match it once its rsi/rdi pushes and pops are taken out.
+# order) and prints their frames and instructions modulo displacements
+# (--norm), and tests/helpers/uefi_u1_check.py judges them against
+# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (b89c3ebc; like
+# U5's pins, always regenerated from the BASE compiler, never this branch's):
+# non-boundaries equal to it; boundaries equal to it once the saves are taken
+# out, with every incoming stack-argument load moved by exactly the two pushes
+# plus the frame growth (both offset formulas: cb7's SysV-internal one and
+# main's Win64 one).
 TOTAL=$((TOTAL + 1))
 if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
     skip_row uefi_nv_listing_x64 "needs python3 and an x86-capable objdump"
@@ -16355,75 +16357,9 @@ else
         FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: compile"
     else
         python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --frames --norm "$U1_B" > "$SUITE_TMP/u1_$$.txt" 2>&1
-        U1_WHY=$(python3 -I - "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" <<'U1_PYEOF' 2>&1
-import re, sys
-out = open(sys.argv[2]).read().split('\n')
-pin = {}
-for l in open(sys.argv[1]):
-    if l.startswith('#') or not l.strip():
-        continue
-    i, t = l.rstrip('\n').split(' ', 1)
-    pin.setdefault(int(i), []).append(t)
-fns = [l.split()[0] for l in out if re.match(r'0x[0-9a-f]+ (fn|naked) ', l)]
-summ = [l for l in out if l.startswith('uefi_fnchk: ')]
-why = []
-NF, BND, ARGS = 8, [0, 1, 5, 7], (5, 6, 7)
-if len(fns) != NF or not summ or 'verdict=ok' not in summ[0]:
-    print('uefi_fnchk.py: %d functions, want %d: %s' % (len(fns), NF, (summ or out[-1:])[0][:200])); sys.exit()
-idx = {r: n for n, r in enumerate(fns)}
-bnd = [idx[r] for r in re.search(r'boundaries=(\S+)', summ[0]).group(1).split(',') if r in idx]
-if bnd != BND:
-    why.append('boundaries (rsi/rdi pushed) are functions %s, want %s (cb, rt, cb7, main)' % (bnd or 'none', BND))
-frames, norm = {}, {}
-for l in out:
-    m = re.match(r'frame (0x[0-9a-f]+) push=(\S+) pop=(\S+) last=(\S+)', l)
-    if m:
-        frames[idx[m.group(1)]] = (m.group(2).split(','), m.group(3).split(','), m.group(4))
-    m = re.match(r'norm (0x[0-9a-f]+) (.*)', l)
-    if m:
-        norm.setdefault(idx[m.group(1)], []).append(m.group(2))
-SIDI = {'push %rsi', 'push %rdi', 'pop %rdi', 'pop %rsi'}
-def stack_args(lines, shift):
-    """base's listing with every incoming stack-argument load (rsp displacement >= frame + pushes + 8) moved by shift;
-    and how many there are"""
-    npush = 0
-    while npush < len(lines) and lines[npush].startswith('push '):
-        npush += 1
-    m = re.match(r'sub \$0x([0-9a-f]+),%rsp$', lines[npush] if npush < len(lines) else '')
-    top = (int(m.group(1), 16) if m else 0) + 8 * npush + 8
-    res, k = [], 0
-    for t in lines:
-        d = re.search(r'(?<![\w$])0x([0-9a-f]+)\(%rsp\)', t)
-        if d and int(d.group(1), 16) >= top:
-            t = t[:d.start()] + '0x%x(%%rsp)' % (int(d.group(1), 16) + shift) + t[d.end():]
-            k += 1
-        res.append(t)
-    return res, k
-for n in range(NF):
-    push, pop, last = frames.get(n, ([], [], ''))
-    if n in BND:
-        if not re.fullmatch(r'(rbx,)?(r12,)?(r13,)?(r14,)?(r15,)?rsi,rdi(,rbp)?', ','.join(push)):
-            why.append('function %d pushes %s: want rsi, rdi after every callee-saved push but rbp' % (n, ','.join(push)))
-        if pop != push[::-1] or last != 'ret':
-            why.append('function %d pops %s then %s: want %s then ret' % (n, ','.join(pop), last, ','.join(push[::-1])))
-        got = [t for t in norm.get(n, []) if t not in SIDI]
-        want, nargs = stack_args(pin.get(n, []), 0x10)
-    else:
-        if 'rsi' in push or 'rdi' in push or 'rsi' in pop or 'rdi' in pop:
-            why.append('function %d is not a boundary but pushes %s / pops %s' % (n, ','.join(push), ','.join(pop)))
-        got = norm.get(n, [])
-        want, nargs = stack_args(pin.get(n, []), 0)
-    if n in ARGS and nargs == 0:
-        why.append('function %d reads no stack argument in the base listing: the fixture no longer tests the offsets' % n)
-    if got != want:
-        k = next((k for k in range(max(len(got), len(want))) if got[k:k + 1] != want[k:k + 1]), 0)
-        why.append('function %d differs from the base compiler\'s modulo displacements%s at instruction %d: %s, want %s'
-                   % (n, ' (rsi/rdi aside, stack arguments +0x10)' if n in BND else '', k, got[k:k + 1], want[k:k + 1]))
-print(' | '.join(why))
-U1_PYEOF
-)
+        U1_WHY=$(python3 -I "$DIR/helpers/uefi_u1_check.py" "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" 2>&1)
         if [ -z "$U1_WHY" ]; then
-            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi kept by the entry and the three fn_addr targets, after r15 and before rbp, stack arguments 0x10 up; the dead-site, pruned-arm, plain and twin functions as base)"
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi and xmm6-15 kept by the entry and the four fn_addr targets; stack arguments moved by the pushes and the save area; the dead-site, pruned-arm, plain and twin functions as base)"
         else
             FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-2000)"
         fi
