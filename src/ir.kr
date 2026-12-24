@@ -18768,13 +18768,13 @@ fn ir_bnd_xmm_check(uint64 push_count, uint64 frame_size) {
 }
 
 // movaps [rsp+off], xmmN (0F 29 /r) or movaps xmmN, [rsp+off] (0F 28 /r);
-// REX.R (44) for xmm8-15; [rsp] needs the SIB byte 24.
+// REX.R (44) for xmm8-15; [rsp] needs the SIB byte 24; disp8 or disp32 only.
 fn ir_bnd_movaps(uint64 opc, uint64 r, uint64 off) {
     if r >= 8 { emit_byte(0x44) }
     emit_byte(0x0F)
     emit_byte(opc)
     uint64 md = 0x80
-    if off == 0 { md = 0 } else if off < 128 { md = 0x40 }
+    if off < 128 { md = 0x40 }                // [rsp+0] too: disp8 00, no mod-00 form
     emit_byte(md | ((r & 7) << 3) | 4)
     emit_byte(0x24)
     if md == 0x40 { emit_byte(off) }
