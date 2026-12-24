@@ -1,4 +1,4 @@
-# #160 U1 (uefi_nv_listing_x64): u1.kr built --emit=uefi --arch=x86_64 --target=none by the BASE compiler (b89c3ebc,
+# #160 U1 (uefi_nv_listing_x64): u1.kr built --emit=uefi --arch=x86_64 --target=none by the BASE compiler (d107c7b9,
 # build/krc2 sha256 fdee770a...), as uefi_fnchk.py --norm prints it: `<function index> <instruction>`, branch targets
 # and rip-relative displacements replaced. Always regenerated from the base compiler (task 1.0's BASE_KRC), never
 # from the #160 branch's: after a rebase, from the new base's BASE_KRC in the rebase's re-run, naming it here.

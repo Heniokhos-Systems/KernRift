@@ -1,5 +1,5 @@
 # #160 U5 (uefi_nv_image_unchanged): sha256 of nv_ctl.kr built --arch=x86_64 --target=none by the base compiler
-# (b89c3ebc, build/krc2 sha256 fdee770a...). The pins are always the output of the BASE compiler (task 1.0's BASE_KRC
+# (d107c7b9, build/krc2 sha256 fdee770a...). The pins are always the output of the BASE compiler (task 1.0's BASE_KRC
 # for the current gate base), never of the #160 branch's compiler: after a rebase, regenerate them from the new base's
 # BASE_KRC in the rebase's re-run and name that compiler's commit and sha256 here.
 image cd07fe8567b099bc1a01a62c88c3f62a4d127e2a698f0c37a6a873b6ee156702

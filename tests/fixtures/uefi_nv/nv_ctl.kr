@@ -2,7 +2,7 @@
 // an entry that writes rsi/rdi (memcpy) and calls, an fn_addr target with memcpy, one with six simultaneous f64
 // homes, one with no float code calling an f64-heavy internal function -- built --emit=image and --emit=arx, which
 // are not boundary contexts (emit modes 8 and 10), so their bytes must stay those of the base compiler (pinned in
-// u5_sha256.txt, measured with b89c3ebc's compiler; a change that moves them regenerates the pins with its reason).
+// u5_sha256.txt, measured with the base compiler, d107c7b9's; a change that moves them regenerates the pins with its reason).
 static u8[64] nv_a
 static u8[64] nv_b
 static uint64 nv_sink = 0

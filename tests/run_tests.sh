@@ -16255,7 +16255,7 @@ fi
 # uefi_nv_image_unchanged (#160 row U5, control): --emit=image and --emit=arx
 # (emit modes 8 and 10) are not boundary contexts, so a source with every
 # boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
-# base compiler (b89c3ebc) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
+# base compiler (d107c7b9) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
 # them. The pins are always the BASE compiler's output (task 1.0's BASE_KRC),
 # never this branch's: after a rebase they are regenerated from the new base's
 # BASE_KRC, or a #160 change leaking into image/arx output would be pinned.
@@ -16308,7 +16308,7 @@ fi
 # non-literal fn_addr argument, an unresolved name in a constant-pruned arm and
 # one in a DCE-dead function give, under --emit=uefi and under
 # --target=linux, exactly the exit status and stderr the base compiler
-# (b89c3ebc) gave: tests/fixtures/uefi_nv/u7_expected.txt.
+# (d107c7b9) gave: tests/fixtures/uefi_nv/u7_expected.txt.
 TOTAL=$((TOTAL + 1))
 U7_T="$SUITE_TMP/u7_$$.txt"; : > "$U7_T"
 for U7_S in unresolved nonliteral pruned dead; do
@@ -16342,7 +16342,7 @@ rm -f "$U7_T"
 # A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
 # order) and prints their frames and instructions modulo displacements
 # (--norm), and tests/helpers/uefi_u1_check.py judges them against
-# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (b89c3ebc; like
+# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (d107c7b9; like
 # U5's pins, always regenerated from the BASE compiler, never this branch's):
 # non-boundaries equal to it; boundaries equal to it once the saves are taken
 # out, with every incoming stack-argument load moved by exactly the two pushes
