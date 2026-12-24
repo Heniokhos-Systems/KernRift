@@ -75,13 +75,15 @@ def text_section(d):
 
 
 def disassemble(objdump, path, va0, va1):
-    r = subprocess.run([objdump, '-D', '-b', 'binary', '-m', 'i386:x86-64',
+    # --insn-width=15: objdump otherwise wraps an instruction longer than 7 bytes (a REX movaps with a disp32 is 9)
+    # onto a continuation line with no mnemonic, which would read as a bogus empty instruction at a false address
+    r = subprocess.run([objdump, '-D', '-b', 'binary', '-m', 'i386:x86-64', '--insn-width=15',
                         '--start-address=0x%x' % va0, '--stop-address=0x%x' % va1, path],
                        capture_output=True, text=True)
     ins = []
     for line in r.stdout.split('\n'):
         m = re.match(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)$', line)
-        if m:
+        if m and m.group(3).strip():
             ins.append((int(m.group(1), 16), m.group(3).strip()))
     if not ins:
         raise FormatError('%s produced no disassembly (rc %d): %s' % (objdump, r.returncode, r.stderr.strip()[:200]))

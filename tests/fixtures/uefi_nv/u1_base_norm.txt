@@ -127,7 +127,6 @@
 5 mov %r9,%rax
 5 mov %rax,0x28(%rsp)
 5 mov 0xd0(%rsp),%rbx
-5 
 5 test %rbx,%rbx
 5 jne T
 5 mov %r12,%rsi
@@ -151,7 +150,6 @@
 5 mov 0x78(%rsp),%rax
 5 sub $0x10,%rsp
 5 mov 0x88(%rsp),%rax
-5 
 5 mov %rax,(%rsp)
 5 call T
 5 add $0x10,%rsp
@@ -182,7 +180,6 @@
 6 mov %r9,%rax
 6 mov %rax,0x28(%rsp)
 6 mov 0xd0(%rsp),%rbx
-6 
 6 test %rbx,%rbx
 6 jne T
 6 mov %r12,%rsi
@@ -206,7 +203,6 @@
 6 mov 0x78(%rsp),%rax
 6 sub $0x10,%rsp
 6 mov 0x88(%rsp),%rax
-6 
 6 mov %rax,(%rsp)
 6 call T
 6 add $0x10,%rsp
@@ -362,7 +358,6 @@
 7 addsd %xmm3,%xmm2
 7 cvttsd2si %xmm2,%rax
 7 movabs $0x8000000000000000,%rcx
-7 
 7 cmp %rcx,%rax
 7 jne T
 7 ucomisd %xmm2,%xmm2
@@ -373,7 +368,6 @@
 7 comisd %xmm1,%xmm2
 7 jbe T
 7 movabs $0x7fffffffffffffff,%rax
-7 
 7 mov %rax,%rbx
 7 mov %rbx,%rax
 7 jmp T
@@ -394,7 +388,6 @@
 8 mov %rcx,%rbx
 8 mov %rdx,%r14
 8 mov 0x210(%rsp),%r13
-8 
 8 lea D(%rip),%rax
 8 mov %rax,%r15
 8 lea D(%rip),%rax
@@ -442,35 +435,26 @@
 8 mov $0x3,%ebp
 8 mov $0x4,%eax
 8 mov %rax,0x128(%rsp)
-8 
 8 mov $0x5,%eax
 8 mov %rax,0x130(%rsp)
-8 
 8 mov $0x6,%eax
 8 mov %rax,0x138(%rsp)
-8 
 8 mov $0x7,%esi
 8 mov %r13,%rax
 8 and %rsi,%rax
 8 mov %rax,0x148(%rsp)
-8 
 8 mov %r14,%rdi
 8 mov %r15,%rsi
 8 mov %rbp,%rdx
 8 mov 0x128(%rsp),%rax
-8 
 8 mov %rax,%rcx
 8 mov 0x130(%rsp),%rax
-8 
 8 mov %rax,%r8
 8 mov 0x138(%rsp),%rax
-8 
 8 mov %rax,%r9
 8 mov 0x148(%rsp),%rax
-8 
 8 sub $0x10,%rsp
 8 mov 0x158(%rsp),%rax
-8 
 8 mov %rax,(%rsp)
 8 call T
 8 add $0x10,%rsp
@@ -481,26 +465,20 @@
 8 mov $0x3,%ebx
 8 mov $0x4,%eax
 8 mov %rax,0x178(%rsp)
-8 
 8 mov $0x5,%eax
 8 mov %rax,0x180(%rsp)
-8 
 8 mov $0x6,%eax
 8 mov %rax,0x188(%rsp)
-8 
 8 mov %rbx,%rsi
 8 and %rsi,%r13
 8 mov %r15,%rdi
 8 mov %rbp,%rsi
 8 mov %rbx,%rdx
 8 mov 0x178(%rsp),%rax
-8 
 8 mov %rax,%rcx
 8 mov 0x180(%rsp),%rax
-8 
 8 mov %rax,%r8
 8 mov 0x188(%rsp),%rax
-8 
 8 mov %rax,%r9
 8 mov %r13,%rax
 8 sub $0x10,%rsp
