@@ -18591,8 +18591,24 @@ NDG_FIX=$(diff <(awk "${NDG_A[@]}" "$NDG_F") <(awk '/# REPORT/ { print FILENAME 
 [ -z "$NDG_FIX" ] || NDG_WHY="$NDG_WHY [wine_start.awk on its fixture, < reported and > not reported by mistake: $NDG_FIX]"
 NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name Makefile \) -print0 | xargs -0 awk "${NDG_A[@]}" 2>&1)
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
-if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
-else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# #612: the timeout -s KILL/TERM legs again, under a subreaper that never reaps
+# anything but its own child (as the gate's pgtimeout.py may not, yet): a
+# program killed with bwrap is then a zombie, which is not "still running".
+NDG_TK=$(python3 -c '
+import ctypes, os, sys
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:   # PR_SET_CHILD_SUBREAPER
+    print("prctl(PR_SET_CHILD_SUBREAPER) failed"); sys.exit(4)
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+' "$DIR/helpers/wine_helper_check.sh" --timeout-kill "$NDG_D/tk" 2>&1); NDG_TKRC=$?
+NDG_TKSKIP=""
+if [ "$NDG_TKRC" = 3 ] && [[ $NDG_TK == "not run: "* ]]; then NDG_TKSKIP=${NDG_TK#not run: }
+elif [ "$NDG_TKRC" != 0 ] || [ -n "$NDG_TK" ]; then NDG_WHY="$NDG_WHY [under a subreaper that does not reap: rc $NDG_TKRC $(tr '\n' ' ' <<< "$NDG_TK")]"; fi
+if [ -n "$NDG_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"
+elif [ -n "$NDG_TKSKIP" ]; then skip_row no_display_no_gpu_for_pe_programs "timeout-kill leg not run: $NDG_TKSKIP"
+else PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"; fi
 # wine_box_probe_unit (#585): wine_box_probe says whether helpers/wine/wine
 # starts programs on this host (empty) or refuses every start, because bwrap
 # does not work and the host has a GPU device (the helper's own message,
@@ -51710,7 +51726,8 @@ wine_template_untouched|the native runner starts no Wine"
 [ -z "$WINE_BOX_WHY" ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
 }wine_helper_starts_and_logs|the Wine helper starts no program on this host
 wine_runner_kills_group|the Wine helper starts no program on this host
-wine_prefix_new_unit|the Wine helper starts no program on this host"
+wine_prefix_new_unit|the Wine helper starts no program on this host
+no_display_no_gpu_for_pe_programs|the Wine helper starts no program on this host"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue
