@@ -219,9 +219,12 @@ trap cleanup EXIT INT TERM
 #             red runs have to be readable, and a `tr: not found` inside a
 #             failure message is a diagnostic lost exactly when it is needed.
 #
+#   objdump   L13's U10 judge (tests/helpers/uefi_u10_check.py finds a UEFI
+#             image's functions by disassembling it; #160)
+#
 # `as`/`ld` ARE NO LONGER A DEPENDENCY OF ANY KIND — they were the external
 # loader's, that loader is deleted, and the compiler emits its own stub now.
-for t in qemu-system-x86_64 qemu-system-aarch64 python3 timeout stat sed tr head grep; do
+for t in qemu-system-x86_64 qemu-system-aarch64 python3 timeout stat sed tr head grep objdump; do
     if ! command -v "$t" >/dev/null 2>&1; then
         bad "boot_dep_$t" "$t not found — the boot gate REQUIRES it; absence is a failure, not a skip"
     fi
@@ -2440,12 +2443,12 @@ UEFI_BATCH_POS=""
 # point lands inside the PE header — an artifact that cannot run and whose
 # report still looks well-formed.
 build_uefi() {
-    local arch="$1" src="$2" out="$3"
+    local arch="$1" src="$2" out="$3" extra="${4:-}"   # extra: one more krc flag (#160 L13: --check-stack-align)
     local aflag="x86_64"
     [ "$arch" = "a64" ] && aflag="arm64"
     local log="$out.rep"
     rm -f "$out"
-    if ! "$KRC" --arch=$aflag --target=none --emit=uefi "$src" -o "$out" >"$log" 2>&1; then
+    if ! "$KRC" --arch=$aflag --target=none --emit=uefi $extra "$src" -o "$out" >"$log" 2>&1; then
         echo "  build_uefi: $KRC exited nonzero for $src (see $log)" >&2
         return 1
     fi
@@ -3728,6 +3731,9 @@ leg9() {
 # L11 (16, FP/SIMD) and L12 (9, threads). #617 took it to 89 with
 # L_heap_bump_smp_no_overlap_x86_xapic, which pins the xAPIC path on every
 # QEMU. Again nothing was retired or renamed.
+# #160 stage 1 took it 89 -> 96 with L13's seven rows (U2 plain and with
+# --check-stack-align, L7's sentinel with the flag, U3, U4' plain and with the
+# flag, U10); nothing retired or renamed.
 # =============================================================================
 # L10 -- heap_bump on four CPUs at once (FT-S3, #335). std/heap_bump.kr's
 #        alloc used to be a plain read-modify-write of the cursor, so two CPUs
@@ -4411,6 +4417,185 @@ L12PY
     done
 }
 
+# =============================================================================
+# L13 — #160 stage 1 under OVMF (q35): a UEFI caller gets back the Microsoft x64
+#       nonvolatiles KernRift code treats as volatile (rsi, rdi, xmm6-15), and
+#       --check-stack-align finds an off-ABI entry where it happens. Rows U2, U3,
+#       U4' and U10 of the #160 design note (§7.1), plus gate step S1-3's "the
+#       KernRift OVMF apps rebuilt with the flag still print their verdicts".
+#
+# U2  uefi_nv_x86.kr (see its header): an in-image raw-byte thunk loads
+#     sentinels into every nonvolatile, calls an fn_addr target the way firmware
+#     would and compares; four callees (memcpy, six f64 homes, a no-float
+#     function calling an f64-heavy one, the entry re-entered). `NV PASS` or
+#     `NV FAIL a=.. b=.. c=.. d=..`. Base: NV FAIL (the measured masks are in
+#     the app's header). Built once plain and once with --check-stack-align:
+#     both must RUN with `NV PASS`.
+# S1-3 the L7 sentinel rebuilt with --check-stack-align must still RUN.
+# U3  the same source as --emit=fatimage, booted through its x86_64 UEFI path:
+#     `NV PASS`. Its other slices must be what the BASE compiler built: the
+#     x86_64 multiboot slice starts at the same 4096-aligned UEFI length and
+#     both it and the arm64 slice hash to uefi_nv_fat_base.txt (pinned from the
+#     base compiler, like run_tests.sh's U5 pins; a change to the source that
+#     moves them says so here instead of as a byte diff).
+# U4' the same app with nv_mode = 1: the thunk pushes one extra qword, so the
+#     calling target nv_c is entered at RSP = 0 mod 16, off the ABI, after the
+#     app printed `NV TARGET <fn_addr(nv_c)>`. Base: it returns (no xmm saves:
+#     `NV MIS RETURNED`). Stage 1: OVMF's exception dump shows #GP (vector 0D)
+#     and the bytes at RIP - ImageBase in the .efi (file offset = RVA) are
+#     0F 29, nv_c's first movaps; with --check-stack-align, #UD (vector 06) at
+#     0F 0B, the check's ud2, preceded by the rest of the check. The faulting
+#     address must lie in nv_c's prologue (RIP - fn_addr(nv_c) < 0x80). A later
+#     silent switch to movups turns the plain check red.
+# U10 uefi_fiber_x86.kr on std/fiber.kr, built WITH the flag: every marker
+#     (FIB BODY RAN, FIB BODY RESUMED, FIB RC 7, FIB DONE), and the image judged
+#     in the flag's own terms by tests/helpers/uefi_u10_check.py (the check in
+#     every non-naked function, none in ctx_tramp/ctx_switch, every check owned;
+#     the boundary set exactly the entry and the non-naked fn_addr targets: four).
+# Base: the flag is unknown, so every flag build reds on its compile.
+# =============================================================================
+L13_PINS="$BOOT/uefi_nv_fat_base.txt"
+# The exception dump, decoded: "<vector> <rip> <imagebase>" (hex), or "" if absent.
+l13_fault() {
+    python3 -I - "$1" <<'L13PY'
+import re, sys
+t = open(sys.argv[1], 'rb').read().decode('latin-1').replace('\r', '')
+v = re.search(r'X64 Exception Type - ([0-9A-Fa-f]{2})', t)
+r = re.search(r'RIP\s+- ([0-9A-Fa-f]{16})', t)
+b = re.search(r'ImageBase=([0-9A-Fa-f]{16})', t)
+print('%s %s %s' % (v.group(1).upper(), r.group(1), b.group(1)) if v and r and b else '')
+L13PY
+}
+# l13_fault_check <name> <efi> <serial> <want vector> <want hex bytes at RIP> <hex bytes before RIP or "">
+l13_fault_check() {
+    local name=$1 efi=$2 ser=$3 vec=$4 at=$5 before=$6 f tgt why
+    f=$(l13_fault "$ser")
+    tgt=$(sed -n 's/^NV TARGET \([0-9][0-9]*\).*/\1/p' "$ser" | tr -d '\r' | head -1)
+    if [ -z "$f" ] || [ -z "$tgt" ]; then
+        bad "$name" "no exception dump (vector/RIP/ImageBase: '${f:-none}') or no NV TARGET line ('${tgt:-none}'): $(grep -a 'NV ' "$ser" | tr -d '\r' | head -2 | paste -sd'|' | cut -c1-160) (capture: $ser)"
+        return
+    fi
+    why=$(python3 -I - "$efi" $f "$tgt" "$vec" "$at" "$before" <<'L13PY'
+import sys
+efi, vec, rip, base, tgt, wvec, wat, wbefore = sys.argv[1:9] + [''] * (9 - len(sys.argv))
+rip, base, tgt = int(rip, 16), int(base, 16), int(tgt)
+d = open(efi, 'rb').read()
+frva, off = rip - base, rip - tgt
+why = []
+if vec != wvec:
+    why.append('vector %s, want %s' % (vec, wvec))
+if not 0 <= off < 0x80:
+    why.append('RIP 0x%x is %d bytes from fn_addr(nv_c) 0x%x: not in its prologue' % (rip, off, tgt))
+if not 0 <= frva < len(d):
+    why.append('RIP - ImageBase = 0x%x is outside the .efi' % frva)
+else:
+    got = d[frva:frva + len(bytes.fromhex(wat))].hex()
+    if got != wat:
+        why.append('bytes at RVA 0x%x are %s, want %s' % (frva, got, wat))
+    if wbefore:
+        b = bytes.fromhex(wbefore)
+        if d[frva - len(b):frva] != b:
+            why.append('bytes before RVA 0x%x are %s, want %s' % (frva, d[frva - len(b):frva].hex(), wbefore))
+print('; '.join(why) if why else 'OK vector %s at RVA 0x%x, nv_c+0x%x' % (vec, frva, off))
+L13PY
+)
+    case $why in OK*) ok "$name" "${why#OK }" ;; *) bad "$name" "$why (capture: $ser)" ;; esac
+}
+# l13_nv <name> <artifact> <tag> [what else the PASS line says]: boot and require RAN with `NV PASS`.
+l13_nv() {
+    local name=$1 art=$2 tag=$3 more=${4:-} v
+    if ! uefi_boot x86 "$art" "$tag"; then
+        bad "$name" "the boot did not happen (qemu exit=$BOOT_QEMU_RC): '$(head -c 200 "$UEFI_SER.err")'"; return 1
+    fi
+    v=$(uefi_verdict "$UEFI_SER" "$UEFI_LIT" "$UEFI_COMP")
+    if [ "$v" = RAN ]; then ok "$name" "$UEFI_LIT then '$UEFI_COMP' on COM1 (${BOOT_WAITED_TICKS} ticks)$more"; return 0; fi
+    bad "$name" "verdict $v, wanted RAN: '$(grep -a 'NV ' "$UEFI_SER" | tr -d '\r' | head -2 | paste -sd'|' | cut -c1-200)' (capture: $UEFI_SER)"
+    return 1
+}
+leg13() {
+    echo "--- L13: #160 nonvolatiles and --check-stack-align under OVMF (q35) ---"
+    UEFI_BATCH_POS=""
+    if [ -z "$UEFI_X86_CODE" ]; then
+        bad "U2_uefi_nv_runtime_x64" "no OVMF firmware found. Tried: $UEFI_X86_TRIED (a missing dependency is a counted FAILURE)"
+        return
+    fi
+    cp "$BOOT/uefi_nv_x86.kr" "$WORK/uefi_nv_x86.kr"
+    sed 's/^static uint64 nv_mode = 0$/static uint64 nv_mode = 1/' "$BOOT/uefi_nv_x86.kr" > "$WORK/uefi_nv_mis_x86.kr"
+    cp "$BOOT/uefi_sentinel_x86.kr" "$WORK/uefi_sentinel13_x86.kr"
+    cp "$BOOT/uefi_fiber_x86.kr" "$WORK/uefi_fiber_x86.kr"
+    UEFI_LIT="KRUEFI-NV"; UEFI_COMP="NV PASS"
+    # ---- U2, plain and with the flag ---------------------------------------
+    if build_uefi x86 "$WORK/uefi_nv_x86.kr" "$WORK/u13_nv.efi" > /dev/null; then
+        l13_nv U2_uefi_nv_runtime_x64 "$WORK/u13_nv.efi" x13_nv && UEFI_BATCH_POS=RAN
+    else bad U2_uefi_nv_runtime_x64 "uefi_nv_x86.kr did not build: $(head -c 200 "$WORK/u13_nv.efi.rep")"; fi
+    if build_uefi x86 "$WORK/uefi_nv_x86.kr" "$WORK/u13_nvf.efi" --check-stack-align > /dev/null; then
+        l13_nv U2_uefi_nv_runtime_x64_check_stack_align "$WORK/u13_nvf.efi" x13_nvf
+    else bad U2_uefi_nv_runtime_x64_check_stack_align "uefi_nv_x86.kr did not build with --check-stack-align: $(head -c 200 "$WORK/u13_nvf.efi.rep")"; fi
+    # ---- S1-3: L7's sentinel with the flag ---------------------------------
+    UEFI_LIT="KRUEFI-X86"; UEFI_COMP="3000000016"
+    if build_uefi x86 "$WORK/uefi_sentinel13_x86.kr" "$WORK/u13_l7f.efi" --check-stack-align > /dev/null; then
+        if uefi_boot x86 "$WORK/u13_l7f.efi" x13_l7f; then
+            local v7; v7=$(uefi_verdict "$UEFI_SER" "$UEFI_LIT" "$UEFI_COMP")
+            if [ "$v7" = RAN ]; then ok L7_uefi_x86_boots_check_stack_align "L7's sentinel built with the flag: '$UEFI_LIT' and $UEFI_COMP"
+            else bad L7_uefi_x86_boots_check_stack_align "verdict $v7, wanted RAN (capture: $UEFI_SER)"; fi
+        else bad L7_uefi_x86_boots_check_stack_align "the boot did not happen (qemu exit=$BOOT_QEMU_RC)"; fi
+    else bad L7_uefi_x86_boots_check_stack_align "uefi_sentinel_x86.kr did not build with --check-stack-align: $(head -c 200 "$WORK/u13_l7f.efi.rep")"; fi
+    # ---- U3: the fat image's x86_64 UEFI path, its other slices as base's ---
+    UEFI_LIT="KRUEFI-NV"; UEFI_COMP="NV PASS"
+    local fat="$WORK/u13_fat.img" why
+    if "$KRC" --emit=fatimage --arch=x86_64,arm64 --target=none "$WORK/uefi_nv_x86.kr" -o "$fat" > "$fat.rep" 2>&1; then
+        why=$(python3 -I - "$fat" "$fat.rep" "$L13_PINS" <<'L13PY'
+import hashlib, re, sys
+d = open(sys.argv[1], 'rb').read(); rep = open(sys.argv[2]).read()
+pins = dict(l.split()[:2] for l in open(sys.argv[3]) if l.strip() and not l.startswith('#'))
+u = re.search(r'x86_64 uefi\s*: pe_at=\d+ text_at=\d+ bytes=(\d+)', rep)
+m = re.search(r'x86_64 multiboot: file=(\d+) bytes=(\d+)', rep)
+a = re.search(r'arm64 image\s*: file=(\d+) bytes=(\d+)', rep)
+if not (u and m and a):
+    print('no uefi/multiboot/arm64 lines in the fatimage report'); sys.exit()
+al = (int(u.group(1)) + 4095) & ~4095
+why = []
+if str(al) != pins.get('uefi_aligned') or int(m.group(1)) != al:
+    why.append('fatimg_align_up(uefi_len, 4096) is %d here (multiboot slice at %s), %s for the base compiler: the slices moved, '
+               'so their bytes cannot be compared -- re-pin uefi_nv_fat_base.txt from the base compiler' % (al, m.group(1), pins.get('uefi_aligned')))
+else:
+    for k, g in (('multiboot', m), ('arm64', a)):
+        h = hashlib.sha256(d[int(g.group(1)):int(g.group(1)) + int(g.group(2))]).hexdigest()
+        if h != pins.get(k):
+            why.append('%s slice sha256 %s, base %s' % (k, h[:16], pins.get(k, 'none')[:16]))
+print('; '.join(why))
+L13PY
+)
+        if [ -n "$why" ]; then bad U3_uefi_nv_runtime_fatimage "$why"
+        else l13_nv U3_uefi_nv_runtime_fatimage "$fat" x13_fat "; booted through the fat image's x86_64 UEFI path, its multiboot and arm64 slices byte-identical to the base compiler's"; fi
+    else bad U3_uefi_nv_runtime_fatimage "the fat image did not build: $(head -c 200 "$fat.rep")"; fi
+    # ---- U4': entered off the ABI ------------------------------------------
+    UEFI_LIT="KRUEFI-NV"; UEFI_COMP="NV TARGET"
+    if build_uefi x86 "$WORK/uefi_nv_mis_x86.kr" "$WORK/u13_mis.efi" > /dev/null && uefi_boot x86 "$WORK/u13_mis.efi" x13_mis; then
+        l13_fault_check U4_uefi_nv_misaligned_entry_faults_x64 "$WORK/u13_mis.efi" "$UEFI_SER" 0D 0f29 ""
+    else bad U4_uefi_nv_misaligned_entry_faults_x64 "build or boot failed: $(head -c 200 "$WORK/u13_mis.efi.rep")"; fi
+    if build_uefi x86 "$WORK/uefi_nv_mis_x86.kr" "$WORK/u13_misf.efi" --check-stack-align > /dev/null && uefi_boot x86 "$WORK/u13_misf.efi" x13_misf; then
+        l13_fault_check U4_uefi_nv_misaligned_entry_check_stack_align "$WORK/u13_misf.efi" "$UEFI_SER" 06 0f0b 40f6c40f7402
+    else bad U4_uefi_nv_misaligned_entry_check_stack_align "build (with --check-stack-align) or boot failed: $(head -c 200 "$WORK/u13_misf.efi.rep")"; fi
+    # ---- U10: fibers under the flag ----------------------------------------
+    UEFI_LIT="FIB START"; UEFI_COMP="FIB DONE"
+    if build_uefi x86 "$WORK/uefi_fiber_x86.kr" "$WORK/u13_fib.efi" --check-stack-align > /dev/null; then
+        if uefi_boot x86 "$WORK/u13_fib.efi" x13_fib; then
+            local vf miss="" mk offs jw
+            vf=$(uefi_verdict "$UEFI_SER" "$UEFI_LIT" "$UEFI_COMP")
+            for mk in "FIB BODY RAN" "FIB BODY RESUMED" "FIB RC 7"; do grep -qa "$mk" "$UEFI_SER" || miss="$miss [$mk]"; done
+            offs=$(sed -n 's/^FIB OFFSETS \([0-9]*\) \([0-9]*\) \([0-9]*\).*/\1 \2 \3/p' "$UEFI_SER" | tr -d '\r' | head -1)
+            if [ "$vf" != RAN ] || [ -n "$miss" ] || [ -z "$offs" ]; then
+                bad U10_uefi_fiber_check_stack_align "verdict $vf, missing:${miss:- none}, offsets '${offs:-none}' (capture: $UEFI_SER)"
+            else
+                jw=$(python3 -I "$REPO/tests/helpers/uefi_u10_check.py" "$WORK/u13_fib.efi" $offs 2>&1)
+                if [ -z "$jw" ]; then ok U10_uefi_fiber_check_stack_align "every marker; the check in every non-naked function, none in ctx_tramp/ctx_switch; boundaries exactly the entry and the non-naked fn_addr targets"
+                else bad U10_uefi_fiber_check_stack_align "$(printf '%s' "$jw" | cut -c1-400)"; fi
+            fi
+        else bad U10_uefi_fiber_check_stack_align "the boot did not happen (qemu exit=$BOOT_QEMU_RC)"; fi
+    else bad U10_uefi_fiber_check_stack_align "uefi_fiber_x86.kr did not build with --check-stack-align: $(head -c 200 "$WORK/u13_fib.efi.rep")"; fi
+}
+
 run_leg leg0 L0_deadboot_x86 L0_deadboot_a64 L0_liveboot_not_flagged L0_alarm_not_a_dead_boot
 run_leg leg1 L1_multiboot_header L1_no_header_image_refused L1_self_boot_sentinel \
              L1_halt_parked L1_control_entry_addr_honoured L1_control_no_return \
@@ -4457,6 +4642,10 @@ run_leg leg12 L_threads_fibers_x86 L_threads_core_x86 L_threads_fibers_control_u
               L_threads_fp_fiber_switch_x86 L_threads_fibers_a64 L_threads_core_a64 \
               L_threads_fibers_control_unpublished_self_a64 L_threads_fp_fiber_switch_a64 \
               L_threads_fp_fiber_control_lost_save_a64
+run_leg leg13 U2_uefi_nv_runtime_x64 U2_uefi_nv_runtime_x64_check_stack_align \
+              L7_uefi_x86_boots_check_stack_align U3_uefi_nv_runtime_fatimage \
+              U4_uefi_nv_misaligned_entry_faults_x64 U4_uefi_nv_misaligned_entry_check_stack_align \
+              U10_uefi_fiber_check_stack_align
 
 echo ""
 echo "boot gate: $PASS pass, $FAIL FAIL, $SKIP SKIP"
