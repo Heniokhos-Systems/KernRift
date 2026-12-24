@@ -49209,6 +49209,49 @@ PEU_O=$(bash "$DIR/windows/native_exec.sh" --selftest-stdin 2>&1); PEU_RC=$?
 if [ "$PEU_RC" = 0 ] && grep -q ', 0 wrong$' <<< "$PEU_O"; then pe_row_ok native_exec_stdin_selftest "$(tail -1 <<< "$PEU_O")"
 else pe_row_bad native_exec_stdin_selftest "rc=$PEU_RC $(grep -m2 WRONG <<< "$PEU_O" | tr '\n' '|' | cut -c1-200)$(tail -1 <<< "$PEU_O")"; fi
 
+# native_exec_manifest_selftest (#630): the staging manifest of the cwd lists
+# every file or refuses the run in one line (exit 125); it used to drop a
+# directory it could not list (0311) and the files of one it could not search
+# (0644), send a symlinked directory as an empty one, and die in a traceback on
+# an unreadable file or program. Legs (native_exec.sh --selftest-manifest): a
+# normal tree listed exactly, a file vanishing mid-walk skipped, a symlinked
+# directory, 0311, 0644, a 0000 file and an unreadable program outside the cwd
+# each refused naming it, a bad 5th argument refused. Static: the real call
+# site passes exactly its four arguments. Mutant: without onerror= and the
+# lstat refusal, exactly the 0311 and 0644 legs must fail. Under euid 0 the
+# permission legs and the mutant cannot be made (root reads past them): the
+# row is a counted skip then, allowed on a full run only for euid 0.
+TOTAL=$((TOTAL + 1)); NEM_WHY=""; NEM_X="$DIR/windows/native_exec.sh"
+NEM_O=$(bash "$NEM_X" --selftest-manifest 2>&1); NEM_RC=$?
+NEM_S=$(sed -n 's/^native_exec manifest selftest: \([0-9]*\) cases, \([0-9]*\) wrong, \([0-9]*\) skipped$/\1 \2 \3/p' <<< "$NEM_O")
+read -r NEM_N NEM_W NEM_K <<< "${NEM_S:-x x x}"
+if [ -z "$NEM_S" ]; then NEM_WHY="$NEM_WHY [no summary line (rc $NEM_RC): $(tail -2 <<< "$NEM_O" | tr '\n' '|' | cut -c1-200)]"
+elif [ "$NEM_RC" != 0 ] || [ "$NEM_W" != 0 ]; then NEM_WHY="$NEM_WHY [$(grep WRONG <<< "$NEM_O" | sed 's/^  case [^:]*: //; s/  <-- WRONG$//' | tr '\n' ';' | cut -c1-500)]"; fi
+NEM_REAL='py manifest "$PWD" "$EXE" "$LJ/manifest.txt" "$LJ/blobs.lst" || die "manifest failed"'
+[ "$(grep -cxF -- "$NEM_REAL" "$NEM_X")" = 1 ] && [ "$(grep -c 'py manifest ' "$NEM_X")" = 2 ] \
+    || NEM_WHY="$NEM_WHY [static: want the real call site exactly once with its 4 arguments, and only the selftest's other call]"
+if [ -z "$NEM_WHY" ] && [ "$NEM_K" = 0 ]; then
+    NEM_M="$SUITE_TMP/nem_mutant.sh"
+    NEM_E=$(python3 -I - "$NEM_X" "$NEM_M" <<'NEMPY'
+import sys
+s = open(sys.argv[1]).read()
+for old, new in ((", onerror=on_err", ""), ("refuse('cannot stat %s: %s' % (rel, e.strerror))", "continue")):
+    if s.count(old) != 1: print("the mutant edit %r applies %d times, want once" % (old, s.count(old))); sys.exit(1)
+    s = s.replace(old, new)
+open(sys.argv[2], "w").write(s)
+NEMPY
+)
+    if [ -n "$NEM_E" ]; then NEM_WHY="$NEM_WHY [mutant: $NEM_E]"
+    else
+        NEM_MW=$(bash "$NEM_M" --selftest-manifest 2>&1 | sed -n 's/^  case \([^:]*\): .*<-- WRONG$/\1/p' | paste -sd,)
+        [ "$NEM_MW" = "0311,0644" ] || NEM_WHY="$NEM_WHY [mutant without onerror= and the lstat refusal failed '$NEM_MW', want exactly 0311,0644]"
+    fi
+    rm -f "$NEM_M"
+fi
+if [ -n "$NEM_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: native_exec_manifest_selftest$NEM_WHY"
+elif [ "$NEM_K" != 0 ]; then skip_row native_exec_manifest_selftest "permission legs and mutant need a non-root user"
+else PASS=$((PASS + 1)); echo "  native_exec_manifest_selftest: PASS ($NEM_N cases; the mutant without onerror= and the lstat refusal fails exactly 0311 and 0644)"; fi
+
 # The native corpus is complete (#143, A15-17 review finding 1): every name of
 # this file that matches the corpus pattern (PAT in native_corpus_check.py,
 # require_rows' Windows pattern, qemu excluded) is a row of tests/windows/native_corpus.lst or a listed non-row
@@ -51921,6 +51964,10 @@ wine_template_untouched|the native runner starts no Wine"
 wine_runner_kills_group|the Wine helper starts no program on this host
 wine_prefix_new_unit|the Wine helper starts no program on this host
 no_display_no_gpu_for_pe_programs|the Wine helper starts no program on this host"
+# Under euid 0, native_exec_manifest_selftest's permission legs and its mutant
+# cannot be made (#630): root reads past 0311/0644/0000. Only then.
+[ "$(id -u)" != 0 ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
+}native_exec_manifest_selftest|permission legs and mutant need a non-root user"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue
