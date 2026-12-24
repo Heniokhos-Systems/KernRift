@@ -1685,8 +1685,13 @@ it found them:
   (`--target=none`), `rbp`, `x29` and `x18` are ordinary registers for this
   rule;
 - the callee-saved SIMD registers: arm64 `d8`–`d15` (`v8`–`v15`), and on
-  Windows x64 `xmm6`–`xmm15`. The constraint language names integer
-  registers only, so `clobbers(v8)` is an error and cannot ask for a save;
+  Windows x64 and in x86_64 UEFI code (`--emit=uefi`, the UEFI slice of
+  `--emit=fatimage`) `xmm6`–`xmm15`. The constraint language names integer
+  registers only, so `clobbers(v8)` is an error and cannot ask for a save. In
+  UEFI code a function firmware can enter saves all ten around its body when
+  it holds an `asm` block (*Nonvolatile registers* in the UEFI applications
+  section), but a write to one is still undefined behaviour: the compiler may
+  be keeping a live value in it across the block;
 - on Windows x64, `rsi` and `rdi` unless the block names them (then the
   function saves them). KernRift's own code does not otherwise preserve them
   for a C caller (#160).
@@ -3173,21 +3178,71 @@ receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
 (`src/main.kr:5552`–`5559`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
 `uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
-into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
-legacy backend — every argument arrives (measured on this tree). Calling a
-boot service from KernRift code is still not shown working here.
+into a seven-parameter callee returns **127** in x86_64 hosted and image
+builds, on arm64 and on the legacy backend — every argument arrives (measured
+on this tree). **Not under `--emit=uefi` x86_64 (#601):** there every
+`call_ptr` is lowered as a firmware call (Microsoft x64: `rcx rdx r8 r9`,
+32 bytes of shadow space, then the stack), a call to a KernRift function
+included, while every KernRift function except the entry reads its parameters
+from `rdi rsi rdx rcx r8 r9`. So a `call_ptr` with arguments into KernRift code
+— and a firmware callback into a KernRift function, such as
+`EFI_EVENT_NOTIFY(Event, Context)` — passes wrong arguments; until #601 is
+fixed, hand a UEFI callback its data through a static. KernRift's own std makes
+such calls in a UEFI build: `std/fiber.kr` (a fiber body's argument),
+`std/sync.kr`'s `once`, the `std/thread.kr` pool and `std/pci_core.kr`'s
+enumeration callback. Calling a boot service from KernRift code is still not
+shown working here; runtime services are —
+`examples/uefi/amd_df_syncflood.kr` calls `GetVariable` and `SetVariable`,
+and `tests/gates/df_syncflood_ovmf.sh` boots it under OVMF.
 
-**`--check-stack-align` (off by default).** In x86_64 UEFI code — an
-`--emit=uefi --arch=x86_64` build, or the x86_64 UEFI slice of
-`--emit=fatimage` — every non-naked function then starts its body with
+**Nonvolatile registers (#160).** UEFI uses the Microsoft x64 ABI, which makes
+`rbx`, `rbp`, `rdi`, `rsi`, `r12`–`r15` and `xmm6`–`xmm15` nonvolatile. In
+x86_64 UEFI code — an `--emit=uefi --arch=x86_64` build, or the x86_64 UEFI
+slice of `--emit=fatimage` — every non-naked function firmware can enter
+preserves all of them: the entry function and every `fn_addr` target (every
+callback you can hand the firmware). Such a function pushes `rsi` and `rdi`
+with its other saved registers, and saves `xmm6`–`xmm15` with `movaps` in an
+area at the top of its frame: all ten when it calls anything or contains an
+`asm` block, otherwise the ones it uses. Calls between KernRift functions keep
+KernRift's own convention, in which `rsi`, `rdi` and every `xmm` register are
+scratch, so no other function pays for this. A `@naked` function saves
+nothing. Boot gate L13 checks it under OVMF: an in-image thunk calls the entry
+and three `fn_addr` targets as firmware would and compares all eighteen
+registers (rows U2, U3).
+
+**Stack alignment, and `--check-stack-align` (off by default).** In a
+`--emit=uefi` build, and on Windows, a KernRift function must be entered as a
+Microsoft x64 callee: RSP ≡ 8 (mod 16) at its first instruction. Code KernRift
+generates always does this. Hand-written assembly that calls or jumps into a
+KernRift function — an interrupt stub, a trampoline, a SYSCALL entry — must
+too; an `fn_addr` target reached from such code is the common case. Breaking
+the rule makes the callee's register save fault (#GP), and a firmware call made
+from a misaligned frame can fault inside the firmware. `std/idt.kr`'s stubs
+comply. To audit your own entry code, build with `--check-stack-align`: every
+function then checks RSP on entry and executes `ud2` (#UD) at the first
+function entered misaligned. If that function is reached from an exception
+handler, the #UD re-enters the same handler and the machine hangs or resets
+without output; audit handler paths with the handler's own entry check (e.g. a
+serial print before the call) or under a debugger.
+
+A `jmp` into a KernRift function (a runtime-built stub, a kexec-style handoff)
+must leave RSP ≡ 8, as if a `call` had pushed a return address. The fault the
+rule prevents need not be in the function entered off the ABI: every frame
+below it is off by 8 as well, and the first function down that path that saves
+`xmm` registers takes the #GP at its first `movaps`. Precisely, the flag acts on
+x86_64 UEFI code — an `--emit=uefi --arch=x86_64` build, or the x86_64 UEFI
+slice of `--emit=fatimage`: every non-naked function then starts its body with
 `test spl, 0x0F; jz +2; ud2` (`40 F6 C4 0F 74 02 0F 0B`), right after its
 `sub rsp` (or, in a function with no frame, right after its last push) and
-before anything it saves there. A function entered with RSP off
-the ABI's 8 mod 16 stops with an invalid-opcode exception (#UD) at that `ud2`,
-inside the first KernRift function entered off the ABI, instead of faulting
-later somewhere below it (#160). A fat image's other slices are unchanged and
-unchecked; on any build with no x86_64 UEFI code the flag changes nothing and
-the compiler prints one warning saying so (none under `-w`).
+before anything it saves there, so the #UD is raised inside the first KernRift
+function entered off the ABI instead of somewhere below it (#160). Boot gate
+L13 boots both outcomes (row U4′): entered at RSP ≡ 0, a function that saves
+`xmm` registers faults with #GP at its `movaps`, and with the flag with #UD at
+its `ud2`. A fat image's other slices are unchanged and unchecked. On Windows
+the flag does nothing yet — the `movaps` saves the rule protects arrive there
+with #160's second stage; on any build with no x86_64 UEFI code the flag
+changes nothing and the compiler prints one warning saying so (none under
+`-w`).
 
 **Also deliberately absent:** `--emit=uefi` for riscv32 or xtensa (neither has
 a PE `Machine` value here, and both already own a raw boot path through

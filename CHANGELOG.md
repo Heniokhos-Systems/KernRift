@@ -179,6 +179,32 @@ call; before this, x86_64 accepted any alignment and the entry function started 
 check runs after the range and payload checks, so those keep their messages; the lowest accepted
 values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset vector).
 
+### Fixed — UEFI applications (x86_64)
+
+**The UEFI entry and callbacks preserve the firmware's nonvolatile registers (#600, #160 stage 1).**
+UEFI uses the Microsoft x64 ABI, where `rsi`, `rdi` and `xmm6`-`xmm15` are nonvolatile; KernRift's
+own convention treats them as scratch, so an `--emit=uefi --arch=x86_64` entry function (and any
+`fn_addr` target firmware calls back) returned to the firmware with them changed. Measured under
+OVMF on the previous compiler: every one of four entered functions came back with `rsi` and `rdi`
+changed, three of them with `xmm6`-`xmm10` or `xmm6`-`xmm8` as well. In x86_64 UEFI code (an
+`--emit=uefi` build and the x86_64 UEFI slice of `--emit=fatimage`) the entry function and every
+non-naked `fn_addr` target now push `rsi`/`rdi` with their other saved registers and save
+`xmm6`-`xmm15` with `movaps` at the top of their frame (all ten when they call anything or hold an
+`asm` block, else the ones they use). Calls between KernRift functions are unchanged, and so is
+every other output: Windows, hosted and every other bare-metal image are byte-identical to the
+previous compiler's (a fat image's other slices too, unless the larger UEFI slice pushes them past a
+4 KiB boundary). Because the saves are aligned `movaps`, code that enters a KernRift function
+off the ABI (RSP not 8 mod 16) now faults with #GP at the first such save instead of running on;
+`std/idt.kr`'s stubs were fixed for this (#607, below), and LANGUAGE.md states the alignment rule.
+
+### Added — UEFI applications (x86_64)
+
+**`--check-stack-align` (off by default, #160).** In x86_64 UEFI code every non-naked function
+starts its body with `test spl, 0x0F; jz +2; ud2`, so a function entered off the ABI stops with
+#UD inside itself instead of faulting later below it -- for auditing hand-written entry code
+(interrupt stubs, trampolines). On any output with no x86_64 UEFI code the flag changes nothing and
+the compiler prints one warning (none under `-w`).
+
 ### Changed — standard library (breaking: custom exception handlers)
 
 **`std/idt.kr`: the exception stubs enter the common handler at RSP ≡ 0 (mod 16), and the frame
@@ -232,7 +258,28 @@ forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sys
 `mov <reg>, cs`, the `gs:` and `[rsp+d]` moves and the rest were accepted but undocumented. A row
 now checks the list against the assembler through a declared manifest.
 
+**LANGUAGE.md's UEFI section: nonvolatile registers, the stack-alignment contract, and `call_ptr`
+under `--emit=uefi` (#160, #601).** It said `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)` returns 127 "on
+x86_64"; under `--emit=uefi` every `call_ptr` is lowered as a firmware call while a KernRift callee
+reads `rdi rsi rdx rcx r8 r9`, so a `call_ptr` with arguments into KernRift code, and a firmware
+callback into a KernRift function, passes wrong arguments there (#601, unfixed; KernRift's own
+`std/fiber.kr`, `std/sync.kr`, `std/thread.kr` pool and `std/pci_core.kr` callback make such calls in
+a UEFI build). §14 adds x86_64 UEFI code to the `xmm6`-`xmm15` inline-asm rule.
+
 ### Tests / infrastructure
+
+**Boot gate L13 and the DF sync-flood gate (#160).** Seven OVMF rows bring the boot gate to 96
+checks: U2 (an in-image thunk calls the entry and three `fn_addr` targets as firmware would and
+compares `rbx rbp rsi rdi r12`-`r15` and `xmm6`-`xmm15`), plain and with `--check-stack-align`; L7's
+sentinel built with the flag; U3 (the same app through `--emit=fatimage`, its multiboot and arm64
+slices pinned to the previous compiler's bytes); U4′ (a function entered at RSP ≡ 0 faults with #GP
+at its `movaps`, with the flag #UD at its `ud2`), plain and with the flag; U10 (`std/fiber.kr` under
+the flag). `tests/gates/df_syncflood_ovmf.sh` boots `examples/uefi/amd_df_syncflood.kr`'s
+not-found, found and write branches against a seeded OVMF variable store
+(`tests/fixtures/uefi_seed_amdsetup.kr`), with and without the flag. Suite rows:
+`uefi_nv_listing_x64` (U1: the boundaries' saves, read from the image by `tests/helpers/uefi_fnchk.py`,
+whose own `uefi_fnchk_selftest` pins it), `uefi_nv_image_unchanged`, `uefi_nv_naked_target` and
+`uefi_nv_prepass_diagnostics` (U5-U7 controls) and `check_stack_align_flag` (U8).
 
 **Boot gate L10's x86 SMP subject works without x2APIC; its waits are time-bounded (#617).**
 On the Linux ARM64 CI job (ubuntu-24.04-arm, QEMU 8.2.2) both L10 x86 rows printed no HEAPSMP line.
