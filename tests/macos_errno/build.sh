@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh KRC OUT -- cross-build the #164 probes for macOS into OUT, for run_macos.sh.
+# build.sh KRC OUT -- cross-build the #164 and #618 probes for macOS into OUT, for run_macos.sh.
 # KRC is a Linux krc. Names: OUT/<program>-<arch>-<ir|legacy>.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -14,5 +14,6 @@ for arch in x86_64 arm64; do
         "$KRC" $f --arch=$arch --emit=macho calls.kr -o "$OUT/calls-$arch-$be"
         "$KRC" $f --arch=$arch --emit=macho --debug traps.kr -o "$OUT/traps-$arch-$be"
         "$KRC" $f --arch=$arch --emit=macho --debug inbounds.kr -o "$OUT/inbounds-$arch-$be"
+        "$KRC" $f --arch=$arch --emit=macho gtod.kr -o "$OUT/gtod-$arch-$be"           # #618
     done
 done

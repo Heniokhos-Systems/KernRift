@@ -1,0 +1,84 @@
+// #618: time_ns() on macOS called gettimeofday(&tv, NULL) but Darwin's syscall takes a THIRD
+// argument, uint64_t *mach_absolute_time, which XNU writes when it is non-NULL. arg 3 (x2 / rdx)
+// was left holding whatever the previous call put there.
+//
+// argv[1] picks a mode (macOS only; elsewhere the mode is always `s` and argv is never read):
+//   s (default)  the previous call is a failing write(9999, s, s), so arg 3 = the address of a
+//                16-byte sentinel; before the fix XNU copied mach_absolute_time into it.
+//   z            the same with write(9999, s, 11): arg 3 = 0xb, the address iDroid faulted on.
+//   r            gettimeofday through syscall_raw with arg 3 = 0, to see what the kernel (or an
+//                emulator) itself returns.
+// Exit status: 42 correct, 11 implausible time (incl. 0), 12 sentinel overwritten,
+// 13 the raw call returned non-zero. Prints the values it judged.
+//
+// The write and the first time_ns() are in ONE basic block, so arg 3 at the gettimeofday trap is
+// what the write was given (tests/helpers/macho_time_ns.py's sentinel_arg3 checks the image).
+// Built by build.sh for run_macos.sh (real macOS), and by the suite's macos_time_ns rows.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+fn say(uint64 label, uint64 v) {
+    print_str(label)
+    println(v)
+}
+
+fn main() {
+    uint64 mode = 115                 // 's'
+    if get_target_os() == 1 {
+        // On Windows cli_argc is 0xFFFFFFFF and cli_argv the raw command line: read argv only here.
+        if cli_argc != 0xFFFFFFFF && cli_argc >= 2 {
+            mode = load8(load64(cli_argv + 8))
+        }
+    }
+    uint64 sent = 0x6B72363138A5A5A5
+    uint64 s = alloc(16)
+    store64(s, sent)
+    store64(s + 8, sent)
+    if mode == 'r' {
+        if get_target_os() == 2 {
+            exit(42)
+        } else {
+            uint64 nr = 116
+            if get_arch_id() == 5 { nr = 0x2000074 }
+            uint64 tv = alloc(16)
+            store64(tv, 0)
+            store64(tv + 8, 0)
+            uint64 rc = syscall_raw(nr, tv, 0, 0, 0, 0, 0)
+            uint64 sec = load64(tv)
+            uint64 usec = load32(tv + 8)
+            say("raw rc=", rc)
+            say("raw tv_sec=", sec)
+            say("raw tv_usec=", usec)
+            if rc != 0 { exit(13) }
+            if sec < 1600000000 || sec > 4000000000 { exit(11) }
+            exit(42)
+        }
+    }
+    uint64 fd = 1
+    uint64 a3 = 0
+    if get_target_os() == 1 {
+        fd = 9999
+        a3 = s
+        if mode == 'z' { a3 = 11 }
+    }
+    write(fd, s, a3)
+    uint64 t0 = time_ns()
+    uint64 t1 = time_ns()
+    uint64 t2 = time_ns()
+    say("t0=", t0)
+    say("t1=", t1)
+    say("t2=", t2)
+    say("sentinel0=", load64(s))
+    say("sentinel1=", load64(s + 8))
+    if load64(s) != sent || load64(s + 8) != sent { exit(12) }
+    if get_target_os() == 1 {
+        if t0 < 1600000000000000000 || t0 > 4000000000000000000 { exit(11) }
+        if t2 < 1600000000000000000 || t2 > 4000000000000000000 { exit(11) }
+        uint64 d = 0
+        if t2 >= t0 { d = t2 - t0 } else { d = t0 - t2 }
+        if d >= 10000000000 { exit(11) }
+    } else {
+        if t0 == 0 || t1 < t0 || t2 < t1 { exit(11) }
+    }
+    exit(42)
+}

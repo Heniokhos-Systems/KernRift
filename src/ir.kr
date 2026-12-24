@@ -13984,11 +13984,21 @@ fn ir_emit_x86_insn(uint64 ii) {
             // entry point that silently returns 0 in rax, which is what
             // made time_ns() come back zero on every arm64 and x86_64
             // macOS build until today.
+            //
+            // #618: Darwin's gettimeofday takes THREE arguments --
+            // (tp, tzp, uint64_t *mach_absolute_time) -- and the kernel writes
+            // the third when it is non-NULL. rdx used to hold whatever the
+            // previous call left there: real XNU then wrote 8 bytes into it
+            // (or returned EFAULT), and iDroid's ikernel faulted on it. So rdx
+            // is zeroed, the timeval is zeroed first (its own zeros, not rdx's),
+            // and a failed call yields 0 through a mask: success leaves rax = 0
+            // (after the #164 fixup a failure is -errno, never 0).
             emit_x64_rsp_adj(0xEC, 16)       // sub rsp, 16
             emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)                      // mov rdi, rsp
-            emit_byte(0x31); emit_byte(0xF6)                                       // xor esi, esi
-            ir_emit_mov_r64_imm64(0, 0x2000074)                                    // mov rax, gettimeofday
+            emit_x86_darwin_gtod_args()      // zero tv, xor esi,esi; xor edx,edx
+            ir_emit_mov_r64_imm64(0, 0x2000074)                                    // mov eax, gettimeofday
             emit_x86_syscall_insn("time_ns")                                       // syscall
+            emit_x86_darwin_gtod_mask()      // rdx = success ? -1 : 0
             emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)     // mov rax, [rsp]
             emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)                      // imul rax, rax, 1e9
             emit_u32_le(1000000000)
@@ -13997,6 +14007,7 @@ fn ir_emit_x86_insn(uint64 ii) {
             emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)                      // imul rcx, rcx, 1000
             emit_u32_le(1000)
             emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)                      // add rax, rcx
+            emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)                      // and rax, rdx (#618: failure -> 0)
             emit_x64_rsp_adj(0xC4, 16)       // add rsp, 16
         } else {
             // Linux / Android x86_64: clock_gettime(CLOCK_MONOTONIC, &ts)

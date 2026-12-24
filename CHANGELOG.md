@@ -229,7 +229,7 @@ now checks the list against the assembler through a declared manifest.
 `r8b`..`r15b` for the byte form; `ah`..`bh` (unencodable beside REX), 32/16-bit registers and memory operands
 are refused, located. arm64 `crc32cb wD, wN, wM` (`0x1AC05000`) and `crc32cx wD, wN, xM` (`0x9AC05C00`) are
 width-checked in every field, and `--emit=asm` names every form. ApexRift needs them for its filesystem block
-checksums. Eight new suite rows (5632 tests): every form byte-compared against llvm-mc on the IR path and
+checksums. Eight new suite rows (5643 tests): every form byte-compared against llvm-mc on the IR path and
 `--legacy` (27 x86, 16 arm64; the x86 twin written from llvm-mc's bytes at run time by `tests/helpers/x86_asm_llvm_twin.py`; `a64_asm_reference.py`
 now passes `-mattr=+crc`), the refusals, the wrong-architecture hint, and the standard check value
 CRC32C("123456789") = `0xE3069283` computed by each instruction pair through `in()`/`out()` on both arches, and
@@ -248,6 +248,16 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 the six are kernel32 imports.
 
 ### Fixed
+
+**macOS `time_ns()` passes gettimeofday's third argument (#618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
+*mach_absolute_time)` and XNU writes the third pointer when it is non-NULL. Every macOS `time_ns()` -- IR and
+`--legacy`, x86_64 and arm64, so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding whatever the
+previous call put there: real XNU then wrote 8 bytes of mach_absolute_time through it (or returned EFAULT, ignored),
+and iDroid's ikernel faulted on it. The third argument is now 0, the timeval is zeroed before the call, a failed call
+returns 0 instead of whatever the timeval holds, and on arm64 tv_usec (an int32 followed by 4 padding bytes) is read
+with a 32-bit load. Witnesses: the `macos_time_ns_*` rows (tests/helpers/macho_time_ns.py decodes the sequence, with
+in-place mutants) and `mac_time_ns_*` on real macOS (tests/macos_errno/gtod.kr: arg 3 points at a sentinel that the
+old code let the kernel overwrite).
 
 **A called Windows import on `--arch=x86` is refused at its declaration.** A 32-bit PE binds no `extern fn`, but an
 extern with the name of a built-in PE import (`send`, `WriteFile`, ...) was treated as bound and ended in `error: x86:
