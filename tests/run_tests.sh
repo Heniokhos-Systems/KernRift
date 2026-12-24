@@ -18907,9 +18907,13 @@ fi
 # wine_runner_kills_group (#532): a Python runner leaves nothing of a Windows
 # program running. helpers/proc_group.run_group, through helpers/wine/wine with
 # a stand-in for Wine that starts a child (a sleep, detached from its pipes)
-# and then exits at once or outlives a 2 s limit: the child dies either way, by
-# argv and by executable=; after the timeout the stand-in wineserver beside it
-# gets -k then -w for exactly the run's prefix. check_options.py, run through
+# and then exits at once (a 120 s limit, which only catches a hang) or sleeps
+# 600 s past a 2 s limit: the child dies either way, by argv and by executable=;
+# after the timeout the stand-in wineserver beside it gets -k then -w for
+# exactly the run's prefix. A sleep leg whose stand-in started no child inside
+# the limit exercised nothing and reruns with the limit doubled (4, 8, 16,
+# 32 s), then FAILs; a child must be dead within 10 s (#597: no load-dependent
+# bound). check_options.py, run through
 # the stand-in, leaves no child and stops the prefix once, at its end. These
 # legs need the helper to start programs: the row SKIPs where it starts none
 # (wine_box_probe, #585).
@@ -18930,13 +18934,19 @@ os.makedirs(os.path.join(d, 'bin'))
 os.makedirs(os.path.join(d, 'root'))
 stand, log, pids = os.path.join(d, 'bin', 'stand-in'), os.path.join(d, 'server.log'), os.path.join(d, 'pids')
 pfx = os.path.join(d, 'root', 'pfx')
-open(stand, 'w').write('#!/bin/bash\nsleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
-                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 10\n' % pids)
+open(stand, 'w').write('#!/bin/bash\n[ -n "${KR_TEST_WRK_DELAY-}" ] && sleep "$KR_TEST_WRK_DELAY"\n'
+                       'sleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
+                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 600\n' % pids)
 open(os.path.join(d, 'bin', 'wineserver'), 'w').write('#!/bin/bash\necho "$* $WINEPREFIX" >> "%s"\n' % log)
 for f in ('stand-in', 'wineserver'):
     os.chmod(os.path.join(d, 'bin', f), 0o755)
-for k in ('KR_WINE_START_LOG',):
+for k in ('KR_WINE_START_LOG', 'KR_TEST_WRK_DELAY'):
     os.environ.pop(k, None)
+# a startup delay for the stand-in (#597): never inherited; only `wrk_row ROW starts delay=<s>`
+# sets it, for the red/green demonstration, never the suite's own rows
+delay = {}
+if len(sys.argv) > 4 and sys.argv[4].startswith('delay='):
+    delay = {'KR_TEST_WRK_DELAY': sys.argv[4][len('delay='):]}
 os.environ.update(KR_WINE_REAL=stand, KR_WINE_PREFIX_ROOT=os.path.join(d, 'root'), WINEPREFIX=pfx)
 bad = []
 def alive(pid):
@@ -18953,27 +18963,37 @@ def children(name):
     got = [int(x) for x in read(pids).split()]
     if not got:
         bad.append('%s: the stand-in started no child' % name)
-    time.sleep(0.3)
+    end = time.monotonic() + 10   # the children sleep 100 s: only a hang lasts this long
+    while any(alive(pid) for pid in got) and time.monotonic() < end:
+        time.sleep(0.1)
     for pid in got:
         if alive(pid):
             bad.append('%s: the child %d still runs' % (name, pid))
             os.kill(pid, 9)
 STOP = '-k %s|-w %s|' % (pfx, pfx)
 part = sys.argv[3]   # starts: the legs where the helper starts the stand-in; static: the rest
+reruns = 0
 if part == 'starts':
     for mode in ('exit', 'sleep'):
         for how in ('argv', 'executable='):
             name = '%s, %s' % (mode, how)
-            reset()
-            env = dict(os.environ, WRK_MODE=mode)
+            env = dict(os.environ, WRK_MODE=mode, **delay)
             argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
-            timed = False
-            try:
-                r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
-                if r.returncode != 0:
-                    bad.append('%s: rc %d' % (name, r.returncode))
-            except subprocess.TimeoutExpired:
-                timed = True
+            # exit: 120 s only catches a hang. sleep: the stand-in sleeps 600 s, so the limit
+            # always ends it; a run whose stand-in wrote no child pid inside the limit tested
+            # nothing and reruns with the limit doubled; the checks below apply to the last run
+            for limit in ((120,) if mode == 'exit' else (2, 4, 8, 16, 32)):
+                reset()
+                timed = False
+                try:
+                    r = proc_group.run_group(argv, limit, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+                    if r.returncode != 0:
+                        bad.append('%s: rc %d' % (name, r.returncode))
+                except subprocess.TimeoutExpired:
+                    timed = True
+                if not (timed and mode == 'sleep' and not read(pids).split() and limit < 32):
+                    break
+                reruns += 1
             if timed != (mode == 'sleep'):
                 bad.append('%s: timed out: %s' % (name, timed))
             children(name)
@@ -19032,16 +19052,17 @@ if bad:
     print('FAIL: ' + '; '.join(bad))
 elif part == 'starts':
     print('PASS (the child dies after a normal exit and after a timeout, by argv and by executable=; -k then -w for '
-          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once)')
+          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once; '
+          'sleep-leg reruns: %d)' % reruns)
 else:
     print('PASS (stop_wine: -k then -w for the prefix, nothing for another runner or without WINEPREFIX; the three '
           'runners use run_group and leave no helpers/__pycache__)')
 WRKEOF
 )
-wrk_row() {   # ROW PART: the script above, one of its two parts
+wrk_row() {   # ROW PART [delay=<s>]: the script above, one of its two parts (delay: #597 demo only)
     local d o
     d=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
-    o=$(python3 -B - "$DIR" "$d" "$2" <<< "$WRK_PY" 2>&1)
+    o=$(python3 -B - "$DIR" "$d" "$2" ${3:+"$3"} <<< "$WRK_PY" 2>&1)
     rm -rf "$d"
     case "$o" in
         PASS*) PASS=$((PASS + 1)); echo "  $1: $o" ;;
