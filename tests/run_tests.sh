@@ -3798,6 +3798,50 @@ for HB_V in "arm32|arm" "x86|i386" "riscv32|riscv32"; do
     if [ -z "$HB_W" ]; then PASS=$((PASS + 1)); echo "  $HB_R: PASS (IR and --legacy build; under $(basename "$HB_Q"): 3 allocations, 16-byte steps, counters agree, exit 42)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $HB_R ($HB_W)"; fi
 done
+# 8. #634: std/heap_bump.kr's reporting hook. heap_bump_halt used to record
+#    (reason, request) and park with no word, so a bare program that ran out of
+#    heap just hung. A program may now register a reporter (heap_bump_on_halt);
+#    the CPU whose halt records the reason calls it once with (reason, request),
+#    then parks as before. tests/fixtures/heap_bump_report.kr, built per arch,
+#    IR and --legacy, in three modes (its HBR_MODE line, sed here): exhaustion
+#    prints "HEAP HALT reason=2 request=1048576 END" and exits 2; use before
+#    heap_bump_init prints "... reason=1 request=64 END" and exits 1; a reporter
+#    that allocates (the contract forbids it) prints nothing and hangs, which
+#    is all that leg asserts (timeout 2 -> 124). With no reporter registered the
+#    module behaves as before: rows heap_bump_hosted_single_cpu_* and
+#    heap_bump_halt_first_reason_kept below.
+HBR_F="$DIR/fixtures/heap_bump_report.kr"
+for HBR_V in "x86_64|x86_64" "arm64|aarch64" "arm32|arm" "x86|i386" "riscv32|riscv32"; do
+    IFS='|' read -r HBR_A HBR_Q <<< "$HBR_V"; HBR_R=heap_bump_hosted_report_$HBR_A; TOTAL=$((TOTAL + 1))
+    if [ "$HBR_A" = x86_64 ] && [ "$(uname -m)" = x86_64 ]; then HBR_Q=""
+    elif [ "$HBR_A" = arm64 ] && [ "$(uname -m)" = aarch64 ]; then HBR_Q=""
+    elif [ "$HBR_A" = x86_64 ]; then skip_row $HBR_R "needs an x86_64 host"; continue
+    else HBR_Q=$(qemu_bin $HBR_Q) || { skip_row $HBR_R "no qemu-${HBR_V#*|}"; continue; }; fi
+    HBR_W=""
+    for HBR_M in 0 1 2; do
+        HBR_S="$SUITE_TMP/hbr_${HBR_A}_$HBR_M.kr"
+        sed "s/^static u64 HBR_MODE = 0$/static u64 HBR_MODE = $HBR_M/" "$HBR_F" > "$HBR_S"
+        [ "$HBR_M" = 0 ] || ! cmp -s "$HBR_F" "$HBR_S" || { HBR_W="$HBR_W mode $HBR_M: the HBR_MODE line was not found;"; continue; }
+        sed -i "s#^import \"../../std/heap_bump.kr\"\$#import \"$DIR/../std/heap_bump.kr\"#" "$HBR_S"
+        for HBR_L in "" --legacy; do
+            HBR_O="$SUITE_TMP/hbr_${HBR_A}_$$"; rm -f "$HBR_O"
+            HBR_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$HBR_A $HBR_L "$HBR_S" -o "$HBR_O" 2>&1)
+            if [ ! -s "$HBR_O" ]; then HBR_W="$HBR_W mode $HBR_M ${HBR_L:-IR}: does not build ($(printf '%s\n' "$HBR_E" | grep -m1 -i error | sed 's/^.*error: /error: /' | cut -c1-120));"; continue; fi
+            chmod +x "$HBR_O"
+            case $HBR_M in
+                0) HBR_T=10; HBR_WANT="2|HEAP HALT reason=2 request=1048576 END" ;;
+                1) HBR_T=10; HBR_WANT="1|HEAP HALT reason=1 request=64 END" ;;
+                2) HBR_T=2; HBR_WANT="124|" ;;
+            esac
+            HBR_OUT=$(timeout -k 2 $HBR_T $HBR_Q "$HBR_O" < /dev/null 2>&1); HBR_RC=$?
+            [ "$HBR_RC|$HBR_OUT" = "$HBR_WANT" ] || HBR_W="$HBR_W mode $HBR_M ${HBR_L:-IR}: exit $HBR_RC '$(printf '%s' "$HBR_OUT" | head -2 | tr '\n' ' ' | cut -c1-100)', want '$HBR_WANT';"
+            rm -f "$HBR_O"
+        done
+        rm -f "$HBR_S"
+    done
+    if [ -z "$HBR_W" ]; then PASS=$((PASS + 1)); echo "  $HBR_R: PASS (IR and --legacy${HBR_Q:+, under $(basename "$HBR_Q")}: exhaustion reports reason=2 request=1048576 and exits 2, use before init reports reason=1 request=64 and exits 1, a reporter that allocates hangs silently)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $HBR_R ($HBR_W)"; fi
+done
 
 # f16 is refused on riscv32, as on every 32-bit architecture.
 TOTAL=$((TOTAL + 1))
@@ -33303,8 +33347,9 @@ done
 # no stack setup, a hardcoded load address"; sub-project B2 closed all three —
 # --emit=image takes --load-addr= and --stack-top= emits an entry stub — and
 # the boot gate further down this file DOES run heap_bump under QEMU. But L3
-# reads a HALT, discriminated by a parked PC over QMP; a halted guest cannot
-# print the request that was refused, which is what these cases assert.) So
+# reads a HALT, discriminated by a parked PC over QMP, and the one line its
+# reporter prints (#634); these cases assert the refused request for many
+# shapes, which a boot per case would make slow.) So
 # the allocator's overrun paths would otherwise ship reviewed but never once
 # executed -- and a reviewed-not-executed bound is exactly what was wrong with
 # the first version of this allocator. It rounded the request up BEFORE

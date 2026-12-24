@@ -47,6 +47,7 @@
 //   pdpt unmapped | pdpt3 in use | pd readback | icr busy (ap <c>)
 //   ap <c> did not start (ms=<n>) | barrier (round <r> in=<k> ms=<n>)
 //   not all CPUs finished (arrived=<k> ms=<n>)
+//   heap halt reason=<r> request=<n> (std/heap_bump.kr's reporter, #634)
 //   overlap=<k> lost=<bytes>
 // The control imports the pre-S3 allocator (heap_bump_plain_ctl.kr) and must
 // print the overlap line.
@@ -307,7 +308,13 @@ fn worker(u64 cpu) -> u64 {
     return 0
 }
 
+// The heap_bump reporter (#634): running out of heap prints why, instead of
+// a silent hang. It must not allocate.
+fn hs_heap_report(u64 reason, u64 request) {
+    print("HEAPSMP FAIL heap halt reason=") print(reason) print(" request=") print(request) println_str("")
+}
 fn main() -> u64 {
+    heap_bump_on_halt(fn_addr("hs_heap_report"))
     uart16550_init()
     hs_layout()
     hs_cal()
