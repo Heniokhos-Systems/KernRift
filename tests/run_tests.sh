@@ -16146,6 +16146,82 @@ else
 fi
 rm -f "$DIR/../idthk_in_$$.kr" "$DIR/../idthk_tmp_$$.kr" "$SUITE_TMP/idthk_$$.log"
 
+# idt_stub_alignment (#160 row U9, KernRift #607): the stubs must enter the
+# common handler at RSP = 0 (mod 16), so that the handler's plain `call` enters
+# a non-naked KernRift function at RSP = 8 (mod 16), as the ABI requires (#160's
+# UEFI register saves use movaps and fault otherwise). hk_check reads its BODY
+# RSP: its prologue (six pushes, it holds asm, plus a parity-padded frame)
+# moves RSP by 8 mod 16, so the body is at 0 mod 16 exactly when it was entered
+# at 8 mod 16. Before #607 the stub's `sub rsp, 0x100` left the handler at 8
+# mod 16 and this printed ALIGN BAD. The handler calls hk_check FIRST and reads
+# the frame after (reading it into registers before the call would hold a
+# value across the call), at #607's offset: the vector at [rsp+0x108].
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../idtal_tmp_$$.kr" <<'IDTALEOF'
+import "std/idt.kr"
+static u8[32] idtal_buf
+fn hk_check() {
+    u64 r = 0
+    asm { "mov rax, rsp" } out(rax -> r)
+    if (r & 15) == 0 { serial_putsn("ALIGN OK") } else {
+        u64 b = idtal_buf
+        serial_puts("ALIGN BAD ")
+        cstr_u64_hex0x(b, 32, r, 0)
+        serial_putsn(b)
+    }
+}
+@noreturn
+fn hk_report(u64 vec) {
+    u64 b = idtal_buf
+    serial_puts("MINE vec=")
+    cstr_u64_dec(b, 32, vec)
+    serial_putsn(b)
+    halt_forever()
+}
+@naked
+fn hk_common() {
+    hk_check()
+    u64 vec = 0
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    hk_report(vec)
+}
+fn main() -> uint32 {
+    serial_init()
+    idt_init()
+    idt_install_default_handlers()
+    idt_set_common_handler(fn_addr("hk_common"))
+    idt_load()
+    asm { "int3" }
+    serial_putsn("NOFAULT")
+    halt_forever()
+    return 0
+}
+IDTALEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row idt_stub_alignment "no qemu-system-x86_64"
+else
+    idtal_k="$SUITE_TMP/idtal_k_$$.img"
+    if ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+              --stack-top=0x90000 "$DIR/../idtal_tmp_$$.kr" -o "$idtal_k" >/dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: compile"
+    else
+        idt_boot_wait -kernel "$idtal_k" "$SUITE_TMP/idtal_$$.log" "MINE"
+        idtal_txt=$(tr -d '\r' < "$SUITE_TMP/idtal_$$.log" 2>/dev/null)
+        idtal_al=$(printf '%s\n' "$idtal_txt" | grep -o 'ALIGN [A-Z]*.*' | head -1)
+        idtal_mn=$(printf '%s\n' "$idtal_txt" | grep -o 'MINE .*' | head -1)
+        # ALIGN OK, then the handler's own report with the right vector (3,
+        # #BP), and neither the default reporter nor a return past the int3.
+        if [ "$idtal_al" = "ALIGN OK" ] && [ "$idtal_mn" = "MINE vec=3" ] \
+           && ! printf '%s' "$idtal_txt" | grep -q 'EXCEPTION\|NOFAULT'; then
+            PASS=$((PASS + 1)); echo "  idt_stub_alignment: PASS (the common handler's call enters KR code at RSP = 8 mod 16; vector at [rsp+0x108])"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: '${idtal_al:-<no ALIGN line>}' then '${idtal_mn:-<no MINE line>}' (want 'ALIGN OK' then 'MINE vec=3')"
+        fi
+        rm -f "$idtal_k"
+    fi
+fi
+rm -f "$DIR/../idtal_tmp_$$.kr" "$SUITE_TMP/idtal_$$.log"
+
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
 # A self-written decoder would agree with a self-written encoder about a shared

@@ -74,3 +74,5 @@ pe_unwind_host_rsi_control
 native_corpus_matches_suite
 m2b_mutant_applies
 native_exec_stdin_selftest
+# #160 (Win64/UEFI nonvolatile registers): every row #160 adds, same rule.
+idt_stub_alignment
