@@ -47596,7 +47596,7 @@ done
 PL_ALLOW="thr_init thr_spawn thr_join thr_exit thr_yield thr_self thr_cpu_count thr_park thr_wake _kr_thr_alloc _kr_thr_dealloc _kr_thr_now
 thr_set_affinity thr_get_affinity thr_current_cpu thr_spawn_on thr_affinity_status thread_pool_init _kr_thr_win_lasterr _kr_thr_win_glpi
 _kr_thr_win_alloc _kr_thr_win_free _kr_thr_topo_init _kr_thr_win_set_affinity _kr_thr_win_get_affinity _kr_thr_win_current_cpu
-_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target
+_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target _kr_thr_win_tls_get
 _kr_fib_start fib_create _kr_fib_go fib_free _kr_fib_win_start _kr_thr_cpuid thr_core_count thr_core_mask thr_core_type thr_hybrid"
 pl_shape_row() {   # STD-DIR -> PL_AW (a), PL_BW (b): empty when they hold
     python3 -I - "$1" "$PL_ALLOW" <<'PLPY'

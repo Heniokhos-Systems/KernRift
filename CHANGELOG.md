@@ -132,6 +132,11 @@ carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 5171
 
 ### Fixed — standard library
 
+**`thr_self` on Windows leaves the last error alone (#615).** It read the thread's handle through
+`TlsGetValue`, which sets the calling thread's last error to 0, so `GetLastError` after `thr_self`
+read 0. It now reads the TLS slot straight from the TEB (`gs:[0x30]` on x64, `x18` on arm64;
+TlsSlots at +0x1480, TlsExpansionSlots at +0x1780), with no API call. The import table is unchanged.
+
 **`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
 or the CPU count did not build for `--arch=x86 --target=windows` (i386 PE32): the Windows arms
 called `_kr_w32_` functions, and the PE32 writer routes none ("extern fn '_kr_w32_GetLastError' is
