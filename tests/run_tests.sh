@@ -16256,7 +16256,9 @@ fi
 # (emit modes 8 and 10) are not boundary contexts, so a source with every
 # boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
 # base compiler (b89c3ebc) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
-# them. A change that moves them regenerates the pins and says why.
+# them. The pins are always the BASE compiler's output (task 1.0's BASE_KRC),
+# never this branch's: after a rebase they are regenerated from the new base's
+# BASE_KRC, or a #160 change leaking into image/arx output would be pinned.
 TOTAL=$((TOTAL + 1))
 if ! command -v sha256sum > /dev/null 2>&1; then
     skip_row uefi_nv_image_unchanged "needs sha256sum"

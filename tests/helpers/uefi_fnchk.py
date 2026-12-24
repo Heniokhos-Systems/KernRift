@@ -27,11 +27,16 @@
 #   40 F6 C4 0F 74 02 0F 0B. Every check in .text must be owned that way by an enumerated function (else the
 #   enumeration missed one). A BOUNDARY is a non-naked function whose prologue pushes rsi then rdi (hand-written
 #   code may push the same pair, so naked functions are reported apart).
+# - The one departure from rev 14: a boundary here is any non-naked rsi/rdi pusher, check or not. Rev 14 also
+#   required the check, so an image built without --check-stack-align (U1's) could not be judged: it had no
+#   boundaries at all. On an image whose naked functions are unnamed, hand-asm pushers count here too: ApexRift's flag
+#   image (the note's §7.1 table) gives 38 = rev 14's 30 + the 8 unnamed hand-asm stubs. boundaries_nocheck= in the
+#   summary is the part of the boundaries without the check, so rev 14's split reads straight off the output.
 # --expect=check: every non-naked function has the check and no naked one does (U8 (ii), U10); --expect=none: no
 # check anywhere in .text (U8 (i)); --expect=any (default): no per-function requirement. Exit 0 when the image is
 # consistent, 1 when it is not, 2 on a usage or format error. The last line is machine-readable:
-#   uefi_fnchk: functions=N naked=N check=N boundaries=<rva,...|none> sidi_naked=N pool=0x.. pool_strings=N
-#   pool_first_len=N checks=N stray=<rva,...|none> calls_in_pool=<...|none> naked_missing=<...|none>
+#   uefi_fnchk: functions=N naked=N check=N boundaries=<rva,...|none> boundaries_nocheck=N sidi_naked=N pool=0x..
+#   pool_strings=N pool_first_len=N checks=N stray=<rva,...|none> calls_in_pool=<...|none> naked_missing=<...|none>
 #   marker_bad=<...|none> verdict=ok|bad
 import os, re, struct, subprocess, sys
 
@@ -110,6 +115,8 @@ def analyse(path, objdump='objdump', naked=(), marker=None, naive_pool=False):
         return tag is not None and d[x] == 0xB8 and d[x + 2:x + 5] == tag
 
     starts, callt, src = refs(va1)
+    # `not marked(x)` is redundant with is_str(x), which rejects a first byte B8 (not literal-shaped): an equivalent
+    # mutant, kept as belt and braces for the note's "not a named naked function" wording
     pool = min([x for x in starts if va0 <= x < va1 and x != ep and x not in naked and not marked(x) and is_str(x)
                 and (naive_pool or any(a < x for a in src.get(x, [])))] or [va1])
     starts, callt, src = refs(pool)
@@ -180,10 +187,12 @@ def hx(v):
 
 def summary(r, ok):
     fns = r['fns']
-    return ('uefi_fnchk: functions=%d naked=%d check=%d boundaries=%s sidi_naked=%d pool=0x%x pool_strings=%d '
-            'pool_first_len=%s checks=%d stray=%s calls_in_pool=%s naked_missing=%s marker_bad=%s verdict=%s'
+    return ('uefi_fnchk: functions=%d naked=%d check=%d boundaries=%s boundaries_nocheck=%d sidi_naked=%d pool=0x%x '
+            'pool_strings=%d pool_first_len=%s checks=%d stray=%s calls_in_pool=%s naked_missing=%s marker_bad=%s '
+            'verdict=%s'
             % (len(fns), sum(f['naked'] for f in fns), sum(f['check'] for f in fns),
                hx([f['rva'] for f in fns if f['sidi'] and not f['naked']]),
+               sum(1 for f in fns if f['sidi'] and not f['naked'] and not f['check']),
                sum(1 for f in fns if f['sidi'] and f['naked']), r['pool'], len(r['strs']),
                'none' if r['pool_first_len'] is None else r['pool_first_len'], len(r['checks']), hx(r['stray']),
                hx(r['calls_in_pool']), hx(r['missing']), hx(r['marker_bad']), 'ok' if ok else 'bad'))
