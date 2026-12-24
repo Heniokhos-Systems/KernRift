@@ -27300,7 +27300,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:511) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:513) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #

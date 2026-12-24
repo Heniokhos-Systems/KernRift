@@ -2,7 +2,7 @@
 # <citation> <sha1-12 of the stripped line it points at>
 docs/CHEATSHEET.md:269 e39ad1e71156
 docs/LANGUAGE.md:1707 0261353eeffd
-docs/STDLIB.md:511 fc7005b9dfc9
+docs/STDLIB.md:513 fc7005b9dfc9
 src/analysis.kr:149 243e85083d16
 src/analysis.kr:210 9509667c2742
 src/analysis.kr:410 2baf063dbcb6
