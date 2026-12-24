@@ -7011,8 +7011,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Other = 99
@@ -7029,8 +7027,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     store8(0x66666004, 7)
@@ -7044,8 +7040,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     vstore32(0x66666008, 99)
@@ -7206,14 +7200,13 @@ run_test "device_block_read_write" 'device Fake at 0x66666000 {
     Status at 0x04 : u8
 }
 fn main() {
-    // mmap a page at 0x66666000 (Linux x86_64 syscall 9, ARM64 222)
+    // mmap a page at 0x66666000: 64-bit Linux numbers (x86_64 9, arm64 222 --
+    // Linux arm64 is get_arch_id() 2, Android arm64 7) and Linux flags. A
+    // Linux-only build: macOS numbers differ and __PAGEZERO covers the address
+    // there (#636, #648).
     u64 nr = 9
-    // arm64 mmap syscall is 222 on every OS (Linux / Android / macOS).
-    // get_arch_id() returns 2=linux-arm64, 4=windows-arm64, 6=macos-arm64, 7=android-arm64.
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Data = 42
@@ -7237,8 +7230,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Other = 99
@@ -7258,8 +7249,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     store8(0x66666004, 7)
@@ -7275,14 +7264,77 @@ run_test "vstore_narrow_no_clobber" 'fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     vstore32(0x66666008, 99)
     vstore8(0x66666004, 7)
     exit(vload32(0x66666008))
 }' 99
+
+# #636: tests/diff/corpus/device_narrow_width.kr on macOS. It used to map
+# 0x66666000 with Linux's mmap there (nr 222 for macos-arm64, 9 with no
+# 0x2000000 class bit for macos-x64, Linux's flags 0x32), and no mapping at
+# that address is possible on XNU anyway: KernRift's __PAGEZERO covers 0..4 GiB.
+# The macOS slices now print a message and exit 0 before the device.
+#   (a) every macOS slice -- of a fat build and of --emit=macho, x86_64 and
+#       arm64, IR and --legacy -- holds the message string. The IR fat build
+#       is the default 8-slice one; the --legacy one names the two macOS
+#       slices (--targets), since --legacy keeps the Windows slice's dead
+#       syscall_raw arm and is refused there, before and after this fix;
+#   (b) IR only: every trap in the macOS asm listing (--target=macos
+#       --emit=asm) takes an immediate number (x86_64 `mov eax, 0x02......`,
+#       arm64 `movz x16, #n`), i.e. no syscall_raw site is left. --legacy keeps
+#       dead arms (LANGUAGE.md), so (b) is IR only.
+# Red on 2.13.0: no message; the raw site loads its number from a register.
+# The real run is the macOS CI push (macos-26, Rosetta, macos-26-intel).
+DNW_D=$SUITE_TMP/krc_dnw_$$; mkdir -p "$DNW_D"
+DNW_SRC="$DIR/diff/corpus/device_narrow_width.kr"
+DNW_MSG='device access not supported on macOS (__PAGEZERO covers the fixed address)'
+for DNW_M in IR --legacy; do
+    DNW_FL=""; DNW_S=ir; DNW_TG=""
+    [ $DNW_M = --legacy ] && { DNW_FL=--legacy; DNW_S=legacy; DNW_TG=--targets=macos-x64,macos-arm64; }
+    TOTAL=$((TOTAL + 1)); DNW_W=""
+    rm -rf "$DNW_D/fat" "$DNW_D/p.krbo"; mkdir -p "$DNW_D/fat"
+    if ! command -v python3 > /dev/null 2>&1; then
+        skip_row device_narrow_width_macos_message_fat_$DNW_S "needs python3 (tests/helpers/krbo_slices.py)"
+    elif ! krc_raw $DNW_FL $DNW_TG "$DNW_SRC" -o "$DNW_D/p.krbo" > "$DNW_D/err" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"
+    elif ! python3 -B "$DIR/helpers/krbo_slices.py" "$DNW_D/p.krbo" "$DNW_D/fat" > /dev/null 2> "$DNW_D/err"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S (krbo_slices: $(head -1 "$DNW_D/err"))"
+    else
+        for DNW_N in mac-x64 mac-arm64; do
+            [ -s "$DNW_D/fat/$DNW_N" ] || { DNW_W="$DNW_W $DNW_N: no slice;"; continue; }
+            grep -aqF "$DNW_MSG" "$DNW_D/fat/$DNW_N" || DNW_W="$DNW_W $DNW_N: no message;"
+        done
+        if [ -z "$DNW_W" ]; then PASS=$((PASS + 1)); echo "  device_narrow_width_macos_message_fat_$DNW_S: PASS (mac-x64 and mac-arm64 slices)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S ($DNW_W)"; fi
+    fi
+    for DNW_A in x86_64 arm64; do
+        DNW_R=device_narrow_width_macos_message_macho_${DNW_A}_$DNW_S
+        TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.macho"
+        if ! krc_raw --arch=$DNW_A --emit=macho $DNW_FL "$DNW_SRC" -o "$DNW_D/p.macho" > "$DNW_D/err" 2>&1; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"
+        elif grep -aqF "$DNW_MSG" "$DNW_D/p.macho"; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (the message is not in the image)"; fi
+    done
+done
+for DNW_A in x86_64 arm64; do
+    DNW_R=device_narrow_width_macos_no_raw_trap_$DNW_A
+    TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.s"
+    if ! krc_raw --arch=$DNW_A --target=macos --emit=asm "$DNW_SRC" -o "$DNW_D/p.s" > "$DNW_D/err" 2>&1 || [ ! -s "$DNW_D/p.s" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"; continue
+    fi
+    # per trap: the listing line before it. A number taken from a register is a syscall_raw site.
+    DNW_O=$(awk -v a=$DNW_A '
+        a == "x86_64" && / 0f 05 / { n++; if (prev !~ / b8 .. .. .. 02 /) { bad++; b = b " " substr(prev, 1, 40) } }
+        a == "arm64" && / d4001001 / { n++; if (prev !~ / d28...[13579bdf]0 /) { bad++; b = b " " substr(prev, 1, 40) } }
+        { prev = $0 }
+        END { printf "%d %d%s", n, bad, b }' "$DNW_D/p.s")
+    set -- $DNW_O
+    if [ "$1" -ge 2 ] && [ "$2" = 0 ]; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS ($1 traps, every one with an immediate number)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R ($1 traps, $2 with a register number:${DNW_O#* * })"; fi
+done
+rm -rf "$DNW_D"
 
 # The runtime rows above catch the value corruption but not WHICH instruction
 # produced it: swapping the acquire/release forms for a plain load/store plus a
