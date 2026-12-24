@@ -12698,7 +12698,9 @@ fn asm_x86_hexerr(uint64 sptr, uint64 slen) {
 // to the target's emitter with the output length restored afterwards, so the
 // emitter's own recogniser does the judging and there is no second table to
 // drift out of step with the first. An instruction the target cannot assemble
-// is an error whether or not anything calls it.
+// is an error whether or not anything calls it -- except one inside an `if`
+// arm a compile-time OS/arch test removes for the slice (#639; see
+// COMPILE-TIME OS/ARCH GUARDS below).
 //
 // WHY NOT A SEPARATE VALIDATOR: because a validator that accepted a superset or
 // a subset of what the emitter accepts would be worse than none. Running the
@@ -12726,6 +12728,84 @@ fn asm_check_one(uint64 str_tok) {
 static uint64 asm_seen_toks = 0
 static uint64 asm_seen_count = 0
 static uint64 asm_seen_cap = 0
+// The guard frame each string was recorded under (#639), parallel to
+// asm_seen_toks; 0 = none.
+static uint64 asm_seen_frame = 0
+
+// COMPILE-TIME OS/ARCH GUARDS (#639). --asm-strict checked every asm string
+// against every architecture a build targets, including a string inside
+// `if get_arch_id() == 3 { ... }` that the IR and DCE remove for every other
+// target: std/thread.kr's TEB read failed every Linux --asm-strict build. The
+// parser therefore records, for each string, the chain of `if` arms around it.
+// A frame is (condition node, arm: 0 then / 1 else, parent frame); frame
+// numbers start at 1 so 0 can mean "no enclosing if". asm_guard_live answers,
+// for the current target_os/target_arch, whether every arm on the chain
+// survives const_os_cond -- the same predicate the IR and DCE prune by, so
+// the check skips exactly the arms the backend drops and nothing else.
+static uint64 asm_guard_cond = 0
+static uint64 asm_guard_arm = 0
+static uint64 asm_guard_parent = 0
+static uint64 asm_guard_count = 0
+static uint64 asm_guard_cap = 0
+static uint64 asm_guard_cur = 0
+
+fn asm_grow_copy(uint64 old, uint64 n, uint64 ncap) -> uint64 {
+    uint64 nbuf = cg_alloc(ncap * 8)
+    uint64 i = 0
+    while i < n {
+        uint64 v = 0
+        unsafe { *((old + i * 8) as uint64) -> v }
+        unsafe { *((nbuf + i * 8) as uint64) = v }
+        i = i + 1
+    }
+    return nbuf
+}
+
+fn asm_guard_get(uint64 tab, uint64 frame) -> uint64 {
+    uint64 v = 0
+    unsafe { *((tab + (frame - 1) * 8) as uint64) -> v }
+    return v
+}
+
+// Entering an arm of `if cond`: arm 0 = then, 1 = else.
+@export
+fn asm_guard_push(uint64 cond, uint64 arm) {
+    if asm_guard_count >= asm_guard_cap {
+        uint64 ncap = 64
+        if asm_guard_cap != 0 { ncap = asm_guard_cap * 2 }
+        asm_guard_cond = asm_grow_copy(asm_guard_cond, asm_guard_count, ncap)
+        asm_guard_arm = asm_grow_copy(asm_guard_arm, asm_guard_count, ncap)
+        asm_guard_parent = asm_grow_copy(asm_guard_parent, asm_guard_count, ncap)
+        asm_guard_cap = ncap
+    }
+    uint64 o = asm_guard_count * 8
+    unsafe { *((asm_guard_cond + o) as uint64) = cond }
+    unsafe { *((asm_guard_arm + o) as uint64) = arm }
+    unsafe { *((asm_guard_parent + o) as uint64) = asm_guard_cur }
+    asm_guard_count = asm_guard_count + 1
+    asm_guard_cur = asm_guard_count
+}
+
+@export
+fn asm_guard_pop() {
+    if asm_guard_cur != 0 { asm_guard_cur = asm_guard_get(asm_guard_parent, asm_guard_cur) }
+}
+
+// 1 if the backend keeps the code at this frame for the current target_os /
+// target_arch, 0 if a compile-time OS/arch test on the chain removes it.
+fn asm_guard_live(uint64 frame) -> uint64 {
+    uint64 f = frame
+    while f != 0 {
+        uint64 c = const_os_cond(asm_guard_get(asm_guard_cond, f))
+        if asm_guard_get(asm_guard_arm, f) == 0 {
+            if c == 2 { return 0 }
+        } else {
+            if c == 1 { return 0 }
+        }
+        f = asm_guard_get(asm_guard_parent, f)
+    }
+    return 1
+}
 
 @export
 fn asm_seen_record(uint64 str_tok) {
@@ -12743,32 +12823,91 @@ fn asm_seen_record(uint64 str_tok) {
             i = i + 1
         }
         asm_seen_toks = nbuf
+        asm_seen_frame = asm_grow_copy(asm_seen_frame, asm_seen_count, ncap)
         asm_seen_cap = ncap
     }
     uint64 e = asm_seen_toks + asm_seen_count * 8
     unsafe { *(e as uint64) = str_tok }
+    uint64 ef = asm_seen_frame + asm_seen_count * 8
+    unsafe { *(ef as uint64) = asm_guard_cur }
     asm_seen_count = asm_seen_count + 1
 }
 
 // Cleared between parses. compile_fat re-parses the same source once per
 // architecture, and without this every asm string would be checked again
 // against the next arch with the previous arch's entries still in the list.
+// The guard frames are per parse too: a frame holds AST node numbers.
 @export
-fn asm_seen_reset() { asm_seen_count = 0 }
+fn asm_seen_reset() {
+    asm_seen_count = 0
+    asm_guard_count = 0
+    asm_guard_cur = 0
+}
 
+// The fat-binary slice label for an architecture (0 x86_64, 1 arm64) and an
+// OS (0 linux, 1 mac, 2 win, 3 android); the note fatal_exit prints.
 @export
-fn asm_check_module() {
+fn asm_slice_label(uint64 arch, uint64 os) -> uint64 {
+    if arch == 0 {
+        if os == 2 { return "win-x64" }
+        if os == 1 { return "mac-x64" }
+        if os == 3 { return "android-x64" }
+        return "linux-x64"
+    }
+    if os == 2 { return "win-arm64" }
+    if os == 1 { return "mac-arm64" }
+    if os == 3 { return "android-arm64" }
+    return "linux-arm64"
+}
+
+// os_mask 0: a single build -- check against the current target_os, skipping
+// a string an OS/arch guard removes for it. Otherwise bit N set = the OS N
+// slice of the current architecture ships (a fat build): a string is checked
+// once, for the first slice in fat order (linux, win, mac, android) that keeps
+// it, with that slice's label on any error; a string no shipped slice keeps
+// is not checked at all, exactly as no backend would assemble it.
+@export
+fn asm_check_module(uint64 os_mask) {
     // riscv32 and xtensa have their own emitters and are not covered here;
     // running the x86 or arm64 one against them would report nonsense.
     if target_arch != 0 { if target_arch != 1 { return } }
+    uint64 save_os = target_os
+    uint64 save_lab = fat_slice_label
     uint64 i = 0
     while i < asm_seen_count {
         uint64 e = asm_seen_toks + i * 8
         uint64 t = 0
         unsafe { *(e as uint64) -> t }
-        asm_check_one(t)
+        uint64 fr = 0
+        unsafe { *((asm_seen_frame + i * 8) as uint64) -> fr }
+        if os_mask == 0 {
+            if asm_guard_live(fr) != 0 { asm_check_one(t) }
+        } else {
+            uint64 k = 0
+            uint64 done = 0
+            while k < 4 && done == 0 {
+                // fat order: linux 0, win 2, mac 1, android 3
+                uint64 os = 0
+                if k == 1 { os = 2 }
+                if k == 2 { os = 1 }
+                if k == 3 { os = 3 }
+                if ((os_mask >> os) & 1) != 0 {
+                    target_os = os
+                    if asm_guard_live(fr) != 0 {
+                        fat_slice_label = asm_slice_label(target_arch, os)
+                        asm_check_one(t)
+                        fat_slice_label = save_lab
+                        done = 1
+                    }
+                    target_os = save_os
+                }
+                k = k + 1
+            }
+        }
         i = i + 1
     }
+    target_os = save_os
+    fat_slice_label = save_lab
 }
 
 
@@ -23120,7 +23259,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1951 (asm listing) and
-// main.kr:6210 (esp32 image) call this directly and bypass
+// main.kr:6211 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

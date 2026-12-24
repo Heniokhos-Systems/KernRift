@@ -130,6 +130,17 @@ base's. i386 Windows (id 15): behaviour and import table unchanged; the folded a
 carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 51712 (arm64),
 `stress_mutex.kr` +12800 / +12288, `w32_fiber.kr` +512 / +512.
 
+### Fixed — compiler
+
+**`--asm-strict` skips asm that a compile-time OS/arch test removes for the slice (#639).** It checked
+every asm string against every architecture of the build, including one inside `if get_arch_id() ==
+3 { ... }`, which the backend drops for every other target: `std/thread.kr`'s Windows TEB read (#615)
+failed every Linux `--asm-strict` build. A string is now checked for the first wanted slice, in fat
+order, whose `if` arms around it survive — the rule the IR prunes by (a literal `==` / `!=` on
+`get_target_os()` / `get_arch_id()`, `else` arms and `else if` chains included) — and an error names
+that slice. A test of a variable, a ternary, or a `@builtin_override`'d `get_arch_id` is not a guard:
+both arms are still checked. A string no wanted slice keeps is not checked.
+
 ### Fixed — standard library
 
 **`thr_self` on Windows leaves the last error alone (#615).** It read the thread's handle through

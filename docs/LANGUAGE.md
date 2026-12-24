@@ -2463,7 +2463,8 @@ matters, and a combination that would silently drop one of them is an error
   an `--emit=` or `-c` (or `-g`). A `--targets=` build compiles only the
   slices it lists — a program whose inline asm is arm64-only builds with an
   arm64-only list — and when a slice fails, a `note:` line after the error
-  names it; `--asm-strict` checks each listed architecture.
+  names it; `--asm-strict` checks each listed architecture, each asm string
+  for the first listed slice whose compile-time OS/arch tests keep it.
 * **`-g` writes DWARF only into an x86_64 or arm64 ELF executable** — hosted
   Linux, `--freestanding`, the ELF carrier, `--target=none`. It is refused for
   PE, Mach-O and Android PIE (by `--emit=` or by `--target=`), objects (`-c`,
@@ -3170,7 +3171,7 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5551`–`5557`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5552`–`5558`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
 `uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
@@ -3423,7 +3424,7 @@ krc --coalesce <file.kr>             # ...and its explicit positive form (the de
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
 krc -w <file.kr>                     # suppress warnings (errors are unaffected)
-krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
+krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones (not arms an OS/arch test removes)
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
 krc --arch=x86_64 -g <file.kr> -o out   # DWARF (x86_64/arm64 ELF executables only)
@@ -3492,6 +3493,25 @@ the target architecture. It answers "does this program contain assembly for a
 machine it is not being built for" before that first call rather than after, and
 it is meant for CI rather than for the default path — turning it on will reject
 the `std/vga_text.kr` pattern above, which is legitimate.
+
+The one exception is code the compiler itself removes for the target: an `if`
+arm whose condition is a literal `==` / `!=` test of `get_target_os()` or
+`get_arch_id()` that is false for the target (or, for an `else` arm, true) is
+not that target's code, and the backend drops it — so `--asm-strict` does not
+check it either. Nested tests and `else if` chains count; a test of a variable,
+a ternary, or a `@builtin_override`'d `get_arch_id` does not, and both of its
+arms are checked. A fat build checks each string for the first wanted slice, in
+fat order (Linux, Windows, macOS, Android), that keeps it, and an error carries
+that slice's `note:`; a string no wanted slice keeps is not checked.
+
+```kr
+fn teb() -> u64 {
+    u64 t = 0
+    if get_arch_id() == 3 { asm { "mov rax, gs:[0x30]" } out(rax -> t) }  // win-x64 only
+    if get_arch_id() == 4 { asm { "mov x0, x18" } out(x0 -> t) }          // win-arm64 only
+    return t
+}
+```
 
 When the text looks like the other architecture's assembly, the error says so
 outright instead of reporting an unknown mnemonic.

@@ -2631,17 +2631,25 @@ fn parse_stmt() -> uint64 {
         uint32 c32 = cond
         ast_set_child(node, c32)
 
+        // --asm-strict records each asm string under the arms around it, so
+        // a string an OS/arch test removes for a slice is not checked there
+        // (#639, asm_guard_push in src/codegen.kr). An `else if` is the
+        // else arm's nested If, so its chain includes this arm too.
+        asm_guard_push(cond, 0)
         uint64 then_body = parse_block()
+        asm_guard_pop()
         uint32 tb = then_body
         ast_set_data1(node, tb)
 
         if eat(63) != 0 {
             uint64 else_body = 0
+            asm_guard_push(cond, 1)
             if cur_kind() == 62 {
                 else_body = parse_stmt()
             } else {
                 else_body = parse_block()
             }
+            asm_guard_pop()
             uint32 eb = else_body
             ast_set_data2(node, eb)
         }
