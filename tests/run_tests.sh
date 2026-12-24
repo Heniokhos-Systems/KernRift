@@ -16367,6 +16367,90 @@ else
     rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
 fi
 
+# check_stack_align_flag (#160 row U8): --check-stack-align (off by default)
+# puts `test spl, 0x0F; jz +2; ud2` (40 F6 C4 0F 74 02 0F 0B) in every non-naked
+# function of x86_64 UEFI code, right after its `sub rsp` (before any xmm save)
+# or, in a function with no frame, after its last push -- so a function entered
+# with RSP off the ABI's 8 mod 16 faults with #UD at a known prologue offset.
+# (The frameless arm is placement by construction: today's IR gives every
+# function with a value a spill slot, and an asm-only function pushes an even
+# 6 or 8 registers, so every function measured has a `sub rsp`.)
+#   (i)  tests/fixtures/uefi_nv/u8n.kr built --emit=uefi without the flag has
+#        the sequence nowhere in .text;
+#   (ii) with it, tests/helpers/uefi_u8_check.py: every non-naked function
+#        (main, the fn_addr target cb, the recursive call-only walk) has the
+#        check right after its prologue and no naked one (nk_a, nk_b: found by
+#        their B8 nn 00 4B 4E markers, nk_a then doing `push 0`) has it; every
+#        check in .text belongs to a function; the pool starts at the ""; and
+#        without the check each function is the plain build's;
+#   (iii) on a build with no x86_64 UEFI code (tests/fixtures/uefi_nv/u8f.kr as
+#        --emit=image, arm64 --emit=uefi, a Linux executable, and a fat image
+#        whose UEFI path is arm64 or none) the flag changes no byte and stderr
+#        is exactly the one-line no-op warning;
+#   (iv) a fat image with its default x86_64 UEFI slice: no warning, the slice
+#        (read in place: its .text sits at file offset 0x1000) has the check in
+#        all three functions, and the x86_64 multiboot and arm64 slices that
+#        follow it are byte-identical to the build without the flag.
+# Base: the flag is unknown (`error: unknown option '--check-stack-align'`),
+# which is this row's red.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row check_stack_align_flag "needs python3 and an x86-capable objdump"
+else
+    U8_D=$(mktemp -d "$SUITE_TMP/u8.XXXXXX"); U8_WHY=""
+    U8_W="warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)"
+    U8_N="$DIR/fixtures/uefi_nv/u8n.kr"; U8_F="$DIR/fixtures/uefi_nv/u8f.kr"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$U8_N" -o "$U8_D/p.efi" > /dev/null 2> "$U8_D/pe"; then
+        U8_WHY="$U8_WHY [(i) build: $(head -1 "$U8_D/pe" | cut -c1-160)]"
+    elif ! $KRC --emit=uefi --arch=x86_64 --target=none --check-stack-align "$U8_N" -o "$U8_D/f.efi" > /dev/null 2> "$U8_D/fe"; then
+        U8_WHY="$U8_WHY [(ii) build with the flag: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fe" ] && U8_WHY="$U8_WHY [(ii) stderr: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+        U8_J=$(python3 -I "$DIR/helpers/uefi_u8_check.py" --objdump="$X86_OBJDUMP" "$U8_D/p.efi" "$U8_D/f.efi" 2>&1)
+        [ -z "$U8_J" ] || U8_WHY="$U8_WHY [$(printf '%s' "$U8_J" | cut -c1-1200)]"
+    fi
+    U8_K=0
+    while IFS='|' read -r U8_L U8_A; do
+        U8_K=$((U8_K + 1))
+        rm -f "$U8_D/a" "$U8_D/b"
+        $KRC $U8_A "$U8_F" -o "$U8_D/a" > /dev/null 2> "$U8_D/ae"; U8_RA=$?
+        $KRC $U8_A --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be"; U8_RB=$?
+        if [ $U8_RA != 0 ] || [ $U8_RB != 0 ]; then
+            U8_WHY="$U8_WHY [(iii) $U8_L: exit $U8_RA without the flag, $U8_RB with it: $(cat "$U8_D/ae" "$U8_D/be" | head -1 | cut -c1-160)]"
+        else
+            [ -s "$U8_D/ae" ] && U8_WHY="$U8_WHY [(iii) $U8_L: stderr without the flag: $(head -1 "$U8_D/ae" | cut -c1-120)]"
+            cmp -s "$U8_D/a" "$U8_D/b" || U8_WHY="$U8_WHY [(iii) $U8_L: the flag changed the output]"
+            [ "$(cat "$U8_D/be")" = "$U8_W" ] || U8_WHY="$U8_WHY [(iii) $U8_L: stderr with the flag is '$(head -2 "$U8_D/be" | paste -sd'|' | cut -c1-200)', want exactly the warning]"
+        fi
+    done <<'U8EOF'
+--emit=image|--emit=image --arch=x86_64 --target=none --load-addr=0x100000
+arm64 --emit=uefi|--emit=uefi --arch=arm64 --target=none
+linux|--target=linux --arch=x86_64
+fatimage --fat-uefi=arm64|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=arm64
+fatimage --fat-uefi=none|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=none
+U8EOF
+    if ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none "$U8_F" -o "$U8_D/fa" > "$U8_D/fao" 2> "$U8_D/fae" \
+       || ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none --check-stack-align "$U8_F" -o "$U8_D/fb" > "$U8_D/fbo" 2> "$U8_D/fbe"; then
+        U8_WHY="$U8_WHY [(iv) fatimage build: $(cat "$U8_D/fae" "$U8_D/fbe" 2>/dev/null | head -1 | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fbe" ] && U8_WHY="$U8_WHY [(iv) stderr with the flag: $(head -1 "$U8_D/fbe" | cut -c1-160)]"
+        U8_FC=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --expect=check "$U8_D/fb" 2>&1 | tail -1)
+        case $U8_FC in *" functions=3 naked=0 check=3 "*"verdict=ok") ;; *) U8_WHY="$U8_WHY [(iv) the UEFI slice: $(printf '%s' "$U8_FC" | cut -c1-300)]" ;; esac
+        U8_MA=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fao"); U8_MB=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fbo")
+        if [ -z "$U8_MA" ] || [ "$U8_MA" != "$U8_MB" ]; then
+            U8_WHY="$U8_WHY [(iv) multiboot slice at '${U8_MA:-?}' without the flag, '${U8_MB:-?}' with it]"
+        elif ! cmp -s <(tail -c +$((U8_MA + 1)) "$U8_D/fa") <(tail -c +$((U8_MB + 1)) "$U8_D/fb"); then
+            U8_WHY="$U8_WHY [(iv) the slices from file offset $U8_MA on differ]"
+        fi
+    fi
+    if [ -z "$U8_WHY" ] && [ $U8_K = 5 ]; then
+        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: check_stack_align_flag:$U8_WHY (no-op builds run: $U8_K of 5)"
+    fi
+    rm -rf "$U8_D"
+fi
+
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
 # A self-written decoder would agree with a self-written encoder about a shared
