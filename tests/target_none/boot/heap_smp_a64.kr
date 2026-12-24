@@ -21,7 +21,7 @@
 // for this cortex-a57 `virt`, measured on QEMU 10.2); the range only rejects a
 // zero or absurd register. Lines: `HEAPSMP CLOCK hz=<CNTFRQ>`, then the verdict. Every
 // failure prints one `HEAPSMP FAIL ...` line and parks:
-//   layout <stacks|heapcap|heap|ram> | clock hz=<n> | cpu_on <c>
+//   layout <stacks|heapcap|heap|ram|rounds> | clock hz=<n> | cpu_on <c>
 //   cpu <c> did not start (ms=<n>) | barrier (round <r> in=<k> ms=<n>)
 //   not all CPUs finished (arrived=<k> ms=<n>) | overlap=<k> lost=<bytes>
 //
@@ -132,6 +132,7 @@ fn hs_layout_fail(u64 which) {
     if which == 2 { println_str("heapcap") }
     if which == 3 { println_str("heap") }
     if which == 4 { println_str("ram") }
+    if which == 5 { println_str("rounds") }
     hs_park()
 }
 
@@ -140,6 +141,8 @@ fn hs_layout() {
     if HS_NCPU * HS_N * 16 > HS_HEAP_SZ { hs_layout_fail(2) }
     if HS_HEAP + HS_HEAP_SZ > HS_TAB { hs_layout_fail(3) }
     if HS_TAB + HS_NCPU * HS_N * 8 > HS_RAM_END { hs_layout_fail(4) }
+    // every round must be the same size, or slots go unfilled and read as overlaps
+    if HS_ROUNDS == 0 || HS_N % HS_ROUNDS != 0 { hs_layout_fail(5) }
 }
 
 fn ap_park(u64 rc) {

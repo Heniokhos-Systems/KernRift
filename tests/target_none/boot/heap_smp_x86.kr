@@ -40,7 +40,7 @@
 //   HEAPSMP APIC <x2apic|xapic> en_extd=<bits 11:10 of IA32_APIC_BASE>
 //   HEAPSMP PASS <ok>/<total>
 // Every failure prints one `HEAPSMP FAIL ...` line and halts:
-//   layout <stacks|heapcap|heap|tab|pd>
+//   layout <stacks|heapcap|heap|tab|pd|rounds>
 //   clock pit timeout (round <i>) | clock hz=<n>
 //   no apic | apic base 0x<hex> | x2apic did not stick (msr=0x<hex>)
 //   xapic not enabled (msr=0x<hex>)
@@ -225,6 +225,7 @@ fn hs_layout_fail(u64 which) {
     if which == 3 { println_str("heap") }
     if which == 4 { println_str("tab") }
     if which == 5 { println_str("pd") }
+    if which == 6 { println_str("rounds") }
     hs_halt()
 }
 
@@ -234,6 +235,8 @@ fn hs_layout() {
     if HS_HEAP + HS_HEAP_SZ > HS_TAB { hs_layout_fail(3) }
     if HS_TAB + HS_NCPU * HS_N * 8 > HS_XAPIC_PD { hs_layout_fail(4) }
     if HS_XAPIC_PD + 0x1000 > HS_RAM || HS_RAM > 0x40000000 { hs_layout_fail(5) }
+    // every round must be the same size, or slots go unfilled and read as overlaps
+    if HS_ROUNDS == 0 || HS_N % HS_ROUNDS != 0 { hs_layout_fail(6) }
 }
 
 // xAPIC: wait for ICR delivery status (bit 12) to clear. QEMU delivers IPIs
