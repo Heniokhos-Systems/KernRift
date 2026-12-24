@@ -219,16 +219,27 @@ trap cleanup EXIT INT TERM
 #             red runs have to be readable, and a `tr: not found` inside a
 #             failure message is a diagnostic lost exactly when it is needed.
 #
-#   objdump   L13's U10 judge (tests/helpers/uefi_u10_check.py finds a UEFI
-#             image's functions by disassembling it; #160)
+#   an x86-64 objdump   L13's U10 judge (tests/helpers/uefi_u10_check.py
+#             finds a UEFI image's functions by disassembling it; #160). Chosen
+#             by run_tests.sh's x86_objdump rule: `objdump` when it knows
+#             i386, else x86_64-linux-gnu-objdump. A native arm64 host's plain
+#             objdump cannot disassemble x86-64 (measured: CI's Linux ARM64
+#             job, "can't use supplied machine i386:x86-64"); CI installs the
+#             cross one. Neither present is a failure (boot_dep_x86_objdump).
 #
 # `as`/`ld` ARE NO LONGER A DEPENDENCY OF ANY KIND — they were the external
 # loader's, that loader is deleted, and the compiler emits its own stub now.
-for t in qemu-system-x86_64 qemu-system-aarch64 python3 timeout stat sed tr head grep objdump; do
+for t in qemu-system-x86_64 qemu-system-aarch64 python3 timeout stat sed tr head grep; do
     if ! command -v "$t" >/dev/null 2>&1; then
         bad "boot_dep_$t" "$t not found — the boot gate REQUIRES it; absence is a failure, not a skip"
     fi
 done
+if objdump -i 2>/dev/null | grep -q 'i386'; then BG_X86_OBJDUMP=objdump
+elif command -v x86_64-linux-gnu-objdump >/dev/null 2>&1; then BG_X86_OBJDUMP=x86_64-linux-gnu-objdump
+else
+    BG_X86_OBJDUMP=""
+    bad "boot_dep_x86_objdump" "no objdump that disassembles x86-64 (objdump -i names no i386, and no x86_64-linux-gnu-objdump) — L13's U10 judge REQUIRES one; absence is a failure, not a skip"
+fi
 if [ "$FAIL" != 0 ]; then echo "boot gate: $PASS pass, $FAIL FAIL"; exit 1; fi
 
 # Serial capture helper: run qemu, harvest COM1/PL011, stop as soon as the
@@ -4588,7 +4599,7 @@ L13PY
             if [ "$vf" != RAN ] || [ -n "$miss" ] || [ -z "$offs" ]; then
                 bad U10_uefi_fiber_check_stack_align "verdict $vf, missing:${miss:- none}, offsets '${offs:-none}' (capture: $UEFI_SER)"
             else
-                jw=$(python3 -I "$REPO/tests/helpers/uefi_u10_check.py" "$WORK/u13_fib.efi" $offs 2>&1)
+                jw=$(python3 -I "$REPO/tests/helpers/uefi_u10_check.py" --objdump="$BG_X86_OBJDUMP" "$WORK/u13_fib.efi" $offs 2>&1)
                 if [ -z "$jw" ]; then ok U10_uefi_fiber_check_stack_align "every marker; the check in every non-naked function, none in ctx_tramp/ctx_switch; boundaries exactly the entry and the non-naked fn_addr targets"
                 else bad U10_uefi_fiber_check_stack_align "$(printf '%s' "$jw" | cut -c1-400)"; fi
             fi

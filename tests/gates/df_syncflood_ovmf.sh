@@ -33,6 +33,13 @@ ok()  { PASS=$((PASS + 1)); echo "  $1: PASS${2:+ ($2)}"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1${2:+ ($2)}"; }
 for f in "$KRC" "$FIX" "$SEED" "$CODE" "$VARS"; do [ -e "$f" ] || { echo "FAIL: df_setup (missing $f)"; exit 1; }; done
 command -v qemu-system-x86_64 > /dev/null || { echo "FAIL: df_setup (no qemu-system-x86_64)"; exit 1; }
+# The flag check disassembles x86-64: run_tests.sh's x86_objdump rule (an arm64 host's plain objdump cannot).
+X86_OD=""
+if [ -n "$FLAG" ]; then
+    if objdump -i 2>/dev/null | grep -q 'i386'; then X86_OD=objdump
+    elif command -v x86_64-linux-gnu-objdump > /dev/null 2>&1; then X86_OD=x86_64-linux-gnu-objdump
+    else echo "FAIL: df_setup (--check-stack-align needs an objdump that disassembles x86-64: objdump -i names no i386, and no x86_64-linux-gnu-objdump)"; exit 1; fi
+fi
 mkdir -p "$S" || exit 2
 S=$(cd "$S" && pwd); D=$(mktemp -d "$S/df.XXXXXX")
 export HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config"; mkdir -p "$HOME"
@@ -47,7 +54,7 @@ bld() {
     fi
     if [ -n "$FLAG" ]; then
         local c
-        c=$(python3 -I "$REPO/tests/helpers/uefi_fnchk.py" --expect=check "$D/esp_$1/EFI/BOOT/BOOTX64.EFI" 2>&1 | tail -1)
+        c=$(python3 -I "$REPO/tests/helpers/uefi_fnchk.py" --objdump="$X86_OD" --expect=check "$D/esp_$1/EFI/BOOT/BOOTX64.EFI" 2>&1 | tail -1)
         case $c in *verdict=ok) ok "df_build_$1" "the check in every function: $(printf '%s' "$c" | grep -oE 'functions=[0-9]+ naked=[0-9]+ check=[0-9]+')" ;;
                    *) bad "df_build_$1" "the flag image: $(printf '%s' "$c" | cut -c1-300)"; return 1 ;; esac
     else
