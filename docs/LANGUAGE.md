@@ -3177,6 +3177,17 @@ into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
 legacy backend — every argument arrives (measured on this tree). Calling a
 boot service from KernRift code is still not shown working here.
 
+**`--check-stack-align` (off by default).** In x86_64 UEFI code — an
+`--emit=uefi --arch=x86_64` build, or the x86_64 UEFI slice of
+`--emit=fatimage` — every non-naked function then starts its body with
+`test spl, 0x0F; jz +2; ud2` (`40 F6 C4 0F 74 02 0F 0B`), right after its
+`sub rsp` and before anything it saves there. A function entered with RSP off
+the ABI's 8 mod 16 stops with an invalid-opcode exception (#UD) at that `ud2`,
+inside the first KernRift function entered off the ABI, instead of faulting
+later somewhere below it (#160). A fat image's other slices are unchanged and
+unchecked; on any build with no x86_64 UEFI code the flag changes nothing and
+the compiler prints one warning saying so (none under `-w`).
+
 **Also deliberately absent:** `--emit=uefi` for riscv32 or xtensa (neither has
 a PE `Machine` value here, and both already own a raw boot path through
 `--freestanding`), and any new `--target=` value — a UEFI application is

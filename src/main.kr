@@ -11555,6 +11555,8 @@ fn main() {
                 write(1, h_sl, str_len(h_sl))
                 uint64 h_fu = "  --fat-uefi=<arch>|none   which architecture of a fat image gets the PE/UEFI boot path; exactly one can, because a PE's COFF header carries one Machine value (default: x86_64, or arm64 if x86_64 came from --slice=, or none if both did; the build prints which)\n"
                 write(1, h_fu, str_len(h_fu))
+                uint64 h_csa = "  --check-stack-align       x86_64 UEFI code (--emit=uefi, the x86_64 UEFI slice of --emit=fatimage): every non-naked function tests RSP on entry and executes ud2 (#UD) if a caller entered it off the ABI's alignment (#160); a fat image's other slices are unchanged and unchecked; any other output: no effect, and a warning says so\n"
+                write(1, h_csa, str_len(h_csa))
                 uint64 h_pa = "  --load-addr=<arch>:<addr>, --stack-top=<arch>:<addr>\n                            per-slice forms of the two flags above, for --emit=fatimage only -- the load address is where the WHOLE FILE lands for that architecture, and each slice's own address is that base plus its offset in the file. Defaults: x86_64 load 0x400000 / stack 0x3f0000 (the classic multiboot address, with the stack below the image and clear of the trampoline's page tables at 0x1000-0x4000); arm64 load 0x40000000 / stack 0x40800000 (QEMU virt RAM base, stack 8 MiB in)\n"
                 write(1, h_pa, str_len(h_pa))
                 uint64 h_arx = "  --emit=arx               ARX container: a program ApexRift loads from its own filesystem and enters (bare metal, HOSTED; needs --target=none and --arch=x86_64|arm64; takes no --load-addr/--stack-top -- the loader chooses the address at run time and supplies the stack; arm64 containers declare align 4096 because the loader must place them page-congruently for ADRP)\n"
@@ -11637,6 +11639,8 @@ fn main() {
                 ir_set_coalesce(0)
             } else if str_eq_full(arg, "--coalesce") != 0 {
                 ir_set_coalesce(1)
+            } else if str_eq_full(arg, "--check-stack-align") != 0 {
+                ir_csa_flag = 1                   // #160: the alignment check (ir.kr, end)
             } else if str_eq_full(arg, "-w") != 0 {
                 // Suppress warnings.
                 diag_set_no_warnings(1)
@@ -13262,6 +13266,7 @@ fn main() {
     // --targets= was given, or none of --arch=, --emit=/-c or a hosted
     // --target= was. The fat-path refusals (riscv32/xtensa, --target=none)
     // and R8 ran above.
+    csa_noop_warn(cli_is_fat, emit_mode, arch)   // #160: --check-stack-align with no x86_64 UEFI code
     if cli_is_fat != 0 {
         compile_fat(input_path, output_path)
     } else if emit_mode == 11 {
@@ -13322,4 +13327,16 @@ fn compile_fat_apk(uint64 input_path, uint64 output_path) {
 fn write_a64_xzr(uint64 fd, uint64 reg) {
     if reg == 31 { write(fd, "xzr", 3)  return }
     write_a64_xreg(fd, reg)
+}
+
+// #160: --check-stack-align applies to x86_64 UEFI code only (stage 1): an
+// --emit=uefi --arch=x86_64 build, or a fat image whose UEFI slice is x86_64
+// (fat_uefi_arch is resolved by now; its other slices stay unchecked). Any
+// other build gets the flag as a no-op, said once (not under -w).
+fn csa_noop_warn(uint64 is_fat, uint64 em, uint64 a) {
+    if ir_csa_flag == 0 || diag_no_warnings != 0 { return }   // -w: no warnings
+    if is_fat == 0 && em == 9 && a == 0 { return }
+    if is_fat == 0 && em == 11 && fat_uefi_arch == 0 { return }
+    uint64 m = "warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)\n"
+    write(2, m, str_len(m))
 }

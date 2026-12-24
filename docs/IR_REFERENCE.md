@@ -126,7 +126,7 @@ nothing, i.e. that mode was already using the legacy backend.
 | **`--emit=obj` / `-c`** | **legacy** | byte-identical with and without `--legacy` (160 B both) |
 | **`--emit=lkm`** | **legacy** | byte-identical with and without `--legacy` |
 | `--emit=image`, `--emit=uefi` | **IR** | the gate excludes only modes 3 and 7; the usual "differs from `--legacy`" evidence is *unavailable* here — both require `--target=none`, and `--legacy` is refused under it (`t6_legacy_tnone_*`), so there is no legacy build to diff against |
-| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11879`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
+| `--emit=arx`, `--emit=arxmod` (mode 10) | **IR** | the gate excludes only modes 3 and 7. Mode 10 forces `--target=none` (`src/main.kr:11883`) and refuses any other target, so `--legacy` is refused and there is no legacy build to diff; instead `--O0` (IR-only) changes the bytes on x86_64 and arm64, for both spellings. riscv32 and xtensa are refused (no ARX form) |
 | `--emit=fatimage` (mode 11) | **IR**, per slice | never reaches the gate as 11: `compile_fatimage` (`src/main.kr:10428`) calls `compile()` per slice as mode 9 (x86_64 UEFI) and mode 8 (x86_64 and arm64 image), both IR. Requires `--target=none` and `--arch=x86_64,arm64`, so `--legacy` is refused; `--O0` changes the bytes |
 | `--arch=arm32`, `--arch=x86`, `--arch=riscv32`, `--arch=xtensa` (any emit mode) | **IR** | no legacy backend exists for these 32-bit arches; `--legacy` is a silent no-op |
 | `--emit=ir` | neither — lowering only | the `if emit_mode == 6` block in `compile()`, `src/main.kr` — exits before codegen |
@@ -215,7 +215,7 @@ $ krc --emit=ir prog.kr     # prog.kr does `println(some_f64)`
 ## 3. The per-OS dispatch shape, and where a new case goes
 
 `target_os` values (parsed at `src/main.kr:11374`, derived from `--emit` at
-`src/main.kr:11849`–`11851`, reset per slice by `compile_fat` at `src/main.kr:7947` and `src/main.kr:8779`):
+`src/main.kr:11853`–`11855`, reset per slice by `compile_fat` at `src/main.kr:7947` and `src/main.kr:8779`):
 
 <!-- The previous version of this line read "assigned in 9011-5258, defaults at
      3631/3859/4113/4361/4486/4618". The range ran backwards and every one of
@@ -326,7 +326,7 @@ function main:
 - `v0 = ret v7` — `v0` is the reserved "no destination" vreg.
 - `arg v1 [0]` — argument position in `imm`.
 - Blocks print in index order, which is *also* the emission order
-  (`src/ir.kr:17550`), but not the order the lowering created edges in: an
+  (`src/ir.kr:17551`), but not the order the lowering created edges in: an
   `if`'s join block can have a lower index than its `else` arm.
 
 ---
@@ -519,7 +519,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
 | 87 | `IR_CALL_IND` | `dest = (*src1)()` | **SE** |
 
 - **`IR_BR_COND` does not "fall through".** The false target is the block's
-  `succ0` field, read separately (`src/ir.kr:17606`). The emitter then picks
+  `succ0` field, read separately (`src/ir.kr:17607`). The emitter then picks
   one of four layout cases against the *next* block index — both-next (emit
   nothing), true-next (invert the condition, one `jcc`), false-next (`jcc`,
   no trailing `jmp`), neither (`jcc` + `jmp`). If you write a pass that
@@ -527,7 +527,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
   the terminator's `imm`.
 - Terminators are **not** emitted from the per-instruction dispatch on any
   backend. x86 has explicit no-op cases at `src/ir.kr:14997`/`15001` and
-  skips them in the block loop (`src/ir.kr:17568`); arm64/riscv32/xtensa have
+  skips them in the block loop (`src/ir.kr:17569`); arm64/riscv32/xtensa have
   no case at all and emit terminators in their function-level loop.
 
 ### 5.6 Multi-value returns (80–83)
@@ -922,7 +922,7 @@ The driver is `ir_optimize()` (`src/ir.kr:16318`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:15055`, written only at
-`src/main.kr:11635`) and each backend skips the whole call
+`src/main.kr:11637`) and each backend skips the whole call
 (`src/ir.kr:17238`, `src/ir_aarch64.kr:3722`, `src/ir_riscv.kr:2863`,
 `src/ir_xtensa.kr:3044`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.

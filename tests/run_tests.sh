@@ -16386,7 +16386,7 @@ fi
 #   (iii) on a build with no x86_64 UEFI code (tests/fixtures/uefi_nv/u8f.kr as
 #        --emit=image, arm64 --emit=uefi, a Linux executable, and a fat image
 #        whose UEFI path is arm64 or none) the flag changes no byte and stderr
-#        is exactly the one-line no-op warning;
+#        is exactly the one-line no-op warning (and empty under -w);
 #   (iv) a fat image with its default x86_64 UEFI slice: no warning, the slice
 #        (read in place: its .text sits at file offset 0x1000) has the check in
 #        all three functions, and the x86_64 multiboot and arm64 slices that
@@ -16429,6 +16429,11 @@ linux|--target=linux --arch=x86_64
 fatimage --fat-uefi=arm64|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=arm64
 fatimage --fat-uefi=none|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=none
 U8EOF
+    # -w suppresses warnings, this one too: same no-op build, stderr empty.
+    rm -f "$U8_D/b"
+    if ! $KRC --emit=image --arch=x86_64 --target=none --load-addr=0x100000 -w --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be" || [ -s "$U8_D/be" ]; then
+        U8_WHY="$U8_WHY [(iii) -w: stderr '$(head -1 "$U8_D/be" | cut -c1-160)', want none]"
+    fi
     if ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none "$U8_F" -o "$U8_D/fa" > "$U8_D/fao" 2> "$U8_D/fae" \
        || ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none --check-stack-align "$U8_F" -o "$U8_D/fb" > "$U8_D/fbo" 2> "$U8_D/fbe"; then
         U8_WHY="$U8_WHY [(iv) fatimage build: $(cat "$U8_D/fae" "$U8_D/fbe" 2>/dev/null | head -1 | cut -c1-160)]"
@@ -16444,7 +16449,7 @@ U8EOF
         fi
     fi
     if [ -z "$U8_WHY" ] && [ $U8_K = 5 ]; then
-        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
+        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning, none under -w; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: check_stack_align_flag:$U8_WHY (no-op builds run: $U8_K of 5)"
     fi

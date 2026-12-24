@@ -17455,6 +17455,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
         emit_u32_le(frame_size)
         uw_x64_alloc(frame_size, out_len)
     }
+    ir_csa_emit(is_naked)                         // #160 --check-stack-align: after ALLOC (or the pushes), before the saves
     // 5b. Windows: establish the frame pointer -- the LAST prologue
     // instruction, so the unwind record's SET_FPREG is its first code and the
     // body may move RSP freely (#143, spec 4.1).
@@ -18805,4 +18806,19 @@ fn ir_bnd_xmm_restore() {
         }
         r = r + 1
     }
+}
+
+// #160 --check-stack-align (stage 1: x86_64 UEFI, bnd_context()): every
+// non-naked function tests its body RSP, which the parity code makes 16-aligned
+// for an entry at the ABI's 8 mod 16, right after `sub rsp` (or after its last
+// push when it has no frame) and before the xmm saves:
+// test spl, 0x0F; jz +2; ud2 -- a misaligned entry is a #UD at a known
+// prologue offset, in the first function entered off the ABI.
+static uint64 ir_csa_flag = 0
+
+fn ir_csa_emit(uint64 is_naked) {
+    if ir_csa_flag == 0 || is_naked != 0 || bnd_context() == 0 { return }
+    emit_byte(0x40); emit_byte(0xF6); emit_byte(0xC4); emit_byte(0x0F)
+    emit_byte(0x74); emit_byte(0x02)
+    emit_byte(0x0F); emit_byte(0x0B)
 }
