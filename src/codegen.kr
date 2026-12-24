@@ -902,6 +902,31 @@ fn emit_x86_darwin_errno_fixup() {
     emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
+// #618: the argument set-up of macOS time_ns, shared by BOTH x86_64 backends.
+// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
+// uint64_t *mach_absolute_time), and XNU copies mach_absolute_time out to the
+// third pointer when it is non-NULL. With rdi = &tv already set, this zeroes
+// the 16-byte timeval with its own immediates (so a failed call leaves zeros,
+// and the 4 padding bytes after the int32 tv_usec are defined), then sets
+// rsi = rdx = 0. The tv zeros deliberately do not come from rdx: the suite's
+// mutants patch each of the three steps on its own (tests/helpers/macho_time_ns.py).
+fn emit_x86_darwin_gtod_args() {
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)               // mov qword [rdi], 0
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8); emit_u32_le(0) // mov qword [rdi+8], 0
+    emit_byte(0x31); emit_byte(0xF6)                                                // xor esi, esi (tzp)
+    emit_byte(0x31); emit_byte(0xD2)                                                // xor edx, edx (mach time)
+}
+
+// #618: right after the gettimeofday trap (and its #164 fixup): rdx = -1 when
+// the call succeeded (rax == 0), else 0. time_ns ANDs its result with rdx, so a
+// failed call returns 0 rather than whatever the timeval holds. Works with
+// either errno convention: success is rax == 0, failure is non-zero.
+fn emit_x86_darwin_gtod_mask() {
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax       (CF = rax != 0)
+    emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)       // sbb rdx, rdx  (-1 on failure)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)       // not rdx       (-1 on success)
+}
+
 // ---------------------------------------------------------------------------
 // alloc()/dealloc() failure guards — shared by BOTH x86_64 backends
 // ---------------------------------------------------------------------------
@@ -11441,11 +11466,14 @@ fn gen_expr_node(uint64 node) {
             } else if target_os == 1 {
                 // macOS x86_64: gettimeofday(rdi=&tv, rsi=0) via syscall 0x2000074
                 // timeval: tv_sec(8) + tv_usec(4 on macOS x86_64 = int32)
+                // #618: gettimeofday's third argument (mach_absolute_time,
+                // written when non-NULL) is zeroed; see emit_x86_darwin_gtod_args.
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xEC, 16) // sub rsp, 16
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)  // mov rdi, rsp (&tv)
-                emit_byte(0x31); emit_byte(0xF6)                   // xor esi, esi (NULL tz)
+                emit_x86_darwin_gtod_args()                        // zero tv; NULL tz; NULL mach time
                 emit_mov_rax_imm(0x2000074)                        // mov eax, gettimeofday
                 emit_x86_syscall_insn("time_ns")                   // syscall
+                emit_x86_darwin_gtod_mask()                        // rdx = success ? -1 : 0
                 emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24) // mov rax, [rsp] (sec)
                 emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)  // imul rax, rax, 1e9
                 emit_u32_le(1000000000)
@@ -11455,6 +11483,7 @@ fn gen_expr_node(uint64 node) {
                 emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)
                 emit_u32_le(1000)
                 emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
+                emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)  // and rax, rdx (#618: failure -> 0)
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 2 {
                 // Windows x86_64: QueryPerformanceCounter(&counter),

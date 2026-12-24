@@ -22148,6 +22148,8 @@ PY
         BP_W=cmdsize; [ $BP_F = mo_bigns ] && BP_W=nsects; [ $BP_F = mo_seg16 ] && BP_W="cmdsize 16"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_errno_fixup.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_errno_fixup $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
+        BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/macho_time_ns.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
+        { [ $BP_RC = 2 ] && grep -q "Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [macho_time_ns $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 2 naming $BP_W]"
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/s2_objcheck.py" "$BP_D/$BP_F" 2>&1 ); BP_RC=$?
         { [ $BP_RC = 1 ] && grep -q "^PROBLEM: Mach-O load command .*$BP_W" <<< "$BP_O"; } || BP_WHY="$BP_WHY [s2_objcheck $BP_F: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 and a PROBLEM naming $BP_W]"
         BP_G=$( ulimit -v 1000000; bp_run 60 s1_layout_py "$BP_D/$BP_F" ); grep -q "^0|.*Mach-O load command .*$BP_W" <<< "$BP_G" || BP_WHY="$BP_WHY [s1_layout_py $BP_F: '$(head -c 120 <<< "$BP_G")', want a Mach-O load command problem naming $BP_W]"
@@ -22157,7 +22159,7 @@ PY
         BP_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$DIR/helpers/cb_parse.py" "$DIR/apk/check_backup.py" $1 "$BP_D/$2" 2>&1 ); BP_RC=$?
         [ $BP_RC = 1 ] && [ "$BP_O" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [check_backup $1: rc $BP_RC '$(head -c 120 <<< "$BP_O")', want rc 1 '${BP_C#*|}']"
     done
-    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
+    if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  parser_py_helpers_bounded_on_malformed: PASS (macho_errno_fixup / macho_time_ns / s2_objcheck / s1_layout_py x 4 images, check_backup xml / table)"
     else FAIL=$((FAIL + 1)); echo "  parser_py_helpers_bounded_on_malformed: FAIL (124 = hung:$BP_WHY)"; fi
 fi
 rm -rf "$BP_D"
@@ -32394,7 +32396,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9408) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9433) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -47618,6 +47620,114 @@ for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
     if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  $ME_R: PASS (in bounds: $ME_X; out of bounds: exit 1)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
+
+# --- #618: macOS time_ns passes gettimeofday's THIRD argument -----------------
+# Darwin's gettimeofday is (tp, tzp, uint64_t *mach_absolute_time) and XNU writes
+# the third pointer when it is non-NULL; time_ns left rdx / x2 holding whatever
+# the previous call put there (iDroid faulted at 0xb; real XNU wrote 8 bytes into
+# it). tests/helpers/macho_time_ns.py decodes the emitted sequence (its header
+# defines every field). gtod.kr has exactly 3 time_ns() calls and one write right
+# before the first, in the same basic block. Real macOS: run_macos.sh (mac_time_ns_*).
+TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
+TN_H="$DIR/helpers/macho_time_ns.py"
+TN_GOOD="gtod=3 gtod_raw=0 arg3_zero=3 arg3_unwritten=0 tv_zeroed=3 usec32=3 masked=3 sentinel_arg3=1"
+tn_build() {   # tn_build OUT FLAGS... -> TN_E: why it did not build ("" when it did)
+    local o=$1 e; shift
+    rm -f "$o"
+    e=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC "$@" "$DIR/macos_errno/gtod.kr" -o "$o" 2>&1)
+    if [ -s "$o" ]; then TN_E=""; else TN_E="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; fi
+}
+tn_scan() { python3 -I "$TN_H" "$1" 2>&1; }
+tn_row() {     # tn_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$TN_NA" ]; then skip_row "$1" "$TN_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+TN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || TN_NA="needs python3, llvm-objdump and llvm-mc"
+
+# The sequence in each backend's macOS image: IR, --legacy, and the -c object (legacy).
+for TN_A in x86_64 arm64; do for TN_B in ir legacy obj; do
+    TN_W=""; TN_O=""
+    if [ -z "$TN_NA" ]; then
+        TN_F=--emit=macho; [ $TN_B = legacy ] && TN_F="--legacy --emit=macho"; [ $TN_B = obj ] && TN_F="--target=macos -c"
+        tn_build $TN_D/i --arch=$TN_A $TN_F
+        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
+    fi
+    tn_row macos_time_ns_${TN_A}_$TN_B "$TN_W" "$TN_O"
+done; done
+
+# A fat binary: both macOS slices carry it, no other slice has a gettimeofday trap.
+TN_W=""; TN_S=""
+if [ -z "$TN_NA" ]; then
+    rm -rf $TN_D/f.krbo $TN_D/sl
+    tn_build $TN_D/f.krbo
+    if [ -n "$TN_E" ]; then TN_W="$TN_E"
+    elif ! python3 -I "$DIR/helpers/krbo_slices.py" $TN_D/f.krbo $TN_D/sl > /dev/null 2>&1; then TN_W="krbo_slices.py failed"
+    else
+        for TN_P in mac-x64 mac-arm64 linux-x64 linux-arm64 android-x64 android-arm64 win-x64 win-arm64; do
+            TN_O=$(tn_scan $TN_D/sl/$TN_P)
+            case "$TN_P $TN_O" in "mac-x64 $TN_GOOD"|"mac-arm64 $TN_GOOD") TN_S="$TN_S $TN_P" ;;
+                mac-*) TN_W="$TN_W $TN_P: $TN_O;" ;;
+                *" gtod=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
+                *) TN_W="$TN_W $TN_P: $TN_O;" ;; esac
+        done
+    fi
+fi
+tn_row macos_time_ns_fat_slices "$TN_W" "the sequence in the two macOS slices, no gettimeofday elsewhere:$TN_S"
+
+# Control: Linux and Android never trap into gettimeofday.
+TN_W=""; TN_C=0
+if [ -z "$TN_NA" ]; then
+    for TN_T in linux android; do for TN_A in x86_64 arm64; do for TN_B in "" --legacy; do
+        tn_build $TN_D/c --arch=$TN_A --target=$TN_T $TN_B
+        if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_E;"; continue; fi
+        TN_O=$(tn_scan $TN_D/c)
+        case "$TN_O" in "gtod=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
+    done; done; done
+fi
+tn_row linux_no_time_ns_gtod "$TN_W" "$TN_C Linux and Android images: no gettimeofday trap"
+
+# Mutants: each in-place patch must turn exactly its own field red. arg3 also
+# leaves arg 3 unwritten in the window (arg3_unwritten = 3): that IS the old
+# behaviour. x86_64 has no same-length 64-bit tv_usec load: --mutate usec must
+# refuse (exit 2); the helper's --selftest carries that mutant as a buffer.
+for TN_A in x86_64 arm64; do
+    TN_W=""; TN_N=0
+    if [ -z "$TN_NA" ]; then
+        for TN_B in "" --legacy; do
+            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
+            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
+            for TN_K in arg3 tv usec mask; do
+                rm -f $TN_D/m1
+                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
+                if [ $TN_A = x86_64 ] && [ $TN_K = usec ]; then
+                    [ $TN_RC = 2 ] && [ ! -e $TN_D/m1 ] || TN_W="$TN_W $TN_B usec: rc $TN_RC, want 2 and no output;"
+                    TN_N=$((TN_N + 1)); continue
+                fi
+                case $TN_K in
+                    arg3) TN_X2="${TN_GOOD/arg3_zero=3 arg3_unwritten=0/arg3_zero=0 arg3_unwritten=3}" ;;
+                    tv)   TN_X2="${TN_GOOD/tv_zeroed=3/tv_zeroed=0}" ;;
+                    usec) TN_X2="${TN_GOOD/usec32=3/usec32=0}" ;;
+                    mask) TN_X2="${TN_GOOD/masked=3/masked=0}" ;;
+                esac
+                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
+                TN_O=$(tn_scan $TN_D/m1)
+                [ "$TN_O" = "$TN_X2" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"
+            done
+        done
+    fi
+    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only"
+done
+
+TN_W=""; TN_O=""
+if [ -z "$TN_NA" ]; then
+    TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
+    [ $TN_RC = 0 ] && [[ "$TN_O" =~ ^selftest\ ok\ [0-9]+$ ]] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O")"
+fi
+tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
 
 # krc reads its own environment (HOME, for the stdlib search path) from the
 # initial stack: macOS has no /proc, so there HOME was never found (#164).
