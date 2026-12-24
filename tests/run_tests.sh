@@ -22154,7 +22154,7 @@ BP_EARLY="$BP_EARLY|sed($BP_W)*[[:space:]]+('[^']*[;{0-9/[:space:]]q[^']*'|'q[^'
 BP_EARLY="$BP_EARLY|awk[[:space:]][^|]*[^A-Za-z_]exit([^A-Za-z_]|\$)|dd($BP_W)*[[:space:]]+count=|read([[:space:]]|\$))"
 bp_join() {   # stdin -> the same text with each pipe-opened group's first command on the pipe's line, the drain form blanked
     sed -E -e ':a' -e '/\|[[:space:]]*[{(]([[:space:]]*[{(])*[[:space:]]*$/{N;s/\n[[:space:]]*/ /;ba' -e '}' \
-           -e '/\|[[:space:]]*\{[[:space:]]*head -c [0-9]+;$/{N;N;s/\n[[:space:]]*/ /g' -e '}' \
+           -e '/\|[[:space:]]*\{[[:space:]]*head -c [0-9]+;$/{N;N;s/\n[[:space:]]*/ /g;ba' -e '}' \
            -e 's#\{[[:space:]]*head -c [0-9]+;[[:space:]]*cat > /dev/null;?[[:space:]]*\}#{ :; }#g'
 }
 for BP_N in $BP_FNS; do declare -F "$BP_N" > /dev/null || BP_WHY="$BP_WHY [$BP_N: not a defined function]"; done
@@ -22167,7 +22167,8 @@ BP_BAD=("dd if=\"\$f\" bs=1 count=48 2>/dev/null | tr '\\0' '\\n' | head -1" "x=
         "od f | timeout 5 head -1" "od f | timeout -k 2 5 head -1" "od f | env LC_ALL=C head -1" "od f | sed 1q" "od f | sed -n '2q'"
         "od f | sed -E 1q" "od f | sed -e 1q" "od f | sed -n '/y/{p;q}'" "od f | awk '{ print; exit }'" "od f | dd bs=1 count=4"
         "od f | { read -r y; echo \"\$y\"; }" "od f | read y" "od f | { { head -1; }; }" "od f | ( ( head -1 ) )"
-        "od f | { head -c 9; echo; }" "od f | { head -c 9; cat > /dev/null; head -1; }")
+        "od f | { head -c 9; echo; }" "od f | { head -c 9; cat > /dev/null; head -1; }" "od f | { head -c 9; cat > /dev/null; } | { head -1; }"
+        "od f | { head -c 9; cat > /dev/null; } | { { head -1; }; }")
 BP_SAFE=("dd if=\"\$f\" bs=1 count=48 2>/dev/null | tr '\\0' '\\n' | sed -n 1p" "od -An -tu4 f | tr -d ' \\n'" "dd if=f bs=1 count=4 | tr -d '\\0'"
          "grep -q x f" "x=\$(head -n 3 f)" "od f | grep -c y" "od f | grep -v quiet" "od f | awk '{print \$1}'" "od f | cut -c1-9" "od f || head -1 f"
          "od f | while read -r l; do :; done" "od f | sed 's/a/b/'" "od f | sed -n 's/^Seq/x/p'" "od f | wc -l"
@@ -22176,10 +22177,10 @@ for BP_M in "${BP_BAD[@]/#/1|}" "${BP_SAFE[@]/#/0|}"; do
     BP_G=$(printf '%s\n' "${BP_M#*|}" | bp_join | grep -cE "$BP_EARLY"); [ "$BP_G" = "${BP_M%%|*}" ] || BP_WHY="$BP_WHY [pattern counts $BP_G, want ${BP_M%%|*}: ${BP_M#*|}]"
 done
 # ... and through the path the real check takes (declare -f, which reprints $( ) and splits `| {` groups, then bp_join):
-# the three bad lines count 3, the safe body (incl. the drain form at top level and in $( )) 0. Never called.
-bp_ee_bad() { x=$(od f |head -1); od f | { read -r y; echo "$y"; }; od f | { { head -1; }; }; }
+# the four bad lines count 4 (the last pipes a top-level drain on into a group: bp_join must loop back after the drain join), the safe body (incl. the drain form at top level and in $( )) 0. Never called.
+bp_ee_bad() { x=$(od f |head -1); od f | { read -r y; echo "$y"; }; od f | { { head -1; }; }; od f | { head -c 9; cat > /dev/null; } | { head -1; }; }
 bp_ee_safe() { x=$(od f | sed -n 1p); od f | while read -r l; do :; done; od f | { head -c 9; cat > /dev/null; }; x=$(od f | { head -c 9; cat > /dev/null; }); }
-BP_G=$(declare -f bp_ee_bad | bp_join | grep -cE "$BP_EARLY"); [ "$BP_G" = 3 ] || BP_WHY="$BP_WHY [declare -f path: bad body counts $BP_G, want 3]"
+BP_G=$(declare -f bp_ee_bad | bp_join | grep -cE "$BP_EARLY"); [ "$BP_G" = 4 ] || BP_WHY="$BP_WHY [declare -f path: bad body counts $BP_G, want 4]"
 BP_G=$(declare -f bp_ee_safe | bp_join | grep -cE "$BP_EARLY"); [ "$BP_G" = 0 ] || BP_WHY="$BP_WHY [declare -f path: safe body counts $BP_G, want 0]"
 unset -f bp_ee_bad bp_ee_safe
 if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  bp_helpers_no_early_exit_reader: PASS ($(set -- $BP_FNS; echo $#) exported helpers; pattern: ${#BP_BAD[@]} bad shapes caught, ${#BP_SAFE[@]} safe ones not, also via declare -f)"

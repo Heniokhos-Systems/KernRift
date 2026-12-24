@@ -318,7 +318,7 @@ refuses an early-exiting reader: `head` in any form, `grep` with `-q`/`-m`/`-l`/
 that open it) is checked. A later reader inside a group, or an `if`/`for` used as the element, is left to the SIGPIPE
 trap above, which makes such a regression fail these rows locally too. The house drain form
 `{ head -c N; cat > /dev/null; }` reads to EOF and is exempt, but only in exactly that form; the helpers themselves use
-`sed -n 1p`. The row fails if a listed name is not defined. It checks its own pattern on 30 bad shapes and 16 safe ones,
+`sed -n 1p`. The row fails if a listed name is not defined. It checks its own pattern on 32 bad shapes and 16 safe ones,
 and again on a bad and a safe throwaway function read through `declare -f`, the same path the real check takes. That path
 reprints `$( )` and splits each top-level `| {` group after its brace (and the drain form over 3 lines), which the row
 joins back.
