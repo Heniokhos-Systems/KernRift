@@ -312,8 +312,11 @@ substring would count characters, not bytes, in a UTF-8 locale. The malformed-im
 too. `pe_helpers_bounded_on_malformed` also checks that SIGPIPE really is ignored there (`bp_sigign_probe` reads
 SigIgn from a child's `/proc/self/status`). A failure now prints the first stderr lines. New row
 `bp_helpers_no_early_exit_reader` reads the live bodies (`declare -f`) of every helper those rows export and
-refuses an early-exiting reader (`head`, `grep -q`/`-m`, `sed Nq`, `awk … exit`). It fails if a listed name is not
-defined, and it checks its own pattern on 9 bad shapes and 5 safe ones.
+refuses an early-exiting reader: `head` in any form, `grep` with `-q`/`-m`/`-l`/`-L` anywhere in its options, a `sed`
+`q` command, `awk … exit`, `dd count=` or `read`. It also catches one behind `{` or `(` or behind `VAR=`, `command`, `env`,
+`exec`, `nice`, `stdbuf` or `timeout`. It fails if a listed name is not defined. It checks its own pattern on 26 bad
+shapes and 14 safe ones, and again on a bad and a safe throwaway function read through `declare -f`, the same path the
+real check takes. That path reprints `$( )` and splits a top-level `| {` group, which the row joins back.
 
 **Wine rows never use `~/.wine` (#535, #421).** Every Wine row of the suite ran in the caller's own
 `~/.wine` and could change it. Each Wine group now runs in a private prefix, cloned (PE files
