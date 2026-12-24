@@ -40273,6 +40273,54 @@ else
 fi
 rm -rf "$A64A_D"
 
+# asm_strict_guard (#639): --asm-strict checks an asm string only in the slices that keep it. A string inside
+# the arm of a literal get_arch_id() / get_target_os() test (`==` / `!=`, else arms, else-if chains, nested
+# tests: const_os_cond's rule, the one the IR backend prunes by) is checked in the first wanted slice, in fat
+# order, where that arm is live, and the slice note names that slice; a string dead in every wanted slice is
+# not checked. Not guards, so still checked everywhere: a value through a variable, a test of a
+# @builtin_override'd get_arch_id, unguarded asm. Fixtures in tests/fixtures/asm_strict_guard/. IR only
+# (--legacy / --emit=obj legs: S2e part B). Built with krc_raw: $KRC carries --arch=x86_64, which turns the
+# default fat build into a single x86_64 one and is refused beside --targets=.
+TOTAL=$((TOTAL + 1))
+ASG_D="$SUITE_TMP/krc_asg_$$"; mkdir -p "$ASG_D"; ASG_F="$DIR/fixtures/asm_strict_guard"; ASG_WHY=""
+asg_builds() {   # FIXTURE ARGS...: --asm-strict ARGS FIXTURE must build
+    local f="$1"; shift
+    rm -f "$ASG_D/o"
+    krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1 \
+        || ASG_WHY="$ASG_WHY [$f $*: refused: $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+}
+asg_refused() {   # FIXTURE TEXT SLICE ARGS...: refused, the error naming TEXT and (SLICE non-empty) the slice note SLICE
+    local f="$1" text="$2" sl="$3"; shift 3
+    rm -f "$ASG_D/o"
+    if krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1; then
+        ASG_WHY="$ASG_WHY [$f $*: built; want '$text' refused]"; return
+    fi
+    grep -qF "$text" "$ASG_D/err" || ASG_WHY="$ASG_WHY [$f $*: no '$text': $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+    if [ -n "$sl" ]; then
+        grep -qF "note: the error above is in the $sl slice" "$ASG_D/err" \
+            || ASG_WHY="$ASG_WHY [$f $*: not labelled $sl: $(grep -m1 '^note' "$ASG_D/err" | cut -c1-80)]"
+    fi
+}
+asg_builds thr                                                                   # std's per-arch arms, every slice
+asg_builds d
+asg_refused id3 "unrecognized asm instruction 'bogus_op rax'" win-x64 --targets=linux-x64,win-x64
+asg_builds id3 --targets=linux-x64
+asg_refused os2 "unrecognized asm instruction 'push rbp'" win-arm64 --targets=linux-arm64,win-arm64
+asg_builds os2 --targets=linux-arm64,mac-arm64
+asg_refused var "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_refused unguarded "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_builds else
+asg_builds nested
+asg_builds nested --targets=win-x64
+asg_refused nested_bad "unrecognized asm instruction 'bogus_op x0'" win-arm64
+asg_builds ne --targets=linux-x64,linux-arm64
+asg_refused ne "unrecognized asm instruction 'push rbp'" android-arm64 --targets=linux-arm64,android-arm64
+asg_refused override "unrecognized asm instruction 'mrs x0, tpidr_el0'" "" --arch=x86_64
+asg_builds override_none --arch=x86_64
+if [ -z "$ASG_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_strict_guard: PASS (16 legs: guarded strings checked only where live, labelled by that slice; non-guards checked everywhere)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_strict_guard ($ASG_WHY )"; fi
+rm -rf "$ASG_D"
+
 # --- arm64 inline-asm I/O constraints ----------------------------------------
 #
 # ANCHOR A64CON. arch 1 resolved constraint register names through x86_reg_code,
