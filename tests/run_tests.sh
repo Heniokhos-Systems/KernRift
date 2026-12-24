@@ -30036,6 +30036,20 @@ ue_hex() { od -An -tx1 -j "$2" -N"$3" -v "$1" 2>/dev/null | tr -d ' \n'; }
 #        a leaf that returns a constant has no fixups to resolve, so it would
 #        pass this row with the static-fixup and call-fixup passes skipped
 #        entirely.
+#
+#        #160: ON x86_64 THE UEFI CODE IS 4 BYTES LONGER THAN THE IMAGE'S. The
+#        entry a UEFI firmware calls is a boundary function and keeps the
+#        Microsoft x64 ABI's rsi and rdi (push rsi, push rdi / pop rdi, pop
+#        rsi: 56 57 / 5F 5E); --emit=image is not a boundary context. This
+#        source's main has helper inlined, so it calls nothing and has no f64
+#        values: no xmm saves, exactly 4 bytes. So the code length the gap
+#        starts after is the image's + 4 on x86_64 (arm64: + 0). The image's
+#        code region ends in up to 7 zero bytes that align its statics; they
+#        are not code, so on x86_64 the UEFI code is the image's code up to
+#        its last non-zero byte (main's ret) + 4, and the UEFI byte right
+#        before that edge must be main's ret (C3): a delta too small leaves
+#        code bytes in the gap (text_pad_not_zero), one too large finds a zero
+#        there.
 for UA in x86_64 arm64; do
     ULOAD=0x400000
     if [ "$UA" = "arm64" ]; then ULOAD=0x40400000; fi
@@ -30060,6 +30074,11 @@ for UA in x86_64 arm64; do
         fi
         # the alignment gap inside .text, between the code and the page boundary
         up_code=$((ui_n - up_dvs))
+        if [ "$UA" = "x86_64" ]; then
+            up_ipad=$(ue_hex $SUITE_TMP/krc_ui_$$ $((up_code - 8)) 8 | sed 's/^.*[^0]\(\(00\)*\)$/\1/')
+            up_code=$((up_code - ${#up_ipad} / 2 + 4))
+            [ "$(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1)" = "c3" ] || up_bad="$up_bad code_end_not_ret(at $((up_code - 1)): $(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1))"
+        fi
         up_gapnz=$(dd if=$SUITE_TMP/krc_ue_$$ bs=1 skip=$((4096 + up_code)) count=$((up_tvs - up_code)) status=none 2>/dev/null | tr -d '\000' | wc -c)
         [ "$up_gapnz" = "0" ] || up_bad="$up_bad text_pad_not_zero($up_gapnz)"
         # the file-alignment tail after .data's content
@@ -30071,7 +30090,7 @@ for UA in x86_64 arm64; do
         up_bad=" one of the two builds produced no artifact"
     fi
     if [ -z "$up_bad" ]; then
-        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; statics byte-identical in .data; $((up_tvs - (ui_n - up_dvs))) B alignment gap and the tail both zero)"
+        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; UEFI code $up_code; statics byte-identical in .data; $((up_tvs - up_code)) B alignment gap and the tail both zero)"
     else
         echo "FAIL: uefi_payload_completeness_$UA:$up_bad"; FAIL=$((FAIL + 1))
     fi
