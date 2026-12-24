@@ -609,12 +609,15 @@ jobs:
       # that package also supplied the x86-capable as/ld the external loader's
       # build script probed for; the loader is deleted and the boot gate now
       # requires no assembler or linker on either job.)
-      # DECLARED, NOT VERIFIED FROM THE DEV MACHINE: whether qemu-system-x86 is
-      # installable on ubuntu-24.04-arm, and what the emulated x86 boot costs in
-      # wall clock there. If the package is unavailable the job fails at this
-      # step — visible and attributable — and the fallback (an explicit counted
-      # host gate on the x86 leg) goes through review, never through a silent
-      # skip.
+      # MEASURED (#617): qemu-system-x86 installs on ubuntu-24.04-arm, and it is
+      # QEMU 8.2.2 there, whose TCG has NO x2APIC: `-cpu qemu64,+x2apic` prints
+      # "TCG doesn't support requested feature: CPUID.01H:ECX.x2apic [bit 21]"
+      # and the guest's CPUID bit stays 0. The L10 x86 subject therefore takes
+      # its xAPIC path on this runner for both of its rows; the gate checks that
+      # against this warning. Emulated x86 is slow here (a `pause` loop runs at
+      # ~2.4 M/s alone and ~0.4 M/s once the other vCPUs spin), but the guest
+      # TSC tracks wall time, so the boot subjects bound their waits in time,
+      # never in spins.
       - name: Install boot-gate toolchain (qemu-system + UEFI firmware)
         timeout-minutes: 15
         run: |

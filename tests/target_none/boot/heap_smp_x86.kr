@@ -1,14 +1,60 @@
-// Boot-gate subject L_heap_bump_smp_no_overlap_x86 (FT-S3, #335): four CPUs
-// allocate from std/heap_bump.kr at once and no block may be handed out
-// twice. qemu-system-x86_64 -cpu qemu64,+x2apic -smp 4, MTTCG, multiboot
-// (-kernel). CPUs 1-3 are started with x2APIC INIT-SIPI-SIPI into a 16->64
+// Boot-gate subject L_heap_bump_smp_no_overlap_x86 (FT-S3, #335) and
+// L_heap_bump_smp_no_overlap_x86_xapic (#617): four CPUs allocate from
+// std/heap_bump.kr at once and no block may be handed out twice.
+// qemu-system-x86_64 -cpu qemu64,{+,-}x2apic -smp 4, MTTCG, multiboot
+// (-kernel). CPUs 1-3 are started with INIT-SIPI-SIPI into a 16->64
 // trampoline copied to 0x8000 -- a test-local bring-up in the shape of the
 // freestanding-threads prototype p4 (tramp.S assembled once, its bytes
 // below), not the thread library.
 //
-// Same worker and check as heap_smp_a64.kr. Prints `HEAPSMP PASS <ok>/<total>`
-// or `HEAPSMP FAIL overlap=<k> lost=<bytes>`. The control imports the pre-S3
-// allocator (heap_bump_plain_ctl.kr) and must FAIL.
+// APIC PATH (#617): x2APIC (ICR = MSR 0x830) when CPUID.1:ECX[21] is set,
+// otherwise xAPIC MMIO (ICR at 0xFEE00300/0xFEE00310), mapped uncached through
+// a page directory of this subject's own at HS_XAPIC_PD, linked as PDPT[3].
+// QEMU 8.2's TCG has no x2APIC (it refuses +x2apic, keeps the bit 0, and
+// ignores the EXTD write and the x2APIC MSRs without a #GP), so before #617
+// no AP ever started there.
+//
+// CLOCK (#617): every wait is a deadline on the TSC, calibrated against PIT
+// channel 2 as the MINIMUM of HS_CAL_ROUNDS 50 ms rounds. Each round is timed
+// from a TSC read taken BEFORE the PIT write that loads the count to one taken
+// AFTER OUT2 is seen high, so host preemption can only lengthen a round; the
+// minimum then over-reads at worst, which only lengthens the deadlines (fails
+// safe). INIT and SIPI are paced in real time (10 ms, 200 us). The accepted
+// rate is [0.5 GHz, 10 GHz]: under TCG the guest TSC is QEMU's host tick
+// source, which is the host TSC on x86 hosts (2.3-4.7 GHz measured) and a
+// 1 GHz nanosecond clock on aarch64 hosts (the Pi, the ARM runner). A host
+// whose tick source is slower fails `clock hz=` and needs the floor revisited.
+//
+// ROUNDS (#631): the allocations run as HS_ROUNDS lockstep rounds of
+// HS_N / HS_ROUNDS each, every round behind a barrier, so the CPUs start
+// allocating together HS_ROUNDS times instead of once. With a single start the
+// control's planted race depended on the host scheduling the vCPU threads side
+// by side during one short burst, and on how fast TCG writes the page holding
+// the allocator's statics (a store to a page that also holds translated code
+// takes QEMU's slow path, which lengthens the burst); both vary with load and
+// with the image layout.
+//
+// Lines, in order (the gate parses CLOCK, CPUID, APIC and the verdict):
+//   HEAPSMP CLOCK hz=<min> max=<max> rounds=<r1>,...,<r10>
+//   HEAPSMP CPUID x2apic=<0|1> apic=<0|1>
+//   HEAPSMP APIC <x2apic|xapic> en_extd=<bits 11:10 of IA32_APIC_BASE>
+//   HEAPSMP PASS <ok>/<total>
+// Every failure prints one `HEAPSMP FAIL ...` line and halts:
+//   layout <stacks|heapcap|heap|tab|pd|rounds>
+//   clock pit timeout (round <i>) | clock hz=<n>
+//   no apic | apic base 0x<hex> | x2apic did not stick (msr=0x<hex>)
+//   xapic not enabled (msr=0x<hex>)
+//   pdpt unmapped | pdpt3 in use | pd readback | icr busy (ap <c>)
+//   ap <c> did not start (ms=<n>) | barrier (round <r> in=<k> ms=<n>)
+//   not all CPUs finished (arrived=<k> ms=<n>)
+//   overlap=<k> lost=<bytes>
+// The control imports the pre-S3 allocator (heap_bump_plain_ctl.kr) and must
+// print the overlap line.
+//
+// SCOPE: correct on QEMU with and without x2APIC; not a real-hardware
+// bring-up. APIC IDs 1..3 and the default APIC base are assumed, the PIT
+// must exist at ports 0x40-0x43/0x61 (QEMU `pc` has it), and the 0.5 GHz clock
+// floor assumes QEMU's guest TSC is the host TSC or its 1 GHz clock (CLOCK).
 import "../std/uart_16550.kr"
 import "../std/x86.kr"
 import "../std/heap_bump.kr"
@@ -17,10 +63,40 @@ static u64[1] arrived
 // start barrier: every CPU checks in (ready), then all allocate at once (go)
 static u64[1] ready
 static u64[1] go
+// lockstep rounds (#631): each CPU's HS_N allocations run as HS_ROUNDS rounds,
+// and no CPU starts round r until every CPU has reached it. `bar` counts the
+// arrivals (monotonic: round r is open once it reaches (r+1) * HS_NCPU);
+// `hs_dl` is the TSC deadline, set before `go`, for every barrier and the
+// final arrival
+static u64[1] bar
+static u64[1] hs_dl
 static u64 HS_N = 4096
+static u64 HS_ROUNDS = 64
 static u64 HS_NCPU = 4
 static u64 HS_TAB = 0x2000000
 static u64 HS_HEAP = 0x1000000
+static u64 HS_HEAP_SZ = 0x100000
+// the xAPIC page directory (PDPT[3] -> 2 MiB UC page at 0xFEE00000); only the
+// xAPIC path writes it
+static u64 HS_XAPIC_PD = 0x3000000
+// AP stacks: HS_STK_BASE + c * HS_STK_SZ, c = 1..3. The boot gate checks
+// HS_STK_BASE >= its X86_STACK_TOP, HS_IMAGE == its X86_LOAD and HS_RAM == the
+// -m it passes.
+static u64 HS_STK_BASE = 0x200000
+static u64 HS_STK_SZ = 0x10000
+static u64 HS_IMAGE = 0x400000
+static u64 HS_RAM = 0x8000000
+// clock: PIT channel 2 count for 50 ms at 1193182 Hz, rounds, poll cap
+static u64 HS_PIT_COUNT = 59659
+static u64 HS_CAL_ROUNDS = 10
+static u64 HS_CAL_MAX_POLLS = 5000000
+// deadlines, in ms
+static u64 HS_READY_MS = 3000
+static u64 HS_ARRIVE_MS = 6000
+static u64 HS_ICR_MS = 100
+static u64[1] hs_hz
+static u64[10] hs_rounds
+static u64[1] hs_x2
 
 fn relax() { asm("pause") }
 
@@ -69,23 +145,163 @@ fn install_tramp(u64 base) {
     store64(base + 144, 0x0000000000000000)
 }
 
-fn delay(u64 n) {
-    u64 t0 = rdtsc()
-    while rdtsc() - t0 < n { relax() }
+fn hs_halt() { loop { asm("hlt") } }
+
+fn hs_hex(u64 v) {
+    print("0x")
+    u64 sh = 64
+    u64 started = 0
+    while sh > 0 {
+        sh = sh - 4
+        u64 d = (v >> sh) & 15
+        if d != 0 || started == 1 || sh == 0 {
+            started = 1
+            if d < 10 { uart16550_putc(48 + d) } else { uart16550_putc(87 + d) }
+        }
+    }
+}
+
+fn hs_now() -> u64 { return rdtsc() }
+
+// TSC ticks in ms milliseconds / us microseconds at the calibrated rate
+fn hs_ms_ticks(u64 ms) -> u64 { return ms * load64(hs_hz) / 1000 }
+fn hs_ms_since(u64 t0) -> u64 { return (hs_now() - t0) * 1000 / load64(hs_hz) }
+
+fn hs_delay_us(u64 us) {
+    u64 t0 = hs_now()
+    u64 n = us * load64(hs_hz) / 1000000
+    while hs_now() - t0 < n { relax() }
+}
+
+// One calibration round: an UPPER bound on `count` PIT ticks in TSC ticks,
+// scaled to Hz. ts0 is read before the high byte, which is the write that
+// loads the count; t1 after OUT2 is seen high.
+fn hs_cal_round(u64 i, u64 count) -> u64 {
+    outb(0x61, (inb(0x61) & 0xFD) | 0x01)
+    outb(0x43, 0xB0)
+    outb(0x42, count & 0xFF)
+    u64 ts0 = rdtsc()
+    outb(0x42, count >> 8)
+    u64 n = 0
+    while (inb(0x61) & 0x20) == 0 && n < HS_CAL_MAX_POLLS { n = n + 1 }
+    u64 t1 = rdtsc()
+    if n >= HS_CAL_MAX_POLLS {
+        print("HEAPSMP FAIL clock pit timeout (round ") print(i) println_str(")")
+        hs_halt()
+    }
+    return (t1 - ts0) * 1193182 / count
+}
+
+fn hs_cal() {
+    u64 i = 0
+    u64 mn = 0xFFFFFFFFFFFFFFFF
+    u64 mx = 0
+    while i < HS_CAL_ROUNDS {
+        u64 h = hs_cal_round(i + 1, HS_PIT_COUNT)
+        store64(hs_rounds + i * 8, h)
+        if h < mn { mn = h }
+        if h > mx { mx = h }
+        i = i + 1
+    }
+    if mn < 500000000 || mn > 10000000000 {
+        print("HEAPSMP FAIL clock hz=") println(mn)
+        hs_halt()
+    }
+    store64(hs_hz, mn)
+    print("HEAPSMP CLOCK hz=") print(mn) print(" max=") print(mx) print(" rounds=")
+    i = 0
+    while i < HS_CAL_ROUNDS {
+        if i != 0 { print(",") }
+        print(load64(hs_rounds + i * 8))
+        i = i + 1
+    }
+    println_str("")
+}
+
+fn hs_layout_fail(u64 which) {
+    print("HEAPSMP FAIL layout ")
+    if which == 1 { println_str("stacks") }
+    if which == 2 { println_str("heapcap") }
+    if which == 3 { println_str("heap") }
+    if which == 4 { println_str("tab") }
+    if which == 5 { println_str("pd") }
+    if which == 6 { println_str("rounds") }
+    hs_halt()
+}
+
+fn hs_layout() {
+    if HS_STK_BASE + HS_NCPU * HS_STK_SZ > HS_IMAGE { hs_layout_fail(1) }
+    if HS_NCPU * HS_N * 16 > HS_HEAP_SZ { hs_layout_fail(2) }
+    if HS_HEAP + HS_HEAP_SZ > HS_TAB { hs_layout_fail(3) }
+    if HS_TAB + HS_NCPU * HS_N * 8 > HS_XAPIC_PD { hs_layout_fail(4) }
+    if HS_XAPIC_PD + 0x1000 > HS_RAM || HS_RAM > 0x40000000 { hs_layout_fail(5) }
+    // every round must be the same size, or slots go unfilled and read as overlaps
+    if HS_ROUNDS == 0 || HS_N % HS_ROUNDS != 0 { hs_layout_fail(6) }
+}
+
+// xAPIC: wait for ICR delivery status (bit 12) to clear. QEMU delivers IPIs
+// synchronously, so it always reads 0 there; the deadline keeps a stuck ICR
+// from hanging the subject.
+fn icr_wait(u64 c) {
+    u64 t0 = hs_now()
+    u64 dl = t0 + hs_ms_ticks(HS_ICR_MS)
+    while ((vload32(0xFEE00300) >> 12) & 1) != 0 && hs_now() < dl { relax() }
+    if ((vload32(0xFEE00300) >> 12) & 1) != 0 {
+        print("HEAPSMP FAIL icr busy (ap ") print(c) println_str(")")
+        hs_halt()
+    }
+}
+
+fn send_ipi(u64 c, u64 v) {
+    if load64(hs_x2) == 1 {
+        wrmsr(0x830, (c << 32) | v)
+        return
+    }
+    vstore32(0xFEE00310, c << 24)
+    vstore32(0xFEE00300, v)
+    icr_wait(c)
+}
+
+// Map the xAPIC page: a fresh PD at HS_XAPIC_PD whose entry 503 maps
+// 0xFEE00000 as a 2 MiB UC page (P|RW|PWT|PCD|PS = 0x9B), linked as PDPT[3].
+// The multiboot stub's tables (PML4 0x1000, PDPT 0x2000, PD 0x3000) map only
+// the first GiB, so PML4[0] must be present, its PDPT below 1 GiB (identity
+// mapped) and PDPT[3] empty.
+fn hs_map_xapic() {
+    u64 pml4 = read_cr3() & 0x000FFFFFFFFFF000
+    u64 pdpt = load64(pml4) & 0x000FFFFFFFFFF000
+    if (load64(pml4) & 1) == 0 || pdpt >= 0x40000000 { println_str("HEAPSMP FAIL pdpt unmapped") hs_halt() }
+    if load64(pdpt + 24) != 0 { println_str("HEAPSMP FAIL pdpt3 in use") hs_halt() }
+    memset(HS_XAPIC_PD, 0, 4096)
+    store64(HS_XAPIC_PD + 503 * 8, 0xFEE00000 | 0x9B)
+    if load64(HS_XAPIC_PD + 503 * 8) != (0xFEE00000 | 0x9B) { println_str("HEAPSMP FAIL pd readback") hs_halt() }
+    store64(pdpt + 24, HS_XAPIC_PD | 3)
+    write_cr3(read_cr3())
 }
 
 fn ap_park(u64 rc) { loop { asm("hlt") } }
 
+// Returns 0, or r + 1 if the barrier of round r (0-based) missed the deadline.
 fn worker(u64 cpu) -> u64 {
     u64 tab = HS_TAB + cpu * HS_N * 8
     atomic_add(ready, 1)
     while atomic_load(go) == 0 { relax() }
+    u64 per = HS_N / HS_ROUNDS
     u64 i = 0
-    while i < HS_N {
-        u64 p = alloc(16)
-        store64(p, (cpu << 32) | i)
-        store64(tab + i * 8, p)
-        i = i + 1
+    u64 r = 0
+    while r < HS_ROUNDS {
+        atomic_add(bar, 1)
+        u64 open = (r + 1) * HS_NCPU
+        while atomic_load(bar) < open && hs_now() < load64(hs_dl) { relax() }
+        if atomic_load(bar) < open { return r + 1 }
+        u64 e = i + per
+        while i < e {
+            u64 p = alloc(16)
+            store64(p, (cpu << 32) | i)
+            store64(tab + i * 8, p)
+            i = i + 1
+        }
+        r = r + 1
     }
     atomic_add(arrived, 1)
     return 0
@@ -93,34 +309,71 @@ fn worker(u64 cpu) -> u64 {
 
 fn main() -> u64 {
     uart16550_init()
-    heap_bump_init(HS_HEAP, 0x100000)
-    wrmsr(0x1B, rdmsr(0x1B) | 0xC00)          // xAPIC enable + x2APIC
-    u64 base = 0x8000
-    install_tramp(base)
-    store64(base + 136, read_cr3())
+    hs_layout()
+    hs_cal()
+    u64 x2 = (cpuid_ecx(1) >> 21) & 1
+    u64 apic = (cpuid_edx(1) >> 9) & 1
+    print("HEAPSMP CPUID x2apic=") print(x2) print(" apic=") println(apic)
+    if apic == 0 { println_str("HEAPSMP FAIL no apic") hs_halt() }
+    u64 base = rdmsr(0x1B)
+    if (base & 0xFFFFFFFFFFFFF000) != 0xFEE00000 { print("HEAPSMP FAIL apic base ") hs_hex(base) println_str("") hs_halt() }
+    u64 m = 0
+    if x2 == 1 {
+        wrmsr(0x1B, base | 0xC00)          // EN + EXTD
+        m = rdmsr(0x1B)
+        if ((m >> 10) & 3) != 3 { print("HEAPSMP FAIL x2apic did not stick (msr=") hs_hex(m) println_str(")") hs_halt() }
+        store64(hs_x2, 1)
+        print("HEAPSMP APIC x2apic en_extd=") println((m >> 10) & 3)
+    } else {
+        wrmsr(0x1B, base | 0x800)          // EN only
+        m = rdmsr(0x1B)
+        if ((m >> 10) & 3) != 2 { print("HEAPSMP FAIL xapic not enabled (msr=") hs_hex(m) println_str(")") hs_halt() }
+        hs_map_xapic()
+        store64(hs_x2, 0)
+        print("HEAPSMP APIC xapic en_extd=") println((m >> 10) & 3)
+    }
+    heap_bump_init(HS_HEAP, HS_HEAP_SZ)
+    u64 tr = 0x8000
+    install_tramp(tr)
+    store64(tr + 136, read_cr3())
     u64 c = 1
     while c < HS_NCPU {
-        u64 sp = ctx_make(0x200000 + c * 0x10000, 0x10000, fn_addr("worker"), c, fn_addr("ap_park"))
-        store64(base + 144, sp)
+        u64 sp = ctx_make(HS_STK_BASE + c * HS_STK_SZ, HS_STK_SZ, fn_addr("worker"), c, fn_addr("ap_park"))
+        store64(tr + 144, sp)
         dmb()
-        wrmsr(0x830, (c << 32) | 0x4500)       // INIT
-        delay(10000000)
-        wrmsr(0x830, (c << 32) | 0x4608)       // SIPI vector 0x08
-        delay(200000)
-        wrmsr(0x830, (c << 32) | 0x4608)
+        send_ipi(c, 0x4500)                // INIT
+        hs_delay_us(10000)
+        send_ipi(c, 0x4608)                // SIPI vector 0x08
+        hs_delay_us(200)
+        send_ipi(c, 0x4608)
+        hs_delay_us(200)
         // the trampoline slot is reused: wait until this AP has checked in
-        u64 spins = 0
-        while atomic_load(ready) != c && spins < 400000000 { relax()  spins = spins + 1 }
-        if atomic_load(ready) != c { print("HEAPSMP FAIL ap ") print(c) println_str(" did not start") loop { asm("hlt") } }
+        u64 t0 = hs_now()
+        u64 dl = t0 + hs_ms_ticks(HS_READY_MS)
+        while atomic_load(ready) != c && hs_now() < dl { relax() }
+        if atomic_load(ready) != c {
+            print("HEAPSMP FAIL ap ") print(c) print(" did not start (ms=") print(hs_ms_since(t0)) println_str(")")
+            hs_halt()
+        }
         c = c + 1
     }
+    // ARRIVE runs from `go`: the rounds and the final arrival share one deadline
+    u64 ta = hs_now()
+    u64 dla = ta + hs_ms_ticks(HS_ARRIVE_MS)
+    store64(hs_dl, dla)
     // pure publication of `go`: an atomic_store is enough (no load of another
     // word follows it, so #341's missing store-load fence does not matter)
     atomic_store(go, 1)
-    worker(0)
-    u64 spins = 0
-    while atomic_load(arrived) != HS_NCPU && spins < 400000000 { relax()  spins = spins + 1 }
-    if atomic_load(arrived) != HS_NCPU { println_str("HEAPSMP FAIL not all CPUs finished") loop { asm("hlt") } }
+    u64 wr = worker(0)
+    if wr != 0 {
+        print("HEAPSMP FAIL barrier (round ") print(wr) print(" in=") print(atomic_load(bar)) print(" ms=") print(hs_ms_since(ta)) println_str(")")
+        hs_halt()
+    }
+    while atomic_load(arrived) != HS_NCPU && hs_now() < dla { relax() }
+    if atomic_load(arrived) != HS_NCPU {
+        print("HEAPSMP FAIL not all CPUs finished (arrived=") print(atomic_load(arrived)) print(" ms=") print(hs_ms_since(ta)) println_str(")")
+        hs_halt()
+    }
     u64 bad = 0
     u64 okc = 0
     c = 0
@@ -129,7 +382,7 @@ fn main() -> u64 {
         u64 i = 0
         while i < HS_N {
             u64 p = load64(tab + i * 8)
-            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + 0x100000 {
+            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + HS_HEAP_SZ {
                 okc = okc + 1
             } else {
                 bad = bad + 1

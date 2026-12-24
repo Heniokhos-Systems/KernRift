@@ -14,6 +14,20 @@
 //
 // The control (the boot gate builds it from this file) imports the pre-S3
 // allocator, tests/target_none/boot/heap_bump_plain_ctl.kr, and must FAIL.
+//
+// CLOCK (#617): every wait is a deadline on CNTVCT_EL0 at CNTFRQ_EL0 (read once,
+// required to lie in [1 MHz, 10 GHz]); spin counts could not be sized under
+// TCG. CNTFRQ is a value QEMU sets, not one this subject measures (62.5 MHz
+// for this cortex-a57 `virt`, measured on QEMU 10.2); the range only rejects a
+// zero or absurd register. Lines: `HEAPSMP CLOCK hz=<CNTFRQ>`, then the verdict. Every
+// failure prints one `HEAPSMP FAIL ...` line and parks:
+//   layout <stacks|heapcap|heap|ram|rounds> | clock hz=<n> | cpu_on <c>
+//   cpu <c> did not start (ms=<n>) | barrier (round <r> in=<k> ms=<n>)
+//   not all CPUs finished (arrived=<k> ms=<n>) | overlap=<k> lost=<bytes>
+//
+// ROUNDS (#631): the allocations run as HS_ROUNDS lockstep rounds behind a
+// barrier, so the CPUs start allocating together HS_ROUNDS times instead of
+// once (see heap_smp_x86.kr's ROUNDS for why one start was not enough).
 import "../std/uart_pl011.kr"
 import "../std/heap_bump.kr"
 
@@ -21,11 +35,28 @@ static u64[1] arrived
 // start barrier: every CPU checks in (ready), then all allocate at once (go)
 static u64[1] ready
 static u64[1] go
+// lockstep rounds (#631, as in heap_smp_x86.kr): `bar` counts barrier
+// arrivals (round r opens at (r+1) * HS_NCPU); `hs_dl` is the CNTVCT deadline,
+// set before `go`, for every barrier and the final arrival
+static u64[1] bar
+static u64[1] hs_dl
 static u64 HS_N = 4096
+static u64 HS_ROUNDS = 64
 static u64 HS_NCPU = 4
 // one record table per CPU: HS_N addresses of 8 bytes each
 static u64 HS_TAB = 0x43000000
 static u64 HS_HEAP = 0x42000000
+static u64 HS_HEAP_SZ = 0x100000
+// secondary stacks: HS_STK_BASE + c * HS_STK_SZ. The boot gate checks
+// HS_STK_BASE >= its A64_STACK_TOP (the boot CPU's stack grows down from
+// there) and HS_RAM_END == 0x40000000 + the -m it passes.
+static u64 HS_STK_BASE = 0x41000000
+static u64 HS_STK_SZ = 0x10000
+static u64 HS_RAM_END = 0x48000000
+// deadlines, in ms
+static u64 HS_READY_MS = 3000
+static u64 HS_ARRIVE_MS = 6000
+static u64[1] hs_hz
 
 fn relax() { asm("yield") }
 
@@ -77,20 +108,68 @@ fn psci_cpu_on(u64 target, u64 entry, u64 ctx) -> u64 {
     return r
 }
 
+fn hs_park() { loop { asm("wfe") } }
+
+fn cntvct() -> u64 {
+    u64 v = 0
+    asm { "isb"; "mrs x9, cntvct_el0" } out(x9 -> v)
+    return v
+}
+
+fn cntfrq() -> u64 {
+    u64 v = 0
+    asm { "mrs x9, cntfrq_el0" } out(x9 -> v)
+    return v
+}
+
+fn hs_now() -> u64 { return cntvct() }
+fn hs_ms_ticks(u64 ms) -> u64 { return ms * load64(hs_hz) / 1000 }
+fn hs_ms_since(u64 t0) -> u64 { return (hs_now() - t0) * 1000 / load64(hs_hz) }
+
+fn hs_layout_fail(u64 which) {
+    print("HEAPSMP FAIL layout ")
+    if which == 1 { println_str("stacks") }
+    if which == 2 { println_str("heapcap") }
+    if which == 3 { println_str("heap") }
+    if which == 4 { println_str("ram") }
+    if which == 5 { println_str("rounds") }
+    hs_park()
+}
+
+fn hs_layout() {
+    if HS_STK_BASE + HS_NCPU * HS_STK_SZ > HS_HEAP { hs_layout_fail(1) }
+    if HS_NCPU * HS_N * 16 > HS_HEAP_SZ { hs_layout_fail(2) }
+    if HS_HEAP + HS_HEAP_SZ > HS_TAB { hs_layout_fail(3) }
+    if HS_TAB + HS_NCPU * HS_N * 8 > HS_RAM_END { hs_layout_fail(4) }
+    // every round must be the same size, or slots go unfilled and read as overlaps
+    if HS_ROUNDS == 0 || HS_N % HS_ROUNDS != 0 { hs_layout_fail(5) }
+}
+
 fn ap_park(u64 rc) {
     loop { asm("wfe") }
 }
 
+// Returns 0, or r + 1 if the barrier of round r (0-based) missed the deadline.
 fn worker(u64 cpu) -> u64 {
     u64 tab = HS_TAB + cpu * HS_N * 8
     atomic_add(ready, 1)
     while atomic_load(go) == 0 { relax() }
+    u64 per = HS_N / HS_ROUNDS
     u64 i = 0
-    while i < HS_N {
-        u64 p = alloc(16)
-        store64(p, (cpu << 32) | i)
-        store64(tab + i * 8, p)
-        i = i + 1
+    u64 r = 0
+    while r < HS_ROUNDS {
+        atomic_add(bar, 1)
+        u64 open = (r + 1) * HS_NCPU
+        while atomic_load(bar) < open && hs_now() < load64(hs_dl) { relax() }
+        if atomic_load(bar) < open { return r + 1 }
+        u64 e = i + per
+        while i < e {
+            u64 p = alloc(16)
+            store64(p, (cpu << 32) | i)
+            store64(tab + i * 8, p)
+            i = i + 1
+        }
+        r = r + 1
     }
     atomic_add(arrived, 1)
     return 0
@@ -98,24 +177,43 @@ fn worker(u64 cpu) -> u64 {
 
 fn main() -> u64 {
     pl011_init()
-    heap_bump_init(HS_HEAP, 0x100000)
+    hs_layout()
+    u64 hz = cntfrq()
+    if hz < 1000000 || hz > 10000000000 { print("HEAPSMP FAIL clock hz=") println(hz) hs_park() }
+    store64(hs_hz, hz)
+    print("HEAPSMP CLOCK hz=") println(hz)
+    heap_bump_init(HS_HEAP, HS_HEAP_SZ)
     u64 c = 1
     while c < HS_NCPU {
-        u64 sp = ctx_make(0x41000000 + c * 0x10000, 0x10000, fn_addr("worker"), c, fn_addr("ap_park"))
+        u64 sp = ctx_make(HS_STK_BASE + c * HS_STK_SZ, HS_STK_SZ, fn_addr("worker"), c, fn_addr("ap_park"))
         dmb()
         u64 rc = psci_cpu_on(c, fn_addr("ap_entry"), sp)
-        if rc != 0 { print("HEAPSMP FAIL cpu_on ") println(c) loop { asm("wfe") } }
-        u64 spins = 0
-        while atomic_load(ready) != c && spins < 400000000 { relax()  spins = spins + 1 }
-        if atomic_load(ready) != c { print("HEAPSMP FAIL cpu ") print(c) println_str(" did not start") loop { asm("wfe") } }
+        if rc != 0 { print("HEAPSMP FAIL cpu_on ") println(c) hs_park() }
+        u64 t0 = hs_now()
+        u64 dl = t0 + hs_ms_ticks(HS_READY_MS)
+        while atomic_load(ready) != c && hs_now() < dl { relax() }
+        if atomic_load(ready) != c {
+            print("HEAPSMP FAIL cpu ") print(c) print(" did not start (ms=") print(hs_ms_since(t0)) println_str(")")
+            hs_park()
+        }
         c = c + 1
     }
+    // ARRIVE runs from `go`: the rounds and the final arrival share one deadline
+    u64 ta = hs_now()
+    u64 dla = ta + hs_ms_ticks(HS_ARRIVE_MS)
+    store64(hs_dl, dla)
     // pure publication of `go` (see heap_smp_x86.kr)
     atomic_store(go, 1)
-    worker(0)
-    u64 spins = 0
-    while atomic_load(arrived) != HS_NCPU && spins < 400000000 { relax()  spins = spins + 1 }
-    if atomic_load(arrived) != HS_NCPU { println_str("HEAPSMP FAIL not all CPUs finished") loop { asm("wfe") } }
+    u64 wr = worker(0)
+    if wr != 0 {
+        print("HEAPSMP FAIL barrier (round ") print(wr) print(" in=") print(atomic_load(bar)) print(" ms=") print(hs_ms_since(ta)) println_str(")")
+        hs_park()
+    }
+    while atomic_load(arrived) != HS_NCPU && hs_now() < dla { relax() }
+    if atomic_load(arrived) != HS_NCPU {
+        print("HEAPSMP FAIL not all CPUs finished (arrived=") print(atomic_load(arrived)) print(" ms=") print(hs_ms_since(ta)) println_str(")")
+        hs_park()
+    }
     u64 bad = 0
     u64 okc = 0
     c = 0
@@ -124,7 +222,7 @@ fn main() -> u64 {
         u64 i = 0
         while i < HS_N {
             u64 p = load64(tab + i * 8)
-            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + 0x100000 {
+            if load64(p) == ((c << 32) | i) && (p & 15) == 0 && p >= HS_HEAP && p < HS_HEAP + HS_HEAP_SZ {
                 okc = okc + 1
             } else {
                 bad = bad + 1

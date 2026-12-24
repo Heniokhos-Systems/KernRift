@@ -3724,74 +3724,300 @@ leg9() {
 # with L9_control_gdt_08_64bit_no_protected_mode -- the second of the two
 # triple-fault classes Task 2 measured, which until then had static coverage
 # only.
+# The freestanding-threads work then moved it 59 -> 88: L10 (4 rows, FT-S3),
+# L11 (16, FP/SIMD) and L12 (9, threads). #617 took it to 89 with
+# L_heap_bump_smp_no_overlap_x86_xapic, which pins the xAPIC path on every
+# QEMU. Again nothing was retired or renamed.
 # =============================================================================
 # L10 -- heap_bump on four CPUs at once (FT-S3, #335). std/heap_bump.kr's
 #        alloc used to be a plain read-modify-write of the cursor, so two CPUs
 #        could be handed the same block. Subjects heap_smp_a64.kr (qemu virt,
-#        cortex-a57, PSCI CPU_ON) and heap_smp_x86.kr (qemu64 + x2APIC,
-#        INIT-SIPI-SIPI): every CPU allocates 4096 16-byte blocks behind a
-#        start barrier, stamps each and records it; the boot CPU checks every
-#        stamp and heap_bump_used(), and prints HEAPSMP PASS or FAIL.
+#        cortex-a57, PSCI CPU_ON) and heap_smp_x86.kr (qemu64, INIT-SIPI-SIPI):
+#        every CPU allocates 4096 16-byte blocks, stamps each and records it;
+#        the boot CPU checks every stamp and heap_bump_used(), and prints
+#        HEAPSMP PASS or FAIL. The allocations run as 64 lockstep rounds of 64,
+#        each behind a barrier every CPU must reach (#631), so the CPUs start
+#        allocating together 64 times instead of once.
 #        -smp 4 with -accel tcg,thread=multi: the control's discrimination
 #        needs real parallelism, so MTTCG is pinned rather than assumed.
 #
+#        THE x86 SUBJECT PICKS ITS APIC PATH FROM CPUID (#617). QEMU 8.2's TCG
+#        has no x2APIC: it refuses `+x2apic` with "TCG doesn't support requested
+#        feature: CPUID.01H:ECX.x2apic [bit 21]", leaves the bit 0, and ignores
+#        the EXTD write and the x2APIC MSRs without a #GP. The subject used to
+#        send INIT-SIPI through MSR 0x830 regardless, so on the ARM64 runner
+#        (ubuntu-24.04-arm, QEMU 8.2.2) no AP ever started, and its 400M-spin
+#        bound outlasted L10_TIMEOUT: the rows showed no HEAPSMP line at all.
+#        QEMU 10.2 (ubuntu-latest, the Pi) has TCG x2APIC. Now the subject reads
+#        CPUID.1:ECX[21], uses x2APIC when it is set and xAPIC MMIO otherwise
+#        (a page directory of its own at 0x3000000 maps 0xFEE00000 uncached),
+#        and prints `HEAPSMP CPUID x2apic=<b> apic=<a>` and
+#        `HEAPSMP APIC <x2apic|xapic> en_extd=<bits 11:10 of APIC_BASE>`.
+#        l10_judge_x86 cross-checks the guest's bit against the host's own
+#        expectation (l10_host_expect: the -cpu value plus QEMU's stderr), the
+#        path against the bit, and en_extd against the path. Both paths are
+#        pinned on every QEMU: _x86 boots -cpu qemu64,+x2apic (x2APIC on 10.2,
+#        xAPIC on 8.2), _x86_xapic boots -cpu qemu64,-x2apic (xAPIC everywhere).
+#
+#        EVERY WAIT IS A TIME DEADLINE, NOT A SPIN COUNT (#617). Under TCG a
+#        `pause` loop slows 5-7x once the APs spin, so spin bounds could not be
+#        sized. x86 calibrates its TSC against PIT channel 2 as the MINIMUM of
+#        10 50 ms rounds, each timed from a TSC read taken before the PIT write
+#        that loads the count: host preemption can only lengthen a round, so
+#        the minimum fails safe and no agreement check can fail it falsely. The
+#        `HEAPSMP CLOCK hz= max= rounds=` line carries all 10 rounds and the
+#        judge requires hz to be their minimum. a64 uses CNTVCT_EL0/CNTFRQ_EL0.
+#        READY is 3 s per CPU and ARRIVE 6 s from `go` (one deadline for every
+#        round barrier and the final arrival), so a failing subject prints its
+#        line within about 1.0 s + 15.93 s x (1 + the calibration over-read) on
+#        x86 (15.2 s on a64): inside 30 s, and L10_TIMEOUT is 60.
+#
+#        HOST-SIDE CHECKS before any boot (l10_image_end): the image end against
+#        the heap (x86) or the stub's stack reserve (a64), and the subjects'
+#        HS_IMAGE / HS_STK_BASE / HS_RAM(_END) constants against how this gate
+#        loads and boots them. A violation makes every row of that image `bad`
+#        ("no boot") -- the control too, since it is the same source.
+#
 #        THE CONTROL is the same subject importing the pre-S3 allocator
 #        (boot/heap_bump_plain_ctl.kr). It must print `HEAPSMP FAIL overlap=`
-#        with a nonzero count in at least one of up to 5 boots (measured at
-#        S3: every boot, ~10000 overlaps on both arches); never seeing one
-#        means the leg cannot tell the two allocators apart, which is a FAIL.
+#        with a nonzero count in at least one of up to 5 boots; never seeing
+#        one means the leg cannot tell the two allocators apart, which is a
+#        FAIL. At natural load every boot overlaps. Under 2x host
+#        oversubscription (#631: 6 boot loops and 42 busy loops on 24 cores),
+#        a single start made the x86 rate depend on the image layout: 11-16/25
+#        boots when the allocator's statics shared a page with code the boot
+#        CPU was running (TCG's slow path for stores to such a page made the
+#        loop ~3x longer), 2-4/25 when they did not. With the lockstep rounds
+#        it is 98/100 over both layouts and two runs. The a64 control
+#        overlapped in 25/25 boots under the same load before and after.
+#
+#        The row judgements live in column-0 functions (l10_boot,
+#        l10_host_expect, l10_image_end, l10_make_control, l10_judge_x86,
+#        l10_judge_a64, l10_control) so a harness can extract and mutate them.
+#        Every L10 row ends in exactly one ok or bad: a PASS-image build failure
+#        no longer skips the control, and a control-import failure no longer
+#        skips the PASS rows. The control and a64 verdicts are taken with
+#        'HEAPSMP (PASS|FAIL).*', never the first HEAPSMP line.
+#
+#        SCOPE: correct on QEMU with and without x2APIC. It is not a
+#        real-hardware bring-up (APIC IDs 1..3 and the default APIC base are
+#        assumed, and the PIT must exist).
 # =============================================================================
 L10_TIMEOUT=60
-l10_boot() {   # $1 arch a64|x86, $2 image, $3 entry, $4 serial
+L10_X86_CPU_X2=qemu64,+x2apic
+L10_X86_CPU_NOX2=qemu64,-x2apic
+L10_A64_STACK_RESERVE=0x10000
+L10_MEM_MB=128
+L10_ERR=""
+# One L10 boot. $1 arch a64|x86, $2 image, $3 entry, $4 serial, $5 the x86
+# -cpu value (required for x86: an x86 boot without one is refused and named
+# in L10_ERR, never defaulted). -m is passed explicitly on both arches because
+# the subjects check their own RAM constant against it (l10_image_end).
+l10_boot() {
+    L10_ERR=""
+    if [ "$1" = x86 ] && [ -z "${5:-}" ]; then L10_ERR="l10_boot: no -cpu"; return 1; fi
     local sv_t="$BOOT_TIMEOUT" sv_d="$BOOT_DEADLINE_TICKS"
     BOOT_TIMEOUT=$L10_TIMEOUT; BOOT_DEADLINE_TICKS=$(( L10_TIMEOUT * 20 ))
     PARKED_PC=NOQMPRUN
     if [ "$1" = a64 ]; then
-        boot_run a64 "$4" "HEAPSMP (PASS|FAIL)" -smp 4 -accel tcg,thread=multi \
+        boot_run a64 "$4" "HEAPSMP (PASS|FAIL)" -m "${L10_MEM_MB}M" -smp 4 -accel tcg,thread=multi \
             -device loader,file="$2",addr=$(printf 0x%x "$A64_LOAD"),force-raw=on \
             -device loader,addr=$(printf 0x%x $(( A64_LOAD + $3 ))),cpu-num=0
     else
-        boot_run x86 "$4" "HEAPSMP (PASS|FAIL)" -cpu qemu64,+x2apic -smp 4 -accel tcg,thread=multi -kernel "$2"
+        boot_run x86 "$4" "HEAPSMP (PASS|FAIL)" -m "${L10_MEM_MB}M" -cpu "$5" -smp 4 -accel tcg,thread=multi -kernel "$2"
     fi
     local rc=$?
     BOOT_TIMEOUT="$sv_t"; BOOT_DEADLINE_TICKS="$sv_d"
     return $rc
 }
+# What the HOST says the guest's CPUID.1:ECX[21] must be, from the -cpu value
+# and QEMU's stderr ($2). +x2apic: 0 iff QEMU printed its "TCG doesn't support
+# requested feature ... x2apic [bit 21]" warning (QEMU 8.2), else 1. -x2apic: 0,
+# and any x2apic text at all in stderr is an error. Prints 0, 1 or ERR:<why>.
+l10_host_expect() {
+    case "$1" in
+        "$L10_X86_CPU_X2")
+            if grep -aE "doesn.t support requested feature" "$2" 2>/dev/null | grep -qiE "x2apic \[bit 21\]"; then
+                echo 0
+            else
+                echo 1
+            fi ;;
+        "$L10_X86_CPU_NOX2")
+            if grep -qai x2apic "$2" 2>/dev/null; then echo "ERR:x2apic text in stderr for -x2apic"; else echo 0; fi ;;
+        *) echo "ERR:unknown cpu '$1'" ;;
+    esac
+}
+# `static u64 NAME = 0x...` from a subject, or nothing.
+l10_const() {
+    sed -n "s/^static u64 $1 = \(0x[0-9a-fA-F][0-9a-fA-F]*\)\$/\1/p" "$2" | head -1
+}
+# Host-side image-end and constant cross-checks. $1 arch, $2 build report, $3
+# source, then the rows to fail. On any violation every row given is `bad`
+# ("no boot") and nothing is booted: a subject whose image overlaps its heap
+# or stacks, or whose constants disagree with how the gate boots it, cannot
+# produce a verdict worth reading.
+l10_image_end() {
+    local arch="$1" rep="$2" src="$3" memsz why="" n v r c_img=0 c_heap=0 c_stk=0 c_ram=0
+    shift 3
+    memsz=$(sed -n 's/^image: .* memsz=\([0-9][0-9]*\) .*$/\1/p' "$rep" 2>/dev/null)
+    [ -n "$memsz" ] || why="no memsz in the build report"
+    local names="HS_STK_BASE HS_RAM_END"
+    [ "$arch" = x86 ] && names="HS_IMAGE HS_HEAP HS_STK_BASE HS_RAM"
+    for n in $names; do
+        v=$(l10_const "$n" "$src")
+        if [ -z "$v" ]; then why="${why:-$n missing (want a line '^static u64 $n = 0x...\$')}"; fi
+        case "$n" in
+            HS_IMAGE) c_img=$(( ${v:-0} )) ;;
+            HS_HEAP) c_heap=$(( ${v:-0} )) ;;
+            HS_STK_BASE) c_stk=$(( ${v:-0} )) ;;
+            HS_RAM|HS_RAM_END) c_ram=$(( ${v:-0} )) ;;
+        esac
+    done
+    if [ -z "$why" ]; then
+        if [ "$arch" = a64 ]; then
+            if [ $(( A64_LOAD + memsz )) -gt $(( A64_STACK_TOP - L10_A64_STACK_RESERVE )) ]; then
+                why="image ends at $(printf 0x%x $(( A64_LOAD + memsz ))), above A64_STACK_TOP-$L10_A64_STACK_RESERVE"
+            elif [ "$c_stk" -lt $(( A64_STACK_TOP )) ]; then
+                why="HS_STK_BASE $(printf 0x%x "$c_stk") below A64_STACK_TOP $A64_STACK_TOP"
+            elif [ "$c_ram" -ne $(( 0x40000000 + (L10_MEM_MB << 20) )) ]; then
+                why="HS_RAM_END $(printf 0x%x "$c_ram") != 0x40000000 + ${L10_MEM_MB}M"
+            fi
+        else
+            local end=$(( ((X86_LOAD + memsz + 0xFFF) & ~0xFFF) + 0x1000 ))
+            if [ "$c_img" -ne $(( X86_LOAD )) ]; then
+                why="HS_IMAGE $(printf 0x%x "$c_img") != X86_LOAD $X86_LOAD"
+            elif [ "$end" -gt "$c_heap" ]; then
+                why="image ends (with QEMU's multiboot cmdline page) at $(printf 0x%x "$end"), above HS_HEAP $(printf 0x%x "$c_heap")"
+            elif [ "$c_stk" -lt $(( X86_STACK_TOP )) ]; then
+                why="HS_STK_BASE $(printf 0x%x "$c_stk") below X86_STACK_TOP $X86_STACK_TOP"
+            elif [ "$c_ram" -ne $(( L10_MEM_MB << 20 )) ]; then
+                why="HS_RAM $(printf 0x%x "$c_ram") != ${L10_MEM_MB}M"
+            fi
+        fi
+    fi
+    [ -z "$why" ] && return 0
+    for r in "$@"; do bad "$r" "got 'no boot' ($why)"; done
+    return 1
+}
+# The control: the subject with its allocator import switched to the pre-S3
+# allocator. Exactly one switched import and no S3 import left, else the row is
+# `bad` and nothing is built.
+l10_make_control() {
+    sed 's#^import "../std/heap_bump.kr"$#import "heap_bump_plain_ctl.kr"#' "$2" > "$3"
+    if [ "$(grep -c '^import "heap_bump_plain_ctl.kr"$' "$3")" != 1 ] ||
+       grep -qE '^[[:space:]]*import[[:space:]]+"\.\./std/heap_bump\.kr"' "$3"; then
+        bad "$4" "got 'no boot' (the control did not switch the allocator import)"
+        return 1
+    fi
+    return 0
+}
+# The x86 PASS-row rule. $1 row, $2 serial, $3 QEMU stderr, $4 -cpu. Exactly one
+# ok or bad. The guest's CPUID bit is cross-checked against the host's
+# expectation, the APIC path against the bit, and the CLOCK line's hz against
+# the minimum of its own rounds.
+l10_judge_x86() {
+    local row="$1" ser="$2" err="$3" cpu="$4" txt v nc na nk cl b a mode e hx hz mx rs r rmin=0 rmax=0 k=0 host
+    txt=$(tr -d '\r' < "$ser" 2>/dev/null)
+    v=$(printf '%s\n' "$txt" | grep -aoE 'HEAPSMP (PASS|FAIL).*' | head -1)
+    if [ "$v" != "HEAPSMP PASS 16384/16384" ]; then
+        bad "$row" "want 'HEAPSMP PASS 16384/16384', got '${v:-no HEAPSMP PASS/FAIL line}'"; return
+    fi
+    nc=$(printf '%s\n' "$txt" | grep -ac 'HEAPSMP CPUID ')
+    na=$(printf '%s\n' "$txt" | grep -ac 'HEAPSMP APIC ')
+    nk=$(printf '%s\n' "$txt" | grep -ac 'HEAPSMP CLOCK ')
+    if [ "$nc" != 1 ] || [ "$na" != 1 ] || [ "$nk" != 1 ]; then
+        bad "$row" "got '$v', but HEAPSMP CPUID/APIC/CLOCK appear $nc/$na/$nk times (want 1 each)"; return
+    fi
+    cl=$(printf '%s\n' "$txt" | grep -aoE 'HEAPSMP CPUID x2apic=[01] apic=[01]$')
+    b=${cl#*x2apic=}; b=${b%% *}; a=${cl##*apic=}
+    mode=$(printf '%s\n' "$txt" | sed -n 's/^.*HEAPSMP APIC \(x2apic\|xapic\) en_extd=\([0-3]\)$/\1/p')
+    e=$(printf '%s\n' "$txt" | sed -n 's/^.*HEAPSMP APIC \(x2apic\|xapic\) en_extd=\([0-3]\)$/\2/p')
+    if [ -z "$cl" ] || [ -z "$mode" ] || [ -z "$e" ]; then
+        bad "$row" "got '$v', but the CPUID or APIC line is malformed"; return
+    fi
+    hx=$(l10_host_expect "$cpu" "$err")
+    case "$hx" in ERR:*) bad "$row" "got '$v', but ${hx#ERR:}"; return ;; esac
+    if [ "$a" != 1 ]; then bad "$row" "got '$v', but CPUID apic=$a"; return; fi
+    if [ "$b" != "$hx" ]; then
+        bad "$row" "got '$v', but the guest's CPUID x2apic=$b and the host expects $hx for -cpu $cpu"; return
+    fi
+    if [ "$b" = 1 ] && { [ "$mode" != x2apic ] || [ "$e" != 3 ]; }; then
+        bad "$row" "got '$v', but x2apic=1 with APIC $mode en_extd=$e (want x2apic en_extd=3)"; return
+    fi
+    if [ "$b" = 0 ] && { [ "$mode" != xapic ] || [ "$e" != 2 ]; }; then
+        bad "$row" "got '$v', but x2apic=0 with APIC $mode en_extd=$e (want xapic en_extd=2)"; return
+    fi
+    cl=$(printf '%s\n' "$txt" | grep -aoE 'HEAPSMP CLOCK .*')
+    hz=$(printf '%s\n' "$cl" | sed -n 's/^HEAPSMP CLOCK hz=\([0-9]*\) max=\([0-9]*\) rounds=\([0-9,]*\)$/\1/p')
+    mx=$(printf '%s\n' "$cl" | sed -n 's/^HEAPSMP CLOCK hz=\([0-9]*\) max=\([0-9]*\) rounds=\([0-9,]*\)$/\2/p')
+    rs=$(printf '%s\n' "$cl" | sed -n 's/^HEAPSMP CLOCK hz=\([0-9]*\) max=\([0-9]*\) rounds=\([0-9,]*\)$/\3/p')
+    for r in ${rs//,/ }; do
+        k=$((k + 1))
+        if [ "$k" = 1 ] || [ "$r" -lt "$rmin" ]; then rmin=$r; fi
+        if [ "$r" -gt "$rmax" ]; then rmax=$r; fi
+    done
+    if [ -z "$hz" ] || [ "$k" != 10 ] || [ "$hz" != "$rmin" ] || [ "$mx" != "$rmax" ]; then
+        bad "$row" "got '$v', but the CLOCK line is wrong (want 10 rounds, hz = their minimum, max = their maximum): '$cl'"; return
+    fi
+    host="no x2apic warning from QEMU"
+    [ "$hx" = 0 ] && [ "$cpu" = "$L10_X86_CPU_X2" ] && host="QEMU: '$(grep -aE "doesn.t support requested feature" "$err" | grep -iE "x2apic \[bit 21\]" | head -1)'"
+    ok "$row" "$v via the $mode path (-cpu $cpu, guest CPUID x2apic=$b, $host; ${cl%% rounds=*})"
+}
+l10_judge_a64() {
+    local v
+    v=$(tr -d '\r' < "$2" 2>/dev/null | grep -aoE 'HEAPSMP (PASS|FAIL).*' | head -1)
+    if [ "$v" = "HEAPSMP PASS 16384/16384" ]; then ok "$1" "$v"
+    else bad "$1" "want 'HEAPSMP PASS 16384/16384', got '${v:-no HEAPSMP PASS/FAIL line}'"; fi
+}
+# Up to 5 boots of the control. $1 row, $2 arch, $3 image, $4 entry, $5 serial,
+# $6 x86 -cpu. ok on the first nonzero overlap.
+l10_control() {
+    local row="$1" n line="" got=""
+    for n in 1 2 3 4 5; do
+        l10_boot "$2" "$3" "$4" "$5" "$6"
+        if [ -n "$L10_ERR" ]; then bad "$row" "$L10_ERR"; return; fi
+        line=$(tr -d '\r' < "$5" 2>/dev/null | grep -aoE 'HEAPSMP (PASS|FAIL).*' | head -1)
+        case "$line" in
+            "HEAPSMP FAIL overlap=0 "*) ;;
+            "HEAPSMP FAIL overlap="*) got="$line (boot $n)"; break ;;
+        esac
+    done
+    if [ -n "$got" ]; then ok "$row" "$got"
+    else bad "$row" "5 boots of the pre-S3 allocator never showed an overlap (last: '${line:-no HEAPSMP line}'): the leg does not discriminate"; fi
+}
 leg10() {
     echo "--- L10: heap_bump on four CPUs (FT-S3) ---"
     cp "$BOOT/heap_bump_plain_ctl.kr" "$WORK/"
-    local a st e ser line n got
+    local a st e rows r cpu ser crow ccpu
     for a in a64 x86; do
         st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
+        rows="L_heap_bump_smp_no_overlap_a64"
+        [ $a = x86 ] && rows="L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_no_overlap_x86_xapic"
         cp "$BOOT/heap_smp_$a.kr" "$WORK/hs_$a.kr"
-        sed 's#^import "../std/heap_bump.kr"$#import "heap_bump_plain_ctl.kr"#' "$BOOT/heap_smp_$a.kr" > "$WORK/hsc_$a.kr"
-        if ! grep -q '^import "heap_bump_plain_ctl.kr"$' "$WORK/hsc_$a.kr"; then
-            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not switch the allocator import"; continue
-        fi
         if ! e=$(build_image $a "$WORK/hs_$a.kr" "$WORK/hs_$a.img" "$st"); then
-            bad "L_heap_bump_smp_no_overlap_$a" "heap_smp_$a.kr did not compile"; continue
+            for r in $rows; do bad "$r" "heap_smp_$a.kr did not compile"; done
+        elif l10_image_end $a "$WORK/hs_$a.img.rep" "$WORK/hs_$a.kr" $rows; then
+            if [ $a = a64 ]; then
+                l10_boot a64 "$WORK/hs_a64.img" "$e" "$WORK/hs_a64.ser"
+                if [ -n "$L10_ERR" ]; then bad "$rows" "$L10_ERR"; else l10_judge_a64 "$rows" "$WORK/hs_a64.ser"; fi
+            else
+                for cpu in "$L10_X86_CPU_X2" "$L10_X86_CPU_NOX2"; do
+                    r=L_heap_bump_smp_no_overlap_x86; ser=hs_x86.ser
+                    [ "$cpu" = "$L10_X86_CPU_NOX2" ] && { r=L_heap_bump_smp_no_overlap_x86_xapic; ser=hs_x86_xapic.ser; }
+                    l10_boot x86 "$WORK/hs_x86.img" "$e" "$WORK/$ser" "$cpu"
+                    if [ -n "$L10_ERR" ]; then bad "$r" "$L10_ERR"; else l10_judge_x86 "$r" "$WORK/$ser" "$WORK/$ser.err" "$cpu"; fi
+                done
+            fi
         fi
-        ser="$WORK/hs_$a.ser"
-        l10_boot $a "$WORK/hs_$a.img" "$e" "$ser"
-        line=$(tr -d '\r' < "$ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
-        case "$line" in
-            "HEAPSMP PASS 16384/16384") ok "L_heap_bump_smp_no_overlap_$a" "$line" ;;
-            *) bad "L_heap_bump_smp_no_overlap_$a" "want 'HEAPSMP PASS 16384/16384', got '${line:-no HEAPSMP line}'" ;;
-        esac
-        if ! e=$(build_image $a "$WORK/hsc_$a.kr" "$WORK/hsc_$a.img" "$st"); then
-            bad "L_heap_bump_smp_control_plain_overlaps_$a" "the control did not compile"; continue
+        crow="L_heap_bump_smp_control_plain_overlaps_$a"
+        ccpu=""; [ $a = x86 ] && ccpu="$L10_X86_CPU_X2"
+        if l10_make_control $a "$WORK/hs_$a.kr" "$WORK/hsc_$a.kr" "$crow"; then
+            if ! e=$(build_image $a "$WORK/hsc_$a.kr" "$WORK/hsc_$a.img" "$st"); then
+                bad "$crow" "the control did not compile"
+            elif l10_image_end $a "$WORK/hsc_$a.img.rep" "$WORK/hsc_$a.kr" "$crow"; then
+                l10_control "$crow" $a "$WORK/hsc_$a.img" "$e" "$WORK/hsc_$a.ser" "$ccpu"
+            fi
         fi
-        got=""
-        for n in 1 2 3 4 5; do
-            l10_boot $a "$WORK/hsc_$a.img" "$e" "$WORK/hsc_$a.ser"
-            line=$(tr -d '\r' < "$WORK/hsc_$a.ser" 2>/dev/null | grep -aoE 'HEAPSMP .*' | head -1)
-            case "$line" in
-                "HEAPSMP FAIL overlap=0 "*) ;;
-                "HEAPSMP FAIL overlap="*) got="$line (boot $n)"; break ;;
-            esac
-        done
-        if [ -n "$got" ]; then ok "L_heap_bump_smp_control_plain_overlaps_$a" "$got"
-        else bad "L_heap_bump_smp_control_plain_overlaps_$a" "5 boots of the pre-S3 allocator never showed an overlap (last: '${line:-no HEAPSMP line}'): the leg does not discriminate"; fi
     done
 }
 
@@ -4218,7 +4444,8 @@ run_leg leg9 L9_reset_vector_report_and_anchors L9_reset_vector_boots L9_halt_pa
              L9_control_zeroed_payload L9_control_kentoff_steers_the_call \
              L9_stack_top_above_2_31_boots
 run_leg leg10 L_heap_bump_smp_no_overlap_a64 L_heap_bump_smp_control_plain_overlaps_a64 \
-              L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_control_plain_overlaps_x86
+              L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_no_overlap_x86_xapic \
+              L_heap_bump_smp_control_plain_overlaps_x86
 run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \
               L11_control_x86_multiboot_no_osfxsr L11_control_x86_cr0_and_nopped_ts \
               L11_control_x86_cr0_and_nopped_em L11_fp_x86_reset_vector \
