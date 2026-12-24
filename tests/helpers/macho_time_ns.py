@@ -18,8 +18,9 @@ Usage:
 FILE is one linked image or object: Mach-O, ELF64 or PE, x86_64 or arm64. Its code is decoded with
 llvm-objdump (both arches, wrapped in a minimal ELF), never searched for bytes; a decode gap or a short
 decode is an error (exit 2). The code region also holds literal data (string constants): a word or
-byte run llvm-objdump cannot decode becomes a `.data` barrier (control flow for every field below),
-never an instruction, so data cannot complete a window.
+byte run llvm-objdump cannot decode becomes a `.data` barrier, never an instruction: it counts as
+control flow (sentinel gap) AND as a write of every register (all other fields), so data inside a
+window can only turn a field red, never complete it.
 
 gtod trap       a trap (`syscall` / `svc`) with the number load in the 3 instructions before it
                 (x86 `mov eax|rax, 0x2000074`; arm64 `mov x16, #116`) AND a tp-setup within the 12 before it
@@ -212,6 +213,8 @@ def a64_names(r):
 def writes(arch, ins, reg):
     """Does `ins` (maybe) write `reg` (x86 'rdx'/'rdi', arm64 'x2'/'x0')?"""
     mn, ops = ins.mn, ins.ops
+    if mn == '.data':                                           # undecoded bytes: assume they write everything
+        return True
     if arch == 'x86_64':
         names = X86_REGS[reg]
         if reg == 'rdx' and (mn in X86_IMPLICIT_RDX or (mn == 'imul' and len(ops) == 1)):
@@ -618,6 +621,22 @@ def selftest():
           arg3_unwritten=0, arg3_zero=0)
     check('x86 old + target', 'x86_64', 'jmp 2f\n' + X86_OLD.format(fix='').replace('xor esi, esi\n', '2:\nxor esi, esi\n'),
           arg3_unwritten=0)
+    check('a64 old + target', 'arm64', 'b 2f\n' + A64_OLD_IR.replace('mov x1, #0\n', '2:\nmov x1, #0\n'),
+          arg3_unwritten=0)
+    # 13: undecodable bytes (`.data`) inside the window or before the `and`: red, never green
+    X86_BAD, A64_BAD = '.byte 0x06\n', '.inst 0xffffffff\n'      # push es (invalid in 64-bit) / udf-space word
+    t = X86_NEW.format(fix='', usec=U32).replace('xor edx, edx\n', 'xor edx, edx\n' + X86_BAD)
+    check('x86 .data in window', 'x86_64', t, gtod=1, arg3_zero=0, arg3_unwritten=0, tv_zeroed=0, masked=1)
+    t = X86_NEW.format(fix='', usec=U32).replace('not rdx\n', 'not rdx\n' + X86_BAD)
+    check('x86 .data before and', 'x86_64', t, gtod=1, arg3_zero=1, tv_zeroed=1, masked=0)
+    check('x86 old .data in window', 'x86_64', X86_OLD.format(fix='').replace('xor esi, esi\n', 'xor esi, esi\n' + X86_BAD),
+          gtod=1, arg3_zero=0, arg3_unwritten=0)
+    check('a64 .data in window', 'arm64', A64_NEW_IR.format(pre='', ins=A64_BAD), gtod=1, arg3_zero=0, arg3_unwritten=0,
+          tv_zeroed=0, masked=1)
+    t = A64_NEW_IR.format(pre='', ins='').replace('csetm x2, eq\n', 'csetm x2, eq\n' + A64_BAD)
+    check('a64 .data before and', 'arm64', t, gtod=1, arg3_zero=1, tv_zeroed=1, masked=0)
+    check('a64 old .data in window', 'arm64', A64_OLD_IR.replace('mov x1, #0\n', 'mov x1, #0\n' + A64_BAD),
+          gtod=1, arg3_zero=0, arg3_unwritten=0)
     # 12: sentinel
     wr_x86 = 'mov rdi, 9999\nmov rsi, rbx\nmov rdx, rbx\nmov eax, 0x2000004\nsyscall\n'
     old_x = X86_OLD.format(fix=X86_FIX)

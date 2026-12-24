@@ -47725,7 +47725,8 @@ done
 TN_W=""; TN_O=""
 if [ -z "$TN_NA" ]; then
     TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
-    [ $TN_RC = 0 ] && [[ "$TN_O" =~ ^selftest\ ok\ [0-9]+$ ]] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O")"
+    # The exact count: a dropped or short-circuited case must turn this red.
+    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 64" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 64'"
 fi
 tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
 
