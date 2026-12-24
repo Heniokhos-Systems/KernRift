@@ -23036,6 +23036,47 @@ done
 csh_lang="$CSH_D/docs/LANGUAGE.md"; csh_eff="$CSH_D/docs/EFFECT_SYSTEM.md"; csh_rt="$CSH_D/tests/run_tests.sh"
 csh_plant() { printf "$2" "${@:3}" >> "$1"; wc -l < "$1"; }   # FILE FORMAT ARGS -> the planted line's number
 
+# ir_citations_script_args (#626): the generator's own arguments. It used to
+# test only `"--check" in sys.argv`, so ANY other argument -- a typo such as
+# --chekc, a stray word, a prefix such as --w, or --check together with
+# --write -- fell through to "rewrite the manifest". Before each such leg the
+# copy gets a stale manifest (the current one minus its last entry), so a
+# rewrite changes its bytes: each must exit 2 and leave the bytes alone.
+# --help exits 0 with its usage on stdout, also writing nothing. A bare run and
+# --write rewrite the stale manifest back to the full one, exit 0.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset
+csh_man="$CSH_D/tests/$(basename "$CITE_MANIFEST")"
+csh_full=$(md5sum < "$CITE_MANIFEST")
+csh_stale() { cp "$CITE_MANIFEST" "$csh_man" && sed -i '$d' "$csh_man" && md5sum < "$csh_man"; }
+for csh_a in --chekc x --w "--check --write" --help; do
+    csh_before=$(csh_stale)
+    [ "$csh_before" != "$csh_full" ] || CSH_WHY="$CSH_WHY [$csh_a: the planted manifest is not stale]"
+    # shellcheck disable=SC2086 # word-split on purpose: "--check --write" is two arguments
+    python3 "$CSH_D/scripts/gen-ir-reference-citations.py" $csh_a > "$CSH_D/args.out" 2> "$CSH_D/args.err"
+    csh_rc=$?; csh_want=2; [ "$csh_a" = --help ] && csh_want=0
+    [ "$csh_rc" = "$csh_want" ] || CSH_WHY="$CSH_WHY [$csh_a: rc $csh_rc, want $csh_want: $(cat "$CSH_D/args.out" "$CSH_D/args.err" | head -1)]"
+    [ "$(md5sum < "$csh_man")" = "$csh_before" ] || CSH_WHY="$CSH_WHY [$csh_a: md5 changed (the manifest was rewritten)]"
+    if [ "$csh_a" = --help ]; then
+        grep -q '^usage:' "$CSH_D/args.out" || CSH_WHY="$CSH_WHY [--help: no 'usage:' on stdout]"
+    else
+        grep -q 'usage:' "$CSH_D/args.err" || CSH_WHY="$CSH_WHY [$csh_a: no 'usage:' on stderr]"
+    fi
+done
+for csh_a in "" --write; do
+    csh_stale > /dev/null
+    # shellcheck disable=SC2086 # the bare leg passes no argument at all
+    python3 "$CSH_D/scripts/gen-ir-reference-citations.py" $csh_a > "$CSH_D/args.out" 2>&1
+    csh_rc=$?
+    [ "$csh_rc" = 0 ] || CSH_WHY="$CSH_WHY [${csh_a:-bare}: rc $csh_rc, want 0: $(head -1 "$CSH_D/args.out")]"
+    [ "$(md5sum < "$csh_man")" = "$csh_full" ] || CSH_WHY="$CSH_WHY [${csh_a:-bare}: the stale manifest was not restored to the full one]"
+done
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_citations_script_args: PASS (--chekc, x, --w and --check --write exit 2 with usage and leave a stale manifest untouched; --help exits 0; bare and --write restore the full manifest)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_citations_script_args$CSH_WHY"
+fi
+
 # ir_reference_citations_md_src_cite: (i) a LANGUAGE.md citation of a src/
 # line is recorded, and editing that line fails --check; (ii) a backwards
 # range, (iii) a line past the end and (iv) a missing file in EFFECT_SYSTEM.md
