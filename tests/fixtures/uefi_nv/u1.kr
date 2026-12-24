@@ -6,8 +6,11 @@
 //   2 dtgt    fn_addr only in dead(), a DCE-dead function  -> not a boundary (main calls it directly)
 //   3 handler fn_addr only in a constant-pruned arm        -> not a boundary (main calls it directly)
 //   4 helper  never named by fn_addr                       -> not a boundary
+//   5 cb7     fn_addr target reading its 7th argument      -> boundary: the stack-argument load is base's + 0x10
+//   6 tw7     cb7's twin, called directly only             -> not a boundary: the same load as base
 //   - dead    not emitted
-//   5 main    the entry firmware calls                     -> boundary
+//   7 main    the entry firmware calls, reading its 5th    -> boundary: the Win64 stack-argument load (the other
+//             (Win64 stack) parameter                         offset formula) is base's + 0x10
 static uint64 g_zero = 0
 static uint64 u1_sink = 0
 fn cb(u64 n) -> u64 {
@@ -34,10 +37,19 @@ fn helper(u64 n) -> u64 {
 fn dead() -> u64 {
     return fn_addr("dtgt")
 }
-fn main(uint64 image_handle, uint64 system_table) -> uint64 {
-    u64 p = fn_addr("cb")
+fn cb7(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g) -> u64 {
+    if g == 0 { return a + b + c + d + e + f }
+    return cb7(a, b, c, d, e, f, g - 1) + g
+}
+fn tw7(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g) -> u64 {
+    if g == 0 { return a ^ b ^ c ^ d ^ e ^ f }
+    return tw7(a, b, c, d, e, f, g - 1) * g
+}
+fn main(uint64 image_handle, uint64 system_table, uint64 p3, uint64 p4, uint64 p5) -> uint64 {
+    u64 p = fn_addr("cb") + fn_addr("cb7")
     if g_zero != 0 { p = p + fn_addr("rt") }
     if get_target_os() == 2 { p = p + fn_addr("handler") }
     u1_sink = p + dtgt(image_handle & 3) + handler(system_table & 3) + helper(5) + rt(2)
+    u1_sink = u1_sink + cb7(1, 2, 3, 4, 5, 6, p5 & 7) + tw7(1, 2, 3, 4, 5, 6, p5 & 3)
     return 0
 }

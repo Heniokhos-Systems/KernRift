@@ -16334,6 +16334,12 @@ rm -f "$U7_T"
 # target), 1 rt (fn_addr behind a run-time test), 5 main (the entry) are
 # boundaries; 2 dtgt (fn_addr only in a DCE-dead function), 3 handler (fn_addr
 # only in a constant-pruned `get_target_os() == 2` arm) and 4 helper are not.
+# 5 cb7 (an fn_addr target) and 7 main read a STACK argument -- cb7 its 7th
+# (the SysV-internal offset formula), main its 5th (the Win64 one, the UEFI
+# entry): their two extra pushes move every incoming-argument load 0x10 up, so
+# each such load (an rsp displacement at or above base's frame + pushes + the
+# return address) must be base's + 0x10; 6 tw7, cb7's twin that no fn_addr
+# names, must keep base's.
 # A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
 # order) and prints their frames and their instructions modulo displacements
 # (--norm); tests/fixtures/uefi_nv/u1_base_norm.txt holds the base compiler's
@@ -16361,12 +16367,13 @@ for l in open(sys.argv[1]):
 fns = [l.split()[0] for l in out if re.match(r'0x[0-9a-f]+ (fn|naked) ', l)]
 summ = [l for l in out if l.startswith('uefi_fnchk: ')]
 why = []
-if len(fns) != 6 or not summ or 'verdict=ok' not in summ[0]:
-    print('uefi_fnchk.py: %d functions, want 6: %s' % (len(fns), (summ or out[-1:])[0][:200])); sys.exit()
+NF, BND, ARGS = 8, [0, 1, 5, 7], (5, 6, 7)
+if len(fns) != NF or not summ or 'verdict=ok' not in summ[0]:
+    print('uefi_fnchk.py: %d functions, want %d: %s' % (len(fns), NF, (summ or out[-1:])[0][:200])); sys.exit()
 idx = {r: n for n, r in enumerate(fns)}
 bnd = [idx[r] for r in re.search(r'boundaries=(\S+)', summ[0]).group(1).split(',') if r in idx]
-if bnd != [0, 1, 5]:
-    why.append('boundaries (rsi/rdi pushed) are functions %s, want [0, 1, 5] (cb, rt, main)' % (bnd or 'none'))
+if bnd != BND:
+    why.append('boundaries (rsi/rdi pushed) are functions %s, want %s (cb, rt, cb7, main)' % (bnd or 'none', BND))
 frames, norm = {}, {}
 for l in out:
     m = re.match(r'frame (0x[0-9a-f]+) push=(\S+) pop=(\S+) last=(\S+)', l)
@@ -16376,29 +16383,49 @@ for l in out:
     if m:
         norm.setdefault(idx[m.group(1)], []).append(m.group(2))
 SIDI = {'push %rsi', 'push %rdi', 'pop %rdi', 'pop %rsi'}
-for n in range(6):
+def stack_args(lines, shift):
+    """base's listing with every incoming stack-argument load (rsp displacement >= frame + pushes + 8) moved by shift;
+    and how many there are"""
+    npush = 0
+    while npush < len(lines) and lines[npush].startswith('push '):
+        npush += 1
+    m = re.match(r'sub \$0x([0-9a-f]+),%rsp$', lines[npush] if npush < len(lines) else '')
+    top = (int(m.group(1), 16) if m else 0) + 8 * npush + 8
+    res, k = [], 0
+    for t in lines:
+        d = re.search(r'(?<![\w$])0x([0-9a-f]+)\(%rsp\)', t)
+        if d and int(d.group(1), 16) >= top:
+            t = t[:d.start()] + '0x%x(%%rsp)' % (int(d.group(1), 16) + shift) + t[d.end():]
+            k += 1
+        res.append(t)
+    return res, k
+for n in range(NF):
     push, pop, last = frames.get(n, ([], [], ''))
-    if n in (0, 1, 5):
+    if n in BND:
         if not re.fullmatch(r'(rbx,)?(r12,)?(r13,)?(r14,)?(r15,)?rsi,rdi(,rbp)?', ','.join(push)):
             why.append('function %d pushes %s: want rsi, rdi after every callee-saved push but rbp' % (n, ','.join(push)))
         if pop != push[::-1] or last != 'ret':
             why.append('function %d pops %s then %s: want %s then ret' % (n, ','.join(pop), last, ','.join(push[::-1])))
         got = [t for t in norm.get(n, []) if t not in SIDI]
+        want, nargs = stack_args(pin.get(n, []), 0x10)
     else:
         if 'rsi' in push or 'rdi' in push or 'rsi' in pop or 'rdi' in pop:
             why.append('function %d is not a boundary but pushes %s / pops %s' % (n, ','.join(push), ','.join(pop)))
         got = norm.get(n, [])
-    if got != pin.get(n):
-        k = next((k for k in range(max(len(got), len(pin.get(n, [])))) if got[k:k + 1] != pin.get(n, [])[k:k + 1]), 0)
-        why.append('function %d differs from the base compiler\'s modulo displacements%s at instruction %d: %s vs base %s'
-                   % (n, ' (rsi/rdi aside)' if n in (0, 1, 5) else '', k, got[k:k + 1], pin.get(n, [])[k:k + 1]))
+        want, nargs = stack_args(pin.get(n, []), 0)
+    if n in ARGS and nargs == 0:
+        why.append('function %d reads no stack argument in the base listing: the fixture no longer tests the offsets' % n)
+    if got != want:
+        k = next((k for k in range(max(len(got), len(want))) if got[k:k + 1] != want[k:k + 1]), 0)
+        why.append('function %d differs from the base compiler\'s modulo displacements%s at instruction %d: %s, want %s'
+                   % (n, ' (rsi/rdi aside, stack arguments +0x10)' if n in BND else '', k, got[k:k + 1], want[k:k + 1]))
 print(' | '.join(why))
 U1_PYEOF
 )
         if [ -z "$U1_WHY" ]; then
-            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi kept by the entry and the two fn_addr targets, after r15 and before rbp; the dead-site, pruned-arm and plain functions as base)"
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi kept by the entry and the three fn_addr targets, after r15 and before rbp, stack arguments 0x10 up; the dead-site, pruned-arm, plain and twin functions as base)"
         else
-            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-600)"
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-2000)"
         fi
     fi
     rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
