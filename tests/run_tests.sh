@@ -33,6 +33,25 @@ kr_git_location_vars() {   # the fixed list, then what the git on PATH names
 unset $KR_GIT_LOCATION_FIXED $KR_GIT_PATHSPEC_VARS
 KR_GIT_LOCATION_VARS=$(kr_git_location_vars | tr '\n' ' ')
 unset $KR_GIT_LOCATION_VARS
+# kr_git_tree_why ROOT [GITFN] (#609): nothing when ROOT is the top of a git work
+# tree (ROOT/.git exists -- a worktree's is a file -- and git's --show-toplevel
+# is ROOT); otherwise the one line a row that needs `git ls-files` FAILs with.
+# The citations script's rule. GITFN (default git) is the command to run; row
+# git_checkout_guard passes an isolated wrapper. No environment switch.
+kr_git_tree_why() {
+    local g="${2:-git}" rr top err
+    rr=$(cd "$1" 2> /dev/null && pwd -P) || { echo "needs a git checkout (git ls-files): $1 is not a directory"; return 1; }
+    if [ ! -e "$rr/.git" ] && [ ! -L "$rr/.git" ]; then
+        echo "needs a git checkout (git ls-files): not inside a git work tree: $rr has no .git"; return 1
+    fi
+    if ! top=$("$g" -C "$rr" rev-parse --show-toplevel 2> /dev/null); then
+        err=$("$g" -C "$rr" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+        echo "needs a git checkout (git ls-files): not inside a git work tree: git says: ${err:-rev-parse failed}"; return 1
+    fi
+    top=$(realpath -- "$top" 2> /dev/null || printf '%s' "$top")
+    [ "$top" = "$rr" ] && return 0
+    echo "needs a git checkout (git ls-files): git says the top of its work tree is $top, not $rr"; return 1
+}
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 KRC="${KRC:-$DIR/../build/krc3}"
@@ -6359,6 +6378,67 @@ CQUEOF
 fi
 
 # --- One scratch root: rows (#250, #262) --------------------------------------
+# git_checkout_guard (#609): four rows list files with git ls-files
+# (suite_tmp_single_root, make_check_runs_every_step, no_grep_q_under_pipefail,
+# docs_asm_examples_follow_rules). Outside a git checkout (a `git archive`
+# copy) the list was empty and each said something misleading ("SCANNED 2
+# files", "the scan is broken", a make check in an empty copy, a SKIP). They
+# now ask kr_git_tree_why ROOT first, which prints nothing when ROOT is the top
+# of a git work tree and otherwise the one line every such row FAILs with.
+# Legs, every git call through gcg_git (no location or pathspec variable, no
+# global or system config, a scratch HOME, discovery stopped at the scratch
+# dir): a plain directory is refused for having no .git; a fresh `git init`
+# is accepted; a subdirectory of it holding a stray empty .git directory is
+# refused (git skips that, finds the repo above, and its top is not ROOT); a .git
+# FILE pointing nowhere is refused with git's own message. Static: each of the
+# four rows calls kr_git_tree_why before its ls-files.
+TOTAL=$((TOTAL + 1)); GCG_WHY=""
+GCG_D=$(mktemp -d "$SUITE_TMP/gcg.XXXXXX"); mkdir -p "$GCG_D/home" "$GCG_D/plain" "$GCG_D/repo" "$GCG_D/dang"
+gcg_git() {
+    local v u=()
+    for v in $KR_GIT_LOCATION_VARS $KR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME="$GCG_D/home" GIT_CEILING_DIRECTORIES="$GCG_D" git "$@"
+}
+if ! declare -F kr_git_tree_why > /dev/null; then
+    GCG_WHY="$GCG_WHY [kr_git_tree_why is not defined]"
+else
+    gcg_leg() {   # <tag> <root> <want: empty or a grep -F text>
+        local got; got=$(kr_git_tree_why "$2" gcg_git)
+        if [ -z "$3" ]; then [ -z "$got" ] || GCG_WHY="$GCG_WHY [$1: refused: $got]"
+        else [[ $got == "needs a git checkout (git ls-files): "* ]] && grep -qF -- "$3" <<< "$got" \
+                 || GCG_WHY="$GCG_WHY [$1: said '$got', want 'needs a git checkout (git ls-files): ...$3...']"; fi
+    }
+    GCG_R=$(cd "$GCG_D" && pwd -P)
+    gcg_leg plain "$GCG_D/plain" "not inside a git work tree: $GCG_R/plain has no .git"
+    if gcg_git -C "$GCG_D/repo" init -q > /dev/null 2>&1; then
+        mkdir -p "$GCG_D/repo/sub/.git"
+        gcg_leg repo "$GCG_D/repo" ""
+        gcg_leg subdir "$GCG_D/repo/sub" "git says the top of its work tree is $GCG_R/repo, not $GCG_R/repo/sub"
+    else GCG_WHY="$GCG_WHY [git init failed in $GCG_D/repo]"; fi
+    printf 'gitdir: %s/nowhere\n' "$GCG_R" > "$GCG_D/dang/.git"
+    gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: fatal: not a git repository: $GCG_R/nowhere"
+fi
+for GCG_C in "suite_tmp_single_root|^# suite_tmp_single_root: no test script|subprocess.run(['git', 'ls-files'" \
+             "make_check_runs_every_step|^# 11. make_check_runs_every_step (#373)|git ls-files -z | tar" \
+             "no_grep_q_under_pipefail|^# A script with pipefail must not pipe into|ls-files '*.sh' '.github/workflows/*.yml'" \
+             "docs_asm_examples_follow_rules|^# docs_asm_examples_follow_rules (#290)|git ls-files 'docs/*.md' README.md"; do
+    IFS='|' read -r GCG_N GCG_S GCG_L <<< "$GCG_C"
+    GCG_O=$(awk -v s="$GCG_S" -v l="$GCG_L" '
+        !st && index($0, substr(s, 2)) == 1 { st = NR }
+        st && !g && /kr_git_tree_why/ { g = NR }
+        st && index($0, l) { print (g ? g : 0) " " NR; exit }' "$DIR/run_tests.sh")
+    case "$GCG_O" in
+        "") GCG_WHY="$GCG_WHY [$GCG_N: its header or its ls-files line was not found]" ;;
+        "0 "*) GCG_WHY="$GCG_WHY [$GCG_N: no kr_git_tree_why before its ls-files (line ${GCG_O#0 })]" ;;
+    esac
+done
+rm -rf "$GCG_D"
+if [ -z "$GCG_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  git_checkout_guard: PASS (no .git, a subdirectory with a stray .git and a dangling .git file are refused with the reason, git's own message included; a fresh repo is accepted; the 4 ls-files rows ask it first)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: git_checkout_guard$GCG_WHY"
+fi
+
 # suite_tmp_single_root: no test script writes under a literal /tmp any more.
 # Scope by DISCOVERY, not a list: every tracked tests/**/*.sh and *.py (the
 # :(glob) pathspec, so tests/run_tests.sh and the other top-level scripts are
@@ -6372,6 +6452,10 @@ fi
 # stages the cwd, so that would copy every row's files to the laptop), and a
 # standalone script that makes scratch without sourcing helpers/test_tmp.sh.
 TOTAL=$((TOTAL + 1))
+STR_GIT=$(kr_git_tree_why "$DIR/..")
+if [ -n "$STR_GIT" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($STR_GIT)"
+else
 STR_OUT=$(cd "$DIR/.." && python3 -I - <<'STR_PYEOF' 2>&1
 import re, subprocess
 T = '/' + 'tmp'   # spelled apart: this row's own text must not match itself
@@ -6448,6 +6532,7 @@ if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" |
     PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh and exports TMPDIR, the 8 32-bit scripts included)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
+fi
 fi
 
 # suite_tmp_root_rule: tests/helpers/test_tmp.sh's rule, under bash AND dash
@@ -14565,6 +14650,8 @@ PY
 #      left. A step run in the foreground keeps running (the shell defers its
 #      trap until the step ends); anything left is killed by pid here.
 # Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
+# The copy is the tree's git ls-files (#609): outside a checkout, say so.
+TC_GIT=$(kr_git_tree_why "$DIR/.."); [ -z "$TC_GIT" ] || TC_WHY="$TC_WHY [$TC_GIT]"
 if [ -z "$TC_WHY" ]; then
     TC_RR="$DIR/.."
     TC_MC=$(mktemp -d "$SUITE_TMP/krc_mcr.XXXXXX")
@@ -18615,9 +18702,13 @@ TOTAL=$((TOTAL + 1))
 PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F=("$DIR/fixtures/pipefail_grep_q.txt" "$DIR/fixtures/pipefail_grep_q_shebang.txt")
 PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "${PGQ_F[@]}")
 PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "${PGQ_F[@]}") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
-PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
+# Outside a git checkout there is nothing to list (#609): a FAIL naming why, not
+# a SKIP; inside one, a listing with no script at all is a FAIL too.
+PGQ_GIT=$(kr_git_tree_why "$DIR/.."); PGQ_LIST=""
+[ -n "$PGQ_GIT" ] || PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
 PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk "${PGQ_A[@]}" <<< "$PGQ_LIST" 2>&1)
-if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"
+if [ -n "$PGQ_GIT" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail ($PGQ_GIT)"
+elif [ -z "$PGQ_LIST" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (git ls-files listed no shell script or workflow in the checkout)"
 elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
     PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS ($(wc -l <<< "$PGQ_LIST") files)"
 else
@@ -44125,7 +44216,7 @@ fi
 peu_tracked_corpus() {
     PEU_TRK=0; PEU_CWHY=""
     if ! command -v git > /dev/null 2>&1; then PEU_CWHY="no git on PATH"; return 1; fi
-    if [ "$(git -C "$1" rev-parse --is-inside-work-tree 2> /dev/null)" != "true" ]; then PEU_CWHY="$1 is not inside a git work tree"; return 1; fi
+    PEU_CWHY=$(kr_git_tree_why "$1") || return 1
     PEU_TRK=$(git -C "$1" ls-files -- 'tests/fixtures/*.kr' 'tests/fixtures/win_abi_frames/*.kr' 'examples/*.kr' 'tests/smoke/*.kr' 2> /dev/null \
         | grep -cE '^(tests/fixtures|tests/fixtures/win_abi_frames|examples|tests/smoke)/[^/]+\.kr$')
     [ "$PEU_TRK" -gt 0 ] 2> /dev/null && return 0
@@ -44141,7 +44232,7 @@ mkdir -p "$PEU_SG/plain/tests/fixtures" "$PEU_SG/repo/tests/fixtures"
 printf 'fn main() { exit(0) }\n' > "$PEU_SG/plain/tests/fixtures/a.kr"; cp "$PEU_SG/plain/tests/fixtures/a.kr" "$PEU_SG/repo/tests/fixtures/a.kr"
 export GIT_CEILING_DIRECTORIES="$PEU_SG"
 peu_tracked_corpus "$PEU_SG/plain" && PEU_SGW="$PEU_SGW plain-dir-accepted($PEU_TRK);"
-case "$PEU_CWHY" in *"not inside a git work tree"*) ;; *) PEU_SGW="$PEU_SGW plain-dir-reason:'$PEU_CWHY';" ;; esac
+case "$PEU_CWHY" in "needs a git checkout (git ls-files): not inside a git work tree: "*" has no .git") ;; *) PEU_SGW="$PEU_SGW plain-dir-reason:'$PEU_CWHY';" ;; esac
 if git -C "$PEU_SG/repo" init -q > /dev/null 2>&1; then
     peu_tracked_corpus "$PEU_SG/repo" && PEU_SGW="$PEU_SGW untracked-accepted($PEU_TRK);"
     case "$PEU_CWHY" in *"lists no tracked corpus"*) ;; *) PEU_SGW="$PEU_SGW untracked-reason:'$PEU_CWHY';" ;; esac
@@ -45505,6 +45596,7 @@ a1_cover_mut asm_write_class_cover_variable_keyword 2 'must be a string literal'
 # `msr VBAR_EL1, x0` and `msr DAIFClr, #0xF`).
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row docs_asm_examples_follow_rules "needs python3"
+elif A1_GIT=$(kr_git_tree_why "$DIR/.."); [ -n "$A1_GIT" ]; then echo "FAIL: docs_asm_examples_follow_rules ($A1_GIT)"; FAIL=$((FAIL + 1))
 else
     A1_O=$(cd "$DIR/.." && python3 -B - $(git ls-files 'docs/*.md' README.md) <<'A1PY' 2>&1
 import re, sys
