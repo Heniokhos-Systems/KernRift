@@ -17433,6 +17433,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
     // IR_STACK_ADDR offsets are relative to the start of the stack-array
     // region, so the x86 emitter adds ir_spill_count*8 to resolve them.
     uint64 frame_size = ir_spill_count * 8 + ir_stack_array_bytes
+    frame_size = ir_bnd_xmm_frame(frame_size, fn_node, is_naked, x86_has_asm)   // #160: xmm save area on top
     // SysV: SP is 8 mod 16 at function entry (CALL pushed RET_ADDR).
     // After N pushes SP is (N+1)*8 mod 16. Want frame_size + (N+1)*8
     // ≡ 0 mod 16. So if push_count is odd we want frame_size 16-aligned;
@@ -17443,6 +17444,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
         if (frame_size & 15) == 0 { frame_size = frame_size + 8 }
     }
     if is_naked != 0 { frame_size = 0 }
+    ir_bnd_xmm_check(push_count, frame_size)   // #160: the save area is 16-aligned in the body
     ir_spill_base = 0
     ir_frame_size = frame_size
 
@@ -17460,8 +17462,12 @@ fn ir_emit_x86_function(uint64 fn_node) {
         emit_byte(0x48); emit_byte(0x89); emit_byte(0xE5)      // mov rbp, rsp (SP-moving functions only, option C)
         uw_x64_setfp(5, out_len)
     }
+    // #160: a boundary's xmm6-15 saves are the last prologue instructions
+    // (no unwind codes under UEFI, stage 1's only boundary context).
+    ir_bnd_xmm_save()
     // Every size is known now: seal the record (a naked function's is the
-    // zero-code kind 1, spec 4.3).
+    // zero-code kind 1, spec 4.3). Nothing the record must describe may be
+    // emitted after this point.
     if is_naked != 0 { uw_fn_set_naked() }
     uw_fn_finalize()
 
@@ -17717,6 +17723,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
                 emit_x86_syscall_insn("main() epilogue auto-exit")
             }
         }
+        ir_bnd_xmm_restore()                      // #160: before the frame goes
         if frame_size > 0 {
             emit_byte(0x48)
             emit_byte(0x81)
@@ -18702,4 +18709,100 @@ fn ir_bnd(uint64 fn_node, uint64 is_naked) -> uint64 {
     if is_naked != 0 { return 0 }
     if bnd_is(fn_node) != 0 { return 1 }
     return 0
+}
+
+// xmm6-15 on a boundary (#160, design §4.4). The Microsoft x64 ABI makes
+// them nonvolatile; KernRift's convention (SysV: no callee-saved xmm) homes
+// f64 values in xmm2-xmm15 freely and lets every call destroy them. A
+// boundary therefore saves the homes >= xmm6 it uses, and all ten when it
+// calls anything (IR_CALL / IR_CALL_IND: the callee may use any of them) or
+// holds an asm block (which may name any of them). The save area sits at the
+// TOP of the frame, above the spill slots and stack arrays, so their RSP-
+// relative layout is unchanged: S = round_up_16(spill + array bytes), frame =
+// S + 16 * n, then the usual parity padding (which lands above the area).
+// Incoming stack-argument offsets add ir_frame_size, so they follow. movaps
+// (aligned) everywhere: the ABI promises RSP = 8 (mod 16) at the call, so the
+// body's RSP is 16-aligned and a caller that broke the ABI faults here, at
+// its first boundary, instead of later inside firmware.
+static uint64 ir_bnd_xmm_mask = 0   // bits 6..15: the xmm registers this function saves
+static uint64 ir_bnd_xmm_s = 0      // S, the save area's offset from the body's RSP
+
+fn ir_bnd_xmm_frame(uint64 raw, uint64 fn_node, uint64 is_naked, uint64 has_asm) -> uint64 {
+    ir_bnd_xmm_mask = 0
+    ir_bnd_xmm_s = 0
+    if ir_bnd(fn_node, is_naked) == 0 { return raw }
+    uint64 m = 0
+    if has_asm != 0 { m = 0xFFC0 }
+    uint64 b = 0
+    while b < ir_bb_count && m != 0xFFC0 {
+        uint64 i = ir_bb_first_insn(b)
+        while i != 0xFFFFFFFF {
+            uint64 op = ir_insn_opcode(i)
+            if op == IR_CALL || op == IR_CALL_IND { m = 0xFFC0 }
+            i = ir_insn_next(i)
+        }
+        b = b + 1
+    }
+    if m != 0xFFC0 {
+        uint64 v = 1
+        while v < ir_vreg_next {
+            uint64 h = ir_x86_xmm_home(v)
+            if h != 0xFFFFFFFF && h >= 6 && h <= 15 { m = m | (1 << h) }
+            v = v + 1
+        }
+    }
+    if m == 0 { return raw }
+    ir_bnd_xmm_mask = m
+    ir_bnd_xmm_s = (raw + 15) & ~15
+    return ir_bnd_xmm_s + 16 * ir_popcount64(m)
+}
+
+// The internal error the design asks for: with saves, S and the body's RSP
+// must both be 16-aligned (entry RSP = 8 mod 16, then the pushes and frame).
+fn ir_bnd_xmm_check(uint64 push_count, uint64 frame_size) {
+    if ir_bnd_xmm_mask == 0 { return }
+    if (ir_bnd_xmm_s & 15) == 0 && ((8 + 8 * push_count + frame_size) & 15) == 0 { return }
+    uint64 m = "internal error: #160 xmm save area is not 16-aligned in the body\n"
+    write(2, m, str_len(m))
+    fatal_exit()
+}
+
+// movaps [rsp+off], xmmN (0F 29 /r) or movaps xmmN, [rsp+off] (0F 28 /r);
+// REX.R (44) for xmm8-15; [rsp] needs the SIB byte 24.
+fn ir_bnd_movaps(uint64 opc, uint64 r, uint64 off) {
+    if r >= 8 { emit_byte(0x44) }
+    emit_byte(0x0F)
+    emit_byte(opc)
+    uint64 md = 0x80
+    if off == 0 { md = 0 } else if off < 128 { md = 0x40 }
+    emit_byte(md | ((r & 7) << 3) | 4)
+    emit_byte(0x24)
+    if md == 0x40 { emit_byte(off) }
+    if md == 0x80 { emit_u32_le(off) }
+}
+
+fn ir_bnd_xmm_save() {
+    uint64 k = 0
+    uint64 r = 6
+    while r <= 15 {
+        if ((ir_bnd_xmm_mask >> r) & 1) != 0 {
+            ir_bnd_movaps(0x29, r, ir_bnd_xmm_s + 16 * k)
+            k = k + 1
+        }
+        r = r + 1
+    }
+}
+
+// Always RSP-relative: under UEFI there is no frame pointer (ir_win_fp is
+// Windows-only) and an SP-moving body is balanced again at the epilogue.
+fn ir_bnd_xmm_restore() {
+    uint64 k = 0
+    uint64 r = 6
+    while r <= 15 {
+        if ((ir_bnd_xmm_mask >> r) & 1) != 0 {
+            ir_bnd_movaps(0x28, r, ir_bnd_xmm_s + 16 * k)
+            k = k + 1
+        }
+        r = r + 1
+    }
 }
