@@ -155,11 +155,11 @@ fn idt_clear_handler(u64 vec) {
 //
 //     push 0   | nop nop      normalise the error-code / no-error-code split
 //     push imm8 <vector>
-//     sub rsp, 0x100          clear of isr_common's own locals
+//     sub rsp, 0x108          clear of isr_common's own locals; 0x108, not 0x100, keeps the ABI phase (below)
 //     jmp rel32 -> isr_common
 //
 //     6A 00 (or 90 90) = 2      6A vv = 2
-//     48 81 EC 00 01 00 00 = 7  E9 rel32 = 5       total exactly 16
+//     48 81 EC 08 01 00 00 = 7  E9 rel32 = 5       total exactly 16
 //
 // The sixteen bytes are full: there is no slack for another instruction.
 // `fn_addr` is called ONCE, for isr_common; the other 31 gate targets are
@@ -206,10 +206,10 @@ fn idt_build_stubs() {
         }
         store8(p + 2, 0x6A)              // push imm8 <vector>
         store8(p + 3, v & 0xFF)
-        store8(p + 4, 0x48)              // sub rsp, 0x100
+        store8(p + 4, 0x48)              // sub rsp, 0x108
         store8(p + 5, 0x81)
         store8(p + 6, 0xEC)
-        store8(p + 7, 0x00)
+        store8(p + 7, 0x08)
         store8(p + 8, 0x01)
         store8(p + 9, 0x00)
         store8(p + 10, 0x00)
@@ -230,29 +230,32 @@ fn idt_build_stubs() {
 //
 // `@naked` emits no prologue, so RSP at entry IS the frame pointer -- which is
 // the whole reason the frame is reachable without a `push`/`mov reg,reg` the
-// assembler does not have. After the stub's two pushes and its `sub rsp,0x100`
+// assembler does not have. After the stub's two pushes and its `sub rsp,0x108`
 // the stack reads:
 //
-//     [rsp+0x100] vector      [rsp+0x108] error code   [rsp+0x110] RIP
-//     [rsp+0x118] CS          [rsp+0x120] RFLAGS       [rsp+0x128] old RSP
-//     [rsp+0x130] SS
+//     [rsp+0x108] vector      [rsp+0x110] error code   [rsp+0x118] RIP
+//     [rsp+0x120] CS          [rsp+0x128] RFLAGS       [rsp+0x130] old RSP
+//     [rsp+0x138] SS
 //
 // The three `mov rax,[rsp+disp32]` below are those offsets, in raw hex,
 // because the assembler has no `[rsp+N]` operand syntax. They are disp32 forms
-// (48 8B 84 24 ...) -- the shorter disp8 encoding cannot reach 0x100.
+// (48 8B 84 24 ...) -- the shorter disp8 encoding cannot reach 0x108.
 //
-// Entry RSP is 8 mod 16 (5 CPU pushes + 2 stub pushes = 7 qwords, plus a
-// multiple of 16), the same phase as a normal SysV function entry, which is
-// what makes the plain call to idt_report below safe. Changing the stub's
-// `sub rsp` constant would break both the offsets and that phase.
+// Entry RSP is 0 mod 16: the CPU aligns RSP to 16 and pushes 5 qwords (6 with
+// an error code), the stub brings it to 7 (a dummy error code when there is
+// none, then the vector) and subtracts 0x108: 7*8 + 0x108 = 0x140. The plain
+// call to idt_report below therefore enters it at 8 mod 16, as the ABI
+// requires (KernRift's UEFI callee-saved saves use movaps and fault otherwise).
+// Changing the stub's `sub rsp` constant would break both the offsets and that
+// phase.
 @naked
 fn isr_common() {
     u64 vec = 0
     u64 err = 0
     u64 rip = 0
-    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)   // [rsp+0x100]
-    asm { "mov rax, [rsp+0x108]" } out(rax -> err)   // [rsp+0x108]
-    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)   // [rsp+0x110]
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)   // [rsp+0x108]
+    asm { "mov rax, [rsp+0x110]" } out(rax -> err)   // [rsp+0x110]
+    asm { "mov rax, [rsp+0x118]" } out(rax -> rip)   // [rsp+0x118]
     idt_report(vec, err, rip)
 }
 
@@ -349,9 +352,10 @@ fn idt_install_default_handlers() {
 // full, and it is not negotiable -- the stubs are already assembled around it:
 //
 //   * `@naked`. A prologue moves RSP and every offset below shifts with it.
-//   * The frame is at [rsp+0x100] vector, +0x108 error code, +0x110 RIP,
-//     +0x118 CS, +0x120 RFLAGS, +0x128 RSP, +0x130 SS.
-//   * RSP is 8 mod 16 on entry, so a plain `call` is correctly aligned.
+//   * The frame is at [rsp+0x108] vector, +0x110 error code, +0x118 RIP,
+//     +0x120 CS, +0x128 RFLAGS, +0x130 RSP, +0x138 SS.
+//   * RSP is 0 mod 16 on entry, so a plain `call` enters its callee at 8 mod
+//     16, as the ABI requires.
 //
 // Read CS to learn the privilege level the fault came from: `cs & 3` is the
 // CPL, and 3 means a user process faulted rather than the kernel.

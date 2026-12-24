@@ -179,6 +179,18 @@ call; before this, x86_64 accepted any alignment and the entry function started 
 check runs after the range and payload checks, so those keep their messages; the lowest accepted
 values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset vector).
 
+### Changed — standard library (breaking: custom exception handlers)
+
+**`std/idt.kr`: the exception stubs enter the common handler at RSP ≡ 0 (mod 16), and the frame
+moved 8 bytes up (#607).** The stubs subtracted `0x100`, which left the handler at RSP ≡ 8, so the
+handler's plain `call` entered `idt_report` (or your handler's callee) at RSP ≡ 0 -- off the x86-64
+ABI, which wants 8 mod 16 at every function entry, and fatal once a callee saves `xmm` registers
+with `movaps` (#160). The stub now subtracts `0x108` (still 16 bytes long), so the handler's `call`
+enters its callee at 8 mod 16. **Custom `idt_set_common_handler` handlers must add 8 to every
+`[rsp+0x1xx]` offset:** vector `[rsp+0x108]`, error code `+0x110`, RIP `+0x118`, CS `+0x120`,
+RFLAGS `+0x128`, RSP `+0x130`, SS `+0x138`. Row `idt_stub_alignment` pins it (a handler's callee
+reads its own RSP); `idt_common_handler_hook` reads the moved frame.
+
 ### Fixed — tools
 
 **The x86_64 `--emit=asm` listing decodes REX.W `mov` with REX.B or REX.X** (a base, index or

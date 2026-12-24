@@ -45,7 +45,7 @@ count of zero is the honest number for them and not a sign the count is broken.
 | `x86` | 47 of 62 | 13 | `font`, `widget` |
 | `riscv32` | 41 of 62 | 13 | `ctx`, `fiber`, `font`, `gc_init`, `relax`, `sync`, `thread`, `widget` |
 
-x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`.
+x86_64-only: `apexrift`, `console`, `fw_cfg`, `idt`, `mouse`, `pci`, `pci_port`, `ps2`, `ramfb`, `serial`, `uart_16550`, `vga_text`, `x86`. (`std/idt.kr`: the exception frame offsets moved +8 in the next release, #607; see CHANGELOG.)
 
 Measured by `scripts/std-arch-table.py`: each module compiled to an object file (`-c`) with every function kept,
 together with the modules whose functions it calls. The x86_64-only ones use x86_64 registers in inline assembly.

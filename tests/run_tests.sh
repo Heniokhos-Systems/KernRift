@@ -16018,7 +16018,7 @@ rm -f "$DIR/../idtflt_in_$$.kr" "$DIR/../idtflt_tmp_$$.kr" "$SUITE_TMP/idtflt_$$
 #
 # THE ASSERTION THAT CARRIES THIS ROW IS `cs=`, not the custom marker. A
 # retarget that worked but handed the handler a frame at the wrong offset would
-# still print MINE, so the handler reads [rsp+0x118] and the test demands the
+# still print MINE, so the handler reads [rsp+0x120] and the test demands the
 # LIVE code selector -- which is 0x8 under multiboot and 0x18 from the reset
 # vector. A hardcoded offset that happens to be right for one image form fails
 # the other, and reading the neighbouring slots gives RIP (0x1xxxxx) or RFLAGS
@@ -16056,10 +16056,10 @@ fn idthk_common() {
     u64 err = 0
     u64 rip = 0
     u64 cs = 0
-    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
-    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
-    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
-    asm { "mov rax, [rsp+0x118]" } out(rax -> cs)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x118]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x120]" } out(rax -> cs)
     idthk_report(vec, err, rip, cs)
 }
 fn main() -> uint32 {
