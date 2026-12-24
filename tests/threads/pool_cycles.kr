@@ -1,39 +1,108 @@
-// FT-L1 row threads_pool_shutdown_init_cycles_<arch> (H7): 100 x
-// (thread_pool_init(n), a job on every worker, thread_pool_wait,
+// FT-L1 row threads_pool_shutdown_init_cycles_<arch> (H7) and the Wine rows
+// threads_win_shutdown_cycles_wine / threads_win_shutdown_nojoin_mutant_red_wine.
+// Default: 100 x (thread_pool_init(n), a job on every worker, thread_pool_wait,
 // thread_pool_shutdown). No cycle may hang (the row's bounded timeout), every
 // job runs exactly once, and nothing runs after shutdown returned: the job
-// counter is unchanged 20 ms later. Exit 42 = pass; 1 = a job lost or doubled;
-// 2 = something ran after shutdown; 3 = a worker did not start; 4 = tp_n not
-// reset. The row's op-128 mutation control makes the shutdown-join private and
-// must time out.
+// counter is unchanged 20 ms later. The row's op-128 mutation control makes the
+// shutdown-join private and must time out.
+//
+// argv[1] = "gate" (#623): ONE cycle that makes shutdown's joins observable.
+// After thread_pool_wait, main points the test-only pickup hook
+// (_kr_tp_test_pickup_gate) at `hold` (0), wakes every worker's state word and
+// sleeps 20 ms, so each parked worker re-enters its loop through the hook and
+// blocks there. Main sets `entering`; a helper thread (not a pool worker) waits
+// for it, then HOLD_NS (500 ms), then sets hold = 1 (a held worker then waits
+// the hook's 50 ms and loads its state). Main times thread_pool_shutdown and
+// then reads hold:
+//   hold != 0           -> shutdown waited for its workers: the usual checks, 42
+//   elapsed >= HOLD_NS  -> 52, inconclusive (main stalled 500 ms; the row reruns)
+//   else                -> 51: shutdown returned while every worker was held,
+//                          i.e. it did not join them
+// With the joins, shutdown returns only after every worker exited; a worker
+// exits only after loading the stop word, and a worker that loads it after
+// leaving the gated hook cannot have left before hold = 1. The residual window:
+// a worker that ran its hook BEFORE the gate was set and is still between the
+// hook's return and its state load when shutdown stores 3. The wake + 20 ms
+// sends every parked worker back through the gated hook, so escaping needs a
+// worker stalled >= 20 ms inside that two-instruction window, all 4 of them
+// escaping for main to see hold == 0, and the helper still inside its 500 ms.
+// Rare, not impossible: the green rows never accept 51 or 52.
+//
+// Exit codes (none is the low byte of a common NTSTATUS -- 5 access violation,
+// 3 breakpoint, 0x1D, 0x94, 0xFD -- nor Wine's launch statuses 1 and 53):
+//   42 pass; 1 a job lost or doubled; 2 something ran after shutdown;
+//   30 a worker (or the gate's helper) did not start; 4 tp_n not reset;
+//   51 gate: shutdown returned with its workers held; 52 gate: inconclusive.
 import "../../std/thread.kr"
+import "../../std/args.kr"
 static u64[8] runs
+static u64[8] hold
+static u64[8] entering
+static u64 HOLD_NS = 500000000
 
 fn job(u64 a, u64 b, u64 c) {
     atomic_add(runs, 1)
 }
 
+fn pause_ns(u64 ns) {
+    u64 t0 = time_ns()
+    while time_ns() - t0 < ns { thr_yield() }
+}
+
+fn helper(u64 x) -> u64 {
+    while atomic_load(entering) == 0 { thr_yield() }
+    pause_ns(HOLD_NS)
+    atomic_store(hold, 1)
+    return 0
+}
+
 fn main() {
+    u64 gate = 0
+    if sys_argc() > 1 {
+        if load8(sys_arg(1)) == 103 { gate = 1 }
+    }
     u64 cycles = 100
+    if gate != 0 { cycles = 1 }
     u64 n = 4
     u64 c = 0
     while c < cycles {
         thread_pool_init(n)
-        if tp_n != n { exit(3) }
+        if tp_n != n { exit(30) }
         u64 w = 0
         while w < n {
             thread_pool_submit(w, fn_addr("job"), 0, 0, 0)
             w = w + 1
         }
         thread_pool_wait()
-        thread_pool_shutdown()
+        if gate != 0 {
+            u64 hp = thr_spawn(fn_addr("helper"), 0, 0, 0)
+            if hp == 0 { exit(30) }
+            _kr_tp_test_pickup_gate = hold
+            w = 0
+            while w < n {
+                thr_wake(_kr_tp_state + w * 8, 1)
+                w = w + 1
+            }
+            pause_ns(20000000)
+            atomic_store(entering, 1)
+            u64 t0 = time_ns()
+            thread_pool_shutdown()
+            u64 el = time_ns() - t0
+            if atomic_load(hold) == 0 {
+                if el >= HOLD_NS { exit(52) }
+                exit(51)
+            }
+            thr_join(hp)
+            _kr_tp_test_pickup_gate = 0
+        } else {
+            thread_pool_shutdown()
+        }
         if tp_n != 0 { exit(4) }
         if atomic_load(runs) != (c + 1) * n { exit(1) }
         c = c + 1
     }
     u64 r0 = atomic_load(runs)
-    u64 t0 = time_ns()
-    while time_ns() - t0 < 20000000 { thr_yield() }
+    pause_ns(20000000)
     if atomic_load(runs) != r0 { exit(2) }
     exit(42)
 }

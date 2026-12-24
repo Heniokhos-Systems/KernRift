@@ -43263,7 +43263,7 @@ peu_missing() { local t m=""; for t in "$@"; do command -v "$t" > /dev/null 2>&1
 # (why is not known -- never reproduced outside a full run), and every later
 # run in that prefix fails the same way. So the ONE retry of exactly "53 with
 # empty stdout" first stops that prefix's wineserver and rebuilds the prefix.
-# No program these rows launch exits 53 (their own codes are 1..35, Wine's
+# No program these rows launch exits 53 (their own codes are 1..35 and pool_cycles.kr's 51 and 52, Wine's
 # launch failures are 1), so the retry cannot hide a regression; it sets
 # T10_RETRY53=1 and the PASS text says so (t10_note). The stderr of the failed
 # attempt is kept in <err>.53 and shown in that note.
@@ -46175,9 +46175,11 @@ THPY
     TH_R=threads_pool_shutdown_init_cycles_$TH_A; TOTAL=$((TOTAL + 1))
     if or_runner $TH_A "$TH_R"; then
         if th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pc; then
-            TH_RC=$(th_exec $TH_A $TH_D/pc 60)
-            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown"
-            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"; fi
+            TH_RC=$(th_exec $TH_A $TH_D/pc 60); TH_RG=x
+            [ "$TH_RC" = 42 ] && TH_RG=$(th_exec $TH_A $TH_D/pc 60 gate)   # #623: the gated cycle, a green leg only
+            if [ "$TH_RC" = 42 ] && [ "$TH_RG" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown; the gated cycle: shutdown waited for its held workers"
+            elif [ "$TH_RC" != 42 ]; then th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"
+            else th_fail $TH_R "the gated cycle: exit $TH_RG, want 42 (51 = shutdown returned with its workers held, 52 = inconclusive, 124 = hung)"; fi
         else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
     fi
     TH_R=threads_pool_shutdown_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
@@ -47511,20 +47513,30 @@ if pl_mutant joinnowait std/thread.kr '    if get_target_os() == 2 { if get_arch
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_join_nowait_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
 rm -rf "$PL_D/m_joinnowait"
-# Rows 12-13: 100 x pool init / submit / wait / shutdown; without shutdown's joins, the arrays are freed under
-# parked workers (a crash) or a job runs after shutdown.
-pl_run threads_win_shutdown_cycles_wine pool_cycles 42 '' 60 \
-    "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown"
+# Rows 12-13: 100 x pool init / submit / wait / shutdown, then pool_cycles' `gate` cycle (#623): shutdown with every
+# worker held in the test-only pickup hook for 500 ms. With the joins it returns after the hold (42); without them
+# it returns at once with the workers still held: status 51, exactly -- 52 (main itself stalled 500 ms) is
+# inconclusive and reruns (at most 5 runs). A crash no longer counts as detection: the ungated mutant was caught
+# only when a worker touched freed memory (2 runs of 8).
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_cycles_wine
+elif ! pl_exec "" pool_cycles 60; then t10_bad threads_win_shutdown_cycles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" != 42 ] || [ -n "$PL_STUBW" ]; then t10_bad threads_win_shutdown_cycles_wine "100 cycles: $(pl_why), want status 42"
+elif ! pl_exec "" pool_cycles 60 gate; then t10_bad threads_win_shutdown_cycles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" != 42 ] || [ -n "$PL_STUBW" ]; then t10_bad threads_win_shutdown_cycles_wine "the gated cycle: $(pl_why), want status 42 (51 = shutdown returned with its workers held, 52 = inconclusive; codes in tests/threads/pool_cycles.kr)"
+else t10_ok threads_win_shutdown_cycles_wine "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown; the gated cycle: shutdown waited for its held workers"
+     PL_OK="$PL_OK threads_win_shutdown_cycles_wine"; fi
 if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_join(load64(_kr_tp_h + i * 8))\n        i = i + 1\n    }\n' ''; then
     TOTAL=$((TOTAL + 1))
     if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
     elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
     else
-        PL_K=0; PL_RC=42
-        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 || break; PL_K=$((PL_K + 1)); done
+        PL_K=0; PL_RC=52
+        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 52 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 gate || break; PL_K=$((PL_K + 1)); done
         if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
-        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: status $PL_RC on run $PL_K (the canary or a crash)"
-        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins passed 5 runs of 5"; fi
+        elif [ "$PL_RC" = 51 ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: status 51 on run $PL_K (returned while its workers were held; $((PL_K - 1)) inconclusive before)"
+        elif [ "$PL_RC" = 52 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive (status 52, main stalled >= 500 ms) in 5 runs of 5"
+        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: $(pl_why), want status 51 (a crash or any other status is not detection)"; fi
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
 rm -rf "$PL_D/m_nojoin"
