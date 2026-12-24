@@ -3,7 +3,8 @@
 # whether its prologue ends in the --check-stack-align sequence and whether it pushes rsi then rdi (#160, the
 # design note's §7.1; rows U1, U6, U8, U10 and the selftest row uefi_fnchk_selftest).
 #
-#   uefi_fnchk.py [--objdump=X] [--expect=any|none|check] [--naked-marker=HEX] [--fn-bytes] <efi> [naked RVA ...]
+#   uefi_fnchk.py [--objdump=X] [--expect=any|none|check] [--naked-marker=HEX] [--fn-bytes] [--frames] [--norm]
+#                 <efi> [naked RVA ...]
 #   uefi_fnchk.py [--objdump=X] --selftest <krc> <fixture dir> <scratch dir>
 #
 # The rule (the note's §7.1 top, ported from its reference implementation fnchk.py rev 14):
@@ -32,6 +33,10 @@
 #   boundaries at all. On an image whose naked functions are unnamed, hand-asm pushers count here too: ApexRift's flag
 #   image (the note's §7.1 table) gives 38 = rev 14's 30 + the 8 unnamed hand-asm stubs. boundaries_nocheck= in the
 #   summary is the part of the boundaries without the check, so rev 14's split reads straight off the output.
+# --fn-bytes prints `bytes <rva> <hex>` (a function's bytes up to the next function or the pool); --frames prints
+# `frame <rva> push=<regs> pop=<regs> last=<insn>` (the prologue's pushes in order, the pops right before the function's
+# last instruction, in order, and that instruction); --norm prints `norm <rva> <insn>` for every instruction with branch
+# targets and rip-relative displacements replaced (T, D), so two builds compare "modulo displacements" (U1).
 # --expect=check: every non-naked function has the check and no naked one does (U8 (ii), U10); --expect=none: no
 # check anywhere in .text (U8 (i)); --expect=any (default): no per-function requirement. Exit 0 when the image is
 # consistent, 1 when it is not, 2 on a usage or format error. The last line is machine-readable:
@@ -81,6 +86,14 @@ def disassemble(objdump, path, va0, va1):
     if not ins:
         raise FormatError('%s produced no disassembly (rc %d): %s' % (objdump, r.returncode, r.stderr.strip()[:200]))
     return ins
+
+
+def norm_insn(t):
+    """An instruction with its branch target and rip-relative displacement replaced, whitespace collapsed."""
+    t = re.sub(r'\s+#\s+0x[0-9a-f]+.*$', '', t)
+    t = re.sub(r'^(call|jmp|j[a-z]+)\s+0x[0-9a-f]+(\s.*)?$', r'\1 T', t)
+    t = re.sub(r'-?0x[0-9a-f]+\(%rip\)', 'D(%rip)', t)
+    return re.sub(r'\s+', ' ', t).strip()
 
 
 def analyse(path, objdump='objdump', naked=(), marker=None, naive_pool=False):
@@ -150,6 +163,14 @@ def analyse(path, objdump='objdump', naked=(), marker=None, naive_pool=False):
             if i < len(ins) and ins[i][0] in checks:
                 f['check'] = True; owned.add(ins[i][0])
             f['sidi'] = any(pro[j] == 'push   %rsi' and pro[j + 1] == 'push   %rdi' for j in range(len(pro) - 1))
+            body = [t for a, t in ins[idx[s]:] if a < end]
+            f['push'] = [t.split('%')[1] for t in pro if t.startswith('push') and '%' in t]
+            f['last'] = re.sub(r'\s+', ' ', body[-1]) if body else ''
+            k, pops = len(body) - 2, []
+            while k >= 0 and re.match(r'pop\s+%\w+$', body[k]):
+                pops.insert(0, body[k].split('%')[1]); k -= 1
+            f['pop'] = pops
+            f['norm'] = [norm_insn(t) for t in body]
         fns.append(f)
     pool_first_len = None
     if strs:
@@ -279,6 +300,11 @@ def selftest(objdump, krc, fixdir, scratch):
         and [f['sidi'] for f in r['fns']] == [True, False, False] and r['pool_first_len'] == 0
         and len(r['strs']) == 2, summary(r, ok))
     S.t('synthetic: --expect=none fails an image that has checks', not judge(r, 'none')[1])
+    f1 = r['fns'][0]
+    S.t('synthetic: --frames: f1 pushes r15, rsi, rdi, rbp and pops them in reverse before its ret; --norm hides targets',
+        f1.get('push') == ['r15', 'rsi', 'rdi', 'rbp'] and f1.get('pop') == ['rbp', 'rdi', 'rsi', 'r15']
+        and f1.get('last') == 'ret' and 'call T' in f1.get('norm', []) and 'lea D(%rip),%rax' in f1.get('norm', []),
+        '%s %s %s' % (f1.get('push'), f1.get('pop'), f1.get('norm')))
     r = syn('nochk', f2_check=False)
     S.t('synthetic: a non-naked function without the check fails --expect=check, passes --expect=any',
         not judge(r, 'check')[1] and judge(r, 'any')[1] and sum('WRONG' in l for l in judge(r, 'check')[0]) == 1)
@@ -393,6 +419,7 @@ def selftest(objdump, krc, fixdir, scratch):
 
 def main(argv):
     objdump, expect, marker, fn_bytes, pos = 'objdump', 'any', None, False, []
+    frames = normp = False
     for a in argv:
         if a.startswith('--objdump='):
             objdump = a.split('=', 1)[1]
@@ -402,6 +429,10 @@ def main(argv):
             marker = a.split('=', 1)[1]
         elif a == '--fn-bytes':
             fn_bytes = True
+        elif a == '--frames':
+            frames = True
+        elif a == '--norm':
+            normp = True
         elif a == '--selftest':
             pos.append(a)
         elif a.startswith('--'):
@@ -425,6 +456,13 @@ def main(argv):
     lines, ok = judge(r, expect)
     for l in lines:
         print(l)
+    for f in r['fns']:
+        if frames and 'push' in f:
+            print('frame 0x%x push=%s pop=%s last=%s' % (f['rva'], ','.join(f['push']) or '-', ','.join(f['pop']) or '-',
+                                                       f['last'].replace(' ', '_')))
+        if normp and 'norm' in f:
+            for t in f['norm']:
+                print('norm 0x%x %s' % (f['rva'], t))
     if fn_bytes:
         for f in r['fns']:
             print('bytes 0x%x %s' % (f['rva'], r['data'][f['rva']:f['end']].hex()))

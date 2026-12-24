@@ -16244,10 +16244,10 @@ else
     UFC_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --selftest "$KRC" \
             "$DIR/fixtures/uefi_nv" "$UFC_D" 2>&1); UFC_RC=$?
     UFC_N=$(printf '%s\n' "$UFC_O" | grep -c ': ok$')
-    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 18 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
+    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 19 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
         PASS=$((PASS + 1)); echo "  uefi_fnchk_selftest: PASS ($UFC_N cases)"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 18 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 19 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
     fi
     rm -rf "$UFC_D"
 fi
@@ -16325,6 +16325,84 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_prepass_diagnostics: differs from u7_expected.txt: $(diff "$DIR/fixtures/uefi_nv/u7_expected.txt" "$U7_T" | head -6 | paste -sd'|' | cut -c1-400)"
 fi
 rm -f "$U7_T"
+
+# uefi_nv_listing_x64 (#160 row U1): under --emit=uefi the functions a Win64
+# caller can enter -- the entry and the fn_addr targets -- keep rsi and rdi:
+# `push rsi; push rdi` after every other callee-saved push but rbp (after r15,
+# before rbp: rt's asm block makes it push them all) and the pops mirrored
+# right before its ret. tests/fixtures/uefi_nv/u1.kr: functions 0 cb (fn_addr
+# target), 1 rt (fn_addr behind a run-time test), 5 main (the entry) are
+# boundaries; 2 dtgt (fn_addr only in a DCE-dead function), 3 handler (fn_addr
+# only in a constant-pruned `get_target_os() == 2` arm) and 4 helper are not.
+# A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
+# order) and prints their frames and their instructions modulo displacements
+# (--norm); tests/fixtures/uefi_nv/u1_base_norm.txt holds the base compiler's
+# (b89c3ebc; like U5's pins, always regenerated from the BASE compiler, never
+# this branch's). The non-boundaries must match it exactly; a boundary must
+# match it once its rsi/rdi pushes and pops are taken out.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_listing_x64 "needs python3 and an x86-capable objdump"
+else
+    U1_B="$SUITE_TMP/u1_$$.efi"; rm -f "$U1_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/u1.kr" -o "$U1_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: compile"
+    else
+        python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --frames --norm "$U1_B" > "$SUITE_TMP/u1_$$.txt" 2>&1
+        U1_WHY=$(python3 -I - "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" <<'U1_PYEOF' 2>&1
+import re, sys
+out = open(sys.argv[2]).read().split('\n')
+pin = {}
+for l in open(sys.argv[1]):
+    if l.startswith('#') or not l.strip():
+        continue
+    i, t = l.rstrip('\n').split(' ', 1)
+    pin.setdefault(int(i), []).append(t)
+fns = [l.split()[0] for l in out if re.match(r'0x[0-9a-f]+ (fn|naked) ', l)]
+summ = [l for l in out if l.startswith('uefi_fnchk: ')]
+why = []
+if len(fns) != 6 or not summ or 'verdict=ok' not in summ[0]:
+    print('uefi_fnchk.py: %d functions, want 6: %s' % (len(fns), (summ or out[-1:])[0][:200])); sys.exit()
+idx = {r: n for n, r in enumerate(fns)}
+bnd = [idx[r] for r in re.search(r'boundaries=(\S+)', summ[0]).group(1).split(',') if r in idx]
+if bnd != [0, 1, 5]:
+    why.append('boundaries (rsi/rdi pushed) are functions %s, want [0, 1, 5] (cb, rt, main)' % (bnd or 'none'))
+frames, norm = {}, {}
+for l in out:
+    m = re.match(r'frame (0x[0-9a-f]+) push=(\S+) pop=(\S+) last=(\S+)', l)
+    if m:
+        frames[idx[m.group(1)]] = (m.group(2).split(','), m.group(3).split(','), m.group(4))
+    m = re.match(r'norm (0x[0-9a-f]+) (.*)', l)
+    if m:
+        norm.setdefault(idx[m.group(1)], []).append(m.group(2))
+SIDI = {'push %rsi', 'push %rdi', 'pop %rdi', 'pop %rsi'}
+for n in range(6):
+    push, pop, last = frames.get(n, ([], [], ''))
+    if n in (0, 1, 5):
+        if not re.fullmatch(r'(rbx,)?(r12,)?(r13,)?(r14,)?(r15,)?rsi,rdi(,rbp)?', ','.join(push)):
+            why.append('function %d pushes %s: want rsi, rdi after every callee-saved push but rbp' % (n, ','.join(push)))
+        if pop != push[::-1] or last != 'ret':
+            why.append('function %d pops %s then %s: want %s then ret' % (n, ','.join(pop), last, ','.join(push[::-1])))
+        got = [t for t in norm.get(n, []) if t not in SIDI]
+    else:
+        if 'rsi' in push or 'rdi' in push or 'rsi' in pop or 'rdi' in pop:
+            why.append('function %d is not a boundary but pushes %s / pops %s' % (n, ','.join(push), ','.join(pop)))
+        got = norm.get(n, [])
+    if got != pin.get(n):
+        k = next((k for k in range(max(len(got), len(pin.get(n, [])))) if got[k:k + 1] != pin.get(n, [])[k:k + 1]), 0)
+        why.append('function %d differs from the base compiler\'s modulo displacements%s at instruction %d: %s vs base %s'
+                   % (n, ' (rsi/rdi aside)' if n in (0, 1, 5) else '', k, got[k:k + 1], pin.get(n, [])[k:k + 1]))
+print(' | '.join(why))
+U1_PYEOF
+)
+        if [ -z "$U1_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi kept by the entry and the two fn_addr targets, after r15 and before rbp; the dead-site, pruned-arm and plain functions as base)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-600)"
+        fi
+    fi
+    rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
+fi
 
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
