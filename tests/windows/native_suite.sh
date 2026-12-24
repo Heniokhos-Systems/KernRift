@@ -22,6 +22,10 @@
 # proof (cdb_chain.sh, native_probe.sh).
 # KRC_RAW is the bare compiler, as `make test` sets it (the lexer/import rows
 # and compiler_builds_itself_every_target_and_mode need it).
+# First it builds what `make test` builds before the suite (#599): make
+# build/krc2 build/kr-bin (build/krc.kr comes in as krc2's prerequisite), into
+# <out dir>/prereq.log. If make fails, or leaves one of the three missing, it
+# stops with exit 2 before any remote contact. --summary-only builds nothing.
 # The suite's stdin is /dev/null: native_exec.sh forwards its stdin to the
 # program, so only a row that redirects stdin itself (the win_file_std* rows)
 # may hand it input; an inherited open pipe would stall every job.
@@ -38,6 +42,16 @@ OUT="${1:?usage: native_suite.sh [--summary-only] <out dir>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"; TREE="$(cd "$HERE/../.." && pwd)"
 mkdir -p "$OUT" || exit 2
 if [ "$SUMONLY" = 0 ]; then
+if ! make -C "$TREE" --no-print-directory build/krc2 build/kr-bin > "$OUT/prereq.log" 2>&1; then
+    echo "native_suite.sh: cannot build the suite's prerequisites (make build/krc2 build/kr-bin) -- see $OUT/prereq.log" >&2
+    exit 2
+fi
+for f in build/krc.kr build/krc2 build/kr-bin; do
+    if [ ! -f "$TREE/$f" ] || { [ "$f" != build/krc.kr ] && [ ! -x "$TREE/$f" ]; }; then
+        echo "native_suite.sh: make succeeded but $f is missing" >&2
+        exit 2
+    fi
+done
 export NATIVE_SESSION="suite$$"
 printf '#!/bin/bash\nexec "%s/build/krc2" --arch=x86_64 "$@"\n' "$TREE" > "$OUT/krc-test"; chmod +x "$OUT/krc-test"
 ( cd "$TREE" && KRC="$OUT/krc-test" KRC_RAW="$TREE/build/krc2" KR_WINE="$HERE/native_exec.sh" NATIVE_SESSION="$NATIVE_SESSION" timeout 14400 bash tests/run_tests.sh < /dev/null ) > "$OUT/suite.log" 2>&1

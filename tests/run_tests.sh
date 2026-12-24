@@ -49297,6 +49297,62 @@ else
     else pe_row_bad native_judge_selftest "rc=$PEU_RC $(grep -m2 WRONG <<< "$PEU_O" | tr '\n' '|' | cut -c1-200)$(tail -1 <<< "$PEU_O")"; fi
 fi
 
+# native_suite_builds_prerequisites (#599): tests/windows/native_suite.sh ran
+# tests/run_tests.sh directly, so in a fresh clone build/krc.kr, build/krc2 and
+# build/kr-bin (which `make test` builds first) were missing and the native run
+# failed far from the cause. It must build them first (make build/krc2
+# build/kr-bin; build/krc.kr comes as krc2's prerequisite), stop with exit 2
+# and a message before any remote contact when that fails or leaves a file
+# missing, and build nothing for --summary-only. On a scratch tree: the script
+# itself, and stubs for its Makefile, run_tests.sh, native_exec.sh, the three
+# per-family scripts and the judge, each logging its call.
+TOTAL=$((TOTAL + 1)); NSB_WHY=""
+NSB_D=$(mktemp -d "$SUITE_TMP/nsb.XXXXXX"); NSB_T="$NSB_D/tree"; mkdir -p "$NSB_T/tests/windows"
+cp "$DIR/windows/native_suite.sh" "$NSB_T/tests/windows/"
+printf 'build/krc2 build/kr-bin:\n\t@echo "make $@ mode=$(NSB_MODE)" >> $(NSB_LOG)\n\t@[ "$(NSB_MODE)" != fail ] || exit 1\n\t@mkdir -p build; [ "$(NSB_MODE)" = nokrckr ] || touch build/krc.kr; printf "#!/bin/sh\\n" > $@; chmod +x $@\n' > "$NSB_T/Makefile"
+printf '#!/bin/bash\nf=""; for x in build/krc.kr build/krc2 build/kr-bin; do [ -e "$x" ] || f="$f $x"; done\necho "run_tests missing:${f:- none}" >> "$NSB_LOG"\n' > "$NSB_T/tests/run_tests.sh"
+for NSB_S in native_exec.sh native_concurrent.sh native_hostrows.sh native_handles.sh; do
+    printf '#!/bin/bash\necho "%s $*" >> "$NSB_LOG"\n' "$NSB_S" > "$NSB_T/tests/windows/$NSB_S"; chmod +x "$NSB_T/tests/windows/$NSB_S"
+done
+printf 'import os\nopen(os.environ["NSB_LOG"], "a").write("judge\\n")\n' > "$NSB_T/tests/windows/native_judge.py"
+nsb_run() {   # <leg> <mode> [--summary-only]: fresh build/, the script, its log -> NSB_RC NSB_OUT NSB_CALLS
+    rm -rf "$NSB_T/build" "$NSB_D/out_$1" "$NSB_D/$1.log"; : > "$NSB_D/$1.log"
+    NSB_OUT=$(cd "$NSB_D" && NSB_MODE=$2 NSB_LOG="$NSB_D/$1.log" timeout -k 5 60 bash "$NSB_T/tests/windows/native_suite.sh" ${3:-} "$NSB_D/out_$1" 2>&1 < /dev/null); NSB_RC=$?
+    NSB_CALLS=$(cat "$NSB_D/$1.log")
+}
+nsb_nothing_else() {   # <leg>: after a refusal, nothing but make ran
+    ! grep -q '^run_tests' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: run_tests.sh ran after a failed make]"
+    ! grep -q '^native_exec.sh' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: native_exec.sh stub called]"
+    ! grep -qE '^(native_concurrent|native_hostrows|native_handles)\.sh|^judge' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: a per-family script or the judge ran]"
+}
+nsb_run a ok
+grep -qx 'make build/krc2 mode=ok' <<< "$NSB_CALLS" && grep -qx 'make build/kr-bin mode=ok' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [a: make did not build build/krc2 and build/kr-bin]"
+NSB_RT=$(grep '^run_tests' <<< "$NSB_CALLS")
+case "$NSB_RT" in
+    "run_tests missing: none") ;;
+    "") NSB_WHY="$NSB_WHY [a: run_tests.sh never started]" ;;
+    *build/krc.kr*) NSB_WHY="$NSB_WHY [a: run_tests.sh started without build/krc.kr ($NSB_RT)]" ;;
+    *) NSB_WHY="$NSB_WHY [a: $NSB_RT]" ;;
+esac
+grep -qx judge <<< "$NSB_CALLS" && [ "$NSB_RC" = 0 ] || NSB_WHY="$NSB_WHY [a: rc $NSB_RC, judge ran: $(grep -cx judge <<< "$NSB_CALLS")]"
+nsb_run b fail
+[ "$NSB_RC" = 2 ] && grep -qF "native_suite.sh: cannot build the suite's prerequisites (make build/krc2 build/kr-bin) -- see $NSB_D/out_b/prereq.log" <<< "$NSB_OUT" \
+    || NSB_WHY="$NSB_WHY [b: rc $NSB_RC '$(head -1 <<< "$NSB_OUT")', want 2 and the cannot-build message]"
+nsb_nothing_else b
+nsb_run c ok --summary-only
+! grep -q '^make' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [c: --summary-only ran make]"
+grep -qx judge <<< "$NSB_CALLS" && ! grep -q '^run_tests' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [c: calls '$(tr '\n' '|' <<< "$NSB_CALLS")', want the judge only]"
+nsb_run d nokrckr
+if [ "$NSB_RC" = 2 ] && grep -qF "native_suite.sh: make succeeded but build/krc.kr is missing" <<< "$NSB_OUT"; then :
+else NSB_WHY="$NSB_WHY [d: no refusal for a missing build/krc.kr (rc $NSB_RC '$(head -1 <<< "$NSB_OUT")')]"; fi
+nsb_nothing_else d
+rm -rf "$NSB_D"
+if [ -z "$NSB_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  native_suite_builds_prerequisites: PASS (make builds build/krc2 and build/kr-bin before the suite, which then finds all three files; a failing make and a make that leaves no build/krc.kr stop with exit 2 before anything remote; --summary-only builds nothing)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: native_suite_builds_prerequisites$NSB_WHY"
+fi
+
 # --- #268: every native-run ssh/scp takes its options from ssh_opts.sh ------
 # OpenSSH 10.2 prints a post-quantum "WarnWeakCrypto" warning into the
 # forwarded stderr of every connection to a server without a PQ key exchange,
