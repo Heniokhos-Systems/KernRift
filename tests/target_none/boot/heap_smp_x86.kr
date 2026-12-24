@@ -21,6 +21,10 @@ static u64 HS_N = 4096
 static u64 HS_NCPU = 4
 static u64 HS_TAB = 0x2000000
 static u64 HS_HEAP = 0x1000000
+// (#617) layout constants the boot gate cross-checks; not used by this subject yet
+static u64 HS_IMAGE = 0x400000
+static u64 HS_STK_BASE = 0x200000
+static u64 HS_RAM = 0x8000000
 
 fn relax() { asm("pause") }
 
