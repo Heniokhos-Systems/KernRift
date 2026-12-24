@@ -6,7 +6,8 @@ one asm string per line (no quotes; blank lines ignored). Each string is
 built twice by KRC -- the IR path and --legacy -- as the only instruction
 between two marker words (movz x17, #0xbeef / #0xfeed) of an asm block, with
 --emit=asm; the listing word(s) between the markers must equal the encoding
-`llvm-mc -triple=aarch64 -show-encoding` gives for the same text, and llvm-mc
+`llvm-mc -triple=aarch64 -mattr=+crc -show-encoding` (+crc adds the
+crc32c* forms and changes no other encoding) gives for the same text, and llvm-mc
 must accept it without a warning (an UNPREDICTABLE form it merely warns about
 is not a reference).
 
@@ -23,7 +24,7 @@ LINE = re.compile(r'^\s+[0-9a-f]{8}: ([0-9a-f]{8})(?:\s|$)')
 
 
 def llvm(s):
-    p = subprocess.run(['llvm-mc', '-triple=aarch64', '-show-encoding'],
+    p = subprocess.run(['llvm-mc', '-triple=aarch64', '-mattr=+crc', '-show-encoding'],
                        input=s + '\n', capture_output=True, text=True)
     if p.returncode != 0 or 'error' in p.stderr or 'warning' in p.stderr:
         return None, (p.stderr.strip().splitlines() or ['rc %d' % p.returncode])[0][:160]

@@ -1523,6 +1523,12 @@ list -- row `lang_doc_x86_asm_list_complete` checks it against the assembler):
   `inb`, `inw`, `ind`, `outb`, `outw`, `outd` (port in `dx`);
 - registers: `mov <reg>, <reg>`, `mov <reg>, cs`, `push <reg>`, `pop <reg>`,
   and **`call <reg>` / `jmp <reg>`** (indirect, `FF /2` and `FF /4`);
+- CRC32C (SSE4.2): **`crc32 <reg>, <reg8>`** (`F2 REX.W 0F 38 F0 /r`; `<reg8>`
+  is `al` … `dil` or `r8b` … `r15b`) and **`crc32 <reg>, <reg>`**
+  (`F2 REX.W 0F 38 F1 /r`): the source register's name picks the width,
+  `crc32 rax, bl` or `crc32 rax, rbx`; `ah` … `bh`, 32/16-bit registers and
+  memory operands are refused; check CPUID.1:ECX bit 20 before running
+  `crc32`;
 - memory: `mov <reg>, [<reg>]` and `mov [<reg>], <reg>` (a base register and
   nothing else between the brackets; 64-bit data registers only, `rsp`
   included), `mov <reg>, [rsp+d]` (a load from the stack, e.g. an interrupt
@@ -1552,8 +1558,8 @@ lets compiled code run on the old frame: a compiler-managed frame does not
 survive `rsp` moving underneath it. There is still no immediate arithmetic
 (`and rsp, -16`), so the caller does any alignment.
 
-**ARM64** (64-bit forms only; registers `x0` … `x30`, `sp`, `xzr`, with no
-leading zeros):
+**ARM64** (64-bit forms, except the `crc32c*` forms below; registers `x0` …
+`x30`, `sp`, `xzr`, with no leading zeros):
 - `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `yield` (the spin-loop hint,
   `D503203F`), `isb`; barriers `dsb sy|ish`, `dmb sy|ish`;
 - `dc cvac|cvau|civac|cvap|ivac|isw|csw|cisw, xN`, `ic ivau, xN`,
@@ -1571,7 +1577,12 @@ leading zeros):
 - `ldr`/`str xT, [xN{, #0..32760}]` (a multiple of 8), pre-index `[xN,
   #-256..255]!` and post-index `[xN], #-256..255` (they write back, #245);
   `ldp`/`stp xA, xB, [xN{, #imm}]`, `[xN, #imm]!`, `[xN], #imm` (imm a
-  multiple of 8 from -512 to 504).
+  multiple of 8 from -512 to 504);
+- `crc32cb wD, wN, wM` and `crc32cx wD, wN, xM` (CRC32C, the CRC extension:
+  mandatory from ARMv8.1, optional in ARMv8.0 -- check ID_AA64ISAR0_EL1.CRC32).
+  These are the one place `w` registers are written: every field is
+  register-width checked (`wzr`/`xzr` for register 31; `sp`/`wsp` refused).
+  `crc32b`/`crc32x` (the IEEE polynomial) are not encoded.
 
 Register 31 must be spelled as the register the field means: `sp` as a
 load/store base, in `add`/`sub` with an immediate, as the destination of a
@@ -1581,7 +1592,7 @@ writeback whose base is also a transfer register and an `ldp` naming one
 register twice (the architecture leaves them UNPREDICTABLE, #278), `[xN]!`,
 an out-of-range offset or an immediate past 2^64. Forms the assembler does
 not encode are refused as "not supported by the inline assembler" -- `w`
-registers, the `fp`/`lr` aliases (write `x29`/`x30`), shifted or extended
+registers (outside `crc32cb`/`crc32cx`), the `fp`/`lr` aliases (write `x29`/`x30`), shifted or extended
 operands (`, lsl #12`), unscaled and register offsets, literal loads, other
 barrier options (`dsb ishst`), other `dc`/`ic`/`tlbi` operations and other
 mnemonics (`ldadd`, `swp`, `cmp`, `ldur`, …): use a raw hex word for them.
@@ -3159,7 +3170,7 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5500`–`5506`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5551`–`5557`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
 `uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** on x86_64, on arm64 and on the

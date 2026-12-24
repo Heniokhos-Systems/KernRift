@@ -61,6 +61,7 @@ MANIFEST = {
     ('0', 'push gs:['): ('`push gs:[d]`',), ('9', '-'): (),
     ('0', 'mov gs:['): ('`mov gs:[d], <reg>`',), ('8', '-'): (),
     ('0', 'swapgs'): ('`swapgs`',),
+    ('0', 'crc32 '): ('`crc32 <reg>, <reg8>`', '`crc32 <reg>, <reg>`'),
 }
 
 
