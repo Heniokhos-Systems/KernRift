@@ -3181,7 +3181,8 @@ boot service from KernRift code is still not shown working here.
 `--emit=uefi --arch=x86_64` build, or the x86_64 UEFI slice of
 `--emit=fatimage` — every non-naked function then starts its body with
 `test spl, 0x0F; jz +2; ud2` (`40 F6 C4 0F 74 02 0F 0B`), right after its
-`sub rsp` and before anything it saves there. A function entered with RSP off
+`sub rsp` (or, in a function with no frame, right after its last push) and
+before anything it saves there. A function entered with RSP off
 the ABI's 8 mod 16 stops with an invalid-opcode exception (#UD) at that `ud2`,
 inside the first KernRift function entered off the ABI, instead of faulting
 later somewhere below it (#160). A fat image's other slices are unchanged and
