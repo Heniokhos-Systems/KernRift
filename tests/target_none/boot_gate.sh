@@ -3733,9 +3733,11 @@ leg9() {
 #        alloc used to be a plain read-modify-write of the cursor, so two CPUs
 #        could be handed the same block. Subjects heap_smp_a64.kr (qemu virt,
 #        cortex-a57, PSCI CPU_ON) and heap_smp_x86.kr (qemu64, INIT-SIPI-SIPI):
-#        every CPU allocates 4096 16-byte blocks behind a start barrier, stamps
-#        each and records it; the boot CPU checks every stamp and
-#        heap_bump_used(), and prints HEAPSMP PASS or FAIL.
+#        every CPU allocates 4096 16-byte blocks, stamps each and records it;
+#        the boot CPU checks every stamp and heap_bump_used(), and prints
+#        HEAPSMP PASS or FAIL. The allocations run as 64 lockstep rounds of 64,
+#        each behind a barrier every CPU must reach (#631), so the CPUs start
+#        allocating together 64 times instead of once.
 #        -smp 4 with -accel tcg,thread=multi: the control's discrimination
 #        needs real parallelism, so MTTCG is pinned rather than assumed.
 #
@@ -3765,7 +3767,8 @@ leg9() {
 #        the minimum fails safe and no agreement check can fail it falsely. The
 #        `HEAPSMP CLOCK hz= max= rounds=` line carries all 10 rounds and the
 #        judge requires hz to be their minimum. a64 uses CNTVCT_EL0/CNTFRQ_EL0.
-#        READY is 3 s per CPU and ARRIVE 6 s, so a failing subject prints its
+#        READY is 3 s per CPU and ARRIVE 6 s from `go` (one deadline for every
+#        round barrier and the final arrival), so a failing subject prints its
 #        line within about 1.0 s + 15.93 s x (1 + the calibration over-read) on
 #        x86 (15.2 s on a64): inside 30 s, and L10_TIMEOUT is 60.
 #
@@ -3777,9 +3780,16 @@ leg9() {
 #
 #        THE CONTROL is the same subject importing the pre-S3 allocator
 #        (boot/heap_bump_plain_ctl.kr). It must print `HEAPSMP FAIL overlap=`
-#        with a nonzero count in at least one of up to 5 boots (measured at
-#        S3: every boot, ~10000 overlaps on both arches); never seeing one
-#        means the leg cannot tell the two allocators apart, which is a FAIL.
+#        with a nonzero count in at least one of up to 5 boots; never seeing
+#        one means the leg cannot tell the two allocators apart, which is a
+#        FAIL. At natural load every boot overlaps. Under 2x host
+#        oversubscription (#631: 6 boot loops and 42 busy loops on 24 cores),
+#        a single start made the x86 rate depend on the image layout: 11-16/25
+#        boots when the allocator's statics shared a page with code the boot
+#        CPU was running (TCG's slow path for stores to such a page made the
+#        loop ~3x longer), 2-4/25 when they did not. With the lockstep rounds
+#        it is 98/100 over both layouts and two runs. The a64 control
+#        overlapped in 25/25 boots under the same load before and after.
 #
 #        The row judgements live in column-0 functions (l10_boot,
 #        l10_host_expect, l10_image_end, l10_make_control, l10_judge_x86,

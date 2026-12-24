@@ -238,6 +238,20 @@ about 17 s. Under TCG a `pause` loop slows 5-7x once the other CPUs spin, which 
 could not be sized. The gate also checks each image's end and the subjects' layout constants against
 how it boots them, and every L10 row now ends in exactly one PASS or FAIL.
 
+**L10's SMP subjects allocate in 64 lockstep rounds, so the control's planted race no longer
+hinges on the image layout and holds up on a loaded host (#631).** Each CPU's 4096 allocations now run as 64 rounds of
+64, and no CPU starts a round until every CPU has reached it. With a single start, how often the
+control (the pre-S3 allocator) showed an overlap under a loaded host depended on the image layout:
+when the allocator's statics shared a 4 KiB page with code the boot CPU was executing, every store
+to them took TCG's self-modifying-code slow path. That made each CPU's allocation loop about 3x
+longer and the race window wider. Under 2x host oversubscription the old subject overlapped in
+11-16 of 25 boots in that layout and in 2/25 once the statics were moved to their own page. #617's
+calibration code grew `main`, which moved the statics off that page, and the x86 control's rate
+fell to 3/25. That made the 5-boot control row flaky on a busy host. With the rounds it overlapped
+in 98 of 100 boots over both layouts and two runs. The arm64 subject gets the same rounds; its control
+overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadline prints
+`HEAPSMP FAIL barrier (round <r> in=<k> ms=<n>)`.
+
 ## v2.13.1 (unreleased)
 
 ### Added
