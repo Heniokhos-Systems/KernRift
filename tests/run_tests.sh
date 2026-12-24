@@ -42931,12 +42931,15 @@ peu_missing() { local t m=""; for t in "$@"; do command -v "$t" > /dev/null 2>&1
 # an image WITHOUT tables still does not exit with the fault status under it
 # (0 or 1 depending on the host's Wine; never 5), row
 # wine_crash_override_does_not_mask pins both.
+# T10_IN=<file>, when set, is the program's stdin, opened afresh on every try
+# (a retry must not see the bytes a failed try already read); unset, stdin is
+# the suite's own, as before.
 T10_RETRY53=0
 t10_wine() {
     local o="$1" e="$2" t rc r53=0; shift 2
     T10_RETRY53=0
     for t in 1 2 3; do
-        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
+        (cd "$T10_D" && { [ -z "${T10_IN:-}" ] || exec < "$T10_IN"; } && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
             r53=1; T10_RETRY53=1; cp "$e" "$e.53" 2>/dev/null
@@ -43255,6 +43258,106 @@ t10_row net_loopback_x86_64 x86_64 net_loopback "OK" 0
 t10_row net_loopback_arm64 arm64 net_loopback "OK" 0
 t10_row time_monotonic_and_sleep_x86_64 x86_64 time_basic "OK" 0
 t10_row time_monotonic_and_sleep_arm64 arm64 time_basic "OK" 0
+
+# --- #637 #644 #645 #655: std/io.kr read_line / scan_int at end of input and on CR
+# io_read_line_eof.kr: the first stdin byte picks the calls (see the fixture),
+# the rest is the input. Red on 2.13.0: at end of input read_line filled the
+# buffer with the last byte (len 16, "ab" -> 6162626262...), scan_int after a
+# line read past it (x\n7 -> 2049638230412172401), a CR before LF was kept,
+# scan_int stopped at CR so the next call saw "\n" (7\r\n8\n -> 7, 0),
+# read_line(0xFFFFFFFFFFFFFFFF) asked alloc for 0 bytes (len 0, not 0). The
+# rule now (docs/STDLIB.md): read_line stops at LF or end of input and drops
+# ONE CR when it is the last byte stored before either; a line cut at max_len
+# keeps its CR (the cut is not an end); a bare CR is an ordinary byte.
+# IO637_CASES: "<input>|<Windows input>|<want, ';' per line>"; the Windows
+# input feeds CRLF where the Linux one has a bare LF.
+IO637_CASES=(
+    'Aab|Aab|len=2 hex=6162;'
+    'A|A|len=0 hex=;'
+    'Bx\n7|Bx\r\n7|len=1 hex=78;int=7;'
+    'C12\r\nab\r\n|C12\r\nab\r\n|int=12;len=2 hex=6162;'
+    'Aa\rb\n|Aa\rb\r\n|len=3 hex=610d62;'
+    'Aab\r|Aab\r|len=2 hex=6162;'
+    'D7\r\n8\n|D7\r\n8\r\n|int=7;int=8;'
+    'Eabcd\r\n|Eabcd\r\n|len=2 hex=6162;len=2 hex=6364;'
+    'Fab\r\n|Fab\r\n|len=3 hex=61620d;len=0 hex=;'
+    'G|G|null;'
+)
+# io637_check <row> <field 1|2> <cmd...>: runs every case through <cmd>, the
+# case's input (field 1 Linux, 2 Windows) on stdin as a file; one row for all.
+io637_check() {
+    local row="$1" fld="$2" c inp want got rc bad="" n=0; shift 2
+    for c in "${IO637_CASES[@]}"; do
+        IFS='|' read -r -a IO637_F <<< "$c"
+        inp="${IO637_F[$((fld - 1))]}"; want="${IO637_F[2]}"
+        printf "$inp" > "$T10_D/io637.in"
+        ("$@" < "$T10_D/io637.in" > "$T10_D/io637.out") 2> /dev/null; rc=$?   # (the shell's own fault notice too)
+        got=$(tr -d '\r' < "$T10_D/io637.out" | tr '\n' ';')
+        n=$((n + 1))
+        [ "$rc" = 0 ] && [ "$got" = "$want" ] || bad="$bad [$inp] got '$(printf '%s' "$got" | head -c 60)' rc=$rc, want '$want';"
+    done
+    if [ -z "$bad" ]; then t10_ok "$row" "$n cases"; else t10_bad "$row" "$bad"; fi
+}
+# io637_run32 <arch> <bin>: a 32-bit Linux binary, natively or under qemu-user
+io637_run32() {
+    case $1 in
+        arm32) timeout 60 $IO637_QA "$2" ;;
+        x86) timeout 60 $IO637_QI "$2" ;;
+        riscv32) timeout 60 $QEMU_RV32 -R 0x20000000 "$2" ;;
+    esac
+}
+IO637_QA=$(qemu_bin arm)
+IO637_QI=""; IO637_X86=1
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then IO637_QI=$(qemu_bin i386) || IO637_X86=0; fi
+for IO637_V in "x86_64 IR" "x86_64 --legacy" "arm64 IR" "arm64 --legacy" "arm32 IR" "x86 IR" "riscv32 IR"; do
+    set -- $IO637_V
+    IO637_A=$1; IO637_M=$2; IO637_FL=""; [ "$IO637_M" = IR ] || IO637_FL="$IO637_M"
+    [ "$IO637_A" = x86 ] && IO637_FL="--target=linux"
+    IO637_S=$IO637_A; [ "$IO637_M" = --legacy ] && IO637_S=${IO637_A}_legacy
+    IO637_NORUN=""
+    case $IO637_A in
+        x86_64|arm64) arch_runner $IO637_A || IO637_NORUN="$ARCH_NORUN" ;;
+        arm32) [ -n "$IO637_QA" ] || IO637_NORUN="no qemu-arm" ;;
+        x86) [ "$IO637_X86" = 1 ] || IO637_NORUN="no qemu-i386 on a non-x86_64 host" ;;
+        riscv32) [ -n "$QEMU_RV32" ] || IO637_NORUN="no qemu-riscv32" ;;
+    esac
+    for IO637_P in "io_read_line_eof_cr_$IO637_S io_read_line_eof" "io_read_line_alloc0_returns_0_$IO637_S io_read_line_alloc0"; do
+        set -- $IO637_P
+        TOTAL=$((TOTAL + 1))
+        if [ -n "$IO637_NORUN" ]; then t10_skip "$1" "$IO637_NORUN"; continue; fi
+        if ! $T10_KRC --arch=$IO637_A $IO637_FL "$T10_FX/$2.kr" -o "$T10_D/$2-$IO637_S" > "$T10_D/io637.log" 2>&1; then
+            t10_bad "$1" "build failed: $(grep -m1 'error' "$T10_D/io637.log" | cut -c1-140)"; continue
+        fi
+        chmod +x "$T10_D/$2-$IO637_S"
+        case $IO637_A in x86_64|arm64) IO637_C="timeout 60 $(t10_pfx $IO637_A)" ;; *) IO637_C="io637_run32 $IO637_A" ;; esac
+        if [ "$2" = io_read_line_eof ]; then
+            io637_check "$1" 1 $IO637_C "$T10_D/$2-$IO637_S"
+        else
+            # alloc returns 0 (@builtin_override): read_line returns 0, no fault (2.13.0: SIGSEGV)
+            printf 'ab\n' > "$T10_D/io637.in"
+            ($IO637_C "$T10_D/$2-$IO637_S" < "$T10_D/io637.in" > /dev/null) 2> /dev/null; IO637_RC=$?
+            if [ "$IO637_RC" = 0 ]; then t10_ok "$1" "rc=0"; else t10_bad "$1" "rc=$IO637_RC, want 0 (3: read_line returned non-0)"; fi
+        fi
+    done
+done
+# The same program as a Windows x86_64 executable under Wine, the line ends
+# fed as CRLF.
+if [ -z "$T10_WINE" ]; then
+    for T10_R in io_read_line_eof_cr_windows_wine io_read_line_alloc0_returns_0_windows_wine; do TOTAL=$((TOTAL + 1)); wine_na "$T10_R"; done
+else
+    # io637_wine <exe>: runs it on io637.in, its stdout on stdout (io637_check's shape)
+    io637_wine() { T10_IN="$T10_D/io637.in" t10_wine "$T10_D/win.out" "$T10_D/win.err" "$1"; local rc=$?; cat "$T10_D/win.out"; return $rc; }
+    TOTAL=$((TOTAL + 1))
+    if $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/io_read_line_eof.kr" -o "$T10_D/io637.exe" > "$T10_D/io637.log" 2>&1; then
+        io637_check io_read_line_eof_cr_windows_wine 2 io637_wine io637.exe
+    else t10_bad io_read_line_eof_cr_windows_wine "build: $(grep -m1 error "$T10_D/io637.log" | cut -c1-120)"; fi
+    TOTAL=$((TOTAL + 1))
+    if $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/io_read_line_alloc0.kr" -o "$T10_D/io637z.exe" > "$T10_D/io637.log" 2>&1; then
+        printf 'ab\r\n' > "$T10_D/io637.in"
+        T10_IN="$T10_D/io637.in" t10_wine "$T10_D/win.out" "$T10_D/win.err" io637z.exe; T10_RC=$?
+        if [ "$T10_RC" = 0 ]; then t10_ok io_read_line_alloc0_returns_0_windows_wine "rc=0$(t10_note)"; else t10_bad io_read_line_alloc0_returns_0_windows_wine "rc=$T10_RC, want 0 (2.13.0: 5, the fault); wine output tail: $(t10_errtail)"; fi
+    else t10_bad io_read_line_alloc0_returns_0_windows_wine "build: $(grep -m1 error "$T10_D/io637.log" | cut -c1-120)"; fi
+fi
 
 # --- Task 12, Windows and namespace rows (spec C5 per file) -----------------
 # Written FAILING before the rewrite (net.kr/time.kr/alloc.kr had no Windows

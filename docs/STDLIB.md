@@ -306,9 +306,9 @@ Error-Handling Pattern 2.
 
 | Signature | Description |
 |---|---|
-| `fn read_line(u64 max_len) -> u64` | Read one line from stdin (strips `\n`). Returns fresh string. Allocates. |
+| `fn read_line(u64 max_len) -> u64` | Read one line from stdin, without its line ending. Returns a fresh string, or `0` if it cannot allocate (also for `max_len` = `0xFFFFFFFFFFFFFFFF`, where `max_len + 1` wraps). The line ends at `\n`, at end of input, or after `max_len` bytes. A `\r` directly before the `\n` (CRLF), or at end of input, is removed; other `\r`s are kept, and bare-`\r` (old Mac) line endings are not recognised. A line longer than `max_len` stops at `max_len`; the rest of it, including its `\r\n`, is read by the next call, so a `\r` in the last stored byte is returned and the next call returns `""` for the `\n`. At end of input it returns `""`, the same as an empty line: to detect end of input, read with `file_read`, which returns 0 there. Allocates. |
 | `fn scan_str() -> u64` | `read_line(1024)`. Allocates. |
-| `fn scan_int() -> u64` | Read a line and parse as integer (optional leading whitespace and `-`). Returns 0 if no digits. |
+| `fn scan_int() -> u64` | Read a line (up to its `\n` or end of input; only its first 64 bytes: the rest of a longer line is left for the next read) and parse it as an integer (optional leading spaces/tabs and `-`). Returns 0 if no digits. A CRLF line is read through its `\n`, so the next read starts on the next line. Does not allocate. |
 | `fn print_int(u64 val)` | `println(val)`. |
 | `fn print_line(u64 s)` | `println_str(s)`. |
 | `fn print_kv(u64 key, u64 val)` | Print `key = val\n` (key is a string, val an integer). |
