@@ -1,0 +1,4 @@
+# #160 U5 (uefi_nv_image_unchanged): sha256 of nv_ctl.kr built --arch=x86_64 --target=none by the base compiler
+# (b89c3ebc, build/krc2 sha256 fdee770a...). Regenerate only with the reason, in the commit that moves the bytes.
+image cd07fe8567b099bc1a01a62c88c3f62a4d127e2a698f0c37a6a873b6ee156702
+arx 8609247846e2b8c6c30e3019817714358377ba399b6d5f6737e57e625dc75f3c

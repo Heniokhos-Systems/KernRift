@@ -1,0 +1,35 @@
+// #160 U8 (ii) fixture shape and uefi_fnchk.py selftest (review 11 M-2): two naked functions whose FIRST instruction is the marker
+// (one then does `push 0`, the ISR shape), an fn_addr target, a direct-call-only function that survives the inliner
+// (recursive), and literals whose first use is the empty string (pool cut at a lone NUL), then a non-empty string.
+static uint64 g = 0
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    g = str_len("")
+    g = g + fn_addr("nk_a") + fn_addr("cb")
+    nk_b()
+    g = g + walk(g & 7)
+    g = g + str_len("u8n fixture")
+    return 0
+}
+@naked
+fn nk_a() {
+    asm {
+        "0xB8 0x01 0x00 0x4B 0x4E";
+        "0x6A 0x00";
+        "0x58";
+        "0xC3";
+    }
+}
+@naked
+fn nk_b() {
+    asm {
+        "0xB8 0x02 0x00 0x4B 0x4E";
+        "0xC3";
+    }
+}
+fn cb(u64 x) -> u64 {
+    return x * 3 + g
+}
+fn walk(u64 n) -> u64 {
+    if n == 0 { return 0 }
+    return walk(n - 1) + 1
+}

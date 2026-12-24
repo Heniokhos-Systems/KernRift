@@ -1,0 +1,32 @@
+// #160 U5 control (uefi_nv_image_unchanged): every boundary shape stage 1 saves registers for under --emit=uefi --
+// an entry that writes rsi/rdi (memcpy) and calls, an fn_addr target with memcpy, one with six simultaneous f64
+// homes, one with no float code calling an f64-heavy internal function -- built --emit=image and --emit=arx, which
+// are not boundary contexts (emit modes 8 and 10), so their bytes must stay those of the base compiler (pinned in
+// u5_sha256.txt, measured with b89c3ebc's compiler; a change that moves them regenerates the pins with its reason).
+static u8[64] nv_a
+static u8[64] nv_b
+static uint64 nv_sink = 0
+fn nv_copy(u64 n) -> u64 {
+    memcpy(nv_b, nv_a, n)
+    return n + 1
+}
+fn nv_f64(u64 n) -> u64 {
+    f64 a = 1.5
+    f64 b = 2.25
+    f64 c = 3.125
+    f64 d = 4.0625
+    f64 e = 5.03125
+    f64 f = 6.015625
+    u64 i = 0
+    while i < n { a = a + b; b = b * c; c = c + d; d = d * e; e = e + f; f = f + a; i = i + 1 }
+    return f64_to_int(a + b + c + d + e + f)
+}
+fn nv_calls_f64(u64 n) -> u64 {
+    return nv_f64(n) + 1
+}
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    memcpy(nv_a, nv_b, 64)
+    nv_sink = fn_addr("nv_copy") + fn_addr("nv_f64") + fn_addr("nv_calls_f64")
+    nv_sink = nv_sink + nv_copy(image_handle & 31) + nv_calls_f64(system_table & 7)
+    return 0
+}

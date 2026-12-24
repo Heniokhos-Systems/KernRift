@@ -1,0 +1,12 @@
+// tests/helpers/uefi_fnchk.py selftest (#160 §7.1): str_len("") is the first literal, so the pool's lowest
+// entry is a lone NUL (review 11 M-1).
+static uint64 g = 0
+fn cb(u64 x) -> u64 {
+    return x * 3 + g
+}
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    g = str_len("")
+    g = g + fn_addr("cb")
+    g = g + str_len("hello")
+    return 0
+}

@@ -16222,6 +16222,108 @@ else
 fi
 rm -f "$DIR/../idtal_tmp_$$.kr" "$SUITE_TMP/idtal_$$.log"
 
+# --- #160 stage 1 (Win64/UEFI nonvolatile registers): the UEFI function finder and its controls ---
+#
+# uefi_fnchk_selftest: tests/helpers/uefi_fnchk.py finds every function of a
+# --emit=uefi image without a listing (the design note's §7.1: the entry, call
+# rel32 targets, rip-relative lea targets below the one literal pool) and says
+# which ones carry the --check-stack-align sequence and which push rsi/rdi;
+# rows U1, U6, U8 and U10 read images through it. Its selftest judges
+# synthetic images (a check missing, a stray check, a naked function with the
+# check, a call into the pool, a marker in the pool) and the shapes the note
+# measured, rebuilt from tests/fixtures/uefi_nv/ with $KRC: u8n (two marked
+# naked functions, a recursive call-only function, the "" first), its trap
+# twin (a decodable lea after the pool aiming into the entry), pe, lay with
+# its push-0 stub named, unnamed (the hole the naming rule closes) and caught
+# by its marker, and lay2.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_fnchk_selftest "needs python3 and an x86-capable objdump"
+else
+    UFC_D="$SUITE_TMP/ufc_$$"; rm -rf "$UFC_D"
+    UFC_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --selftest "$KRC" \
+            "$DIR/fixtures/uefi_nv" "$UFC_D" 2>&1); UFC_RC=$?
+    UFC_N=$(printf '%s\n' "$UFC_O" | grep -c ': ok$')
+    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 18 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
+        PASS=$((PASS + 1)); echo "  uefi_fnchk_selftest: PASS ($UFC_N cases)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 18 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
+    fi
+    rm -rf "$UFC_D"
+fi
+
+# uefi_nv_image_unchanged (#160 row U5, control): --emit=image and --emit=arx
+# (emit modes 8 and 10) are not boundary contexts, so a source with every
+# boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
+# base compiler (b89c3ebc) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
+# them. A change that moves them regenerates the pins and says why.
+TOTAL=$((TOTAL + 1))
+if ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row uefi_nv_image_unchanged "needs sha256sum"
+else
+    U5_WHY=""
+    for U5_K in image arx; do
+        U5_B="$SUITE_TMP/u5_$$.bin"; rm -f "$U5_B"; U5_X=""; [ $U5_K = image ] && U5_X="--load-addr=0x100000"
+        if ! $KRC --emit=$U5_K --arch=x86_64 --target=none $U5_X "$DIR/fixtures/uefi_nv/nv_ctl.kr" -o "$U5_B" > /dev/null 2>&1; then
+            U5_WHY="$U5_WHY [$U5_K: compile failed]"
+        else
+            U5_H=$(sha256sum < "$U5_B" | cut -c1-64)
+            U5_P=$(sed -n "s/^$U5_K \([0-9a-f]\{64\}\)\$/\1/p" "$DIR/fixtures/uefi_nv/u5_sha256.txt")
+            [ -n "$U5_P" ] && [ "$U5_H" = "$U5_P" ] || U5_WHY="$U5_WHY [$U5_K: sha256 $U5_H, pinned ${U5_P:-<none>}]"
+        fi
+        rm -f "$U5_B"
+    done
+    if [ -z "$U5_WHY" ]; then PASS=$((PASS + 1)); echo "  uefi_nv_image_unchanged: PASS (--emit=image and --emit=arx byte-identical to the base compiler's)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_image_unchanged:$U5_WHY"; fi
+fi
+
+# uefi_nv_naked_target (#160 row U6, control): a @naked fn_addr target in a
+# --emit=uefi image (tests/fixtures/uefi_nv/nv_naked.kr) gets no register
+# saves: uefi_fnchk.py finds it by its marker, and its bytes up to the next
+# function or the literal pool are exactly its asm body.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_naked_target "needs python3 and an x86-capable objdump"
+else
+    U6_B="$SUITE_TMP/u6_$$.efi"; rm -f "$U6_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/nv_naked.kr" -o "$U6_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: compile"
+    else
+        U6_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --naked-marker=004B4E --fn-bytes "$U6_B" 2>&1); U6_RC=$?
+        U6_NK=$(printf '%s\n' "$U6_O" | sed -n 's/^\(0x[0-9a-f]*\) naked .*/\1/p')
+        U6_BY=$(printf '%s\n' "$U6_O" | sed -n "s/^bytes $U6_NK //p")
+        if [ $U6_RC = 0 ] && [ -n "$U6_NK" ] && [ "$(printf '%s\n' "$U6_NK" | wc -l)" = 1 ] && [ "$U6_BY" = b806004b4e31c0c3 ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_naked_target: PASS (the naked fn_addr target at $U6_NK is its asm body, no saves)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: rc $U6_RC, naked '${U6_NK:-<none>}', bytes '${U6_BY:-<none>}' (want b806004b4e31c0c3): $(printf '%s\n' "$U6_O" | tail -1 | cut -c1-300)"
+        fi
+    fi
+    rm -f "$U6_B"
+fi
+
+# uefi_nv_prepass_diagnostics (#160 row U7, control): the boundary pre-pass
+# adds no diagnostic of its own and moves none. An unresolved fn_addr name, a
+# non-literal fn_addr argument, an unresolved name in a constant-pruned arm and
+# one in a DCE-dead function give, under --emit=uefi and under
+# --target=linux, exactly the exit status and stderr the base compiler
+# (b89c3ebc) gave: tests/fixtures/uefi_nv/u7_expected.txt.
+TOTAL=$((TOTAL + 1))
+U7_T="$SUITE_TMP/u7_$$.txt"; : > "$U7_T"
+for U7_S in unresolved nonliteral pruned dead; do
+    for U7_M in uefi linux; do
+        case $U7_M in uefi) U7_F="--emit=uefi --target=none --arch=x86_64";; *) U7_F="--target=linux --arch=x86_64";; esac
+        U7_E=$($KRC $U7_F "$DIR/fixtures/uefi_nv/u7_$U7_S.kr" -o "$SUITE_TMP/u7_$$.bin" 2>&1 > /dev/null); U7_RC=$?
+        { echo "== u7_$U7_S.kr $U7_M rc=$U7_RC"; [ -z "$U7_E" ] || printf '%s\n' "${U7_E//"$DIR/fixtures/uefi_nv/"/}"; } >> "$U7_T"
+        rm -f "$SUITE_TMP/u7_$$.bin"
+    done
+done
+if cmp -s "$U7_T" "$DIR/fixtures/uefi_nv/u7_expected.txt"; then
+    PASS=$((PASS + 1)); echo "  uefi_nv_prepass_diagnostics: PASS (8 builds: exit status and stderr as the base compiler's)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_prepass_diagnostics: differs from u7_expected.txt: $(diff "$DIR/fixtures/uefi_nv/u7_expected.txt" "$U7_T" | head -6 | paste -sd'|' | cut -c1-400)"
+fi
+rm -f "$U7_T"
+
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
 # A self-written decoder would agree with a self-written encoder about a shared

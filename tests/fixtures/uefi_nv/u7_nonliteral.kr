@@ -1,0 +1,7 @@
+// #160 U7 control (uefi_nv_prepass_diagnostics): a non-literal fn_addr argument; same rule as u7_unresolved.kr.
+fn helper(u64 x) -> u64 { return x + 1 }
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    u64 x = "helper"
+    u64 p = fn_addr(x)
+    return p + helper(2)
+}
