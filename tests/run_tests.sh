@@ -23638,7 +23638,7 @@ if [ -z "$SN_NA" ]; then
     $KRC_RAW_CC --selftest-syscall-nr > $SN_D/snr.txt 2>&1 || SN_W="--selftest-syscall-nr failed"
     SN_W="$SN_W$(python3 -I - "$SN_LT" $SN_D/snr.txt <<'PYEOF'
 import sys
-rows = [l.split() for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith('#') and not l.startswith(('allow', 'floor'))]
+rows = [l.split() for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith('#') and not l.startswith(('allow', 'floor', 'trap'))]
 st = {}
 for l in open(sys.argv[2]):
     f = l.split()
@@ -23658,6 +23658,11 @@ for r in rows:
             n += 1
             if got != want:
                 bad.append('%s %s %s: table %s, compiler %s' % (r[0], col, os_, v, got))
+mine = {k for k in st if k[1] in ('linux', 'android') and k[0] in ('x86_64', 'arm64', 'arm32', 'x86')}
+listed = {(c, o, int(r[1])) for r in rows if 'compiler' in r[5].split(',')
+          for c in ('x86_64', 'arm64', 'arm32', 'x86') for o in ('linux', 'android')}
+for k in sorted(mine - listed):
+    bad.append('%s %s %d: the compiler maps it, the table has no compiler row' % k)
 print(' [' + '; '.join(bad[:4]) + ']' if bad else '', end='')
 if not bad and n < 40:
     print(' [only %d comparisons]' % n, end='')
