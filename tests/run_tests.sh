@@ -23613,17 +23613,17 @@ for SN_V in macos:x86_64:x86_64:darwin macos:arm64:arm64:darwin linux:x86_64:x86
     fi
     sn_row syscall_nums_raw_in_table_${SN_OS}_$SN_ARCH "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
 done
-# mutants: (1) a scratch std/time.kr whose clock_gettime is 229, not the allowed 228; (2) a number
+# mutants: (1) a scratch std/time.kr whose macOS select is 94, not the allowed 93; (2) a number
 # the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
 SN_W=""
 if [ -z "$SN_NA" ]; then
     mkdir -p $SN_D/m1/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m1/std
     cp "$DIR/fixtures/time_basic.kr" $SN_D/m1/tests/fixtures/
-    sed -i 's/u64 nr = 228  \/\/ clock_gettime on x86_64/u64 nr = 229  \/\/ clock_gettime on x86_64/' $SN_D/m1/std/time.kr
-    grep -q 'u64 nr = 229' $SN_D/m1/std/time.kr || SN_W="$SN_W [the time.kr mutant did not apply]"
+    sed -i 's/u64 snr = 93$/u64 snr = 94/' $SN_D/m1/std/time.kr
+    grep -q 'u64 snr = 94$' $SN_D/m1/std/time.kr || SN_W="$SN_W [the time.kr mutant did not apply]"
     ( cd $SN_D/m1/tests/fixtures && $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir time_basic.kr > $SN_D/m1.ir 2> /dev/null )
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 --src $SN_D/m1/std/time.kr $SN_D/m1.ir 2>&1 ); SN_RC=$?
-    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*time_now.*229'; } || SN_W="$SN_W [time.kr 229: rc $SN_RC, $(sn_why "$SN_O")]"
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*_kr_time_os_sleep.*94'; } || SN_W="$SN_W [time.kr 94: rc $SN_RC, $(sn_why "$SN_O")]"
     printf 'fn sn_mut() {\n    uint64 p = alloc(8)\n    store64(p, 4)\n    syscall_raw(load64(p), 1, 0, 0, 0, 0, 0)\n}\nfn main() {\n    sn_mut()\n    exit(0)\n}\n' > $SN_D/m2.kr
     $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir $SN_D/m2.kr > $SN_D/m2.ir 2> /dev/null
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m2.ir 2>&1 ); SN_RC=$?
@@ -23632,7 +23632,38 @@ if [ -z "$SN_NA" ]; then
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m3.ir 2>&1 ); SN_RC=$?
     { [ $SN_RC = 2 ] && printf '%s\n' "$SN_O" | grep -q 'dump format too old'; } || SN_W="$SN_W [old dump: rc $SN_RC, $(sn_why "$SN_O")]"
 fi
-sn_row syscall_nums_raw_mutants_red "$SN_W" "time.kr 229, an unresolved number and an old-format dump are refused"
+sn_row syscall_nums_raw_mutants_red "$SN_W" "time.kr 94, an unresolved number and an old-format dump are refused"
+
+# #619 / #641: the sleep call std/time.kr makes on each target -- exactly these numbers reach its
+# syscall_raw sites (time_basic.kr's dumps above): macOS select (93; x86_64 0x200005D), Linux arm32
+# and x86 clock_nanosleep_time64 then nanosleep (407, 162), Android arm32 clock_nanosleep (265, never
+# 407: a seccomp'd app gets SIGSYS, not ENOSYS), and nanosleep (35 / 101) on the 64-bit Linux and
+# Android targets. Mutant: a scratch time.kr whose Android arm32 arm uses 407 -> red.
+sn_time_nums() {   # sn_time_nums DUMP TABLE OS ARCH [--src FILE] -> "function:number ..." for std/time.kr
+    python3 -I "$SN_B" --table "$2" --os "$3" --arch "$4" "${@:5}" "$1" 2>/dev/null \
+        | awk '$1 == "ok" { split($2, a, ":"); if (a[2] ~ /^(_kr_time|time_)/) print a[2] ":" $NF }' | sort -u | tr '\n' ' '
+}
+SN_W=""; SN_S=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in "macos:arm64:arm64:darwin:_kr_time_os_sleep:93 " "macos:x86_64:x86_64:darwin:_kr_time_os_sleep:33554525 " \
+                "linux:arm32:arm32:linux:_kr_time_sleep_407:162 _kr_time_sleep_407:407 " \
+                "linux:x86:x86:linux:_kr_time_sleep_407:162 _kr_time_sleep_407:407 " \
+                "android:arm32:arm32:linux:_kr_time_os_sleep:265 " \
+                "linux:x86_64:x86_64:linux:_kr_time_os_sleep:35 " "android:x86_64:x86_64:linux:_kr_time_os_sleep:35 " \
+                "linux:arm64:arm64:linux:_kr_time_os_sleep:101 " "android:arm64:arm64:linux:_kr_time_os_sleep:101 "; do
+        IFS=: read -r SN_OS SN_ARCH SN_COL SN_TAB SN_X <<< "$SN_V"
+        SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+        SN_G=$(sn_time_nums $SN_D/ir-$SN_OS-$SN_ARCH/time_basic.out $SN_T $SN_TAB $SN_COL)
+        [ "$SN_G" = "$SN_X" ] && SN_S="$SN_S $SN_OS-$SN_ARCH" || SN_W="$SN_W [$SN_OS $SN_ARCH: '$SN_G', want '$SN_X']"
+    done
+    mkdir -p $SN_D/m4/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m4/std; cp "$DIR/fixtures/time_basic.kr" $SN_D/m4/tests/fixtures/
+    sed -i 's/syscall_raw(265, /syscall_raw(407, /' $SN_D/m4/std/time.kr
+    grep -q '_kr_time_sleep_status(syscall_raw(407, 1, 0, ts, 0, 0, 0))' $SN_D/m4/std/time.kr || SN_W="$SN_W [the aid-14 mutant did not apply]"
+    ( cd $SN_D/m4/tests/fixtures && $KRC_RAW_CC --target=android --arch=arm32 --emit=ir time_basic.kr > $SN_D/m4.ir 2> /dev/null )
+    SN_G=$(sn_time_nums $SN_D/m4.ir $SN_LT linux arm32)
+    [ "$SN_G" = "_kr_time_os_sleep:407 " ] || SN_W="$SN_W [aid-14 mutant: '$SN_G', want the mutant's 407 to show]"
+fi
+sn_row syscall_nums_time_kr_per_target "$SN_W" "std/time.kr's sleep numbers, exactly, on:$SN_S; an Android arm32 407 shows"
 
 # linux_sysnums.txt's compiler rows agree with the compiler's own tables (--selftest-syscall-nr)
 SN_W=""
@@ -23680,13 +23711,13 @@ if [ -z "$SN_NA" ]; then
     if ! ( ulimit -v 4000000; TMPDIR=$SN_D bash "$DIR/macos_errno/build.sh" "$KRC_RAW_CC" $SN_D/bins/macos-errno > $SN_D/build.log 2>&1 ); then
         SN_W="build.sh: $(tail -2 $SN_D/build.log | tr '\n' ' ')"
     else
-        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic; do
+        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic w_sleep; do
             [ -s $SN_D/bins/macos-errno/$SN_P-$SN_ARCH-$SN_BE ] || SN_W="$SN_W [$SN_P-$SN_ARCH-$SN_BE missing]"
         done; done; [ -s $SN_D/bins/macos-errno/lasterr-$SN_ARCH-ir ] || SN_W="$SN_W [lasterr-$SN_ARCH-ir missing]"; done
     fi
     bash -n "$DIR/macos_errno/run_macos.sh" 2> $SN_D/n.err || SN_W="$SN_W [bash -n: $(head -1 $SN_D/n.err)]"
 fi
-sn_row macos_probes_build_and_runner_parses "$SN_W" "26 probes for both arches, IR and --legacy; run_macos.sh parses"
+sn_row macos_probes_build_and_runner_parses "$SN_W" "30 probes for both arches, IR and --legacy; run_macos.sh parses"
 SN_W=""
 if [ -z "$SN_NA" ]; then
     if ! command -v perl > /dev/null 2>&1; then SN_W="no perl (run_macos.sh's go needs it)"
@@ -43668,6 +43699,194 @@ t10_row net_loopback_x86_64 x86_64 net_loopback "OK" 0
 t10_row net_loopback_arm64 arm64 net_loopback "OK" 0
 t10_row time_monotonic_and_sleep_x86_64 x86_64 time_basic "OK" 0
 t10_row time_monotonic_and_sleep_arm64 arm64 time_basic "OK" 0
+
+# --- #619 #641 #642: std/time.kr's sleep on every Linux target -------------
+# The sleep loop: each pass sleeps what is left by the clock and stops when
+# the time has passed, when the clock reads 0 or goes backwards, or when the
+# OS has no sleep call that works (std/time.kr's header). Before the fix
+# arm32, x86 and Android arm32 passed x86_64's nanosleep number, 35, which is
+# another call there: the sleep returned at once (time_basic.kr exits 2), and
+# an interrupted sleep was not resumed.
+TSL_D=$SUITE_TMP/time_sleep_$$; rm -rf $TSL_D; mkdir -p $TSL_D
+TSL_KRC="$DIR/../build/krc2"
+# TSL_IA32=1 when this kernel runs an --arch=x86 binary itself (the strace
+# rows need that: strace of qemu-i386 sees qemu's calls, not the program's).
+TSL_IA32=""
+if [ "$(uname -m)" = x86_64 ]; then
+    printf 'fn main() {\n    exit(42)\n}\n' > $TSL_D/ia32.kr
+    if $TSL_KRC --arch=x86 $TSL_D/ia32.kr -o $TSL_D/ia32 > /dev/null 2>&1 && chmod +x $TSL_D/ia32; then
+        timeout 10 $TSL_D/ia32 > /dev/null 2>&1; [ $? = 42 ] && TSL_IA32=1
+    fi
+fi
+# tsl_runner A: TSL_R = the prefix that runs an --arch=A Linux binary here
+# (empty: natively); returns 1 with TSL_NO naming what is missing.
+tsl_runner() {
+    TSL_R=""; TSL_NO=""
+    case $1 in
+        x86_64|arm64) arch_runner $1 || { TSL_NO="$ARCH_NORUN"; return 1; }; TSL_R="$ARCH_RUNNER" ;;
+        arm32) TSL_R=$(qemu_bin arm) || { TSL_NO="no qemu-arm"; return 1; } ;;
+        riscv32) [ -n "$ARCH_QEMU_RV32" ] || { TSL_NO="no qemu-riscv32"; return 1; }; TSL_R="$ARCH_QEMU_RV32 -R 0x20000000" ;;
+        x86) [ -n "$TSL_IA32" ] && return 0
+             TSL_R=$(qemu_bin i386) || { TSL_NO="no ia32 exec and no qemu-i386"; return 1; } ;;
+    esac
+    return 0
+}
+# tsl_build A FIXTURE [--legacy]: $TSL_D/FIXTURE-A[--legacy]
+tsl_build() {
+    local o="$TSL_D/$2-$1$3"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $TSL_KRC --arch=$1 $3 "$T10_FX/$2.kr" -o "$o" > "$o.log" 2>&1 && chmod +x "$o"
+}
+tsl_berr() { grep -m1 -i error "$TSL_D/$2-$1$3.log" | cut -c1-140; }
+# tsl_ms CMD...: runs CMD (stdout to $TSL_D/out, stderr dropped); TSL_RC its
+# status, TSL_MS the wall-clock milliseconds it took.
+tsl_ms() {
+    local t0 t1; t0=$(date +%s%N)
+    "$@" > $TSL_D/out 2> /dev/null; TSL_RC=$?
+    t1=$(date +%s%N); TSL_MS=$(( (t1 - t0) / 1000000 ))
+}
+
+# The 5 s rows run in the background while the rest of this block runs.
+# time_sleep_5s.kr sleeps 5000 ms: at least 5 s by the wall clock and by
+# time_ns, under 30 s; red on the old time.kr (35 is no sleep on arm32/x86).
+TSL_PIDS=""
+for TSL_A in x86 arm32; do
+    TSL_ROW=time_sleep_5s_$TSL_A
+    if ! tsl_runner $TSL_A; then echo "skip|$TSL_NO" > $TSL_D/5s-$TSL_A.st; continue; fi
+    if [ $TSL_A = x86 ] && [ -z "$TSL_IA32" ]; then echo "skip|no ia32 exec (the row needs the x86 binary run natively)" > $TSL_D/5s-$TSL_A.st; continue; fi
+    if ! tsl_build $TSL_A time_sleep_5s; then echo "bad|build: $(tsl_berr $TSL_A time_sleep_5s)" > $TSL_D/5s-$TSL_A.st; continue; fi
+    ( t0=$(date +%s%N); timeout -k 5 40 $TSL_R $TSL_D/time_sleep_5s-$TSL_A > $TSL_D/5s-$TSL_A.out 2> /dev/null; rc=$?
+      t1=$(date +%s%N); echo "run|$rc|$(( (t1 - t0) / 1000000 ))|$(head -1 $TSL_D/5s-$TSL_A.out)" > $TSL_D/5s-$TSL_A.st ) &
+    TSL_PIDS="$TSL_PIDS $!"
+done
+
+# time_basic.kr (monotonic time_now; a 20 ms sleep lasts 20 ms) on the 32-bit
+# targets; red on the old time.kr (rc 2: the sleep returned at once).
+for TSL_A in arm32 x86; do for TSL_BE in "" --legacy; do
+    TSL_ROW=time_monotonic_and_sleep_$TSL_A${TSL_BE:+_legacy}; TOTAL=$((TOTAL + 1))
+    tsl_runner $TSL_A || { skip_row $TSL_ROW "$TSL_NO"; continue; }
+    tsl_build $TSL_A time_basic $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr $TSL_A time_basic $TSL_BE))"; continue; }
+    tsl_ms timeout -k 5 60 $TSL_R $TSL_D/time_basic-$TSL_A$TSL_BE
+    if [ "$TSL_RC" = 0 ] && [ "$(cat $TSL_D/out)" = OK ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (OK, rc 0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (got '$(head -c 60 $TSL_D/out)' rc=$TSL_RC, want OK rc=0)"; fi
+done; done
+
+# time_sleep_next.kr: the loop's two decisions, called directly (9 + 10 cases,
+# one line each); red on the old time.kr (the helpers do not exist).
+TSL_NEXT="0 0 0 0 0 0 7 9223372036854775808 60 0 0 0 1 1 1 1 1 1 1 "
+for TSL_A in x86_64 arm64 arm32 x86 riscv32; do for TSL_BE in "" --legacy; do
+    TSL_ROW=time_sleep_next_$TSL_A${TSL_BE:+_legacy}; TOTAL=$((TOTAL + 1))
+    tsl_runner $TSL_A || { skip_row $TSL_ROW "$TSL_NO"; continue; }
+    tsl_build $TSL_A time_sleep_next $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr $TSL_A time_sleep_next $TSL_BE))"; continue; }
+    tsl_ms timeout -k 5 60 $TSL_R $TSL_D/time_sleep_next-$TSL_A$TSL_BE
+    TSL_GOT=$(tr '\n' ' ' < $TSL_D/out)
+    if [ "$TSL_RC" = 0 ] && [ "$TSL_GOT" = "$TSL_NEXT" ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (19 cases, rc 0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (got '$TSL_GOT' rc=$TSL_RC, want '$TSL_NEXT' rc=0)"; fi
+done; done
+
+# riscv32 (hosted) has no sleep call yet (#462: it passes x86_64's numbers,
+# and 35 is unlinkat there). A 200 ms sleep must make exactly one call, fail,
+# and return at once (< 1 s) rather than spin. When #462 lands this row flips.
+TSL_ROW=time_sleep_riscv32_returns_early; TOTAL=$((TOTAL + 1))
+if ! tsl_runner riscv32; then skip_row $TSL_ROW "$TSL_NO"
+elif ! tsl_build riscv32 time_sleep_200; then FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr riscv32 time_sleep_200))"
+else
+    TSL_T0=$(date +%s%N)
+    timeout -k 5 20 $TSL_R -strace $TSL_D/time_sleep_200-riscv32 > /dev/null 2> $TSL_D/rv.strace; TSL_RC=$?
+    TSL_MS=$(( ($(date +%s%N) - TSL_T0) / 1000000 ))
+    TSL_N=$(grep -c ' unlinkat(' $TSL_D/rv.strace)
+    if [ "$TSL_RC" = 0 ] && [ "$TSL_N" = 1 ] && [ $TSL_MS -lt 1000 ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (one unlinkat, rc 0, ${TSL_MS} ms)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (rc=$TSL_RC unlinkat calls=$TSL_N ${TSL_MS} ms; want rc 0, 1 call, < 1000 ms)"; fi
+fi
+
+# The strace rows: x86_64 host only (the x86 ones run the ia32 binary natively).
+# On an x86_64 host a missing strace or ia32 exec is a FAIL, not a skip.
+TSL_ST=""
+if [ "$(uname -m)" != x86_64 ]; then TSL_ST="skip|not an x86_64 host"
+elif ! command -v strace > /dev/null 2>&1; then TSL_ST="bad|no strace (the CI Linux job installs it)"
+fi
+# tsl_strace ROW ARCH FIXTURE STRACE-ARGS...: runs the fixture under strace
+# -f -o $TSL_D/st.log with the given arguments; TSL_RC, TSL_MS, $TSL_D/out.
+# Returns 1 (row reported) when it cannot run.
+tsl_strace() {
+    local row=$1 a=$2 f=$3; shift 3
+    TOTAL=$((TOTAL + 1))
+    case $TSL_ST in skip*) skip_row $row "${TSL_ST#skip|}"; return 1 ;; bad*) FAIL=$((FAIL + 1)); echo "FAIL: $row (${TSL_ST#bad|})"; return 1 ;; esac
+    if [ $a = x86 ] && [ -z "$TSL_IA32" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $row (this x86_64 kernel does not run --arch=x86 binaries: no ia32 exec)"; return 1; fi
+    if [ ! -x $TSL_D/$f-$a ] && ! tsl_build $a $f; then FAIL=$((FAIL + 1)); echo "FAIL: $row (build: $(tsl_berr $a $f))"; return 1; fi
+    rm -f $TSL_D/st.log
+    tsl_ms timeout -k 5 20 strace -f -o $TSL_D/st.log "$@" $TSL_D/$f-$a
+    return 0
+}
+tsl_n() { grep -cE "^([0-9]+ +)?$1\(" $TSL_D/st.log; }
+tsl_inj() { grep -c 'INJECTED' $TSL_D/st.log; }
+tsl_judge() { # ROW STATUS WHAT: callers pass the status saved right after the test
+    if [ "$2" = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($3)"; fi
+}
+
+# A clock that reads 0 (always, or from its second read on; @builtin_override
+# time_ns): the loop sleeps once and stops. Red evidence: with the start/now
+# == 0 checks removed the clock_zero rows spin (timeout 10); the clock_drop
+# rows stay green under every guard mutant (see the fixture's header).
+for TSL_F in time_sleep_clock_zero time_sleep_clock_drop; do for TSL_BE in "" --legacy; do
+    TSL_ROW=${TSL_F}_one_pass${TSL_BE:+_legacy}
+    TOTAL=$((TOTAL + 1))
+    case $TSL_ST in skip*) skip_row $TSL_ROW "${TSL_ST#skip|}"; continue ;; bad*) FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (${TSL_ST#bad|})"; continue ;; esac
+    tsl_build x86_64 $TSL_F $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr x86_64 $TSL_F $TSL_BE))"; continue; }
+    rm -f $TSL_D/st.log
+    tsl_ms timeout -k 2 10 strace -f -o $TSL_D/st.log -e trace=nanosleep,clock_nanosleep $TSL_D/$TSL_F-x86_64$TSL_BE
+    TSL_N=$(tsl_n nanosleep)
+    [ "$TSL_RC" = 0 ] && [ "$(cat $TSL_D/out)" = DONE ] && [ "$TSL_N" = 1 ]; TSL_OK=$?
+    tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC out='$(head -c 20 $TSL_D/out)' nanosleep calls=$TSL_N ${TSL_MS} ms; want rc 0, DONE, 1 call"
+done; done
+
+# #642: an interrupted sleep resumes for what is left; a sleep call that does
+# not exist (ENOSYS, or EPERM from a seccomp filter) falls back from
+# clock_nanosleep_time64 (407) to nanosleep (162) on x86/arm32; when neither
+# works, and on any other error, the sleep returns at once (one call each).
+# Each row needs strace's "(INJECTED)" in the log.
+if tsl_strace time_sleep_eintr_resumes_x86_64 x86_64 time_sleep_200 -e trace=nanosleep -e inject=nanosleep:error=EINTR:when=1; then
+    TSL_N=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 2 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+    tsl_judge time_sleep_eintr_resumes_x86_64 $TSL_OK "rc=$TSL_RC injected=$TSL_I nanosleep calls=$TSL_N slept=${TSL_O} ms; want 1 injected EINTR, 2 calls, >= 200 ms"
+fi
+if tsl_strace time_sleep_eintr_resumes_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=EINTR:when=1; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 2 ] && [ "$TSL_M" = 0 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+    tsl_judge time_sleep_eintr_resumes_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M slept=${TSL_O} ms; want 1 injected EINTR, 2 + 0 calls, >= 200 ms"
+fi
+for TSL_E in ENOSYS EPERM; do
+    TSL_ROW=time_sleep_$(tr 'A-Z' 'a-z' <<< $TSL_E)_falls_back_x86
+    if tsl_strace $TSL_ROW x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=$TSL_E; then
+        TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+        [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" -ge 1 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+        tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M slept=${TSL_O} ms; want 1 injected $TSL_E, then nanosleep, >= 200 ms"
+    fi
+done
+if tsl_strace time_sleep_both_enosys_returns_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=nanosleep,clock_nanosleep_time64:error=ENOSYS; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 2 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" = 1 ] && [ $TSL_MS -lt 1000 ]; TSL_OK=$?
+    tsl_judge time_sleep_both_enosys_returns_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M ${TSL_MS} ms; want 2 injected, 1 + 1 calls, < 1000 ms"
+fi
+if tsl_strace time_sleep_einval_stops_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=EINVAL; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" = 0 ] && [ $TSL_MS -lt 1000 ]; TSL_OK=$?
+    tsl_judge time_sleep_einval_stops_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M ${TSL_MS} ms; want 1 injected EINVAL, no nanosleep, < 1000 ms"
+fi
+
+# Collect the 5 s rows (their own jobs only: other blocks may have jobs running).
+for TSL_P in $TSL_PIDS; do wait $TSL_P; done
+for TSL_A in x86 arm32; do
+    TSL_ROW=time_sleep_5s_$TSL_A; TOTAL=$((TOTAL + 1))
+    IFS='|' read -r TSL_K TSL_RC TSL_MS TSL_O < $TSL_D/5s-$TSL_A.st
+    case $TSL_K in
+        skip) skip_row $TSL_ROW "$TSL_RC" ;;
+        bad) FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW ($TSL_RC)" ;;
+        *) [ "$TSL_RC" = 0 ] && [ "$TSL_MS" -ge 5000 ] && [ "$TSL_MS" -lt 30000 ] && [ "${TSL_O:-0}" -ge 5000 ] 2> /dev/null; TSL_OK=$?
+           tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC wall ${TSL_MS} ms, time_ns ${TSL_O} ms; want rc 0, both >= 5000, wall < 30000" ;;
+    esac
+done
+rm -rf $TSL_D
 
 # --- #637 #644 #645 #655: std/io.kr read_line / scan_int at end of input and on CR
 # io_read_line_eof.kr: the first stdin byte picks the calls (see the fixture),

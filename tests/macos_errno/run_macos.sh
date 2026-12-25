@@ -17,10 +17,10 @@ BINS=$(cd "$1" && pwd); ARCH=$2; ONLY=${3:-}
 P=$BINS/macos-errno
 RUNP=; A=$ARCH
 case $ARCH in
-    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=47 ;;
-    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=51 ;;
+    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=49 ;;
+    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=53 ;;
     x86_64-rosetta)
-            KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=;  WANT=41; RUNP="arch -x86_64"; A=x86_64 ;;
+            KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=;  WANT=43; RUNP="arch -x86_64"; A=x86_64 ;;
     *) echo "run_macos.sh: unknown arch '$ARCH'" >&2; exit 2 ;;
 esac
 case $ONLY in
@@ -59,14 +59,17 @@ if [ "$ONLY" = darwin_nums ]; then
     [ $BAD = 0 ] && [ $N = $WANT ]; exit
 fi
 
-# --- 0b. #619, before its fix: std/time.kr's time_now() passes Linux's clock_gettime, 228. On
-# arm64 that is fgetattrlist, which fails, so time_now() returns 0 and time_basic.kr exits 2. On
-# x86_64 228 has no class bit: XNU rejects a class-0 syscall with SIGSYS, so the process dies on
-# its first time_now() (rc 140 = 128 + 12; the first CI run, 51700717778, saw "Bad system call:
-# 12"). The fix flips this row to exit 0 on both.
-T619=2; [ "$A" = x86_64 ] && T619=140
+# --- 0b. #619: std/time.kr on macOS. Before the fix time_now() passed Linux's clock_gettime, 228
+# (arm64: fgetattrlist, which fails, so time_now() was 0 and time_basic.kr exited 2; x86_64: no class
+# bit, SIGSYS, rc 140 -- CI run 51700717778, "Bad system call: 12"), and the sleeps passed Linux's
+# nanosleep, 35 (fchflags: the sleep returned at once). time_basic.kr: OK and exit 0 (time_now is
+# time_ns, the sleeps last at least what was asked). w_sleep.kr: a 200 ms sleep, timed by the wall
+# clock and by time_ns (42 correct, 21 / 22 short by the wall clock / time_ns, 23 2 s or more,
+# 13 a raw gettimeofday failed).
 for be in ir legacy; do
-    go "$P/time_basic-$A-$be"; row "mac_time_basic_prefix_619_$be" "$(is $T619)"
+    go "$P/time_basic-$A-$be"; row "mac_time_basic_$be" "$(is 0)"
+    go "$P/w_sleep-$A-$be"; SAW="$SAW $(tr '\n' ' ' < "$D/out" | cut -c1-120)"
+    row "mac_w_sleep_$be" "$(is 42)"
 done
 
 # --- 1. what a failing builtin returns (calls.kr, lasterr.kr: 42 = -errno, 10 = +errno)

@@ -1,0 +1,16 @@
+// #619: std/time.kr's sleep with a clock that always reads 0
+// (@builtin_override time_ns). The loop must stop after ONE sleep call -- "a
+// failed clock gives one full-length pass" -- and never spin. Prints DONE.
+// The suite's time_sleep_clock_zero row counts the nanosleep calls (1).
+import "../../std/time.kr"
+
+@builtin_override
+fn time_ns() -> uint64 {
+    return 0
+}
+
+fn main() {
+    time_sleep_ns(1000000)
+    println_str("DONE")
+    exit(0)
+}

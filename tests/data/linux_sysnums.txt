@@ -7,9 +7,11 @@
 #
 # A name is the x86_64 call; arm64 and arm32 have the *at form of some (open -> openat 56/322,
 # mkdir -> mkdirat 34, rename -> renameat 38, chmod -> fchmodat 53, stat -> newfstatat 79,
-# fork -> clone 220, fstat -> fstat64 197 on 32-bit). USED-BY: compiler = a builtin (its row
-# must agree with `krc --selftest-syscall-nr` for linux and android, x86_64 column = the number
-# the builtin is lowered from), else the .kr file whose code computes the number.
+# fork -> clone 220, fstat -> fstat64 197 on 32-bit). clock_nanosleep is Android arm32's sleep
+# (aid 14, 265; std/time.kr), clock_nanosleep_time64 Linux arm32 / x86's (aid 13 / 15, 407).
+# USED-BY: compiler = a builtin (its row must agree with `krc --selftest-syscall-nr` for linux and
+# android, x86_64 column = the number the builtin is lowered from), else the .kr file whose code
+# computes the number.
 # allow / floor lines: as in darwin_sysnums.txt; `allow arm32,x86:FUNCTION ...` holds for those
 # columns only.
 read               0    63     3     3  compiler                                  none
@@ -51,7 +53,8 @@ mkdir             83    34     -     -  sys.kr,living.kr                        
 chmod             90    53     -     -  compiler,sys.kr                           none
 fchmod            91    52     -     -  runner.kr                                 none
 sigaltstack      131   132     -     -  main.kr                                   none
-clock_gettime    228   113     -     -  compiler,time.kr                          none
+clock_gettime    228   113     -     -  compiler                                  none
+clock_nanosleep    -     -   265     -  time.kr                                   none
 exit_group       231    94   248   252  compiler                                  none
 openat           257    56   322   295  format_apk.kr,runner.kr,pager.kr          none
 mkdirat          258    34   323   296  format_apk.kr                             none
@@ -61,16 +64,16 @@ prlimit64        302   261     -     -  main.kr                                 
 getrandom        318   278     -     -  sys.kr                                    none
 memfd_create     319   279     -     -  runner.kr                                 none
 execveat         322   281     -     -  runner.kr                                 none
+clock_nanosleep_time64 - -   407   407  time.kr                                   none
 
 # 32-bit: the tutorial pager has no numbers there (nr_pick returns 0); db_open refuses and main
 # exits before db_sync / db_close run, which the check sees (exit ends a path). std/alloc.kr has
 # no mprotect number there and alloc_guard_supported() is 0, so no guard is installed.
 allow arm32,x86:alloc_install_guard 0 std/alloc.kr: alloc_guard_supported() is 0 where alloc_mprotect_nr() is 0
-# Known wrong, each with its own fix:
-allow arm32,x86:time_now 228 #641: std/time.kr takes the x86_64 clock_gettime on hosted 32-bit; removed by the #619 fix
-allow arm32,x86:time_sleep_ns 35 #641: std/time.kr takes the x86_64 nanosleep on hosted 32-bit; removed by the #619 fix
 
 floor x86_64 52
 floor arm64 52
-floor arm32 4
-floor x86 4
+# 32-bit floors: alloc_install_guard's 0, plus std/time.kr's sleep -- 265 on Android arm32, 407 and
+# 162 on Linux arm32 and x86 (the arm32 column serves both, so it takes the smaller count).
+floor arm32 2
+floor x86 3

@@ -103,7 +103,7 @@ nothing to return; `0` is *not* distinguishable from a stored zero.
 | [`std/net.kr`](#stdnetkr--networking) | TCP/UDP sockets on Linux, Android and Windows (delegates to `sys.kr`) |
 | [`std/sha256.kr`](#stdsha256kr--sha-256) | SHA-256 over a buffer, incremental context, hex digest |
 | [`std/string.kr`](#stdstringkr--strings) | The big one: search, slicing, case, split/join, UTF-8, string builder, char predicates |
-| [`std/time.kr`](#stdtimekr--time) | Monotonic clock and sleep (Linux, Android, Windows) |
+| [`std/time.kr`](#stdtimekr--time) | Monotonic clock and sleep (Linux, Android, macOS, Windows) |
 | [`std/vec.kr`](#stdveckr--dynamic-array) | Growable array of u64 |
 | [`std/widget.kr`](#stdwidgetkr--ui-widgets) | Framebuffer widget toolkit: panel, label, button, progress, textfield |
 
@@ -741,20 +741,39 @@ Each takes a byte value (0–255) and returns 0/1; non-ASCII input → 0.
 
 ## `std/time.kr` — Time
 
-Monotonic clock and sleep. Linux/Android: raw syscalls selected by
-`get_arch_id()` (macOS reaches the same arm with the same numbers —
-unassessed). Windows: the `time_ns` builtin (QueryPerformanceCounter) and
-`Sleep(ms)` — nanoseconds rounded **up** to ms, clamped to `0xFFFFFFFE`
-(`0xFFFFFFFF` is INFINITE), re-sleeping until the full time has passed;
-expect up to one timer tick (~15.6 ms) more than asked. ApexRift bare
-metal: the `time_ns` builtin, so it needs a clock supplied with
+Monotonic clock and sleep. `time_now()` is the `time_ns()` builtin on every
+target: `clock_gettime(CLOCK_MONOTONIC)` on Linux and Android,
+`mach_absolute_time` on macOS, QueryPerformanceCounter on Windows. ApexRift
+bare metal (`--target=none`) has no OS clock: supply `time_ns` with
 `@builtin_override`.
+
+A sleep lasts at least what was asked, measured on that clock: each pass
+makes one OS sleep call, then the clock decides what is left, so a sleep cut
+short by a signal sleeps the rest. The sleep call:
+
+| Target | Call |
+|---|---|
+| Linux / Android x86_64, arm64 | `nanosleep` |
+| Linux arm32, x86 | `clock_nanosleep_time64` (CLOCK_MONOTONIC); on `ENOSYS` (kernel before 5.1) or `EPERM` (a seccomp filter that does not know it) `nanosleep` |
+| Android arm32 | `clock_nanosleep` (the call bionic makes; no fallback: Android's seccomp filter kills a call it does not allow) |
+| macOS | `select` with a timeout, in microseconds rounded **up** |
+| Windows | `Sleep(ms)`: rounded **up** to ms, at most `0xFFFFFFFE` per call (`0xFFFFFFFF` is INFINITE); expect up to one timer tick (~15.6 ms) more than asked |
+| bare metal | a busy-wait on `time_ns` |
+
+Two cases end a sleep early, by design:
+
+- **A sleep that can't sleep returns early.** When the OS sleep call fails
+  with anything but `EINTR` (after the fallback above), or the bare-metal
+  clock reads 0, the sleep returns at once rather than spin. Hosted riscv32
+  has no sleep call yet (#462), so there every sleep returns at once.
+- **A failed clock gives one pass.** If `time_ns` reads 0 or goes backwards,
+  the sleep makes one full-length call and stops.
 
 | Signature | Description |
 |---|---|
-| `fn time_now() -> u64` | Monotonic time in nanoseconds (`clock_gettime(CLOCK_MONOTONIC)`; Windows: QPC) — the same clock as `time_ns()`. |
-| `fn time_sleep_ns(u64 ns)` | Sleep for at least `ns` nanoseconds (`nanosleep`; Windows `Sleep`). |
-| `fn time_sleep_ms(u64 ms)` | Sleep for `ms` milliseconds. |
+| `fn time_now() -> u64` | Monotonic time in nanoseconds; the same clock as `time_ns()`. |
+| `fn time_sleep_ns(u64 ns)` | Sleep for at least `ns` nanoseconds (see above for when it returns early). |
+| `fn time_sleep_ms(u64 ms)` | Sleep for `ms` milliseconds. A count whose nanoseconds do not fit in 64 bits sleeps `2^64-1` ns. |
 | `fn time_elapsed(u64 start) -> u64` | Nanoseconds since a `time_now()` value. |
 
 ---

@@ -135,6 +135,15 @@ jobs:
       - name: No foreign-arch qemu binfmt handler (#272)
         run: bash tests/helpers/ci_binfmt_check.sh
 
+      # strace drives the #642 sleep rows (an error injected into the sleep
+      # call). On an x86_64 host those rows FAIL without it, so a failed
+      # install fails here, by name.
+      - name: Install strace (std/time.kr sleep rows)
+        timeout-minutes: 10
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends strace
+          strace -V | head -1
+
       - name: Test suite
         run: |
           # The suite asserts the kr runner's reported version against the

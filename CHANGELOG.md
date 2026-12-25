@@ -390,6 +390,29 @@ spilled-operand case; refusals; the env gate) and `macos_time_ns_helper_link_*` 
 at every macOS site). tests/macos_errno/gtod.kr now checks on a real Mac that time_ns is non-zero, does not go back, and
 moves within 10% of the wall clock over a 200 ms `select()` sleep.
 
+**`std/time.kr` sleeps on macOS and on 32-bit Linux, and resumes after a signal (#619, #641, #642).** `time_now()`
+passed Linux's `clock_gettime` number, and the sleeps Linux's `nanosleep`, on every target. On macOS 228 is another
+call (arm64: `time_now()` was always 0; x86_64: the process died with SIGSYS) and 35 is not a sleep, so sleeps
+returned at once; on Linux arm32 and x86, and on Android arm32, 35 is not a sleep either. `time_now()` is now the
+`time_ns()` builtin on every target. A sleep makes one OS call per pass and then asks the clock what is left, so a
+sleep cut short by a signal sleeps the rest (#642; it used to return early). The call per target: `nanosleep` on
+Linux/Android x86_64 and arm64; `clock_nanosleep_time64` on Linux arm32 and x86, falling back to `nanosleep` on
+`ENOSYS` (kernels before 5.1) or `EPERM` (a seccomp filter that does not know it); `clock_nanosleep` on Android arm32
+(no fallback: a call outside Android's seccomp filter kills the app); `select` with a timeout in microseconds, rounded
+up, on macOS. A sleep that can't sleep returns early: when the call fails with anything but `EINTR`, the sleep returns
+at once instead of spinning, so on hosted riscv32, which has no sleep call yet (#462), every sleep returns at once. If
+the clock reads 0 or goes backwards, the sleep makes one full-length call and stops. `time_sleep_ms` of a count whose
+nanoseconds do not fit in 64 bits sleeps 2^64-1 ns instead of a wrapped count. docs/STDLIB.md describes the calls and
+both early-return cases. Rows: `time_monotonic_and_sleep_{arm32,x86}` (IR and `--legacy`), `time_sleep_5s_{x86,arm32}`,
+`time_sleep_next_*` (tests/fixtures/time_sleep_next.kr: the loop's two decisions on x86_64, arm64, arm32, x86 and
+riscv32, IR and `--legacy`), `time_sleep_clock_{zero,drop}_one_pass*` (a clock supplied with `@builtin_override`),
+`time_sleep_riscv32_returns_early`, and strace rows that inject `EINTR`, `ENOSYS`, `EPERM` and `EINVAL` into the sleep
+call (`time_sleep_eintr_resumes_{x86_64,x86}`, `time_sleep_{enosys,eperm}_falls_back_x86`,
+`time_sleep_both_enosys_returns_x86`, `time_sleep_einval_stops_x86`; on an x86_64 host they need `strace` and the
+kernel's ia32 support, and fail without them). `syscall_nums_time_kr_per_target` pins each target's sleep numbers;
+the allow-list entries for the old numbers are gone. On a real Mac, tests/macos_errno/run_macos.sh runs
+`mac_time_basic_*` and `mac_w_sleep_*` (a 200 ms sleep timed by the wall clock and by `time_ns`).
+
 ### Tests / infrastructure
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite

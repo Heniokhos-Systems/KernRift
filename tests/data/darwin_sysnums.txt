@@ -43,7 +43,7 @@ munmap               73   bsd   compiler,darwin_nums.kr                         
 mprotect             74   bsd   alloc.kr                                                 none
 mincore              78   bsd   darwin_nums.kr                                           probe:L16@51704561526
 fcntl                92   bsd   runner.kr,format_apk.kr                                  none
-select               93   bsd   format_apk.kr,gtod.kr,darwin_nums.kr                     probe:L7@51704561526
+select               93   bsd   format_apk.kr,gtod.kr,time.kr,darwin_nums.kr             probe:L7@51704561526
 fsync                95   bsd   format_apk.kr,darwin_nums.kr                             probe:L26@51704561526
 gettimeofday        116   bsd   compiler,gtod.kr,darwin_nums.kr                          probe:L5@51704561526
 fchmod              124   bsd   runner.kr                                                none
@@ -71,8 +71,6 @@ allow guard_free 11,215 the same hook
 allow stk_fault 13,39,62,129,134,172 the out-of-stack handler (src/main.kr); stk_guard_init installs it only on Linux and Android
 # Known wrong, each with its own fix:
 allow save_proposal_override 83 BUG #662: src/living.kr passes Linux x86_64 mkdir (83) on macOS too; Darwin's mkdir is 136
-allow time_now 228 #619: std/time.kr calls fgetattrlist (x86_64: no class bit) for clock_gettime; removed by the #619 fix
-allow time_sleep_ns 35 #619: std/time.kr calls fchflags (x86_64: no class bit) for nanosleep; removed by the #619 fix
 
 floor x86_64 75
 floor arm64 75
