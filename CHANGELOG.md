@@ -344,17 +344,20 @@ wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two
 **CI bootstraps from v2.13.0, and checks the download's sha256 (#661).** `make check`'s cap_headroom step was red
 on main: the pinned v2.11.0 compiler, whose token cap is 524,288, saw 517,186 tokens of build/krc.kr (98.6 %, over
 the 95 % alarm), and its recorded node margin was stale (8, not 6). The pin is now v2.13.0 (caps 2,097,152; 24.7 %,
-margin 0 / 0) in ci.yml, cross-platform.yml, release.yml, macos-verify.yml and tests/helpers/token_caps.txt.
-From v2.13.0 both bootstrap paths reach the same fixed point as before: `--legacy` then IR (ci, cross-platform,
-release) and macos-verify's single IR compile, which from v2.11.0 did not. Every one of those workflows now runs
-the new `tests/helpers/verify_bootstrap.sh` on the file it downloaded, against the sha256 recorded in
-token_caps.txt, so an asset re-uploaded under the same tag can't become the bootstrap unnoticed. macos-verify's
-download gets ci.yml's retries and ELF check. Row `cap_headroom_pin_matches_workflows` now finds the bootstrapping
-workflows by search, `.yml` and `.yaml` (macos-verify was not checked), with four mutants. New row
-`bootstrap_download_sha_verified` (5645 tests) requires each one to run the check on the downloaded file as a
-bare, unconditional command before anything runs, copies or chmods it, under a shell that stops on failure, with
-fifteen mutants and three controls, and runs the helper on fixtures: one changed byte, a malformed sha, a missing
-or unreadable file, a missing pin file and a pin file with no pin line each fail. The `@export`s in src/format_apk.kr that only v2.11.0 needed stay for now (#666).
+margin 0 / 0) in ci.yml, cross-platform.yml, release.yml, macos-verify.yml and tests/helpers/token_caps.txt. From
+v2.13.0 both bootstrap paths reach the same fixed point as before: `--legacy` then IR (ci, cross-platform, release)
+and macos-verify's single IR compile, which from v2.11.0 did not. Every one of those workflows now runs the new
+`tests/helpers/verify_bootstrap.sh` on the file it downloaded, against the sha256 recorded in token_caps.txt, so an
+asset re-uploaded under the same tag can't become the bootstrap unnoticed. macos-verify's download gets ci.yml's
+retries and ELF check. Row `cap_headroom_pin_matches_workflows` now finds the bootstrapping workflows by search,
+`.yml` and `.yaml` (macos-verify was not checked), with four mutants. New row `bootstrap_download_sha_verified`
+(5645 tests) requires each one to run the check on the downloaded file as a bare, unconditional command before
+anything runs, copies or chmods it, under a shell that stops on failure, with fifteen mutants and three controls,
+and runs the helper on fixtures: one changed byte, a malformed sha, a missing or unreadable file, a missing pin
+file and a pin file with no pin line each fail. It also replays every download step for real with a curl shim
+serving a file of the wrong sha: each must stop at the helper's FAIL line, and eight edits that defuse the check
+(`set +e`, `( … ) || true`, `exit 0` before it, …) must not. The `@export`s in src/format_apk.kr that only v2.11.0
+needed stay for now (#666).
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
 with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.

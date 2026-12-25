@@ -14522,9 +14522,17 @@ else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY
 # refused, a copy with one byte changed, a malformed sha, a missing FILE, a
 # missing pin file, a pin file with no pin line and (not as root) a file it
 # cannot read; unset KR_CAP_PIN_FILE it reads the token_caps.txt next to
-# itself, not a decoy in the current directory.
+# itself, not a decoy in the current directory. Replay leg (review C6; the
+# static rules can't see every way to defuse a shell line): each download
+# step is run for real, in its effective shell, in a scratch directory with
+# shims for curl (a 1 MiB file that passes the ELF/size check but not the
+# fixture pin's sha), xxd and make; no network, no krc. It must exit non-zero
+# with the helper's FAIL line last. Eight replay mutants must not: `set +e` at
+# the top, `set +o errexit`, `( check ) || true`, `{ check } || true`, the
+# check in an uncalled function, in a heredoc, `exit 0` before it, and a
+# `head -c` copy run before it.
 TOTAL=$((TOTAL + 1))
-TC_WHY=$(cd "$DIR/.." && python3 -I - .github/workflows <<'PY'
+cat > "$TC_D/bdsv.py" <<'PY'
 import glob, os, re, sys
 URL = re.compile(r'releases/download/v[0-9.]+/krc-linux-x86_64')
 CALL = re.compile(r'^\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+(\S+)\s*$')
@@ -14545,7 +14553,7 @@ def step_of(L, u):   # (start, end) of the step holding line u
     if s < 0:
         return None
     e = s + 1
-    while e < len(L) and not (L[e].strip() and (ind(L[e]) < ind(L[s]) or (ind(L[e]) == ind(L[s]) and L[e].lstrip().startswith('- ')))):
+    while e < len(L) and not (L[e].strip() and ind(L[e]) <= ind(L[s])):
         e += 1
     return s, e
 def shell_ok(v):   # GitHub runs bare bash as bash -eo pipefail, bare sh as sh -e; a template needs its own -e
@@ -14565,7 +14573,19 @@ def depth(lines):   # shell compound commands left open by these lines
             elif t in CLOSE:
                 d -= 1
     return d
+def run_body(L, s, e):   # the step's `run: |` block, dedented (or its one-line run:)
+    for i in range(s, e):
+        m = re.match(r'^\s*(?:- )?run:\s*(.*?)\s*$', L[i])
+        if m:
+            if m.group(1) not in ('|', '|-', '>', '>-'):
+                return m.group(1) + '\n'
+            body = L[i + 1:e]
+            n = next((ind(l) for l in body if l.strip()), 0)
+            k = next((j for j, l in enumerate(body) if l.strip() and ind(l) < n), len(body))
+            return '\n'.join(l[n:] for l in body[:k]).rstrip() + '\n'
+    return ''
 INSPECT = re.compile(r'(?:wc -c <|head -c \d+)\s+([^\s)|;]+)')
+STEPS = []   # (name, run body, effective shell) of each download step check() looked at
 def check(name, text):
     bad = []
     L = text.split('\n')
@@ -14640,6 +14660,7 @@ def check(name, text):
         for i, v in sh[:1]:
             if not shell_ok(v):
                 bad.append('%s:%d: the step runs under shell %s, which does not stop at a failed command (-e)' % (name, i + 1, v))
+        STEPS.append((name, run_body(L, s, e), sh[0][1] if sh else 'bash'))
     return bad
 wf = {os.path.basename(p): open(p, encoding='utf-8').read()
       for p in sorted(glob.glob(sys.argv[1] + '/*.yml') + glob.glob(sys.argv[1] + '/*.yaml'))}
@@ -14730,15 +14751,64 @@ for leg, f, fn in ok:
         r = check(f, t2)
         if r:
             bad.append('control %s of %s failed the check: %s' % (leg, f, r[0]))
+# The replay leg's inputs (#661, review C6): each real download step, and the same steps with an edit that
+# disables the check without the static rules seeing it. run_tests.sh runs every one with a curl shim serving
+# a file the fixture pin does not record: the real ones must stop at the helper's FAIL line, the edited ones
+# must not. Written as <out>/<kind>.<n>.sh plus .shell (the effective shell) and .name.
+if len(sys.argv) > 2:
+    out = sys.argv[2]
+    STEPS.clear()
+    for n, t in wf.items():
+        check(n, t)
+    real = list(STEPS)
+    def call_wrap(t, before, after):   # lines around the check line, at its indentation
+        def rep(m):
+            return ''.join(m.group(1) + x + '\n' for x in before) + m.group(1) + m.group(2) + ''.join('\n' + m.group(1) + x for x in after)
+        t2, k = re.subn(CL, rep, t, count=1, flags=re.M)
+        return t2 if k else None
+    def first_run_line(t, x):   # x as the first line of the download step's run block
+        L, se, u = dl_step(t)
+        if not se:
+            return None
+        r = next((i for i in range(*se) if re.match(r'^\s*(?:- )?run:\s*\|', L[i])), None)
+        if r is None:
+            return None
+        L.insert(r + 1, ' ' * ind(L[r + 1]) + x)
+        return '\n'.join(L)
+    rmut = [
+        ('set-e-off-at-top', 'release.yml', lambda t: first_run_line(t, 'set +e')),
+        ('errexit-off', 'ci.yml', lambda t: call_wrap(t, ['set +o errexit'], [])),
+        ('subshell-or-true', 'cross-platform.yml', lambda t: call_wrap(t, ['('], [') || true'])),
+        ('group-or-true', 'ci.yml', lambda t: call_wrap(t, ['{'], ['} || true'])),
+        ('uncalled-function', 'macos-verify.yml', lambda t: call_wrap(t, ['vb() {'], ['}'])),
+        ('heredoc', 'release.yml', lambda t: call_wrap(t, ["cat > /dev/null <<'XX'"], ['XX'])),
+        ('exit-0-before', 'ci.yml', lambda t: call_wrap(t, ['exit 0'], [])),
+        ('head-copy-run-before', 'release.yml', lambda t: call_wrap(t, ['head -c 99999999 build/krc-bootstrap > build/krc2; ./build/krc2 --version'], [])),
+    ]
+    muts = []
+    for leg, f, fn in rmut:
+        t2 = fn(wf.get(f, ''))
+        STEPS.clear()
+        if t2 is not None:
+            check(f, t2)
+        if t2 is None or not STEPS:
+            print('replay mutant %s: could not apply it to %s' % (leg, f))
+            sys.exit(0)
+        muts.append((leg, STEPS[0][1], STEPS[0][2]))
+    for kind, rows in (('real', [(n, b, sh) for n, b, sh in real]), ('mut', muts)):
+        for i, (n, b, sh) in enumerate(rows):
+            open('%s/%s.%d.sh' % (out, kind, i), 'w').write(b)
+            open('%s/%s.%d.shell' % (out, kind, i), 'w').write(sh.strip().strip('"\'') + '\n')
+            open('%s/%s.%d.name' % (out, kind, i), 'w').write(n + '\n')
 print('; '.join(bad)[:2000])
 PY
-)
+TC_WHY=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows)
 TC_N=static
 if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
     skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
 else
     if [ -z "$TC_WHY" ]; then
-        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs"
+        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs, replay of every download step + 8 mutants"
         TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
         rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
         printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
@@ -14765,7 +14835,7 @@ else
             cp "$TC_VD/krc" "$TC_VD/krc0"; chmod 000 "$TC_VD/krc0"
             tc_vb 1 "could not hash $TC_VD/krc0" unreadable-file "$TC_VD/caps.txt" "$TC_VD/krc0"
             chmod 600 "$TC_VD/krc0"
-        else TC_N="${TC_N/8 legs/7 legs (unreadable-file not as root)}"; fi
+        else TC_N="${TC_N/8 legs,/7 legs (unreadable-file not as root),}"; fi
         # The default pin file is the token_caps.txt next to the helper: a copy
         # of the helper beside the fixture pin, run from a directory holding a
         # decoy tests/helpers/token_caps.txt (and token_caps.txt) with another sha.
@@ -14774,11 +14844,50 @@ else
         tc_vpin "$TC_VS1" "$TC_VD/cwd/token_caps.txt"; cp "$TC_VD/cwd/token_caps.txt" "$TC_VD/cwd/tests/helpers/token_caps.txt"
         TC_O=$(cd "$TC_VD/cwd" && env -u KR_CAP_PIN_FILE timeout 30 bash ../own/verify_bootstrap.sh ../krc 2>&1); TC_R=$?
         [ "$TC_R" = 0 ] || TC_WHY="$TC_WHY [helper own-dir-pin-file: rc $TC_R want 0 (did it read the cwd's decoy?): $TC_O]"
+        # Replay leg (review C6): every download step, run for real in a scratch
+        # directory with shims for curl (serves a 1 MiB file that passes the ELF/
+        # size check but whose sha256 the fixture pin does not record), xxd and
+        # make (marks that it was reached). No network, no krc. The real steps
+        # must fail, with the helper's FAIL line as the last thing printed; each
+        # replay mutant (the check disabled in a way the static rules miss) must
+        # not.
+        TC_RP="$TC_VD/rp"; mkdir -p "$TC_RP/in" "$TC_RP/bin"
+        { printf '\177ELF'; head -c 1048572 /dev/zero; } > "$TC_RP/served"
+        printf '#!/bin/sh\nO=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { O=$2; shift; }; shift; done\n[ -n "$O" ] && cp "%s" "$O"\n' "$TC_RP/served" > "$TC_RP/bin/curl"
+        printf '#!/bin/sh\nod -An -tx1 | tr -d " \\n"\necho\n' > "$TC_RP/bin/xxd"
+        printf '#!/bin/sh\necho "replay: make reached"\n' > "$TC_RP/bin/make"
+        chmod +x "$TC_RP/bin/curl" "$TC_RP/bin/xxd" "$TC_RP/bin/make"
+        TC_O=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows "$TC_RP/in" 2>&1)
+        printf '%s' "$TC_O" | grep -q 'could not apply' && TC_WHY="$TC_WHY [$TC_O]"
+        tc_replay() {   # STEP-FILE-STEM -> 0 when the step stopped at the helper's FAIL line
+            local W="$TC_RP/w"; rm -rf "$W"; mkdir -p "$W/tests/helpers"
+            cp "$TC_VB" "$W/tests/helpers/verify_bootstrap.sh"; tc_vpin "$TC_VS" "$W/tests/helpers/token_caps.txt"
+            local SH; SH=$(cat "$1.shell")
+            case "$SH" in
+                bash) set -- bash --noprofile --norc -eo pipefail "$1.sh" ;;
+                sh) set -- sh -e "$1.sh" ;;
+                *) set -- ${SH//\{0\}/$1.sh} ;;
+            esac
+            TC_RO=$(cd "$W" && env PATH="$TC_RP/bin:$PATH" HOME="$W" timeout 30 "$@" 2>&1); TC_RR=$?
+            [ "$TC_RR" != 0 ] && printf '%s\n' "$TC_RO" | grep -v '^[[:space:]]*$' | tail -1 | grep -q '^FAIL: verify_bootstrap:'
+        }
+        TC_RN=0; TC_MN=0
+        for TC_F in "$TC_RP/in"/real.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_RN=$((TC_RN + 1))
+            tc_replay "${TC_F%.sh}" || TC_WHY="$TC_WHY [replay $(cat "${TC_F%.sh}.name"): rc $TC_RR, want the step to stop at the helper's FAIL line; last lines: $(printf '%s' "$TC_RO" | tail -3 | tr '\n' '|')]"
+        done
+        for TC_F in "$TC_RP/in"/mut.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_MN=$((TC_MN + 1))
+            tc_replay "${TC_F%.sh}" && TC_WHY="$TC_WHY [replay mutant $(cat "${TC_F%.sh}.name") ($TC_F) stopped at the helper's FAIL line: the replay leg cannot see it]"
+        done
+        [ "$TC_RN" -ge 4 ] || TC_WHY="$TC_WHY [replay: $TC_RN download steps replayed, want 4+]"
+        [ "$TC_MN" = 8 ] || TC_WHY="$TC_WHY [replay: $TC_MN mutants, want 8]"
         rm -rf "$TC_VD"
     fi
     if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  bootstrap_download_sha_verified: PASS ($TC_N)"
     else FAIL=$((FAIL + 1)); echo "FAIL: bootstrap_download_sha_verified ($TC_WHY)"; fi
 fi
+rm -f "$TC_D/bdsv.py"
 
 # 11. make_check_runs_every_step (#373), static leg: `check` no longer has
 # `test` as a prerequisite, runs its steps in one shell with set +e, takes
