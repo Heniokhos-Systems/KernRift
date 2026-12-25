@@ -2,7 +2,7 @@ name: cross-platform
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "ci/160-*" ]
   pull_request:
 
 permissions:
