@@ -46086,6 +46086,23 @@ THPY
 th_pass() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
 th_fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; }
 
+# threads_stress_mid_yield_control_only (#635), on every host: stress_spin/mutex/sem/cond yield between bump's read and
+# write only when MID_YIELD != 0. The program as built (the stress rows, Linux and Wine) declares it 0 and never
+# assigns it; the one `// NOLOCK: MID_YIELD = 1` line, which the _nolock_control rows (and the Wine control row) turn
+# into code with the same sed, sets it in the control alone. So every control loses updates wherever the scheduler
+# puts its threads, and the locked programs keep their fast path.
+TOTAL=$((TOTAL + 1)); TMY_WHY=""
+for TMY_P in spin mutex sem cond; do
+    TMY_F="$DIR/threads/stress_$TMY_P.kr"
+    [ "$(grep -c '^static u64 MID_YIELD = 0$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'static u64 MID_YIELD = 0';"
+    TMY_A=$(grep -v '^[[:space:]]*//' "$TMY_F" | grep -cE 'MID_YIELD[[:space:]]*=[^=]')
+    [ "$TMY_A" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: $TMY_A code lines write MID_YIELD (want only its declaration);"
+    [ "$(grep -c '^[[:space:]]*// NOLOCK: MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one '// NOLOCK: MID_YIELD = 1' line;"
+    TMY_C=$(sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$TMY_F" | grep -cE '^[[:space:]]+MID_YIELD = 1$')
+    [ "$TMY_C" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: the control's sed gives $TMY_C 'MID_YIELD = 1' lines (want 1);"
+done
+if [ -z "$TMY_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_stress_mid_yield_control_only: PASS (spin, mutex, sem, cond: MID_YIELD = 0 in the built program, set to 1 only by the control's NOLOCK line)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_stress_mid_yield_control_only ($TMY_WHY)"; fi
 for TH_A in x86_64 arm64; do
     TH_QEMU=0; [ $TH_A = arm64 ] && [ $TH_NATIVE_A64 = 0 ] && TH_QEMU=1
     # ---- H1/H2: thread_pool_hello (ML's example, import line only) ----

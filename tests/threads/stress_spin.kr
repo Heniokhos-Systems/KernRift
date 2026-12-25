@@ -26,18 +26,50 @@ fn arg_n() -> u64 {
     return v
 }
 
-// All threads leave the start line together.
-fn start_line() {
+// #635: lockstep rounds, not one start line. After a single start line an
+// oversubscribed host (qemu arm64) can run the threads' iterations one after
+// another, and the lock-less control then loses no update. Before iterations
+// 0, P, 2P, ... (R rounds; R = min(256, N), P = max(1, N / R), the same for
+// every thread) each thread arrives and waits for all T, so the threads
+// overlap in every round. Atomics only, outside the lock. The wait spins (a
+// waiter that yields gives its CPU away, and on 2 CPUs with 6 busy loops the
+// control then missed the race in 76% of runs) and yields only after 65536
+// spins, so a thread waiting on a descheduled one still lets it run.
+static u64 R = 256
+static u64 P = 1
+
+fn lockstep(u64 r) {
     atomic_add(go, 1)
-    while atomic_load(go) < T { spin_relax() }
+    u64 want = T * (r + 1)
+    u64 k = 0
+    while atomic_load(go) < want {
+        if k < 65536 {
+            spin_relax()
+            k = k + 1
+        } else {
+            thr_yield()
+        }
+    }
 }
 
 // The racy part every row protects: a plain read-modify-write with a pause
-// inside it, so an unprotected run loses updates.
+// inside it, so an unprotected run loses updates. #635: MID_YIELD is 0 here
+// and in the stress row; the row's control turns the `// NOLOCK:` line in
+// main into code, which sets it to 1, so the control (and only the control)
+// yields between the read and the write on MID_N evenly spaced calls: a
+// thread switched out mid-update loses the update even when the scheduler
+// puts every thread on one CPU. The locked program never yields there.
+static u64 MID_YIELD = 0
+static u64 MID_N = 1
+static u64[8] nbump
+
 fn bump(u64 p) {
     u64 v = load64(p)
     u64 k = 0
     while k < 8 { k = k + 1 }
+    if MID_YIELD != 0 {
+        if atomic_add(nbump, 1) % MID_N == 0 { thr_yield() }
+    }
     store64(p, v + k - 7)
 }
 
@@ -59,9 +91,15 @@ fn run_threads(u64 body) {
 static u64[2] lk
 
 fn body(u64 id) -> u64 {
-    start_line()
     u64 i = 0
+    u64 r = 0
     while i < N {
+        if r < R {
+            if i == r * P {
+                lockstep(r)
+                r = r + 1
+            }
+        }
         spin_lock(lk)                 // LOCK
         bump(cnt)
         spin_unlock(lk)               // LOCK
@@ -72,6 +110,15 @@ fn body(u64 id) -> u64 {
 
 fn main() {
     N = arg_n()
+    MID_N = T * N / 64
+    if MID_N == 0 { MID_N = 1 }
+    // NOLOCK: MID_YIELD = 1
+    R = 256
+    if N < R { R = N }
+    P = 1
+    if R > 0 {
+        if N / R > 1 { P = N / R }
+    }
     spin_init(lk)
     run_threads(fn_addr("body"))
     if load64(cnt) != N * T { exit(1) }
