@@ -52001,7 +52001,7 @@ rc_tools() {
 # the suite uses ($(...) and `&& return 0`), a variable-argument call and a
 # comment naming the helper must list the probed tool and both qemu-<name>s,
 # and nothing for the variable or the comment; over this file it must list
-# exactly the three qemu-user binaries the suite resolves (so prose here is
+# exactly the five qemu-user binaries the suite resolves (so prose here is
 # never mistaken for a tool, which would make every run a partial one).
 TOTAL=$((TOTAL + 1))
 RCQ_F=$(mktemp "$SUITE_TMP/rcq.XXXXXX")
@@ -52014,10 +52014,10 @@ RCQ_SELF=$(rc_tools "$DIR/run_tests.sh" | grep '^qemu-[a-z0-9_]*$' | grep -v '^q
 # qemu-...`), not a tool; the gate would wait for it forever (a "-" prefix is
 # the one shape the gate itself skips)
 RCQ_ODD=$(rc_tools "$DIR/run_tests.sh" | grep -v -- '-$' | grep -v '[A-Za-z0-9]$' | tr '\n' ' ')
-if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
+if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
     PASS=$((PASS + 1)); echo "  readme_count_gate_sees_qemu_bin: PASS (fixture -> $RCQ_GOT; run_tests.sh qemu-user -> $RCQ_SELF)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
+    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
 # --- Wine prefixes at the summary (#535) ---------------------------------------

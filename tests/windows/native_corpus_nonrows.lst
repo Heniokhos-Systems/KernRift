@@ -216,3 +216,19 @@ _kr_thr_win_start
 _kr_thr_win_target
 strip_win_arms
 win_entry_shape
+
+# kmacos (#619-#621, #637): "darwin_" holds "win_", but these are macOS names,
+# not Windows ones -- tests/data/darwin_probe and darwin_sysnums.txt, the helper
+# tests/helpers/darwin_probe_check.py, the probe tests/macos_errno/darwin_nums.kr
+# and its real-macOS rows (mac_darwin_nums_*, run_macos.sh), and the three
+# Linux-host darwin_probe_* rows; plus io637's Wine runner function
+darwin_nums
+darwin_probe
+darwin_probe_check
+darwin_probe_check_selftest
+darwin_probe_transcript_mutant_red
+darwin_probe_transcripts_back_the_pins
+darwin_sysnums
+io637_wine
+mac_darwin_nums_ir
+mac_darwin_nums_legacy
