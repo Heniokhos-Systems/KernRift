@@ -59,11 +59,14 @@ if [ "$ONLY" = darwin_nums ]; then
     [ $BAD = 0 ] && [ $N = $WANT ]; exit
 fi
 
-# --- 0b. #619, before its fix: std/time.kr's time_now() makes fgetattrlist (arm64) or a class-0
-# call (x86_64) for clock_gettime, so it returns 0 and time_basic.kr exits 2. The fix flips
-# this row to exit 0.
+# --- 0b. #619, before its fix: std/time.kr's time_now() passes Linux's clock_gettime, 228. On
+# arm64 that is fgetattrlist, which fails, so time_now() returns 0 and time_basic.kr exits 2. On
+# x86_64 228 has no class bit: XNU rejects a class-0 syscall with SIGSYS, so the process dies on
+# its first time_now() (rc 140 = 128 + 12; the first CI run, 51700717778, saw "Bad system call:
+# 12"). The fix flips this row to exit 0 on both.
+T619=2; [ "$A" = x86_64 ] && T619=140
 for be in ir legacy; do
-    go "$P/time_basic-$A-$be"; row "mac_time_basic_prefix_619_$be" "$(is 2)"
+    go "$P/time_basic-$A-$be"; row "mac_time_basic_prefix_619_$be" "$(is $T619)"
 done
 
 # --- 1. what a failing builtin returns (calls.kr, lasterr.kr: 42 = -errno, 10 = +errno)

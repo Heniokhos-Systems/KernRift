@@ -23615,7 +23615,7 @@ done
 # the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
 SN_W=""
 if [ -z "$SN_NA" ]; then
-    mkdir -p $SN_D/m1/tests/fixtures; cp -r "$DIR/../std" $SN_D/m1/std
+    mkdir -p $SN_D/m1/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m1/std
     cp "$DIR/fixtures/time_basic.kr" $SN_D/m1/tests/fixtures/
     sed -i 's/u64 nr = 228  \/\/ clock_gettime on x86_64/u64 nr = 229  \/\/ clock_gettime on x86_64/' $SN_D/m1/std/time.kr
     grep -q 'u64 nr = 229' $SN_D/m1/std/time.kr || SN_W="$SN_W [the time.kr mutant did not apply]"

@@ -10,8 +10,9 @@
 // The temp file and directory are darwin_nums.tmp / darwin_nums.dir in the working directory
 // (run_macos.sh runs it in a fresh one).
 //
-// mincore on an unmapped page: the BSDs differ, so the line prints rc and errno and expects
-// ENOMEM (12); the first passing transcript (tests/data/darwin_probe/) is the witness. The
+// mincore on an unmapped page: mincore(2) says ENOMEM; the line also accepts rc 0 with the page
+// reported not resident after a mapped-page control said resident, and prints which it saw; the
+// first passing transcript (tests/data/darwin_probe/) is the witness. The
 // forked-store line checks the same unmapping another way: a store to the unmapped page in a
 // child must kill it with SIGSEGV or SIGBUS. A raw Darwin fork returns the PARENT's pid in both
 // processes (the child is told apart by rdx / x1, which syscall_raw does not return), so the
@@ -186,19 +187,24 @@ fn dn_run() {
             dn_line("mmap_197_fixed_pagezero", c, 0, 0, ok)
         }
 
-        // munmap 73, then mincore 78 on the page: ENOMEM expected
-        rc = syscall_raw(dn_nr(73), a, 4096, 0, 0, 0, 0)
-        ok = 0
-        if rc == 0 { ok = 1 }
-        dn_line("munmap_73", rc, 0, 0, ok)
+        // Everything the next calls need is allocated FIRST: alloc() is an mmap, and the first one
+        // after the munmap gets the freed page back (the first CI run, x86_64: mincore rc=0 and the
+        // child's store did not fault, because dn_line's own buffers had been mapped at A). From the
+        // munmap to the end of the fork test nothing allocates; the lines are printed afterwards.
         uint64 vec = alloc(8)
-        rc = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
-        ok = 0
-        if dn_errno(rc) == 12 { ok = 1 }
-        dn_line("mincore_78_unmapped", rc, 0, 0, ok)
-
-        // fork 2 / getpid 20 / wait4 7: a store to the unmapped page kills the child
+        store64(vec, 0)
+        uint64 st = alloc(8)
+        store64(st, 0)
+        // positive control: A is mapped and was written, so mincore says resident (bit 0)
+        uint64 rc_in = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
+        uint64 in_core = load8(vec) & 1
+        store64(vec, 0xFF)
         uint64 me = syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0)
+        // munmap 73, then mincore 78 on the hole
+        uint64 rc_mu = syscall_raw(dn_nr(73), a, 4096, 0, 0, 0, 0)
+        uint64 rc_mc = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
+        uint64 v_mc = load8(vec)
+        // fork 2 / getpid 20 / wait4 7: a store to the unmapped page kills the child
         uint64 f = syscall_raw(dn_nr(2), 0, 0, 0, 0, 0, 0)
         if dn_errno(f) == 0 {
             if syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0) != me {
@@ -206,17 +212,33 @@ fn dn_run() {
                 syscall_raw(dn_nr(1), 1, 0, 0, 0, 0, 0)
             }
         }
-        uint64 st = alloc(8)
-        store64(st, 0)
-        rc = f
+        uint64 rc_w = f
         uint64 sig = 0
         if dn_errno(f) == 0 {
-            rc = syscall_raw(dn_nr(7), f, st, 0, 0, 0, 0)
+            rc_w = syscall_raw(dn_nr(7), f, st, 0, 0, 0, 0)
             sig = load32(st) & 0x7f
         }
         ok = 0
-        if rc == f && (sig == 11 || sig == 10) { ok = 1 }
-        dn_line("fork_2_wait4_7_store_faults", rc, "signal", sig, ok)
+        if rc_in == 0 && in_core == 1 { ok = 1 }
+        dn_line("mincore_78_mapped_control", rc_in, "resident", in_core, ok)
+        ok = 0
+        if rc_mu == 0 { ok = 1 }
+        dn_line("munmap_73", rc_mu, 0, 0, ok)
+        // The hole: the mincore(2) page says ENOMEM; the line prints what XNU does and passes on
+        // ENOMEM, or on rc 0 with the page reported not resident (vec[0] == 0) where the control
+        // above said resident -- the fork line below checks the unmapping itself either way.
+        ok = 0
+        if dn_errno(rc_mc) == 12 { ok = 1 }
+        if rc_mc == 0 && v_mc == 0 && in_core == 1 { ok = 1 }
+        dn_line("mincore_78_unmapped", rc_mc, "vec0", v_mc, ok)
+        ok = 0
+        if rc_w == f && (sig == 11 || sig == 10) { ok = 1 }
+        dn_line("fork_2_wait4_7_store_faults", rc_w, "signal", sig, ok)
+        // the root cause of the first run, recorded: does the next alloc get A back? (either is ok)
+        uint64 q = alloc(8)
+        uint64 same = 0
+        if (q & 0xFFFFFFFFFFFFF000) == a { same = 1 }
+        dn_line("alloc_after_munmap_reuses_page", 0, "same", same, 1)
     }
 
     // getpid 20 twice: equal and > 1
