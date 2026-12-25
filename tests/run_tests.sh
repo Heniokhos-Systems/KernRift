@@ -43751,8 +43751,8 @@ tsl_ms() {
 TSL_PIDS=""
 for TSL_A in x86 arm32; do
     TSL_ROW=time_sleep_5s_$TSL_A
-    if ! tsl_runner $TSL_A; then echo "skip|$TSL_NO" > $TSL_D/5s-$TSL_A.st; continue; fi
-    if [ $TSL_A = x86 ] && [ -z "$TSL_IA32" ]; then echo "skip|no ia32 exec (the row needs the x86 binary run natively)" > $TSL_D/5s-$TSL_A.st; continue; fi
+    if ! tsl_runner $TSL_A; then echo "skip|$TSL_NO" > $TSL_D/5s-$TSL_A.st; continue; fi   # tripwire: not a skip (a status file; the collect loop below reports it through skip_row)
+    if [ $TSL_A = x86 ] && [ -z "$TSL_IA32" ]; then echo "skip|no ia32 exec (the row needs the x86 binary run natively)" > $TSL_D/5s-$TSL_A.st; continue; fi   # tripwire: not a skip (status file, reported through skip_row below)
     if ! tsl_build $TSL_A time_sleep_5s; then echo "bad|build: $(tsl_berr $TSL_A time_sleep_5s)" > $TSL_D/5s-$TSL_A.st; continue; fi
     ( t0=$(date +%s%N); timeout -k 5 40 $TSL_R $TSL_D/time_sleep_5s-$TSL_A > $TSL_D/5s-$TSL_A.out 2> /dev/null; rc=$?
       t1=$(date +%s%N); echo "run|$rc|$(( (t1 - t0) / 1000000 ))|$(head -1 $TSL_D/5s-$TSL_A.out)" > $TSL_D/5s-$TSL_A.st ) &
