@@ -62,7 +62,7 @@ allow guard_alloc 9,10,222,226 krc's KRC_TEST__GUARD_ARENAS hook (src/main.kr); 
 allow guard_free 11,215 the same hook
 allow stk_fault 13,39,62,129,134,172 the out-of-stack handler (src/main.kr); stk_guard_init installs it only on Linux and Android
 # Known wrong, each with its own fix:
-allow save_proposal_override 83 BUG: src/living.kr passes Linux x86_64 mkdir (83) on macOS too; Darwin's mkdir is 136 (reported with this table)
+allow save_proposal_override 83 BUG #662: src/living.kr passes Linux x86_64 mkdir (83) on macOS too; Darwin's mkdir is 136
 allow time_now 228 #619: std/time.kr calls fgetattrlist (x86_64: no class bit) for clock_gettime; removed by the #619 fix
 allow time_sleep_ns 35 #619: std/time.kr calls fchflags (x86_64: no class bit) for nanosleep; removed by the #619 fix
 
