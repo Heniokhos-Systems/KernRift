@@ -14,8 +14,9 @@ x86 rax = mabs, ecx = numer, r8d = denom -> rax; arm64 x9, w10, w11 -> x0.
 Usage:
     macho_time_ns.py FILE                  one line, the FIELDS below as name=N
     macho_time_ns.py --link FIXTURE FILE   "link=N/M": N of FILE's M time_ns sites hold, at the helper's
-                                           place, the exact bytes of the helper as FIXTURE (the hidden
-                                           __kr_darwin_ticks_to_ns build, tests/fixtures) emits it
+                                           place, the exact bytes of the helper as FIXTURE emits it (the
+                                           build of tests/fixtures/darwin_ticks_to_ns.*, which calls the
+                                           hidden __kr_ / __mlr_darwin_ticks_to_ns builtin)
     macho_time_ns.py --mutate KIND IN OUT  OUT = IN with KIND patched at every time_ns site
     macho_time_ns.py --selftest            synthesized-buffer cases; "selftest ok N"
 
@@ -58,7 +59,7 @@ remainder     the helper's remainder term: x86 `mov rax, rdx; mul rcx; <div> r8`
 sentinel_arg3 the nearest trap before a site is a Darwin write (`mov eax, 0x2000004` / `mov x16, #4`),
               and between it (and its #164 fixup) and the site's own arg-3 write nothing writes rdx / x2,
               there is no control flow and no branch target: arg 3 reaches the time_ns sequence as the
-              write was given it (gtod.kr puts a sentinel address there).
+              write was given it (gtod.kr / gtod.mlr put a sentinel address there).
 
 Mutant kinds (--mutate), each in place, each turning exactly one field red (tail: only --link):
     arg12  x86 `xor esi, esi` -> `xor esi, ebx`           arm64 `mov x1, #0` -> `mov x1, #1`     args
