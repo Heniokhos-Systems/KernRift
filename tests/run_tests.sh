@@ -14453,20 +14453,233 @@ rm -rf "$TC_HD"
 
 # 10. cap_headroom_pin_matches_workflows: the pin recorded in
 # tests/helpers/token_caps.txt is the release every workflow bootstraps from.
+# The set is found by search (#661): every .github/workflows/*.yml that names
+# releases/download/vX/krc-linux-x86_64, and ci, cross-platform, release and
+# macos-verify must be among them, so a deleted URL still fails. Each has one
+# such URL, on the pin's tag. Three mutants (a copy of the workflows with one
+# change each) must fail: macos-verify left on another tag, a fifth workflow
+# on another tag, release.yml's URL deleted.
 TOTAL=$((TOTAL + 1))
+tc_pin_wf() {   # WORKFLOW-DIR PIN-FILE -> the reasons on stdout (empty = pass)
+    local PT WHY F N V B
+    PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$2" 2> /dev/null | head -1 | awk '{print $2}')
+    WHY=""
+    [ -n "$PT" ] || WHY="$2 has no bootstrap_pin line"
+    for B in ci cross-platform release macos-verify; do
+        grep -qE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$1/$B.yml" 2> /dev/null \
+            || WHY="$WHY [$B.yml: no bootstrap download URL; it must bootstrap from the pin]"
+    done
+    for F in "$1"/*.yml; do
+        [ -f "$F" ] || continue
+        N=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | sort -u | grep -c .)
+        [ "$N" = 0 ] && continue
+        V=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | grep -oE 'v[0-9.]+' | head -1)
+        if [ "$N" != 1 ]; then WHY="$WHY [${F##*/}: want one bootstrap download URL, found $N]"
+        elif [ -n "$PT" ] && [ "$V" != "$PT" ]; then WHY="$WHY [${F##*/} bootstraps from $V, token_caps.txt says $PT]"; fi
+    done
+    printf '%s' "$WHY"
+}
 TC_PF="$DIR/helpers/token_caps.txt"
-TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | awk '{print $2}')
-TC_WHY=""
-[ -n "$TC_PT" ] || TC_WHY="tests/helpers/token_caps.txt has no bootstrap_pin line"
-for TC_WF in ci.yml cross-platform.yml release.yml; do
-    TC_WT=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$DIR/../.github/workflows/$TC_WF" 2> /dev/null | sort -u)
-    TC_WN=$(printf '%s\n' "$TC_WT" | grep -c .)
-    TC_WV=$(printf '%s' "$TC_WT" | grep -oE 'v[0-9.]+' | head -1)
-    if [ "$TC_WN" != 1 ]; then TC_WHY="$TC_WHY [$TC_WF: want one bootstrap download URL, found $TC_WN]"
-    elif [ -n "$TC_PT" ] && [ "$TC_WV" != "$TC_PT" ]; then TC_WHY="$TC_WHY [$TC_WF bootstraps from $TC_WV, token_caps.txt says $TC_PT]"; fi
-done
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT)"
+TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | head -1 | awk '{print $2}')
+TC_WHY=$(tc_pin_wf "$DIR/../.github/workflows" "$TC_PF")
+TC_MD="$TC_D/pinwf"
+tc_pin_mutant() {   # LEG-NAME, then a shell snippet run in the mutant copy's directory
+    rm -rf "$TC_MD"; mkdir -p "$TC_MD"; cp "$DIR/../.github/workflows/"*.yml "$TC_MD/"
+    ( cd "$TC_MD" && eval "$2" )
+    [ -n "$(tc_pin_wf "$TC_MD" "$TC_PF")" ] || TC_WHY="$TC_WHY [mutant $1 passed the check]"
+}
+tc_pin_mutant macos-verify-lags 'sed -i -E "s#releases/download/v[0-9.]+/krc-linux-x86_64#releases/download/v0.0.1/krc-linux-x86_64#" macos-verify.yml'
+tc_pin_mutant fifth-workflow 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yml'
+tc_pin_mutant release-url-deleted 'sed -i -E "/releases\/download\/v[0-9.]+\/krc-linux-x86_64/d" release.yml'
+rm -rf "$TC_MD"
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT; 3 mutants fail)"
 else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
+
+# 10b. bootstrap_download_sha_verified (#661): every workflow that downloads the
+# bootstrap compiler checks it against the pin's sha256 before using it.
+# Static leg: in each .github/workflows/*.yml that names
+# releases/download/vX/krc-linux-x86_64 (ci, cross-platform, release and
+# macos-verify required), the step holding the download runs, after the curl,
+# `tests/helpers/verify_bootstrap.sh PATH` as a bare command on a line of its
+# own (so the runner's `bash -e` makes a mismatch fatal), PATH being the
+# curl's -o; no `set +e` between them, no `shell:` without -e, no
+# `continue-on-error` that is not false on the step or its job. Mutants of
+# the real workflows must each fail: the call commented out, `|| true`,
+# `|| :`, continue-on-error on the step, continue-on-error on the job, the
+# check run on another file than the one downloaded.
+# Behavioural leg (fixtures; skipped without sha256sum): the helper passes the
+# file whose sha the pin records, and fails, naming what it refused, a copy
+# with one byte changed, a malformed sha, a missing FILE, a missing pin file
+# and a pin file with no pin line; unset KR_CAP_PIN_FILE it reads the
+# token_caps.txt next to itself, not a decoy in the current directory.
+TOTAL=$((TOTAL + 1))
+TC_WHY=$(cd "$DIR/.." && python3 -I - .github/workflows <<'PY'
+import glob, os, re, sys
+URL = re.compile(r'releases/download/v[0-9.]+/krc-linux-x86_64')
+CALL = re.compile(r'^\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+(\S+)\s*$')
+STEP = re.compile(r'^(\s*)- (?:name|uses|run):')
+JOB = re.compile(r'^  [A-Za-z0-9_-]+:\s*$')
+REQ = ['ci.yml', 'cross-platform.yml', 'release.yml', 'macos-verify.yml']
+def ind(l):
+    return len(l) - len(l.lstrip())
+def code(l):
+    return l.strip() and not l.lstrip().startswith('#')
+def step_of(L, u):   # (start, end) of the step holding line u
+    s = u
+    while s >= 0 and not STEP.match(L[s]):
+        s -= 1
+    if s < 0:
+        return None
+    e = s + 1
+    while e < len(L) and not (L[e].strip() and (ind(L[e]) < ind(L[s]) or (ind(L[e]) == ind(L[s]) and L[e].lstrip().startswith('- ')))):
+        e += 1
+    return s, e
+def check(name, text):
+    bad = []
+    L = text.split('\n')
+    urls = [i for i, l in enumerate(L) if URL.search(l) and code(l)]
+    if not urls and name in REQ:
+        bad.append(name + ': no bootstrap download')
+    for u in urls:
+        se = step_of(L, u)
+        if not se:
+            bad.append('%s:%d: the download is in no step' % (name, u + 1))
+            continue
+        s, e = se
+        c = u
+        while c > s and L[c - 1].rstrip().endswith('\\'):
+            c -= 1
+        k, cmd = c, ''
+        while k < e:
+            cmd += ' ' + L[k].rstrip().rstrip('\\')
+            if not L[k].rstrip().endswith('\\'):
+                break
+            k += 1
+        m = re.search(r'\s(?:-o|--output)\s+(\S+)', cmd)
+        if not m:
+            bad.append('%s:%d: the download has no -o PATH' % (name, u + 1))
+            continue
+        out = m.group(1)
+        calls = [i for i in range(k + 1, e) if 'verify_bootstrap.sh' in L[i] and code(L[i])]
+        good = [i for i in calls if CALL.match(L[i]) and CALL.match(L[i]).group(1) == out]
+        if not good:
+            if not calls:
+                bad.append('%s:%d: the step never runs tests/helpers/verify_bootstrap.sh on %s' % (name, u + 1, out))
+            for i in calls:
+                mm = CALL.match(L[i])
+                if not mm:
+                    bad.append('%s:%d: the check is not a bare command on its own line: %s' % (name, i + 1, L[i].strip()))
+                else:
+                    bad.append('%s:%d: the check runs on %s, the download went to %s' % (name, i + 1, mm.group(1), out))
+            continue
+        g = good[0]
+        if any(re.match(r'^\s*set\s+\+e\b', L[i]) for i in range(k + 1, g)):
+            bad.append('%s: set +e before the check at line %d' % (name, g + 1))
+        for i in range(s, e):
+            if re.match(r'^\s*(?:- )?shell:', L[i]) and '-e' not in L[i]:
+                bad.append('%s:%d: the step overrides the shell without -e: %s' % (name, i + 1, L[i].strip()))
+        j = s
+        while j >= 0 and not JOB.match(L[j]):
+            j -= 1
+        hdr = []   # the job's own keys, up to its steps:
+        for i in range(max(j, 0), s):
+            if re.match(r'^\s*steps:', L[i]):
+                break
+            hdr.append(i)
+        for i in hdr + list(range(s, e)):
+            mm = re.match(r'^\s*(?:- )?continue-on-error:\s*(\S+)', L[i])
+            if mm and mm.group(1) != 'false':
+                bad.append('%s:%d: continue-on-error: %s lets a failed check pass' % (name, i + 1, mm.group(1)))
+    return bad
+wf = {os.path.basename(p): open(p, encoding='utf-8').read() for p in sorted(glob.glob(sys.argv[1] + '/*.yml'))}
+bad = []
+for r in REQ:
+    if r not in wf:
+        bad.append(r + ' is missing')
+for n, t in wf.items():
+    bad += check(n, t)
+# The mutants, each a change to one real workflow.
+def sub1(t, pat, rep):
+    t2, n = re.subn(pat, rep, t, count=1, flags=re.M)
+    return t2 if n else None
+def step_line(t, dl):   # insert line dl (relative indent) after the download step's first line
+    L = t.split('\n')
+    u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
+    se = step_of(L, u) if u is not None else None
+    if not se:
+        return None
+    s = se[0]
+    L.insert(s + 1, ' ' * (ind(L[s]) + 2) + dl)
+    return '\n'.join(L)
+def job_line(t, dl):
+    L = t.split('\n')
+    u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
+    j = u
+    while j is not None and j >= 0 and not JOB.match(L[j]):
+        j -= 1
+    if u is None or j < 0:
+        return None
+    L.insert(j + 1, '    ' + dl)
+    return '\n'.join(L)
+CL = r'^(\s*)((?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+\S+)\s*$'
+mut = [
+    ('call-commented-out', 'ci.yml', lambda t: sub1(t, CL, r'\1# \2')),
+    ('or-true', 'ci.yml', lambda t: sub1(t, CL, r'\1\2 || true')),
+    ('or-colon', 'release.yml', lambda t: sub1(t, CL, r'\1\2 || :')),
+    ('step-continue-on-error', 'cross-platform.yml', lambda t: step_line(t, 'continue-on-error: true')),
+    ('job-continue-on-error', 'release.yml', lambda t: job_line(t, 'continue-on-error: true')),
+    ('other-file', 'macos-verify.yml', lambda t: sub1(t, r'^(\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+)\S+\s*$', r'\1build/krc2')),
+]
+for leg, f, fn in mut:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('mutant %s: could not apply it to %s (no check line or download step to change)' % (leg, f))
+    elif not check(f, t2):
+        bad.append('mutant %s of %s passed the check' % (leg, f))
+print('; '.join(bad)[:2000])
+PY
+)
+TC_N=static
+if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
+else
+    if [ -z "$TC_WHY" ]; then
+        TC_N="static + 6 mutants, behavioural 7 legs"
+        TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
+        rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
+        printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
+        printf 'BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc1"
+        TC_VS=$(sha256sum "$TC_VD/krc" | cut -c1-64); TC_VS1=$(sha256sum "$TC_VD/krc1" | cut -c1-64)
+        tc_vpin() { printf 'bootstrap_pin vtest sha256 %s tokens 1 nodes 1 margin_tokens 0 margin_nodes 0\n' "$1" > "$2"; }
+        tc_vpin "$TC_VS" "$TC_VD/caps.txt"
+        tc_vpin 0123abc "$TC_VD/badsha.txt"
+        printf '# no pin here\n' > "$TC_VD/nopin.txt"
+        tc_vb() {   # WANT-RC WANT-GREP(-F) LEG PINFILE FILE
+            TC_O=$(KR_CAP_PIN_FILE="$4" timeout 30 bash "$TC_VB" "$5" 2>&1); TC_R=$?
+            if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qF -- "$2"; then
+                TC_WHY="$TC_WHY [helper $3: rc $TC_R want $1, output lacks '$2': $TC_O]"
+            fi
+        }
+        tc_vb 0 "OK: verify_bootstrap: $TC_VD/krc" pin-matches "$TC_VD/caps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VS1" one-byte-changed "$TC_VD/caps.txt" "$TC_VD/krc1"
+        printf '%s\n' "$TC_O" | grep -qF "$TC_VS" || TC_WHY="$TC_WHY [helper one-byte-changed: the refusal does not name the recorded sha]"
+        tc_vb 1 "$TC_VD/badsha.txt" malformed-sha "$TC_VD/badsha.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/none" missing-file "$TC_VD/caps.txt" "$TC_VD/none"
+        tc_vb 1 "$TC_VD/nocaps.txt" missing-pin-file "$TC_VD/nocaps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/nopin.txt" no-pin-line "$TC_VD/nopin.txt" "$TC_VD/krc"
+        # The default pin file is the token_caps.txt next to the helper: a copy
+        # of the helper beside the fixture pin, run from a directory holding a
+        # decoy tests/helpers/token_caps.txt (and token_caps.txt) with another sha.
+        cp "$TC_VB" "$TC_VD/own/verify_bootstrap.sh"; cp "$TC_VD/caps.txt" "$TC_VD/own/token_caps.txt"
+        mkdir -p "$TC_VD/cwd/tests/helpers"
+        tc_vpin "$TC_VS1" "$TC_VD/cwd/token_caps.txt"; cp "$TC_VD/cwd/token_caps.txt" "$TC_VD/cwd/tests/helpers/token_caps.txt"
+        TC_O=$(cd "$TC_VD/cwd" && env -u KR_CAP_PIN_FILE timeout 30 bash ../own/verify_bootstrap.sh ../krc 2>&1); TC_R=$?
+        [ "$TC_R" = 0 ] || TC_WHY="$TC_WHY [helper own-dir-pin-file: rc $TC_R want 0 (did it read the cwd's decoy?): $TC_O]"
+        rm -rf "$TC_VD"
+    fi
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  bootstrap_download_sha_verified: PASS ($TC_N)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: bootstrap_download_sha_verified ($TC_WHY)"; fi
+fi
 
 # 11. make_check_runs_every_step (#373), static leg: `check` no longer has
 # `test` as a prerequisite, runs its steps in one shell with set +e, takes
