@@ -10470,26 +10470,205 @@ fn ir_resolve_src(uint64 vreg, uint64 scratch) -> uint64 {
 // OS-aware syscall number mapping (x86_64)
 // ---------------------------------------------------------------------------
 
+// #620: the syscall-number tables (this one, ir_a64_syscall_nr,
+// ir_x86_32_syscall_nr, ir_arm32_syscall_nr, ir_rv32_syscall_nr) are fed only
+// by the compiler's own lowerings, with the abstract (x86_64 Linux) numbers
+// those use. A number a table has no entry for is a compiler bug, not the
+// program's: it used to pass through unchanged (on macOS with the class bit
+// added), which issued some other syscall. Now it stops, naming the table, the
+// OS and the number.
+fn ir_syscall_os_name() -> uint64 {
+    if target_os == 1 { return "macOS" }
+    if target_os == 3 { return "Android" }
+    return "Linux"
+}
+
+fn ir_syscall_nr_missing(uint64 table, uint64 nr) -> uint64 {
+    uint64 os_name = ir_syscall_os_name()
+    write(2, "internal error: ", 16)
+    write(2, table, str_len(table))
+    write(2, " has no ", 8)
+    write(2, os_name, str_len(os_name))
+    write(2, " number for Linux syscall ", 26)
+    uint8[24] nb
+    uint64 nl = fmt_uint(nb, nr)
+    write(2, nb, nl)
+    write(2, "\n", 1)
+    fatal_exit()
+    return 0
+}
+
+// Callers: IR_SYSCALL (imm 0 read, 1 write, 2 open, 3 close, 8 lseek, 231
+// exit_group) and direct calls with 9 mmap, 11 munmap, 59 execve, 90 chmod
+// (set_executable) and, Linux/Android only, 228 clock_gettime (time_ns).
 fn ir_x86_syscall_nr(uint64 abstract_nr) -> uint64 {
     if target_os == 1 {
-        // macOS x86_64: prefix 0x2000000
-        if abstract_nr == 231 { return 0x2000001 }  // exit → 1
-        if abstract_nr == 1 { return 0x2000004 }    // write → 4
-        if abstract_nr == 0 { return 0x2000003 }    // read → 3
-        if abstract_nr == 2 { return 0x2000005 }    // open → 5
-        if abstract_nr == 3 { return 0x2000006 }    // close → 6
-        if abstract_nr == 8 { return 0x20000C7 }    // lseek → 199
-        if abstract_nr == 9 { return 0x20000C5 }    // mmap → 197
-        if abstract_nr == 11 { return 0x2000049 }   // munmap → 73
-        if abstract_nr == 59 { return 0x200003B }   // execve → 59
-        if abstract_nr == 228 { return 0x20000E4 }  // clock_gettime → 228
-        if abstract_nr == 15 { return 0x200000F }   // chmod → 15
-        if abstract_nr == 90 { return 0x200000F }   // fchmod(Linux 90) → chmod(macOS 15)
-        if abstract_nr == 257 { return 0x2000005 }  // openat → open (macOS uses open, not openat)
-        return 0x2000000 | abstract_nr               // fallback
+        // macOS x86_64: Darwin numbers with the 0x2000000 (BSD) class bit
+        if abstract_nr == 231 { return 0x2000001 }  // exit_group -> exit (1)
+        if abstract_nr == 1 { return 0x2000004 }    // write -> 4
+        if abstract_nr == 0 { return 0x2000003 }    // read -> 3
+        if abstract_nr == 2 { return 0x2000005 }    // open -> 5
+        if abstract_nr == 3 { return 0x2000006 }    // close -> 6
+        if abstract_nr == 8 { return 0x20000C7 }    // lseek -> 199
+        if abstract_nr == 9 { return 0x20000C5 }    // mmap -> 197
+        if abstract_nr == 11 { return 0x2000049 }   // munmap -> 73
+        if abstract_nr == 59 { return 0x200003B }   // execve -> 59
+        if abstract_nr == 90 { return 0x200000F }   // chmod (Linux 90) -> chmod (Darwin 15)
+        return ir_syscall_nr_missing("ir_x86_syscall_nr", abstract_nr)
     }
-    // Linux (0) and Android (3) use the same x86_64 syscall numbers
-    return abstract_nr
+    // Linux (0) and Android (3) use the same x86_64 syscall numbers. (Bare
+    // metal, 4, reaches emit_x86_syscall_insn's refusal after this lookup.)
+    if abstract_nr == 0 || abstract_nr == 1 || abstract_nr == 2 || abstract_nr == 3 { return abstract_nr }
+    if abstract_nr == 8 || abstract_nr == 9 || abstract_nr == 11 || abstract_nr == 59 { return abstract_nr }
+    if abstract_nr == 90 || abstract_nr == 228 || abstract_nr == 231 { return abstract_nr }
+    return ir_syscall_nr_missing("ir_x86_syscall_nr", abstract_nr)
+}
+
+// --selftest-syscall-nr (hidden, test-only, #620): every number a caller
+// passes, through every table, for every OS that table serves. One line each,
+// "<table> <os> <nr> -> <mapped>"; exit 0. With =<table>:<os>:<nr> it maps that
+// one number and prints the same line -- or, for a number with no entry, stops
+// with the internal error (exit 1), which is how that path is tested: no
+// program can reach a table with an unmapped number.
+//   tables: x86_64, arm64, x86, arm32, riscv32;  OSes: linux, android, macos
+fn ir_syscall_nr_table(uint64 t, uint64 nr) -> uint64 {
+    if t == 0 { return ir_x86_syscall_nr(nr) }
+    if t == 1 { return ir_a64_syscall_nr(nr) }
+    if t == 2 { return ir_x86_32_syscall_nr(nr) }
+    if t == 3 { return ir_arm32_syscall_nr(nr) }
+    return ir_rv32_syscall_nr(nr)
+}
+
+fn ir_syscall_nr_table_name(uint64 t) -> uint64 {
+    if t == 0 { return "x86_64" }
+    if t == 1 { return "arm64" }
+    if t == 2 { return "x86" }
+    if t == 3 { return "arm32" }
+    return "riscv32"
+}
+
+fn ir_syscall_nr_os_word(uint64 os) -> uint64 {
+    if os == 1 { return "macos" }
+    if os == 3 { return "android" }
+    return "linux"
+}
+
+fn ir_syscall_nr_line(uint64 t, uint64 os, uint64 nr) {
+    target_os = os
+    uint64 m = ir_syscall_nr_table(t, nr)
+    uint64 tn = ir_syscall_nr_table_name(t)
+    uint64 on = ir_syscall_nr_os_word(os)
+    uint8[24] nb
+    write(1, tn, str_len(tn))
+    write(1, " ", 1)
+    write(1, on, str_len(on))
+    write(1, " ", 1)
+    uint64 nl = fmt_uint(nb, nr)
+    write(1, nb, nl)
+    write(1, " -> 0x", 6)
+    uint8[16] hb
+    uint64 hl = 0
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 nib = (m >> sh) & 0xF
+        if nib != 0 || started != 0 || sh == 0 {
+            started = 1
+            uint8 c = hex_nibble(nib)
+            uint64 hp = hb + hl
+            unsafe { *(hp as uint8) = c }
+            hl = hl + 1
+        }
+        if sh == 0 { break }
+        sh = sh - 4
+    }
+    write(1, hb, hl)
+    write(1, "\n", 1)
+}
+
+// The numbers each table's callers pass (see the comments above each table).
+fn ir_syscall_nr_callers(uint64 t, uint64 os, uint64 i) -> uint64 {
+    // 0xFFFFFFFF ends the list
+    if i == 0 { return 0 }
+    if i == 1 { return 1 }
+    if i == 2 { return 2 }
+    if i == 3 { return 3 }
+    if i == 4 { return 8 }
+    if i == 5 { return 231 }
+    if t == 4 {
+        if i == 6 { return 11 }
+        return 0xFFFFFFFF
+    }
+    if t >= 2 { return 0xFFFFFFFF }
+    if i == 6 { return 9 }
+    if i == 7 { return 11 }
+    if i == 8 { return 59 }
+    if i == 9 { return 90 }
+    if i == 10 && os != 1 { return 228 }
+    return 0xFFFFFFFF
+}
+
+fn ir_syscall_nr_selftest_table(uint64 t, uint64 os) {
+    uint64 i = 0
+    while 1 {
+        uint64 nr = ir_syscall_nr_callers(t, os, i)
+        if nr == 0xFFFFFFFF { break }
+        ir_syscall_nr_line(t, os, nr)
+        i = i + 1
+    }
+}
+
+fn ir_syscall_nr_selftest() {
+    uint64 t = 0
+    while t < 2 {
+        ir_syscall_nr_selftest_table(t, 0)
+        ir_syscall_nr_selftest_table(t, 3)
+        ir_syscall_nr_selftest_table(t, 1)
+        t = t + 1
+    }
+    ir_syscall_nr_selftest_table(2, 0)
+    ir_syscall_nr_selftest_table(3, 0)
+    ir_syscall_nr_selftest_table(3, 3)
+    ir_syscall_nr_selftest_table(4, 0)
+    exit(0)
+}
+
+// =<table>:<os>:<nr>, nr decimal. A malformed spec exits 2 with a usage line.
+fn ir_syscall_nr_selftest_one(uint64 spec) {
+    uint64 t = 0xFFFFFFFF
+    uint64 rest = 0
+    if str_starts_with(spec, "x86_64:", 7) != 0 { t = 0  rest = spec + 7 }
+    else if str_starts_with(spec, "arm64:", 6) != 0 { t = 1  rest = spec + 6 }
+    else if str_starts_with(spec, "x86:", 4) != 0 { t = 2  rest = spec + 4 }
+    else if str_starts_with(spec, "arm32:", 6) != 0 { t = 3  rest = spec + 6 }
+    else if str_starts_with(spec, "riscv32:", 8) != 0 { t = 4  rest = spec + 8 }
+    uint64 os = 0xFFFFFFFF
+    if t != 0xFFFFFFFF {
+        if str_starts_with(rest, "linux:", 6) != 0 { os = 0  rest = rest + 6 }
+        else if str_starts_with(rest, "android:", 8) != 0 { os = 3  rest = rest + 8 }
+        else if str_starts_with(rest, "macos:", 6) != 0 { os = 1  rest = rest + 6 }
+    }
+    uint64 nr = 0
+    uint64 nd = 0
+    if os != 0xFFFFFFFF {
+        while 1 {
+            uint64 c = 0
+            unsafe { *(rest as uint8) -> c }
+            if c == 0 { break }
+            if c < 48 || c > 57 { nd = 0  break }
+            nr = nr * 10 + c - 48
+            nd = nd + 1
+            rest = rest + 1
+            if nd > 9 { nd = 0  break }
+        }
+    }
+    if nd == 0 {
+        uint64 um = "krc: --selftest-syscall-nr=<x86_64|arm64|x86|arm32|riscv32>:<linux|android|macos>:<decimal nr>\n"
+        write(2, um, str_len(um))
+        exit(2)
+    }
+    ir_syscall_nr_line(t, os, nr)
+    exit(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -13936,7 +14115,7 @@ fn ir_emit_x86_insn(uint64 ii) {
     if op == 119 {
         // IR_TIME_NS: monotonic nanosecond counter.
         //   Linux/Android x86_64: clock_gettime(CLOCK_MONOTONIC, &ts) syscall 228
-        //   macOS         x86_64: clock_gettime → syscall 0x20000E4 (same layout)
+        //   macOS         x86_64: gettimeofday, syscall 0x2000074 (#618)
         //   Windows       x86_64: QueryPerformanceCounter + QueryPerformanceFrequency
         //                         via IAT, combined as counter*1e9/freq using a
         //                         64-bit-overflow-safe split-and-recombine.

@@ -1211,6 +1211,10 @@ fn asm_emit_rv(uint64 str_tok) {
 // number. RV32 and RV64 Linux share the asm-generic syscall table, which is
 // identical to arm64 Linux (see ir_a64_syscall_nr in ir_aarch64.kr) — the
 // same open(2)->openat(56) note applies (arg shift handled at the call site).
+// Callers: IR_SYSCALL (ir_riscv.kr, imm 0, 1, 2, 3, 8, 231) and the munmap
+// of the dealloc lowering (11). The entries for 9, 59, 228, 15, 90 and 257
+// had no caller and are gone (#620); a number with no entry is an internal
+// error.
 fn ir_rv32_syscall_nr(uint64 abstract_nr) -> uint64 {
     // RV32/RV64 Linux share the asm-generic table (identical to arm64 Linux).
     if abstract_nr == 231 { return RV_LINUX_EXIT_GROUP }    // exit_group (94), the whole process (#440)
@@ -1219,14 +1223,8 @@ fn ir_rv32_syscall_nr(uint64 abstract_nr) -> uint64 {
     if abstract_nr == 2 { return 56 }      // open -> openat
     if abstract_nr == 3 { return 57 }      // close
     if abstract_nr == 8 { return 62 }      // lseek
-    if abstract_nr == 9 { return 222 }     // mmap -> mmap2
     if abstract_nr == 11 { return 215 }    // munmap
-    if abstract_nr == 59 { return 221 }    // execve
-    if abstract_nr == 228 { return 113 }   // clock_gettime
-    if abstract_nr == 15 { return 53 }     // chmod -> fchmodat
-    if abstract_nr == 90 { return 53 }     // fchmod -> fchmodat
-    if abstract_nr == 257 { return 56 }    // openat
-    return abstract_nr
+    return ir_syscall_nr_missing("ir_rv32_syscall_nr", abstract_nr)
 }
 
 // ---------------------------------------------------------------------------

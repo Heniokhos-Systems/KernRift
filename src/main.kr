@@ -11649,6 +11649,14 @@ fn main() {
                 // Internal, undocumented in --help, test-only (#143 option C):
                 // the arm64 IR allow-list and the SP-word sizes, then exit.
                 ir_a64_win_sp_selftest()
+            } else if str_eq_full(arg, "--selftest-syscall-nr") != 0 {
+                // Internal, undocumented in --help, test-only (#620): map every
+                // caller number through every syscall-number table, then exit.
+                ir_syscall_nr_selftest()
+            } else if str_starts_with(arg, "--selftest-syscall-nr=", 22) != 0 {
+                // ... or one number, <table>:<os>:<nr>; an unmapped one stops
+                // with the tables' internal error (exit 1).
+                ir_syscall_nr_selftest_one(arg + 22)
             } else if str_eq_full(arg, "--selftest-win-sp-neutral") != 0 {
                 // Internal, undocumented in --help, test-only (#143 option C):
                 // check ir_x86_win_op_sp_neutral case by case and exit.

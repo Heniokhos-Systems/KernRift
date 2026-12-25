@@ -459,6 +459,18 @@ runners' sources; `wine_prefix_state_unit`: a cur naming a removed clone, the te
 New row `wine_box_probe_unit` checks the probe: on the host as it is, with a bwrap that always fails in a `/dev` with
 and without `/dev/dri`, and against stand-in helpers that refuse for another reason or with another status.
 
+**Syscall-number tables stop on a number they have no entry for (#620, #646).** The compiler's five tables
+(`ir_x86_syscall_nr`, `ir_a64_syscall_nr`, `ir_x86_32_syscall_nr`, `ir_arm32_syscall_nr`, `ir_rv32_syscall_nr`)
+passed an unknown number through unchanged -- on macOS with the class bit added, so Linux numbers became other Darwin
+syscalls; the macOS arms also mapped 228 to Darwin 228 (fgetattrlist) and 257 (openat) to open with the arguments
+shifted. Those entries, abstract 15 (the arm64 macOS chmod now asks for 90 like every other caller) and the 32-bit
+entries no caller passes are gone, the comments say 90 is chmod, and a missing number is "internal error: <table> has
+no <OS> number for Linux syscall <n>". No program's output changes: old and new krc give byte-identical files (or the
+same refusal) for the corpus, gtod.kr, std_together.kr and krc.kr on every target, IR and `--legacy`. Hidden test
+switch, not in `--help`: `--selftest-syscall-nr` (every caller number through every table and OS, compared with
+`tests/data/syscall_nr_selftest.txt`) and `--selftest-syscall-nr=<table>:<os>:<nr>` (one number; an unmapped one
+exits 1 with the internal error).
+
 ## v2.13.0 (2026-12-21)
 
 ### Added
