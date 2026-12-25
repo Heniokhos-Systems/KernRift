@@ -339,6 +339,35 @@ x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows 
 fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
 wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
 
+**`read_line` and `scan_int` stop at end of input (#637, #644, #645, #655).** Both ignored what `file_read`
+returned: at end of input `read_line` stored the previous byte again until `max_len` (`"ab"` came back 16 bytes
+long), and `scan_int` after a line parsed stale bytes. They now stop on 0 or an errno. `read_line` returns 0 when
+`max_len + 1` wraps or `alloc` returns 0 (it stored the terminator through address 0); `scan_int`'s buffer is a
+stack `u8[65]`, so it no longer allocates (or leaks). `read_line` drops one CR when it is the last byte before LF
+or end of input; `scan_int` reads through LF, so a CRLF line leaves nothing for the next read. docs/STDLIB.md
+states the rules and `scan_int`'s 64-byte limit (#660). Rows `io_read_line_eof_cr_*` and
+`io_read_line_alloc0_returns_0_*` on x86_64 and arm64 (IR and `--legacy`), arm32, x86, riscv32 and Windows x86_64
+under Wine.
+
+**The B-tree tutorial's pager uses each OS's syscall numbers (#650).** `examples/tutorial-btree/pager.kr` used the
+arm64 Linux numbers when `get_arch_id() == 2` and the x86_64 ones otherwise, so the macOS slices made Linux calls and
+Android arm64 used x86_64 numbers (its open failed). It now has macOS, arm64 Linux/Android and x86_64 Linux/Android
+numbers, and on any other target `db_open` prints "pager: no syscall numbers for this target" and returns 0.
+docs/tutorial-btree.md shows the same code. Rows `tutorial_btree_runs_{linux_arm64,android_arm64,android_x86_64}`
+and `tutorial_btree_refuses_arm32`.
+
+**Syscall-number tables stop on a number they have no entry for (#620, #646).** The compiler's five tables
+(`ir_x86_syscall_nr`, `ir_a64_syscall_nr`, `ir_x86_32_syscall_nr`, `ir_arm32_syscall_nr`, `ir_rv32_syscall_nr`)
+passed an unknown number through unchanged -- on macOS with the class bit added, so Linux numbers became other Darwin
+syscalls; the macOS arms also mapped 228 to Darwin 228 (fgetattrlist) and 257 (openat) to open with the arguments
+shifted. Those entries, abstract 15 (the arm64 macOS chmod now asks for 90 like every other caller) and the 32-bit
+entries no caller passes are gone, the comments say 90 is chmod, and a missing number is "internal error: <table> has
+no <OS> number for Linux syscall <n>". No program's output changes: old and new krc give byte-identical files (or the
+same refusal) for the corpus, gtod.kr, std_together.kr and krc.kr on every target, IR and `--legacy`. Hidden test
+switch, not in `--help`: `--selftest-syscall-nr` (every caller number through every table and OS, compared with
+`tests/data/syscall_nr_selftest.txt`) and `--selftest-syscall-nr=<table>:<os>:<nr>` (one number; an unmapped one
+exits 1 with the internal error).
+
 **`--emit=ir` names both targets of a `br_cond` and the callee of a `call`.** A `br_cond` line showed only the
 block taken when the condition is non-zero; the other one (the block's `succ0`) was not printed, so a dump could not
 say where an `if` without an `else` went. It is now `br_cond vC, bbT, bbE`. A `call` printed only the callee's token
@@ -465,17 +494,11 @@ runners' sources; `wine_prefix_state_unit`: a cur naming a removed clone, the te
 New row `wine_box_probe_unit` checks the probe: on the host as it is, with a bwrap that always fails in a `/dev` with
 and without `/dev/dri`, and against stand-in helpers that refuse for another reason or with another status.
 
-**Syscall-number tables stop on a number they have no entry for (#620, #646).** The compiler's five tables
-(`ir_x86_syscall_nr`, `ir_a64_syscall_nr`, `ir_x86_32_syscall_nr`, `ir_arm32_syscall_nr`, `ir_rv32_syscall_nr`)
-passed an unknown number through unchanged -- on macOS with the class bit added, so Linux numbers became other Darwin
-syscalls; the macOS arms also mapped 228 to Darwin 228 (fgetattrlist) and 257 (openat) to open with the arguments
-shifted. Those entries, abstract 15 (the arm64 macOS chmod now asks for 90 like every other caller) and the 32-bit
-entries no caller passes are gone, the comments say 90 is chmod, and a missing number is "internal error: <table> has
-no <OS> number for Linux syscall <n>". No program's output changes: old and new krc give byte-identical files (or the
-same refusal) for the corpus, gtod.kr, std_together.kr and krc.kr on every target, IR and `--legacy`. Hidden test
-switch, not in `--help`: `--selftest-syscall-nr` (every caller number through every table and OS, compared with
-`tests/data/syscall_nr_selftest.txt`) and `--selftest-syscall-nr=<table>:<os>:<nr>` (one number; an unmapped one
-exits 1 with the internal error).
+**`device_narrow_width` no longer maps a fixed address on macOS (#636, #648).** The diff-corpus program
+used Linux's mmap number and flags on the macOS slices, and no map at 0x66666000 is possible there (`__PAGEZERO`
+covers the low 4 GiB). The macOS slices now print "device access not supported on macOS" and exit 0, and the IR
+leaves no raw syscall in them. The seven inline 0x66666000 rows lose their dead aid 4/6 lines and a false comment.
+Rows `device_narrow_width_macos_message_*` and `device_narrow_width_macos_no_raw_trap_{x86_64,arm64}`.
 
 ## v2.13.0 (2026-12-21)
 
