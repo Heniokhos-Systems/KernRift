@@ -23703,6 +23703,31 @@ if [ -z "$SN_NA" ]; then
     fi
 fi
 sn_row run_macos_judge_reports_probe_fail "$SN_W" "a probe exiting 41 is FAIL, exit 1; both 42 pass"
+# C6b: the transcripts of a passing real-macOS run (tests/data/darwin_probe/, one file per
+# runner) back every darwin_sysnums.txt entry darwin_nums.kr uses: its pinned-by line must be an
+# ok line naming that call and number, in the ir and the legacy block (tests/helpers/darwin_probe_check.py).
+SN_C="$DIR/helpers/darwin_probe_check.py"; SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row darwin_probe_check_selftest "$SN_W" "$SN_O"
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --table "$SN_DT" --probe darwin_nums.kr "$DIR"/data/darwin_probe/macos-26-*.txt 2>&1 ) \
+        || SN_W="$(printf '%s\n' "$SN_O" | grep -E '^BAD|^entries|^darwin_probe_check:' | head -4 | cut -c1-200 | tr '\n' ';')"
+    [ "$(ls "$DIR"/data/darwin_probe/macos-26-*.txt 2> /dev/null | wc -l)" = 3 ] || SN_W="$SN_W [want the 3 transcripts]"
+fi
+sn_row darwin_probe_transcripts_back_the_pins "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+# mutant: one transcript line deleted (the select line, so every later pin moves) -> red
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    mkdir -p $SN_D/dp; cp "$DIR"/data/darwin_probe/macos-26-*.txt $SN_D/dp/
+    sed -i '/^    select_93 /{x;s/^/x/;/^x$/{x;d};x}' $SN_D/dp/macos-26-intel.txt
+    [ "$(grep -c '^    select_93 ' $SN_D/dp/macos-26-intel.txt)" = 1 ] || SN_W="[the mutant did not apply]"
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --table "$SN_DT" --probe darwin_nums.kr $SN_D/dp/*.txt 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .* in macos-26-intel.txt'; } || SN_W="$SN_W [rc $SN_RC: $(printf '%s\n' "$SN_O" | tail -1)]"
+fi
+sn_row darwin_probe_transcript_mutant_red "$SN_W" "a deleted transcript line is refused"
 rm -rf $SN_D
 
 # `krc lc --ci` applies a DEFAULT fitness gate of 50, so it does not fail on

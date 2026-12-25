@@ -511,7 +511,9 @@ wrong numbers are on allow lines with their bug: #619 / #641 (std/time.kr) and #
 passes Linux's mkdir, 83, on macOS). `tests/macos_errno/darwin_nums.kr` calls each Darwin number with `syscall_raw`
 on a real Mac (run_macos.sh, both arches and, new, x86_64 under Rosetta); run_macos.sh also has the #619 row
 `mac_time_basic_prefix_619_*` (until the fix: exit 2 on arm64, SIGSYS on x86_64, where 228 has no class bit). The C2 `device_narrow_width_macos_no_raw_trap_*` rows use the
-same decoder.
+same decoder. The table's pins are the transcripts of the first passing run (CI run 51704561526: macos-26 arm64,
+Rosetta and Intel), checked in as tests/data/darwin_probe/macos-26-{arm64,arm64-rosetta,intel}.txt;
+tests/helpers/darwin_probe_check.py checks each `probe:L<n>@<run>` pin against them (rows `darwin_probe_*`).
 
 ## v2.13.0 (2026-12-21)
 
