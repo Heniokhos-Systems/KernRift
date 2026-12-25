@@ -5680,7 +5680,7 @@ fn cg_win_builtin_area(uint64 t, uint64 argc) -> uint64 {
     if tok_matches(t, "exec_process_argv", 17) != 0 { return 0x4D0 }
     if tok_matches(t, "exec_process", 12) != 0 { return 0xD0 }
     if tok_matches(t, "time_ns", 7) != 0 { return 0x30 }
-    if tok_matches(t, "call_ptr", 8) != 0 {
+    if tok_matches(t, "call_ptr", 8) != 0 || tok_matches(t, "call_ptr_f64", 12) != 0 {
         uint64 n = 0
         if argc > 0 { n = argc - 1 }
         return cg_win_call_area(n)
@@ -5695,7 +5695,7 @@ fn cg_a64_builtin_area(uint64 t, uint64 argc) -> uint64 {
     if tok_matches(t, "exec_process_argv", 17) != 0 { return 0x4E0 }
     if tok_matches(t, "exec_process", 12) != 0 { return 0xE0 }
     if tok_matches(t, "time_ns", 7) != 0 { return 16 }
-    if tok_matches(t, "call_ptr", 8) != 0 {
+    if tok_matches(t, "call_ptr", 8) != 0 || tok_matches(t, "call_ptr_f64", 12) != 0 {
         uint64 n = 0
         if argc > 0 { n = argc - 1 }
         return cg_a64_call_area(n)
@@ -5703,12 +5703,12 @@ fn cg_a64_builtin_area(uint64 t, uint64 argc) -> uint64 {
     return 0
 }
 
-// The 77 names gen_expr / gen_expr_a64 treat as builtins (unless an extern
+// The 78 names gen_expr / gen_expr_a64 treat as builtins (unless an extern
 // fn or @builtin_override shadows them); anything else is a named call.
 fn cg_win_is_builtin(uint64 t) -> uint64 {
     uint64 s = cg_source + tok_text_start(t)
     uint64 l = tok_text_len(t)
-    uint64 names = "|alloc|atomic_add|atomic_and|atomic_cas|atomic_load|atomic_or|atomic_store|atomic_sub|atomic_xor|bit_clear|bit_get|bit_insert|bit_range|bit_set|call_ptr|dcache_flush|dealloc|dmb|dsb|exec_process|exec_process_argv|exit|f16_to_f32|f32_to_f16|f32_to_f64|f32_to_int|f64_to_f32|f64_to_int|file_close|file_open|file_read|file_size|file_write|fma_f64|fn_addr|get_arch_id|get_module_path|get_target_os|icache_invalidate|int_to_f32|int_to_f64|isb|load16|load32|load64|load8|memcpy|memset|print|println|println_str|print_str|set_executable|signed_ge|signed_gt|signed_le|signed_lt|sqrt|sqrt_f32|sqrt_f64|store16|store32|store64|store8|str_eq|str_len|syscall_raw|time_ns|vload16|vload32|vload64|vload8|vstore16|vstore32|vstore64|vstore8|write|"
+    uint64 names = "|alloc|atomic_add|atomic_and|atomic_cas|atomic_load|atomic_or|atomic_store|atomic_sub|atomic_xor|bit_clear|bit_get|bit_insert|bit_range|bit_set|call_ptr|call_ptr_f64|dcache_flush|dealloc|dmb|dsb|exec_process|exec_process_argv|exit|f16_to_f32|f32_to_f16|f32_to_f64|f32_to_int|f64_to_f32|f64_to_int|file_close|file_open|file_read|file_size|file_write|fma_f64|fn_addr|get_arch_id|get_module_path|get_target_os|icache_invalidate|int_to_f32|int_to_f64|isb|load16|load32|load64|load8|memcpy|memset|print|println|println_str|print_str|set_executable|signed_ge|signed_gt|signed_le|signed_lt|sqrt|sqrt_f32|sqrt_f64|store16|store32|store64|store8|str_eq|str_len|syscall_raw|time_ns|vload16|vload32|vload64|vload8|vstore16|vstore32|vstore64|vstore8|write|"
     uint64 nl = str_len(names)
     uint64 i = 0
     while i + l + 1 < nl {
@@ -9922,7 +9922,12 @@ fn gen_expr_node(uint64 node) {
         }
 
         // call_ptr(fn_ptr, args...) — indirect call through function pointer
-        if is_extern_call == 0 && tok_matches(wct, "call_ptr", 8) != 0 {
+        // call_ptr_f64(fn_ptr, args...) — the same call; the callee returns
+        // f64, which a legacy function leaves in xmm0 (a direct call reads it
+        // there too: expr_is_float from fn_ret_float_lookup). It used to be
+        // "undefined function" here (#672).
+        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || tok_matches(wct, "call_ptr_f64", 12) != 0) {
+            uint64 cp_is_f64 = tok_matches(wct, "call_ptr_f64", 12)
             rax_invalidate()
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
@@ -10348,6 +10353,10 @@ fn gen_expr_node(uint64 node) {
                 // add rsp, cp_stack_bytes
                 uw_sp_site_set("L2"); emit_x64_rsp_adj(0xC4, cp_stack_bytes)
             }
+            // The result's kind is the call's, not the last argument's:
+            // evaluating the arguments left expr_is_float set by the last
+            // one, so `call_ptr(fl, 9.5) + 1` added in xmm0 (#673).
+            expr_is_float = cp_is_f64
             return
         }
 

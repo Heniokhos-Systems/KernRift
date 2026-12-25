@@ -2169,8 +2169,8 @@ signed_le(a, b)    signed_ge(a, b)
 | Function | Description |
 |---|---|
 | `fn_addr("name")` | Get the address of a named function. **The name is a string literal**, resolved at link time — `fn_addr(name)` with a bare identifier is refused, because the resolver strips the quotes it expects and would otherwise look up a name two characters shorter than the one you wrote. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. |
-| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`. The result comes back in the float return register, which `call_ptr` does not read. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. **Current 32-bit behaviour (arm32, x86, riscv32, xtensa; see #657/#671, which will replace this):** the result is the low 32 bits of what the target returns, so a target returning `uint64`/`int64` loses its high half (0x100000005 comes back as 5; on a 64-bit target the whole value comes back). An argument takes the width of its static type, not of the target's parameter: a `uint64`/`int64` variable or expression takes two slots, a `uint32`/`int32` one, and an integer literal takes two slots only when its value does not fit in 32 bits. So `call_ptr(p, 7)` to a `uint64` parameter fills one slot, the target reads garbage in the high half, and every later argument is read from the wrong slot; pass a `uint64` variable instead. On arm32 a two-slot argument starts at an even slot. |
+| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`: the result is an `f64`, so arithmetic and comparisons on it are float operations. KernRift returns an `f64` as its bit pattern in the integer return register (`rax`, `x0`), or the register pair on a 32-bit target (`r0:r1` on arm32, `edx:eax` on x86, `a0:a1` on riscv32), and that is what `call_ptr_f64` reads; under `--legacy` (x86_64, arm64), where a function returns an `f64` in `xmm0`/`d0`, it reads that. A C function returns `double` in `xmm0` on x86_64 and in `st(0)` on x86, so on those two `call_ptr_f64` into C code (other than with `--legacy` on x86_64) reads the wrong register; arm64, arm32 (soft-float) and riscv32 (ilp32) match C. Refused on xtensa, which has no `f64`. |
 
 Example — passing a comparator to a generic sort-ish loop:
 
@@ -3172,7 +3172,7 @@ paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
 (`src/main.kr:5551`–`5557`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+`uint64[64]` (`src/ir.kr:3745`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
 legacy backend — every argument arrives (measured on this tree). Calling a
 boot service from KernRift code is still not shown working here.

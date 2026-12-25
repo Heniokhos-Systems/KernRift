@@ -3679,7 +3679,10 @@ fn gen_expr_a64_node(uint64 node) {
         }
 
         // call_ptr(fn_ptr, args...) — indirect call through function pointer
-        if is_extern_call == 0 && tok_matches(wct, "call_ptr", 8) != 0 {
+        // call_ptr_f64: the same call; a legacy f64 function returns in d0,
+        // where a direct call reads it too (#672: it was "undefined function").
+        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || tok_matches(wct, "call_ptr_f64", 12) != 0) {
+            uint64 cp_is_f64 = tok_matches(wct, "call_ptr_f64", 12)
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
 
@@ -3740,6 +3743,9 @@ fn gen_expr_a64_node(uint64 node) {
             if cpa_special != 0 {
                 a64_cp_tok = ast_data1(node)
                 a64_call_ptr_aapcs(ptr_slot, arg_slots_base, arg_count, cpa_fk, cpa_sf)
+                // The result's kind is the call's, not the last argument's
+                // (#673): see the plain exit below.
+                expr_is_float_a64 = cp_is_f64
                 return
             }
 
@@ -3785,6 +3791,10 @@ fn gen_expr_a64_node(uint64 node) {
                 uint64 cp_add_insn = 0x91000000 | (cp_cleanup << 10) | (31 << 5) | 31
                 uw_sp_site_set("G4"); emit_a64_sp_word(cp_add_insn)
             }
+            // The result's kind is the call's: evaluating the arguments left
+            // expr_is_float_a64 set by the last one, so `call_ptr(fl, 9.5) + 1`
+            // was computed in d0 (#673).
+            expr_is_float_a64 = cp_is_f64
             return
         }
 

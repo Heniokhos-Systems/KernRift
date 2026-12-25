@@ -3717,21 +3717,26 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             return dest
         }
 
-        // call_ptr(fn_ptr, args...)      — indirect call, int return (rax)
-        // call_ptr_f64(fn_ptr, args...)   — indirect call, f64 return (xmm0)
+        // call_ptr(fn_ptr, args...)      — indirect call, integer result
+        // call_ptr_f64(fn_ptr, args...)   — indirect call, f64 result
         //
-        // The SysV ABI returns floats in xmm0, ints in rax; plain
-        // `call_ptr` copies rax into the dest vreg, which silently
-        // loses the float bits for f64-returning callees. The
-        // `_f64` variant emits `movq dst, xmm0` after the call so
-        // the f64 bit pattern lands in the GPR the dest vreg
-        // occupies. Use it any time the callee was declared
-        // `-> f64`; otherwise prefer the plain `call_ptr`.
+        // Both read the INTEGER return register (rax / x0): this tree
+        // returns an f64 as its bit pattern there, not in xmm0 (see the
+        // NO f64 FLAG note at the IR_CALL_IND below). `_f64` tags the
+        // result as f64, so arithmetic on it is float arithmetic, and on
+        // arm32/x86/riscv32 reads the 64-bit pair. Use it any time the
+        // callee was declared `-> f64`; otherwise the plain `call_ptr`.
         uint64 is_call_ptr = 0
         uint64 is_call_ptr_f64 = 0
         if skip_builtin == 0 && tok_matches(wct, "call_ptr", 8) != 0 { is_call_ptr = 1 }
         if skip_builtin == 0 && tok_matches(wct, "call_ptr_f64", 12) != 0 { is_call_ptr_f64 = 1 }
         if is_call_ptr != 0 || is_call_ptr_f64 != 0 {
+            // #674: xtensa has no f64 (type_check.kr refuses the type), but
+            // call_ptr_f64 never names it, so it compiled there silently and
+            // handed back the low word of whatever the callee returned.
+            if is_call_ptr_f64 != 0 && target_arch == 3 {
+                diag_fatal_at(wct, "call_ptr_f64 is not supported on xtensa: it has no f64 (f16/f64 not supported on xtensa; use f32)")
+            }
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
             // First arg is the function pointer
@@ -3889,10 +3894,9 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 cp_fi = cp_fi + 1
             }
             uint64 dest = ir_new_vreg()
-            // imm=1 on IR_CALL_IND tells the x86 emitter to do
-            // `movq dst, xmm0` instead of `mov dst, rax` after
-            // the call. Also tag the dest vreg as f64 so BinOp
-            // lowering picks FMUL/FADD downstream.
+            // Tag the dest vreg as f64 so BinOp lowering picks FMUL/FADD
+            // downstream (see the NO f64 FLAG note below: the result is in
+            // the integer return register).
             uint64 f64_ret_flag = 0
             if is_call_ptr_f64 != 0 {
                 f64_ret_flag = 1
@@ -3913,6 +3917,19 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // below, which is what makes downstream BinOp lowering pick
             // FMUL/FADD -- but the emitter needs nothing from it.
             ir_emit(IR_CALL_IND, dest, ptr_v, 0, cp_slot, ir_current_bb)
+            // An f64 is 64 bits wide on arm32, x86 and riscv32 and comes back
+            // in the r0:r1 / edx:eax / a0:a1 pair, as from a direct call
+            // (ret2; ir_cur_fn_ret_i64 counts tk 96 there). dest is already
+            // 64-bit there (ir_vreg_fkind_set(dest, 1) above tags it), but
+            // nothing wrote its high half, so the legalizer read a vreg no
+            // instruction defines: call_ptr_f64(half, 9.0) was 0.0. Read it
+            // from the second return register, as the direct call's 64-bit
+            // return does below. Plain call_ptr is not widened: it cannot
+            // know its callee returns 64 bits (#657, #671).
+            if is_call_ptr_f64 != 0 && (target_arch == 2 || target_arch == 4 || target_arch == 5) {
+                uint64 cpf_hi = ir_i64_hi(dest)
+                ir_emit(IR_EXTRACT_RDX, cpf_hi, 0, 0, 0, ir_current_bb)
+            }
             return dest
         }
 

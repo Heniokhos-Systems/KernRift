@@ -339,7 +339,34 @@ x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows 
 fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
 wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
 
+**`call_ptr_f64` works on every backend (#672, #673, #674).** On arm32, x86 and riscv32 an `f64` comes back in the
+`r0:r1` / `edx:eax` / `a0:a1` pair, as from a direct call, but `call_ptr_f64` read only the low register and took the
+high half from a register nothing wrote: `call_ptr_f64(fn_addr("half"), 9.0)` was 0.0 on all three. It now reads the
+pair. Under `--legacy` on x86_64 and arm64 `call_ptr_f64` was `undefined function` (#672); it is the same call as
+`call_ptr`, with the result in `xmm0`/`d0` and flagged as a float, like a direct call to an `f64` function, and the
+Windows pre-scan lists it. On xtensa, which has no `f64`, it compiled and returned the low word; it is now refused
+at the call (#674). And under `--legacy` a plain `call_ptr` took its result's kind from its LAST argument (#673):
+with a float last argument the integer result was read as a float, so `call_ptr(fl, 9.5) + 1` was 4194761 on x86_64
+and 1 on arm64 (10 on the IR backend), and `call_ptr(two, 3, 2.5) * 2` and `/ 5` were wrong the same way. The
+`call_ptr_f64` entry in LANGUAGE.md said the result comes back in the float return register; it is the bit pattern
+in the integer return register (the pair on 32-bit), `xmm0`/`d0` under `--legacy`, with the C-callee caveat (x86_64
+`xmm0`, x86 `st(0)`). LANGUAGE.md now also states what plain `call_ptr` does on a 32-bit target today -- the result
+is the low 32 bits, and an argument takes its static type's width (a literal two slots only when it does not fit in
+32 bits) -- pending #657/#671. Plain `call_ptr`'s bytes do not change except under `--legacy` after a float last
+argument. Five new suite rows (5649 tests): `call_ptr_f64_32bit` (arm32, x86, riscv32, IR and `--legacy`, which
+`cmp` equal), `call_ptr_f64_legacy` and `call_ptr_legacy_float_arg_int_result` (x86_64 and arm64, IR and
+`--legacy`, the bare result in arithmetic, compares and as an argument; Windows x86_64 IR and `--legacy` under Wine;
+win-arm64 `--legacy` builds), `call_ptr_f64_xtensa_refused` and `builtin_shadow_call_ptr` (both names refused
+unannotated; `@builtin_override` wins on six legs). `tests/32bit_differential_parity.sh` gains `diff_08_call_ptr_f64`
+against the x86_64 oracle at -O1, --O0 and --no-coalesce.
+
 ### Tests / infrastructure
+
+**`no_grep_q_under_pipefail` ignores `set --` and `set -` argument lists (#669).** The scanner took any `set` line
+that mentions pipefail as turning it on, so `set -- bash -eo pipefail "$1"`, which only sets the positional
+parameters, made every later `| grep -q` a hit; and with pipefail on, `set -- +o pipefail` turned it off. From the
+first `--` or `-` word after the `set` that is a command, the words are now ignored. New fixture cases: five that
+must not be reported and three that must (one of them a `set` inside an `echo` argument, before the real one).
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
 with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.

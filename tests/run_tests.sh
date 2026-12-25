@@ -25713,8 +25713,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5118 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5127, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -34893,6 +34893,33 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_shadow_$$.kr $SUITE_TMP/krc_shadow_$$
+# 3. call_ptr and call_ptr_f64 (no row had either): an unannotated definition
+#    of either name is refused, and with @builtin_override the user body wins
+#    (exit 42) on x86_64 and arm64 x IR and --legacy and on arm32. Guards the
+#    legacy call_ptr_f64 dispatch (#672), which must keep the override gate.
+TOTAL=$((TOTAL + 1)); BSC_WHY=""; BSC_D=$(mktemp -d "$SUITE_TMP/bsc.XXXXXX"); bsc_q=arm; BSC_ARM="$(qemu_bin $bsc_q || true)"
+for bsc_n in call_ptr call_ptr_f64; do
+    printf 'fn %s(u64 p, u64 a) -> u64 { return 0 }\nfn main() { exit(0) }\n' $bsc_n > "$BSC_D/s.kr"
+    if krc_raw --arch=x86_64 "$BSC_D/s.kr" -o "$BSC_D/s" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n: an unannotated definition compiled]"
+    elif ! grep -q "shadows a built-in" "$BSC_D/err"; then BSC_WHY="$BSC_WHY [$bsc_n: wrong error: $(head -1 "$BSC_D/err" | cut -c1-100)]"; fi
+    printf '@builtin_override\nfn %s(u64 p, u64 a) -> u64 {\n    u64 acc = 0\n    u64 i = 0\n    while i < 3 { acc = acc + 1 i = i + 1 }\n    return acc + 39\n}\nfn tgt(u64 a) -> u64 { return 1 }\nfn main() {\n    u64 r = %s(fn_addr("tgt"), 5)\n    if r == 42 { exit(42) }\n    exit(1)\n}\n' $bsc_n $bsc_n > "$BSC_D/o.kr"
+    for bsc_l in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy" "arm32:" "arm32:--legacy"; do
+        bsc_a=${bsc_l%%:*}; bsc_f=${bsc_l#*:}
+        case $bsc_a in
+            arm32) [ -n "$BSC_ARM" ] || { BSC_NR="$BSC_NR arm32"; continue; }; bsc_r=$BSC_ARM ;;
+            *) arch_runner $bsc_a || { BSC_NR="$BSC_NR $bsc_a"; continue; }; bsc_r=$ARCH_RUNNER ;;
+        esac
+        rm -f "$BSC_D/o"
+        # shellcheck disable=SC2086
+        if ! krc_raw --arch=$bsc_a $bsc_f "$BSC_D/o.kr" -o "$BSC_D/o" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n $bsc_a $bsc_f: build failed]"; continue; fi
+        chmod +x "$BSC_D/o"; timeout -k 5 "$RUN_TEST_TIMEOUT" $bsc_r "$BSC_D/o" > /dev/null 2>&1; bsc_rc=$?
+        [ "$bsc_rc" = 42 ] || BSC_WHY="$BSC_WHY [$bsc_n $bsc_a ${bsc_f:-IR}: exit $bsc_rc, the built-in won]"
+    done
+done
+if [ -z "$BSC_WHY" ] && [ -n "${BSC_NR:-}" ]; then skip_row builtin_shadow_call_ptr "no runner for:$BSC_NR"
+elif [ -z "$BSC_WHY" ]; then PASS=$((PASS + 1)); echo "  builtin_shadow_call_ptr: PASS (both names refused; @builtin_override wins on 6 legs each)"
+else FAIL=$((FAIL + 1)); echo "FAIL: builtin_shadow_call_ptr$BSC_WHY"; fi
+BSC_NR=""; rm -rf "$BSC_D"
 
 # 3. Same, legacy backend (separate dispatch chain in codegen.kr).
 TOTAL=$((TOTAL + 1))
@@ -36925,6 +36952,154 @@ else
     echo "FAIL: call_ptr_f64_oracle_can_fail (control should compile)"; FAIL=$((FAIL + 1))
 fi
 rm -f "$CPF_SRC" "$CPFN_SRC" "$CPF_BIN"
+
+# --- call_ptr_f64 on every backend; call_ptr's result kind under --legacy ----
+#
+# call_ptr_f64_32bit: on arm32, x86 and riscv32 an f64 is 64 bits wide and
+# comes back in the r0:r1 / edx:eax / a0:a1 pair, exactly as from a direct
+# call (ret2). The call_ptr_f64 lowering read only the low register and took
+# the high half from a vreg nothing wrote, so every result was garbage (0.0
+# for half(9.0)). --legacy is the same compile on these three (IR-only
+# backends), checked by cmp. call_ptr_f64_legacy (#672): the builtin was
+# "undefined function" under --legacy on x86_64 and arm64; legacy keeps a
+# float result in xmm0/d0 and flags it, so the bare call is used in `*`, `>`
+# and as an argument, not only through an f64 variable. Windows x86_64 IR
+# and --legacy run under Wine; win-arm64 --legacy builds.
+# call_ptr_legacy_float_arg_int_result (#673): legacy left the float flag of
+# call_ptr's LAST argument standing, so an integer result read as a float
+# (`call_ptr(fl, 9.5) + 1` was 4194761 on x86_64 and 1 on arm64).
+# call_ptr_f64_xtensa_refused (#674): xtensa has no f64, and call_ptr_f64
+# compiled there silently. Every program's exit code is a bitmask of the
+# checks that failed; 0 is a pass (bit 8: the bare result as an argument of a
+# direct call and of call_ptr_f64, and returned from an f64 function). The integer parameters are u32: through
+# call_ptr a small literal takes one argument slot on a 32-bit target, so a
+# u64 parameter would read the next argument's slot (#671, open).
+CPW_D=$(mktemp -d "$SUITE_TMP/cpw.XXXXXX")
+cat > "$CPW_D/f64.kr" <<'KREOF'
+fn c0() -> f64 { return 7.5 }
+fn half(f64 x) -> f64 { return x * 0.5 }
+fn mixf(u32 n, f64 a) -> f64 { return int_to_f64(n) + a }
+fn many(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h, u32 i, f64 x) -> f64 {
+    return int_to_f64(a + b + c + d + e + f + g + h + i) + x
+}
+fn twice(f64 x) -> f64 { return x + x }
+fn via(u64 p) -> f64 { return call_ptr_f64(p, 9.0) }
+fn main() {
+    u64 bad = 0
+    u64 ph = fn_addr("half")
+    f64 v = call_ptr_f64(ph, 9.0)
+    if v != half(9.0) { bad = bad | 1 }
+    if call_ptr_f64(ph, 9.0) * 2.0 != 9.0 { bad = bad | 2 }
+    u64 gt = 0
+    if call_ptr_f64(ph, 9.0) > 4.25 { gt = 1 }
+    if gt == 0 { bad = bad | 4 }
+    if twice(call_ptr_f64(ph, 9.0)) != 9.0 { bad = bad | 8 }
+    if call_ptr_f64(ph, call_ptr_f64(ph, 18.0)) != 4.5 { bad = bad | 8 }
+    if via(ph) != 4.5 { bad = bad | 8 }
+    if call_ptr_f64(fn_addr("mixf"), 10, 1.5) != 11.5 { bad = bad | 16 }
+    if call_ptr_f64(fn_addr("c0")) != c0() { bad = bad | 32 }
+    if call_ptr_f64(fn_addr("many"), 1, 2, 3, 4, 5, 6, 7, 8, 9, 0.5) != 45.5 { bad = bad | 64 }
+    f64 acc = 0.0
+    u64 i = 0
+    while i < 20 {
+        acc = acc + call_ptr_f64(ph, 3.0)
+        i = i + 1
+    }
+    if acc != 30.0 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+cat > "$CPW_D/k673.kr" <<'KREOF'
+fn fl(f64 x) -> u64 { return f64_to_int(x) }
+fn two(u64 a, f64 x) -> u64 { return a + f64_to_int(x) }
+fn idu(u64 x) -> u64 { return x }
+fn main() {
+    u64 bad = 0
+    u64 pf = fn_addr("fl")
+    u64 pt = fn_addr("two")
+    if call_ptr(pf, 9.5) + 1 != 10 { bad = bad | 1 }
+    if call_ptr(pt, 3, 2.5) * 2 != 10 { bad = bad | 2 }
+    if call_ptr(pt, 3, 2.5) / 5 != 1 { bad = bad | 4 }
+    if call_ptr(pf, 9.5) < 8 { bad = bad | 8 }
+    if idu(call_ptr(pf, 9.5)) != 9 { bad = bad | 16 }
+    u64 b = call_ptr(pt, 3, 2.5) * 2
+    if b != 10 { bad = bad | 32 }
+    u64 c = call_ptr(pt, 3, 2.5) / 5
+    if c != 1 { bad = bad | 64 }
+    u64 d = call_ptr(pf, 9.5) + 1
+    if d != 10 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+printf 'fn main() {\n    u32 p = 0\n    u32 r = call_ptr_f64(p)\n    store32(0x3FFB0000, r)\n}\n' > "$CPW_D/xt.kr"
+cpw_q=arm; CPW_ARM="$(qemu_bin $cpw_q || true)"; cpw_q=i386; CPW_I386="$(qemu_bin $cpw_q || true)"   # a variable argument: not a tool the README gate waits for (rc_tools)
+# cpw_leg NAME ARCH RUNNER SRC FLAGS...: build, run, append " [NAME: why]" to CPW_WHY unless it exits 0.
+cpw_leg() {
+    local n=$1 a=$2 r=$3 s=$4 rc t0; shift 4
+    rm -f "$CPW_D/b"
+    if ! krc_raw --arch=$a "$@" "$CPW_D/$s.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1 || [ ! -s "$CPW_D/b" ]; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    chmod +x "$CPW_D/b"; t0=$SECONDS; timeout -k 5 "$RUN_TEST_TIMEOUT" $r "$CPW_D/b" > /dev/null 2>&1; rc=$?
+    if rb_timed_out "$rc" "$t0"; then CPW_WHY="$CPW_WHY [$n: TIMEOUT]"
+    elif [ "$rc" != 0 ]; then CPW_WHY="$CPW_WHY [$n: bitmask $rc]"; fi
+}
+cpw_row() {   # ROW TEXT: PASS or FAIL on CPW_WHY
+    if [ -z "$CPW_WHY" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($2)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$CPW_WHY"; fi
+}
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+if [ -z "$CPW_ARM" ] || [ -z "$ARCH_QEMU_RV32" ] || { [ -z "$CPW_I386" ] && [ "$(uname -m)" != x86_64 ]; }; then
+    skip_row call_ptr_f64_32bit "needs qemu-arm, qemu-riscv32 and qemu-i386 (or an x86_64 host)"
+else
+    for cpw_a in arm32 x86 riscv32; do
+        case $cpw_a in arm32) cpw_r=$CPW_ARM ;; x86) cpw_r=$CPW_I386 ;; riscv32) cpw_r="$ARCH_QEMU_RV32 -R 0x20000000" ;; esac
+        cpw_leg "$cpw_a IR" $cpw_a "$cpw_r" f64; cp "$CPW_D/b" "$CPW_D/b.ir" 2> /dev/null
+        cpw_leg "$cpw_a --legacy" $cpw_a "$cpw_r" f64 --legacy
+        cmp -s "$CPW_D/b" "$CPW_D/b.ir" || CPW_WHY="$CPW_WHY [$cpw_a: --legacy is not the IR compile]"
+    done
+    cpw_row call_ptr_f64_32bit "arm32, x86, riscv32 x IR and --legacy: bare result in * > and as an argument, mixed and 10 args, a loop"
+fi
+CPW_W=$(wine_path)
+[ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ] || wine_prefix_new CPW > /dev/null   # the group's Wine prefix (#535), outside any row timeout
+# cpw_win NAME SRC FLAGS...: the x86_64 PE under Wine; nothing when Wine is not there (the row says so)
+cpw_win() {
+    local n=$1 s=$2 rc; shift 2
+    if [ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ]; then CPW_NOWINE=1; return; fi
+    rm -f "$CPW_D/b.exe"
+    if ! krc_raw --arch=x86_64 --target=windows "$@" "$CPW_D/$s.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    WINEPREFIX="$(wine_prefix_cur CPW)" WINEDEBUG=-all timeout 60 "$CPW_W" "$CPW_D/b.exe" > /dev/null 2>&1; rc=$?
+    [ "$rc" = 0 ] || CPW_WHY="$CPW_WHY [$n: bitmask $rc]"
+}
+for cpw_s in f64:call_ptr_f64_legacy k673:call_ptr_legacy_float_arg_int_result; do
+    cpw_src=${cpw_s%%:*}; cpw_n=${cpw_s#*:}
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""; CPW_NOWINE=""
+    if ! arch_runner x86_64 || ! arch_runner arm64; then skip_row "$cpw_n" "$ARCH_NORUN"; continue; fi
+    for cpw_a in x86_64 arm64; do
+        arch_runner $cpw_a
+        cpw_leg "$cpw_a IR" $cpw_a "$ARCH_RUNNER" $cpw_src
+        cpw_leg "$cpw_a --legacy" $cpw_a "$ARCH_RUNNER" $cpw_src --legacy
+    done
+    cpw_win "windows x86_64 IR" $cpw_src
+    cpw_win "windows x86_64 --legacy" $cpw_src --legacy
+    krc_raw --arch=arm64 --target=windows --legacy "$CPW_D/$cpw_src.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1 || CPW_WHY="$CPW_WHY [win-arm64 --legacy: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"
+    if [ -n "$CPW_NOWINE" ] && [ -z "$CPW_WHY" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ]; then CPW_WHY=" [the Windows x86_64 legs did not run: no usable Wine]"; fi
+    cpw_wt=" + Windows x86_64 IR and --legacy under Wine"; [ -z "$CPW_NOWINE" ] || cpw_wt=" (Windows legs not run: no usable Wine)"
+    cpw_row "$cpw_n" "x86_64 and arm64 x IR and --legacy$cpw_wt; win-arm64 --legacy builds"
+done
+wine_prefix_done CPW
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+for cpw_f in --freestanding "--freestanding --target=esp32" "--freestanding --legacy"; do
+    rm -f "$CPW_D/b"
+    # shellcheck disable=SC2086
+    if krc_raw --arch=xtensa $cpw_f "$CPW_D/xt.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1; then CPW_WHY="$CPW_WHY [$cpw_f: compiled]"
+    elif ! grep -q "xt.kr:3:.*call_ptr_f64.*xtensa" "$CPW_D/err"; then CPW_WHY="$CPW_WHY [$cpw_f: wrong refusal: $(head -1 "$CPW_D/err" | cut -c1-120)]"
+    elif [ -e "$CPW_D/b" ]; then CPW_WHY="$CPW_WHY [$cpw_f: refused but left an output file]"; fi
+done
+cpw_row call_ptr_f64_xtensa_refused "--freestanding, --target=esp32 and --freestanding --legacy refuse it at xt.kr:3"
+rm -rf "$CPW_D"
 
 echo ""
 echo "--- float literal return kinds ---"
