@@ -1900,9 +1900,9 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // ----- IR_CALL_IND (87): callx0 <reg> — indirect through a pointer ----
     // Mirror of ir_riscv.kr:2025 (jalr through a vreg). fn-pointer vreg in
     // src1, result in a2. callx0 reads the target register before writing a0
-    // (return addr), so the pointer may live in the a8 scratch. imm==1 flags
-    // an f64 return on other arches; floats are rejected on xtensa by sema,
-    // so no special case is needed. (Function pointers are materialized via
+    // (return addr), so the pointer may live in the a8 scratch. The result is
+    // always one integer word: call_ptr_f64 is refused for xtensa in ir.kr
+    // (#674), so no f64 pair is read here. (Function pointers are materialized via
     // IR_FN_ADDR, a pool address-literal — a later task — this form just
     // consumes whatever vreg produced the target address.)
     if op == 87 {

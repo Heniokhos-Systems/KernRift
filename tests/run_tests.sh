@@ -36963,8 +36963,9 @@ rm -f "$CPF_SRC" "$CPFN_SRC" "$CPF_BIN"
 # backends), checked by cmp. call_ptr_f64_legacy (#672): the builtin was
 # "undefined function" under --legacy on x86_64 and arm64; legacy keeps a
 # float result in xmm0/d0 and flags it, so the bare call is used in `*`, `>`
-# and as an argument, not only through an f64 variable. Windows x86_64 IR
-# and --legacy run under Wine; win-arm64 --legacy builds.
+# and as an argument, not only through an f64 variable; win-arm64 --legacy
+# builds. The Windows x86_64 IR and --legacy legs of this row and the next are
+# rows of their own (*_windows_wine), run under Wine or natively.
 # call_ptr_legacy_float_arg_int_result (#673): legacy left the float flag of
 # call_ptr's LAST argument standing, so an integer result read as a float
 # (`call_ptr(fl, 9.5) + 1` was 4194761 on x86_64 and 1 on arm64).
@@ -37062,10 +37063,9 @@ else
 fi
 CPW_W=$(wine_path)
 [ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ] || wine_prefix_new CPW > /dev/null   # the group's Wine prefix (#535), outside any row timeout
-# cpw_win NAME SRC FLAGS...: the x86_64 PE under Wine; nothing when Wine is not there (the row says so)
-cpw_win() {
+# cpw_pe NAME SRC FLAGS...: the x86_64 PE under Wine (or the native harness KR_WINE names)
+cpw_pe() {
     local n=$1 s=$2 rc; shift 2
-    if [ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ]; then CPW_NOWINE=1; return; fi
     rm -f "$CPW_D/b.exe"
     if ! krc_raw --arch=x86_64 --target=windows "$@" "$CPW_D/$s.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1; then
         CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
@@ -37073,21 +37073,27 @@ cpw_win() {
     WINEPREFIX="$(wine_prefix_cur CPW)" WINEDEBUG=-all timeout 60 "$CPW_W" "$CPW_D/b.exe" > /dev/null 2>&1; rc=$?
     [ "$rc" = 0 ] || CPW_WHY="$CPW_WHY [$n: bitmask $rc]"
 }
-for cpw_s in f64:call_ptr_f64_legacy k673:call_ptr_legacy_float_arg_int_result; do
-    cpw_src=${cpw_s%%:*}; cpw_n=${cpw_s#*:}
-    TOTAL=$((TOTAL + 1)); CPW_WHY=""; CPW_NOWINE=""
-    if ! arch_runner x86_64 || ! arch_runner arm64; then skip_row "$cpw_n" "$ARCH_NORUN"; continue; fi
-    for cpw_a in x86_64 arm64; do
-        arch_runner $cpw_a
-        cpw_leg "$cpw_a IR" $cpw_a "$ARCH_RUNNER" $cpw_src
-        cpw_leg "$cpw_a --legacy" $cpw_a "$ARCH_RUNNER" $cpw_src --legacy
-    done
-    cpw_win "windows x86_64 IR" $cpw_src
-    cpw_win "windows x86_64 --legacy" $cpw_src --legacy
-    krc_raw --arch=arm64 --target=windows --legacy "$CPW_D/$cpw_src.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1 || CPW_WHY="$CPW_WHY [win-arm64 --legacy: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"
-    if [ -n "$CPW_NOWINE" ] && [ -z "$CPW_WHY" ] && [ "${REQUIRE_FULL_RUN:-0}" = 1 ]; then CPW_WHY=" [the Windows x86_64 legs did not run: no usable Wine]"; fi
-    cpw_wt=" + Windows x86_64 IR and --legacy under Wine"; [ -z "$CPW_NOWINE" ] || cpw_wt=" (Windows legs not run: no usable Wine)"
-    cpw_row "$cpw_n" "x86_64 and arm64 x IR and --legacy$cpw_wt; win-arm64 --legacy builds"
+# SRC:LINUX_ROW:WINDOWS_ROW -- the Windows legs are their own row, so the
+# native Windows run (tests/windows/native_corpus.lst) carries them.
+for cpw_s in f64:call_ptr_f64_legacy:call_ptr_f64_legacy_windows_wine k673:call_ptr_legacy_float_arg_int_result:call_ptr_legacy_float_arg_int_result_windows_wine; do
+    cpw_src=${cpw_s%%:*}; cpw_n=${cpw_s#*:}; cpw_wn=${cpw_n#*:}; cpw_n=${cpw_n%%:*}
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if ! arch_runner x86_64 || ! arch_runner arm64; then skip_row "$cpw_n" "$ARCH_NORUN"
+    else
+        for cpw_a in x86_64 arm64; do
+            arch_runner $cpw_a
+            cpw_leg "$cpw_a IR" $cpw_a "$ARCH_RUNNER" $cpw_src
+            cpw_leg "$cpw_a --legacy" $cpw_a "$ARCH_RUNNER" $cpw_src --legacy
+        done
+        krc_raw --arch=arm64 --target=windows --legacy "$CPW_D/$cpw_src.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1 || CPW_WHY="$CPW_WHY [win-arm64 --legacy: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"
+        cpw_row "$cpw_n" "x86_64 and arm64 x IR and --legacy; win-arm64 --legacy builds"
+    fi
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if [ -z "$CPW_W" ]; then wine_na "$cpw_wn"; continue; fi
+    if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip "$cpw_wn"; continue; fi
+    cpw_pe "windows x86_64 IR" $cpw_src
+    cpw_pe "windows x86_64 --legacy" $cpw_src --legacy
+    cpw_row "$cpw_wn" "Windows x86_64 IR and --legacy"
 done
 wine_prefix_done CPW
 TOTAL=$((TOTAL + 1)); CPW_WHY=""
