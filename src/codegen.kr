@@ -5759,6 +5759,10 @@ fn cg_a64_builtin_area(uint64 t, uint64 argc) -> uint64 {
 // The 77 names gen_expr / gen_expr_a64 treat as builtins (unless an extern
 // fn or @builtin_override shadows them); anything else is a named call.
 fn cg_win_is_builtin(uint64 t) -> uint64 {
+    // The hidden #621 test builtin is one only under --test-darwin-ticks-to-ns;
+    // otherwise the name is an ordinary call (tests/helpers/win_builtin_set_check.py
+    // reads this gated form as a list entry).
+    if cg_test_darwin_ticks != 0 && tok_matches(t, "__kr_darwin_ticks_to_ns", 23) != 0 { return 1 }
     uint64 s = cg_source + tok_text_start(t)
     uint64 l = tok_text_len(t)
     uint64 names = "|alloc|atomic_add|atomic_and|atomic_cas|atomic_load|atomic_or|atomic_store|atomic_sub|atomic_xor|bit_clear|bit_get|bit_insert|bit_range|bit_set|call_ptr|dcache_flush|dealloc|dmb|dsb|exec_process|exec_process_argv|exit|f16_to_f32|f32_to_f16|f32_to_f64|f32_to_int|f64_to_f32|f64_to_int|file_close|file_open|file_read|file_size|file_write|fma_f64|fn_addr|get_arch_id|get_module_path|get_target_os|icache_invalidate|int_to_f32|int_to_f64|isb|load16|load32|load64|load8|memcpy|memset|print|println|println_str|print_str|set_executable|signed_ge|signed_gt|signed_le|signed_lt|sqrt|sqrt_f32|sqrt_f64|store16|store32|store64|store8|str_eq|str_len|syscall_raw|time_ns|vload16|vload32|vload64|vload8|vstore16|vstore32|vstore64|vstore8|write|"

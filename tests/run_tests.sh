@@ -15783,7 +15783,9 @@ elif [ "$gk_doc" != "$gk_real" ]; then
 fi
 gb_doc=$(awk '/^## Reserved \/ built-in/{f=1} f&&/^```/{n++; if(n==2) exit; next} f&&n==1' "$DIR/../docs/GRAMMAR.md" \
          | tr ' ' '\n' | grep -vE '^$' | sort -u)
-gb_real=$(awk '/^fn is_builtin\(/{f=1} f{print} f&&/^}/{exit}' "$DIR/../src/analysis.kr" \
+# A line gated by a cg_test_* flag is a hidden test-only builtin (#621's
+# __kr_darwin_ticks_to_ns, --test-darwin-ticks-to-ns): not part of the language.
+gb_real=$(awk '/^fn is_builtin\(/{f=1} f{print} f&&/^}/{exit}' "$DIR/../src/analysis.kr" | grep -v 'cg_test_' \
           | grep -oE 'sema_tok_matches\(tok_idx, "[a-z0-9_]+"' | sed 's/.*"\(.*\)"/\1/' | sort -u)
 if [ -z "$gb_doc" ] || [ -z "$gb_real" ]; then
     gram_err="$gram_err could-not-extract-builtins"
@@ -32868,7 +32870,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9486) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9490) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -48304,15 +48306,18 @@ for ME_V in "x86_64 ir" "x86_64 legacy" "arm64 ir" "arm64 legacy" "x86_64 obj" "
     read -r ME_A ME_B <<< "$ME_V"; ME_W=""; ME_S=""
     ME_F=--emit=macho; [ $ME_B = legacy ] && ME_F="--legacy --emit=macho"; [ $ME_B = obj ] && ME_F="--target=macos -c"
     if [ -z "$ME_NA" ]; then
-        for ME_P in "calls 31" "traps 5 --debug"; do
-            read -r ME_P ME_N ME_D2 <<< "$ME_P"
+        # calls.kr's time_ns also makes a Mach trap (#621: trap 89), which must
+        # stay raw: mach >= 1 there, mach_fixed = 0 everywhere.
+        for ME_P in "calls 31 1" "traps 5 0 --debug"; do
+            read -r ME_P ME_N ME_M ME_D2 <<< "$ME_P"
             me_scan $ME_P --arch=$ME_A $ME_F $ME_D2
-            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -ge $ME_N ]; then
-                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}"
-            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N;"; fi
+            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\ mach=([0-9]+)\ mach_fixed=0\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] \
+                && [ "${BASH_REMATCH[1]}" -ge $ME_N ] && [ "${BASH_REMATCH[3]}" -ge $ME_M ]; then
+                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}+${BASH_REMATCH[3]} raw Mach"
+            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N, mach >= $ME_M, mach_fixed=0;"; fi
         done
     fi
-    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every trap is followed by its fixup:$ME_S"
+    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every BSD trap is followed by its fixup, no Mach trap is:$ME_S"
 done
 
 # alloc tests the carry itself. The fixup comes first and must leave it alone:

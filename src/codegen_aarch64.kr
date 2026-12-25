@@ -501,13 +501,15 @@ fn emit_a64_cset(uint64 rd, uint64 cond) {
 // under --target=none. That is INTENTIONAL and matches x86/riscv32/xtensa --
 // see emit_x86_syscall_insn (codegen.kr) for the full rationale. Inline asm is
 // the one path that bypasses every one of these guards, on purpose.
+// what == 0 (a Mach trap, #621) stays raw, as in emit_x86_syscall_insn: a
+// Mach trap returns a kern_return_t with no carry convention, so no cneg.
 fn emit_a64_svc_word(uint64 word, uint64 what) {
-    if target_os == 4 {
+    if target_os == 4 && what != 0 {
         uint64 a64svc = "SVC"
         bare_metal_trap_refused(a64svc, what)
     }
     emit_a64(word)
-    if target_os == 1 { emit_a64(0xDA803400) }              // cneg x0, x0, hs
+    if target_os == 1 && what != 0 { emit_a64(0xDA803400) } // cneg x0, x0, hs
 }
 
 // #621: macOS time_ns, shared by BOTH arm64 backends. Monotonic: the
@@ -556,11 +558,11 @@ fn emit_a64_darwin_fail_clears_mabs(uint64 off) {
 }
 
 // #621: a Mach trap on macOS arm64: x16 = -nr, svc #0x80. Mach traps return
-// a kern_return_t in x0 with no carry convention, so unlike emit_a64_svc_word
-// no #164 cneg follows.
+// a kern_return_t in x0 with no carry convention, so no #164 cneg follows
+// (emit_a64_svc_word with what == 0).
 fn emit_a64_mach_trap(uint64 nr) {
     emit_a64(0x92800010 | ((nr - 1) << 5))  // movn x16, #(nr - 1)  (x16 = -nr)
-    emit_a64(0xD4001001)                    // svc #0x80 (raw)
+    emit_a64_svc_word(0xD4001001, 0)        // svc #0x80 (raw: what == 0)
 }
 
 // #621: ticks -> ns with a register interface and no memory access (its
