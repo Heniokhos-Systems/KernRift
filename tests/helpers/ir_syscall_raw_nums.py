@@ -22,6 +22,8 @@ constant pass over it:
     call reads its high word;
   * the program starts at main and at every function a --src file takes the address of
     (fn_addr("NAME")); a dump without main starts at every function nothing calls;
+  * a builtin exit (`syscall #60` / `syscall #231`) ends the path: the IR does not mark exit()
+    noreturn, so a guard like `if !have_mmap() { exit(1) }` would otherwise fall through;
   * a syscall_raw site's number is the union over every evaluation that reaches it. A site nothing
     reaches is listed as `unreached` (its call was in an arm pruned for this target) and not judged.
 
@@ -57,6 +59,7 @@ import sys
 MASK = (1 << 64) - 1
 CAP = 64
 DEPTH = 12
+NORETURN = ('#60', '#231')                  # IR_SYSCALL exit and exit_group never return
 SMALL = 1000                                     # instructions: a return value worth computing
 WIDEN = 4                                        # joins into one block before a changing value goes unknown
 BIG = 2000                                       # instructions: evaluated once, unknown params
@@ -293,6 +296,8 @@ class Pass:
                 sites[k] = join(sites[k], val(rs[0]) if rs else UNK) if k in sites else (val(rs[0]) if rs else UNK)
                 args = {}
             elif op == 'syscall':
+                if rest.strip() in NORETURN:
+                    return [], 'none'                # exit / exit_group: the path ends here
                 args = {}
             elif op == 'ret':
                 return [], ((val(rs[0]) if rs else UNK), UNK)
@@ -490,6 +495,11 @@ def selftest():
             '    v3 = const 1\n    v4 = add v2, v3\n    v2 = copy v4\n    v5 = load v9, v0\n'
             '    br_cond v5, bb1, bb2\n  bb2:\n    v6 = syscall_raw v2, v0\n    ret_void\n')
     case('loop_goes_unknown', loop, 'x86_64', True, floor=0)
+    guard = ('function g:\n  bb0:\n    v1 = const 1\n    br_cond v1, bb1, bb2\n  bb1:\n'
+             '    v2 = const 1\n    arg v2 [0]\n    v3 = syscall #231\n    br bb2\n  bb2:\n'
+             '    v4 = const 999\n    v5 = syscall_raw v4, v0\n    ret_void\n')
+    case('exit_ends_the_path', guard, 'x86_64', False, floor=0)
+    case('no_exit_falls_through', guard.replace('#231', '#1'), 'x86_64', True, floor=0)
     stray = 'function dead:\n  bb0:\n    v1 = const 999\n    v2 = syscall_raw v1, v0\n    ret_void\n'
     case('uncalled_is_unreached', pick + main + stray, 'x86_64', False)      # its call was pruned
     case('fn_addr_is_a_start', pick + main + stray, 'x86_64', True, addressed={'dead'})

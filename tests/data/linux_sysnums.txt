@@ -62,11 +62,9 @@ getrandom        318   278     -     -  sys.kr                                  
 memfd_create     319   279     -     -  runner.kr                                 none
 execveat         322   281     -     -  runner.kr                                 none
 
-# 32-bit: the tutorial pager has no numbers there (nr_pick returns 0) and db_open refuses before
-# db_sync / db_close run; std/alloc.kr has no mprotect number there and alloc_guard_supported()
-# is 0, so no guard is installed.
-allow arm32,x86:db_close 0 pager.kr: db_open refuses on 32-bit targets first
-allow arm32,x86:db_sync 0 pager.kr: db_open refuses on 32-bit targets first
+# 32-bit: the tutorial pager has no numbers there (nr_pick returns 0); db_open refuses and main
+# exits before db_sync / db_close run, which the check sees (exit ends a path). std/alloc.kr has
+# no mprotect number there and alloc_guard_supported() is 0, so no guard is installed.
 allow arm32,x86:alloc_install_guard 0 std/alloc.kr: alloc_guard_supported() is 0 where alloc_mprotect_nr() is 0
 # Known wrong, each with its own fix:
 allow arm32,x86:time_now 228 #641: std/time.kr takes the x86_64 clock_gettime on hosted 32-bit; removed by the #619 fix
@@ -74,5 +72,5 @@ allow arm32,x86:time_sleep_ns 35 #641: std/time.kr takes the x86_64 nanosleep on
 
 floor x86_64 52
 floor arm64 52
-floor arm32 6
-floor x86 6
+floor arm32 4
+floor x86 4
