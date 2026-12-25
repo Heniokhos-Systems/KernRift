@@ -164,7 +164,7 @@ need legacy codegen for extern relocations"*.
 > `--emit=obj` unguarded by construction. This has caught the project twice:
 > the `--target=none` `time_ns` silent-constant-zero survived a whole audit
 > round for exactly this reason, and the fix was to move the refusal helper
-> out of `ir.kr` into `codegen.kr` (`src/codegen.kr:1059`–`1148`).
+> out of `ir.kr` into `codegen.kr` (`src/codegen.kr:1063`–`1152`).
 
 Also verified, and easy to assume wrongly: **`--target=` selects the ABI
 and, when no `--emit=` is given, the container** (C1, #233): `--arch=x86_64
@@ -260,7 +260,7 @@ grep -h "target_os == 0" src/ir.kr src/ir_aarch64.kr src/ir_riscv.kr \
 
 Four explicit Linux tests against 118 Windows tests is the whole story:
 Linux is not a case, it is the fall-through. The comment at
-`src/codegen.kr:792` makes the same point with the same counts (118 and 4,
+`src/codegen.kr:796` makes the same point with the same counts (118 and 4,
 by the command above).
 
 ### Consequences you must design around
@@ -699,14 +699,14 @@ See also the
 ### `IR_CALL` (50) carries a token index, resolved by text
 
 `imm` on an `IR_CALL` is the index of a token in the *source text*. At
-fixup time, `fn_lookup()` (`src/codegen.kr:4210`) walks the function table
-comparing with `tok_text_eq()` (`src/codegen.kr:1663`), which compares byte
+fixup time, `fn_lookup()` (`src/codegen.kr:4214`) walks the function table
+comparing with `tok_text_eq()` (`src/codegen.kr:1667`), which compares byte
 by byte through `cg_source`.
 
 **Consequence: a compiler-synthesised call to a name that has no token in the
 program's source is impossible.** There is no "make me a symbol" path. Any
 lowering that wants to call something must find a real token for it. This is
-why `builtin_override_tok_of()` (`src/codegen.kr:4315`) exists and returns
+why `builtin_override_tok_of()` (`src/codegen.kr:4319`) exists and returns
 the *definition's* token: the `--target=none` print rerouting needs a token
 to put in an `IR_CALL`, and the only one available is the one on the
 `@builtin_override fn write` declaration. Designs that assume otherwise have
@@ -900,7 +900,7 @@ DCE-able: it reads the image's own data by name and cannot fault.
   diagnostic that lands on line 6. Print the *whole* output before concluding
   the compiler did not diagnose something.)
 - **AST-level DCE seeds only `main` and `@export`** (`dce_scan`,
-  `src/codegen.kr:18236`). `_start` is not a seed, so freestanding riscv32 and
+  `src/codegen.kr:18366`). `_start` is not a seed, so freestanding riscv32 and
   xtensa (and `--emit=image`) entry points had to be added explicitly
   (`src/main.kr:4933`–`4948`).
 - **A provider reached only through override resolution gets pruned.** Under
@@ -908,7 +908,7 @@ DCE-able: it reads the image's own data by name and cannot fault.
   provider, and an f-string's buffer reroutes to the `alloc` provider — but
   neither reroute is a `Call` node in the AST, so the provider is dead to
   `dce_scan` and is pruned. Both needed explicit seeds
-  (`src/codegen.kr:18066`–`18086`). The seeds are deliberately *narrow* —
+  (`src/codegen.kr:18196`–`18216`). The seeds are deliberately *narrow* —
   gated on `target_os == 4`, on the callee really being one of the four print
   builtins, and on that name not itself being overridden — so that the test
   proving the seed is load-bearing cannot pass vacuously.
@@ -1424,8 +1424,8 @@ An asm statement lowers to an **asm window**: one `IR_ARG` (51) per `in()`
 with `imm` = register + 100 (`src1` the variable), the `IR_ASM_BLOCK` (96;
 `src1` = the AST node), and one `IR_COPY` (61) per `out()` with `src1` 0 and
 `imm` = register + 100 (`dest` the variable's new vreg). Every register in
-the window comes from `asm_reg_try` (`src/codegen.kr:5142`), after
-`asm_check_constraints` (`src/codegen.kr:5298`) has refused unknown names, the
+the window comes from `asm_reg_try` (`src/codegen.kr:5272`), after
+`asm_check_constraints` (`src/codegen.kr:5428`) has refused unknown names, the
 stack pointer, x86 `ebp` and arm32 `pc` (#550, #551) in all three lowerings.
 
 `ir_seed_asm_bans` (`src/ir.kr:8798`), the first thing `ir_graph_color` does
@@ -1553,7 +1553,7 @@ goes through exactly one emitter, and that emitter refuses.
 
 | Arch | Trap | Choke point | File:line |
 |---|---|---|---|
-| x86_64 | `SYSCALL` (`0F 05`) | `emit_x86_syscall_insn` | `src/codegen.kr:883` |
+| x86_64 | `SYSCALL` (`0F 05`) | `emit_x86_syscall_insn` | `src/codegen.kr:887` |
 | arm64 | `SVC` (`0xD4000001` / `0xD4001001`) | `emit_a64_svc_word` | `src/codegen_aarch64.kr:504` |
 | riscv32 | `ECALL` (`0x00000073`) | `rv_ecall` | `src/ir_riscv.kr:294` |
 | xtensa | `SIMCALL` | `xt_simcall` | `src/ir_xtensa.kr:287` |
@@ -1576,8 +1576,8 @@ Two deliberate carve-outs, both documented in source:
   `--target=none` is the flag most likely to mean real silicon.
 
 Builtin refusals live in `bare_metal_builtin_refused`
-(`src/codegen.kr:1079`), beside `bare_metal_trap_refused`
-(`src/codegen.kr:813`) — **in `codegen.kr`, not `ir.kr`**, precisely because
+(`src/codegen.kr:1083`), beside `bare_metal_trap_refused`
+(`src/codegen.kr:817`) — **in `codegen.kr`, not `ir.kr`**, precisely because
 `--legacy` / `--emit=obj` / `--emit=lkm` have their own builtin dispatch and
 never call `ir_lower_expr`. Refusals are placed *after*
 `builtin_override_lookup`, so `@builtin_override` still wins.

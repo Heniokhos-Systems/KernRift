@@ -3893,6 +3893,17 @@ The compiler emits relocations in the native format of each target:
 | Windows x64   | COFF    | `IMAGE_REL_AMD64_REL32`   |
 | Windows ARM64 | COFF    | `IMAGE_REL_ARM64_BRANCH26`|
 
+**Only the externs the object calls are in it.** Every relocatable output
+(`-c` / `--emit=obj` for ELF, Mach-O and COFF, the i686, arm32 and riscv32
+objects, and `--emit=lkm`) lists an `extern fn` as an undefined symbol only
+when a relocation names it -- a call in the program, or for `--emit=lkm` a call
+in a generated module body (`misc_register`/`misc_deregister`,
+`__pci_register_driver`/`pci_unregister_driver`). An extern that is declared
+but never called is left out (#649): `ld` and `lld` ignore one, but the kernel
+module loader resolves every undefined symbol of a `.ko` and refuses to load
+it over a name the kernel does not export, and `ld64` is not expected to
+accept one either.
+
 **Windows executables need no linker for the built-in import table.** On a
 Windows build that produces an executable (`--target=windows --emit=pe`, and
 the two Windows slices of a fat build), an `extern fn` whose name is one of the

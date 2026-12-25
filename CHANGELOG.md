@@ -141,6 +141,15 @@ order, whose `if` arms around it survive — the rule the IR prunes by (a litera
 that slice. A test of a variable, a ternary, or a `@builtin_override`'d `get_arch_id` is not a guard:
 both arms are still checked. A string no wanted slice keeps is not checked.
 
+**Relocatable outputs list only the externs they call (#649).** Every declared `extern fn` was
+written as a global undefined symbol by every relocatable writer -- ELF `--emit=obj` (x86_64, arm64,
+Android), `--emit=lkm`, Mach-O, COFF, and the i686, arm32 and riscv32 objects -- called or not. `ld`
+and `lld` ignore such a symbol, but the kernel module loader resolves every undefined symbol of a
+`.ko`, so a module that declared an extern it never called failed to load ("Unknown symbol"). Only
+externs a relocation names are written now (for `--emit=lkm` that includes the ones its generated
+misc-device and PCI-driver bodies call), with compact symbol indices; every other symbol is
+unchanged, and so is every relocation's target.
+
 ### Fixed — standard library
 
 **`thr_self` on Windows leaves the last error alone (#615).** It read the thread's handle through

@@ -68,6 +68,7 @@ fn emit_program_header_rv32(uint64 text_size) {
 // add the recording side (populating extern_call_sites) and can reuse
 // this writer unmodified.
 fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     // Save the generated code+data blob
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
@@ -125,9 +126,9 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     unsafe { *(sb0 as uint8) = nul }
 
     // Symtab: first entry is null (STN_UNDEF), then one per function,
-    // then one per extern function.
+    // then one per referenced extern function (#649).
     // Elf32_Sym = 16 bytes each
-    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 sym_count = 1 + fn_count + ext_ref_count
     if static_rel_n > 0 { sym_count = sym_count + 1 + static_rel_n }
     if static_rel_n > 0 && obp_on != 0 { sym_count = sym_count + 1 }   // .bss section symbol (#401)
     uint64 symtab_size = sym_count * 16
@@ -171,6 +172,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
         extern_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -359,6 +361,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     uint64 extern_sym_base = local_count + fn_count
     uint64 ei2 = 0
     while ei2 < extern_fn_count {
+        if ext_sym_used(ei2) == 0 { ei2 = ei2 + 1  continue }   // #649
         uint64 xno_ptr2 = extern_name_offsets + ei2 * 8
         uint64 xname_off = 0
         unsafe { *(xno_ptr2 as uint64) -> xname_off }
@@ -433,7 +436,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
             uint32 xidx = 0
             unsafe { *(re4 as uint32) -> xidx }
             uint64 wxi = xidx
-            uint64 sym_idx = extern_sym_base + wxi
+            uint64 sym_idx = extern_sym_base + ext_sym_slot(wxi)
             // r_offset: code offset inside .text
             emit_u32_le(rco)
             // r_info: (sym_idx << 8) | type — Elf32_Rela packs the symbol

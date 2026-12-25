@@ -88,9 +88,13 @@ static uint64 export_fn_count = 0
 
 // Extern function table — functions declared with `extern fn name(params)`
 // that are resolved at link time by the system linker. Each entry is
-// 8 bytes: [name_tok(4), pad(4)]. Max 256 externs.
+// 8 bytes: [name_tok(4), pad(4)]. Max EXTERN_FN_CAP externs.
 static uint64 extern_fn_table = 0
 static uint64 extern_fn_count = 0
+// The extern cap, in ONE place: it sizes extern_fn_table, bounds
+// extern_fn_register, and sizes ext_slot (#649), which is indexed by extern
+// index -- a raise that missed one of the three would overrun the heap.
+static uint64 EXTERN_FN_CAP = 256
 
 // @builtin_override fns — user definitions that deliberately shadow a
 // built-in of the same name. Call sites must resolve to the user body,
@@ -681,7 +685,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     slice_len_table = cg_alloc_or_die(32 * 8, "a compiler table")
     device_table = cg_alloc_or_die(64 * 16, "a compiler table")
     device_field_table = cg_alloc_or_die(256 * 16, "a compiler table")
-    extern_fn_table = cg_alloc_or_die(256 * 8, "a compiler table")
+    extern_fn_table = cg_alloc_or_die(EXTERN_FN_CAP * 8, "a compiler table")
     extern_fn_count = 0
     builtin_override_table = cg_alloc_or_die(64 * 8, "a compiler table")
     builtin_override_count = 0
@@ -4228,8 +4232,8 @@ fn fn_lookup(uint64 name_tok) -> uint64 {
 // Register an extern function. Returns its extern index for later use.
 @export
 fn extern_fn_register(uint64 name_tok) -> uint64 {
-    if extern_fn_count >= 256 {
-        cap_overflow("too many extern functions", 256, 0)
+    if extern_fn_count >= EXTERN_FN_CAP {
+        cap_overflow("too many extern functions", EXTERN_FN_CAP, 0)
         fatal_exit()
     }
     uint64 idx = extern_fn_count
@@ -4508,6 +4512,132 @@ fn extern_call_record(uint64 code_off, uint64 extern_idx) {
     uint32 xi = extern_idx
     unsafe { *(e4 as uint32) = xi }
     extern_call_count = extern_call_count + 1
+}
+
+// REFERENCED EXTERNS ONLY (#649). Every relocatable writer used to write every
+// DECLARED extern as a GLOBAL UND symbol, called or not. ld and lld ignore such
+// a symbol; the kernel module loader does not -- it resolves every undefined
+// symbol of a .ko, so an extern the module never calls failed insmod with
+// "Unknown symbol" -- and ld64 is not expected to either. Each writer now
+// calls ext_sym_map first and writes only the externs a relocation names, in
+// table order, so their symbol indices are COMPACT: a relocation must name
+// extern idx through ext_sym_slot(idx), never `base + idx`.
+//
+// What a relocation can name, and so what is marked:
+//   - every extern_call_sites entry -- except the two --emit=lkm sentinels
+//     (kmalloc/kfree, not in extern_fn_table; emit_elf_lkm gives them their
+//     own symbols), and only those two: any other index past the table is an
+//     internal error, not something to skip;
+//   - with lkm != 0 (emit_elf_lkm only), the externs the GENERATED module
+//     bodies call: misc_register/misc_deregister in misc-device mode,
+//     __pci_register_driver/pci_unregister_driver in PCI-driver mode. The user
+//     declares them but never calls them.
+// Nothing else names an extern: fn_addr of an extern is refused everywhere.
+static uint64 ext_slot = 0        // per extern: compact slot + 1, 0 = not referenced
+static uint64 ext_ref_count = 0   // how many are referenced
+
+// The index of the extern named NAME (LEN bytes) in extern_fn_table -- the
+// last one, as emit_elf_lkm's lookups always took -- or 0xFFFFFFFFFFFFFFFF.
+// emit_elf_lkm's misc/PCI lookups and ext_sym_map share it, so the extern a
+// generated relocation names is the one marked.
+fn extern_lookup_name(uint64 name, uint64 len) -> uint64 {
+    uint64 found = 0xFFFFFFFFFFFFFFFF
+    uint64 i = 0
+    while i < extern_fn_count {
+        uint32 xtok = 0
+        unsafe { *((extern_fn_table + i * 8) as uint32) -> xtok }
+        uint64 wxt = xtok
+        if tok_matches(wxt, name, len) != 0 { found = i }
+        i = i + 1
+    }
+    return found
+}
+
+fn ext_sym_mark(uint64 idx) {
+    if idx < extern_fn_count { unsafe { *((ext_slot + idx * 8) as uint64) = 1 } }
+}
+
+fn ext_sym_map(uint64 lkm) {
+    if ext_slot == 0 { ext_slot = cg_alloc(EXTERN_FN_CAP * 8) }
+    uint64 i = 0
+    while i < extern_fn_count {
+        unsafe { *((ext_slot + i * 8) as uint64) = 0 }
+        i = i + 1
+    }
+    i = 0
+    while i < extern_call_count {
+        uint32 xi = 0
+        unsafe { *((extern_call_sites + i * 16 + 4) as uint32) -> xi }
+        uint64 idx = xi
+        if idx != LKM_KMALLOC_SENTINEL && idx != LKM_KFREE_SENTINEL {
+            if idx >= extern_fn_count {
+                uint64 m1 = "krc: internal error: extern call site with index "
+                write(2, m1, str_len(m1))
+                uint8[24] nb
+                uint64 nl = fmt_uint(nb, idx)
+                write(2, nb, nl)
+                uint64 m2 = " >= extern_fn_count\n"
+                write(2, m2, str_len(m2))
+                fatal_exit()
+            }
+            ext_sym_mark(idx)
+        }
+        i = i + 1
+    }
+    if lkm != 0 {
+        if module_info_misc_device_len() > 0 {
+            ext_sym_mark(extern_lookup_name("misc_register", 13))
+            ext_sym_mark(extern_lookup_name("misc_deregister", 15))
+        }
+        if module_info_pci_driver_len() > 0 {
+            ext_sym_mark(extern_lookup_name("__pci_register_driver", 21))
+            ext_sym_mark(extern_lookup_name("pci_unregister_driver", 21))
+        }
+    }
+    uint64 n = 0
+    i = 0
+    while i < extern_fn_count {
+        uint64 sp = ext_slot + i * 8
+        uint64 v = 0
+        unsafe { *(sp as uint64) -> v }
+        if v != 0 {
+            n = n + 1
+            unsafe { *(sp as uint64) = n }
+        }
+        i = i + 1
+    }
+    ext_ref_count = n
+}
+
+// 1 if extern idx is referenced (gets a symbol), after ext_sym_map.
+fn ext_sym_used(uint64 idx) -> uint64 {
+    if idx >= extern_fn_count { return 0 }
+    uint64 v = 0
+    unsafe { *((ext_slot + idx * 8) as uint64) -> v }
+    if v != 0 { return 1 }
+    return 0
+}
+
+// The compact position of extern idx among the referenced externs. A
+// relocation against an extern ext_sym_map did not mark is an internal error:
+// it would name whatever symbol now sits at that index.
+fn ext_sym_slot(uint64 idx) -> uint64 {
+    uint64 v = 0
+    if idx < extern_fn_count { unsafe { *((ext_slot + idx * 8) as uint64) -> v } }
+    if v == 0 {
+        uint64 m1 = "krc: internal error: relocation against unreferenced extern '"
+        write(2, m1, str_len(m1))
+        if idx < extern_fn_count {
+            uint32 xtok = 0
+            unsafe { *((extern_fn_table + idx * 8) as uint32) -> xtok }
+            uint64 wxt = xtok
+            write(2, cg_source + tok_text_start(wxt), tok_text_len(wxt))
+        }
+        uint64 m2 = "'\n"
+        write(2, m2, str_len(m2))
+        fatal_exit()
+    }
+    return v - 1
 }
 
 // ---------------------------------------------------------------------------
@@ -19492,30 +19622,14 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 misc_register_extern_idx = 0
     uint64 misc_deregister_extern_idx = 0
     if misc_dev_mode != 0 {
-        uint64 found_reg = 0
-        uint64 found_dereg = 0
-        uint64 ei = 0
-        while ei < extern_fn_count {
-            uint64 xe = extern_fn_table + ei * 8
-            uint32 xtok = 0
-            unsafe { *(xe as uint32) -> xtok }
-            uint64 wxt = xtok
-            if tok_matches(wxt, "misc_register", 13) != 0 {
-                misc_register_extern_idx = ei
-                found_reg = 1
-            }
-            if tok_matches(wxt, "misc_deregister", 15) != 0 {
-                misc_deregister_extern_idx = ei
-                found_dereg = 1
-            }
-            ei = ei + 1
-        }
-        if found_reg == 0 {
+        misc_register_extern_idx = extern_lookup_name("misc_register", 13)
+        misc_deregister_extern_idx = extern_lookup_name("misc_deregister", 15)
+        if misc_register_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13006 = "krc: misc-device mode requires `extern fn misc_register(uint64 dev) -> int32`\n"
             write(2, wmsg_13006, str_len(wmsg_13006))
             fatal_exit()
         }
-        if found_dereg == 0 {
+        if misc_deregister_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13010 = "krc: misc-device mode requires `extern fn misc_deregister(uint64 dev) -> int32`\n"
             write(2, wmsg_13010, str_len(wmsg_13010))
             fatal_exit()
@@ -19528,34 +19642,22 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 pci_register_extern_idx = 0
     uint64 pci_unregister_extern_idx = 0
     if pci_drv_mode != 0 {
-        uint64 found_preg = 0
-        uint64 found_punreg = 0
-        uint64 pei = 0
-        while pei < extern_fn_count {
-            uint64 pxe = extern_fn_table + pei * 8
-            uint32 pxtok = 0
-            unsafe { *(pxe as uint32) -> pxtok }
-            uint64 wpxt = pxtok
-            if tok_matches(wpxt, "__pci_register_driver", 21) != 0 {
-                pci_register_extern_idx = pei
-                found_preg = 1
-            }
-            if tok_matches(wpxt, "pci_unregister_driver", 21) != 0 {
-                pci_unregister_extern_idx = pei
-                found_punreg = 1
-            }
-            pei = pei + 1
-        }
-        if found_preg == 0 {
+        pci_register_extern_idx = extern_lookup_name("__pci_register_driver", 21)
+        pci_unregister_extern_idx = extern_lookup_name("pci_unregister_driver", 21)
+        if pci_register_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13040 = "krc: pci-driver mode requires `extern fn __pci_register_driver(uint64 drv, uint64 owner, uint64 name) -> int32`\n"
             write(2, wmsg_13040, str_len(wmsg_13040))
             fatal_exit()
         }
-        if found_punreg == 0 {
+        if pci_unregister_extern_idx == 0xFFFFFFFFFFFFFFFF {
             write(2, "krc: pci-driver mode requires `extern fn pci_unregister_driver(uint64 drv)`\n", 76)
             fatal_exit()
         }
     }
+
+    // Only the externs a relocation names get a symbol (#649), including the
+    // misc/PCI externs the generated bodies call (looked up above).
+    ext_sym_map(1)
 
     // Compute size extensions from misc-device mode.
     // - text: two auto-generated functions, 25 bytes each = 50 bytes
@@ -19899,6 +20001,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         extern_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -20128,9 +20231,9 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // ---- Symtab count ----
     // null + fn_count locals (or fn_count-1 if main exists) + main + 3
-    // LKM globals + extern_fn_count, plus 3 extra LOCAL OBJECTs in
+    // LKM globals + the referenced externs (#649), plus 3 extra LOCAL OBJECTs in
     // misc-device mode (_lkm_miscdev / _lkm_fops / _lkm_name_str).
-    uint64 sym_count = 1 + fn_count + 3 + extern_fn_count
+    uint64 sym_count = 1 + fn_count + 3 + ext_ref_count
     if misc_dev_mode != 0 { sym_count = sym_count + 3 }
     // +2 LOCAL OBJECT symbols in pci-driver mode (_lkm_pci_drv / _lkm_pci_name).
     if pci_drv_mode != 0 { sym_count = sym_count + 2 }
@@ -20649,9 +20752,11 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Global UND: extern functions resolved by the kernel module loader
     // against kernel-exported symbols (printk, etc).
+    // Only the referenced ones (#649): the loader resolves every UND.
     uint64 extern_sym_base = cur_sym_idx
     uint64 ei2 = 0
     while ei2 < extern_fn_count {
+        if ext_sym_used(ei2) == 0 { ei2 = ei2 + 1  continue }
         uint64 xno_ptr2 = extern_name_offsets + ei2 * 8
         uint64 xname_off = 0
         unsafe { *(xno_ptr2 as uint64) -> xname_off }
@@ -20663,10 +20768,10 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u64_le(0)
         ei2 = ei2 + 1
     }
-    // The extern loop above emits extern_fn_count symbols; advance the
+    // The extern loop above emits ext_ref_count symbols; advance the
     // running symbol index past them so the auto-injected slab-allocator
     // symbols below land at the correct indices.
-    cur_sym_idx = cur_sym_idx + extern_fn_count
+    cur_sym_idx = cur_sym_idx + ext_ref_count
 
     // Global UND: auto-injected slab-allocator symbols for kernel-mode
     // alloc()/dealloc(). Appended right after the user externs so their
@@ -20753,10 +20858,15 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
             uint64 wxi = xidx
             // Map the auto-injected slab-allocator sentinels to their
             // dedicated UND symbol indices; everything else is a normal
-            // user extern at extern_sym_base + idx.
-            uint64 sym_idx = extern_sym_base + wxi
-            if wxi == LKM_KMALLOC_SENTINEL { sym_idx = kmalloc_sym_idx }
-            if wxi == LKM_KFREE_SENTINEL { sym_idx = kfree_sym_idx }
+            // user extern at extern_sym_base + its compact slot (#649).
+            uint64 sym_idx = 0
+            if wxi == LKM_KMALLOC_SENTINEL {
+                sym_idx = kmalloc_sym_idx
+            } else if wxi == LKM_KFREE_SENTINEL {
+                sym_idx = kfree_sym_idx
+            } else {
+                sym_idx = extern_sym_base + ext_sym_slot(wxi)
+            }
             emit_u64_le(rco)
             uint64 rtype = 4   // R_X86_64_PLT32
             uint64 r_info = (sym_idx << 32) | rtype
@@ -20778,8 +20888,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     //                   (R_X86_64_PLT32, -4)
     //   offset 16..21: add rsp, 8 + ret
     if misc_dev_mode != 0 {
-        uint64 mr_sym_idx = extern_sym_base + misc_register_extern_idx
-        uint64 md_sym_idx = extern_sym_base + misc_deregister_extern_idx
+        uint64 mr_sym_idx = extern_sym_base + ext_sym_slot(misc_register_extern_idx)
+        uint64 md_sym_idx = extern_sym_base + ext_sym_slot(misc_deregister_extern_idx)
         // In PCI-driver mode the init body prepends 26 bytes (3 leas + a
         // call) before the misc_register lea/call, shifting those two from
         // +7/+12 to +33/+38. Compute the misc displacement-field offsets
@@ -20826,8 +20936,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     //     +19 lea rdi → _lkm_pci_drv      (PC32)
     //     +24 call    → pci_unregister_driver (PLT32)
     if pci_drv_mode != 0 {
-        uint64 preg_sym_idx = extern_sym_base + pci_register_extern_idx
-        uint64 punreg_sym_idx = extern_sym_base + pci_unregister_extern_idx
+        uint64 preg_sym_idx = extern_sym_base + ext_sym_slot(pci_register_extern_idx)
+        uint64 punreg_sym_idx = extern_sym_base + ext_sym_slot(pci_unregister_extern_idx)
         // __this_module is the global emitted immediately after
         // cleanup_module, so its symbol index is cleanup_module_sym_idx + 1.
         uint64 pci_this_module_sym_idx = cleanup_module_sym_idx + 1
@@ -21341,6 +21451,7 @@ fn obj_emit_data_part(uint64 data, uint64 data_len) {
 // ELF .o file with: ELF header, .text, .data, .symtab, .strtab, .shstrtab, section headers.
 @export
 fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     // Save the generated code+data blob
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
@@ -21406,9 +21517,9 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     unsafe { *(sb0 as uint8) = nul }
 
     // Symtab: first entry is null (STN_UNDEF), then one per function,
-    // then one per extern function.
+    // then one per referenced extern function (#649).
     // Elf64_Sym = 24 bytes each
-    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 sym_count = 1 + fn_count + ext_ref_count
     if static_rel_n > 0 { sym_count = sym_count + 1 }   // .data section symbol
     if static_rel_n > 0 && obp_on != 0 { sym_count = sym_count + 1 }   // .bss section symbol (#401)
     if pc_rel_n > 0 { sym_count = sym_count + 1 }       // .text section symbol
@@ -21459,6 +21570,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         extern_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -21730,6 +21842,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     extern_sym_base = extern_sym_base + export_global_count
     uint64 ei2 = 0
     while ei2 < extern_fn_count {
+        if ext_sym_used(ei2) == 0 { ei2 = ei2 + 1  continue }   // #649
         uint64 xno_ptr2 = extern_name_offsets + ei2 * 8
         uint64 xname_off = 0
         unsafe { *(xno_ptr2 as uint64) -> xname_off }
@@ -21804,7 +21917,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint32 xidx = 0
             unsafe { *(re4 as uint32) -> xidx }
             uint64 wxi = xidx
-            uint64 sym_idx = extern_sym_base + wxi
+            uint64 sym_idx = extern_sym_base + ext_sym_slot(wxi)
             // r_offset: code offset inside .text
             emit_u64_le(rco)
             // r_info: (sym_idx << 32) | type
@@ -22089,6 +22202,7 @@ fn mo_extra_add(uint64 sect, uint64 off) {
 // Relocations: X86_64_RELOC_BRANCH(2) on x86_64, ARM64_RELOC_BRANCH26(2) on arm64.
 @export
 fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     // Save the generated code blob (text + data are already in out_buf).
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
@@ -22260,6 +22374,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         ext_str_offs = cg_alloc(extern_fn_count * 8)
         uint64 mei = 0
         while mei < extern_fn_count {
+            if ext_sym_used(mei) == 0 { mei = mei + 1  continue }   // #649
             uint64 xe = extern_fn_table + mei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -22373,9 +22488,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 reloc_end = reloc_off + nreloc * 8
     uint64 sym_count = 0
     if main_fn_idx != 0xFFFFFFFF { sym_count = 1 }
-    sym_count = sym_count + extern_fn_count
+    sym_count = sym_count + ext_ref_count
     // Add local (non-main) functions as N_SECT (not strictly needed but keeps parity)
-    uint64 local_sym_count = fn_count - sym_count + extern_fn_count
+    uint64 local_sym_count = fn_count - sym_count + ext_ref_count
     // Actually, we emit: locals first (non-main fns), then extdef (main), then undef (externs).
     // #296 (Mach-O side): main and every @export function are external.
     uint64 nextdef = 0
@@ -22390,7 +22505,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     uint64 nlocal = fn_count - nextdef + n_ltmp + mo_extra_count
     uint64 ltmp_base = fn_count - nextdef
-    uint64 nundef = extern_fn_count
+    uint64 nundef = ext_ref_count   // the referenced externs only (#649)
     uint64 total_syms = nlocal + nextdef + nundef
     uint64 symtab_off = reloc_end
     uint64 symtab_size = total_syms * 16
@@ -22532,7 +22647,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint32 xidx = 0
         unsafe { *(re4 as uint32) -> xidx }
         uint64 wxi = xidx
-        uint64 sym_idx = undef_base + wxi
+        uint64 sym_idx = undef_base + ext_sym_slot(wxi)
         // r_address
         emit_u32_le(rco)
         // r_symbolnum(24) | r_pcrel(1) | r_length(2) | r_extern(1) | r_type(4)
@@ -22693,6 +22808,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // 3) Undef: externs
     uint64 ei3 = 0
     while ei3 < extern_fn_count {
+        if ext_sym_used(ei3) == 0 { ei3 = ei3 + 1  continue }   // #649
         uint64 xop3 = ext_str_offs + ei3 * 8
         uint64 so3 = 0
         unsafe { *(xop3 as uint64) -> so3 }
@@ -22763,6 +22879,7 @@ fn coff_section_symbol(uint64 name_lo, uint64 name_hi, uint64 secno, uint64 leng
 
 @export
 fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
     uint64 ci = 0
@@ -22835,7 +22952,10 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         ci_mf = ci_mf + 1
     }
 
-    uint64 total_syms = fn_count + extern_fn_count
+    // The referenced externs only (#649). Every symbol after them -- the
+    // section symbols, the statics at extra_base, the .bss symbol, the
+    // .pdata/.xdata targets -- is counted from total_syms, so it follows.
+    uint64 total_syms = fn_count + ext_ref_count
     uint64 sym_size = total_syms * 18
     // #143 A13: .pdata/.xdata + three section symbols (each with an aux record)
     uint64 uw_tabs = uw_coff_wanted()
@@ -22921,13 +23041,14 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Extern symbols
     uint64 esi = 0
     while esi < extern_fn_count {
+        if ext_sym_used(esi) == 0 { esi = esi + 1  continue }   // #649
         uint64 xe = extern_fn_table + esi * 8
         uint32 xtok = 0
         unsafe { *(xe as uint32) -> xtok }
         uint64 wxt = xtok
         uint64 xnstart = tok_text_start(wxt)
         uint64 xnlen = tok_text_len(wxt)
-        uint64 emp = sym_meta + (fn_count + esi) * 16
+        uint64 emp = sym_meta + (fn_count + ext_sym_slot(esi)) * 16
         if xnlen <= 8 {
             uint8 one = 1
             unsafe { *(emp as uint8) = one }
@@ -23069,7 +23190,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint32 xidx = 0
         unsafe { *(re4 as uint32) -> xidx }
         uint64 wxi = xidx
-        uint64 sym_idx = undef_base + wxi
+        uint64 sym_idx = undef_base + ext_sym_slot(wxi)
         emit_u32_le(rco)             // VirtualAddress
         emit_u32_le(sym_idx)         // SymbolTableIndex
         if arch == 0 {
@@ -23190,6 +23311,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         wi = wi + 1
     }
+    // No .data section symbol, by design: every .data relocation names its own $krs static symbol, and COFF does not require section symbols.
     if uw_tabs != 0 {
         coff_section_symbol(0x7865742E, 0x74, 1, section_size, nreloc)                 // ".text"
         coff_section_symbol(0x6164702E, 0x6174, 2, uw_pdata_dir_size, uw_coff_nrelocs(arch))  // ".pdata"
