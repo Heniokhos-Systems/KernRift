@@ -350,10 +350,11 @@ release) and macos-verify's single IR compile, which from v2.11.0 did not. Every
 the new `tests/helpers/verify_bootstrap.sh` on the file it downloaded, against the sha256 recorded in
 token_caps.txt, so an asset re-uploaded under the same tag can't become the bootstrap unnoticed. macos-verify's
 download gets ci.yml's retries and ELF check. Row `cap_headroom_pin_matches_workflows` now finds the bootstrapping
-workflows by search (macos-verify was not checked), with three mutants. New row `bootstrap_download_sha_verified`
-(5645 tests) requires each one to run the check as a bare command on the downloaded file, with six mutants, and
-runs the helper on fixtures: one changed byte, a malformed sha, a missing file, a missing pin file and a pin file
-with no pin line each fail. The `@export`s in src/format_apk.kr that only v2.11.0 needed stay for now (#666).
+workflows by search, `.yml` and `.yaml` (macos-verify was not checked), with four mutants. New row
+`bootstrap_download_sha_verified` (5645 tests) requires each one to run the check on the downloaded file as a
+bare, unconditional command before anything runs, copies or chmods it, under a shell that stops on failure, with
+fifteen mutants and three controls, and runs the helper on fixtures: one changed byte, a malformed sha, a missing
+or unreadable file, a missing pin file and a pin file with no pin line each fail. The `@export`s in src/format_apk.kr that only v2.11.0 needed stay for now (#666).
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
 with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.

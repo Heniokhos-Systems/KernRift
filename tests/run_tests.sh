@@ -14453,12 +14453,12 @@ rm -rf "$TC_HD"
 
 # 10. cap_headroom_pin_matches_workflows: the pin recorded in
 # tests/helpers/token_caps.txt is the release every workflow bootstraps from.
-# The set is found by search (#661): every .github/workflows/*.yml that names
+# The set is found by search (#661): every .github/workflows/*.yml or *.yaml that names
 # releases/download/vX/krc-linux-x86_64, and ci, cross-platform, release and
 # macos-verify must be among them, so a deleted URL still fails. Each has one
-# such URL, on the pin's tag. Three mutants (a copy of the workflows with one
+# such URL, on the pin's tag. Four mutants (a copy of the workflows with one
 # change each) must fail: macos-verify left on another tag, a fifth workflow
-# on another tag, release.yml's URL deleted.
+# on another tag (as .yml and as .yaml), release.yml's URL deleted.
 TOTAL=$((TOTAL + 1))
 tc_pin_wf() {   # WORKFLOW-DIR PIN-FILE -> the reasons on stdout (empty = pass)
     local PT WHY F N V B
@@ -14469,7 +14469,7 @@ tc_pin_wf() {   # WORKFLOW-DIR PIN-FILE -> the reasons on stdout (empty = pass)
         grep -qE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$1/$B.yml" 2> /dev/null \
             || WHY="$WHY [$B.yml: no bootstrap download URL; it must bootstrap from the pin]"
     done
-    for F in "$1"/*.yml; do
+    for F in "$1"/*.yml "$1"/*.yaml; do
         [ -f "$F" ] || continue
         N=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | sort -u | grep -c .)
         [ "$N" = 0 ] && continue
@@ -14484,34 +14484,45 @@ TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | head -1 | awk
 TC_WHY=$(tc_pin_wf "$DIR/../.github/workflows" "$TC_PF")
 TC_MD="$TC_D/pinwf"
 tc_pin_mutant() {   # LEG-NAME, then a shell snippet run in the mutant copy's directory
-    rm -rf "$TC_MD"; mkdir -p "$TC_MD"; cp "$DIR/../.github/workflows/"*.yml "$TC_MD/"
-    ( cd "$TC_MD" && eval "$2" )
+    rm -rf "$TC_MD"; mkdir -p "$TC_MD" && cp "$DIR/../.github/workflows/"*.y*ml "$TC_MD/" \
+        || { TC_WHY="$TC_WHY [mutant $1: could not copy the workflows]"; return; }
+    ( cd "$TC_MD" && eval "$2" ) || { TC_WHY="$TC_WHY [mutant $1: could not apply it]"; return; }
     [ -n "$(tc_pin_wf "$TC_MD" "$TC_PF")" ] || TC_WHY="$TC_WHY [mutant $1 passed the check]"
 }
 tc_pin_mutant macos-verify-lags 'sed -i -E "s#releases/download/v[0-9.]+/krc-linux-x86_64#releases/download/v0.0.1/krc-linux-x86_64#" macos-verify.yml'
 tc_pin_mutant fifth-workflow 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yml'
+tc_pin_mutant fifth-workflow-yaml 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yaml'
 tc_pin_mutant release-url-deleted 'sed -i -E "/releases\/download\/v[0-9.]+\/krc-linux-x86_64/d" release.yml'
 rm -rf "$TC_MD"
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT; 3 mutants fail)"
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT; 4 mutants fail)"
 else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
 
 # 10b. bootstrap_download_sha_verified (#661): every workflow that downloads the
 # bootstrap compiler checks it against the pin's sha256 before using it.
-# Static leg: in each .github/workflows/*.yml that names
+# Static leg: in each .github/workflows/*.yml and *.yaml that names
 # releases/download/vX/krc-linux-x86_64 (ci, cross-platform, release and
 # macos-verify required), the step holding the download runs, after the curl,
 # `tests/helpers/verify_bootstrap.sh PATH` as a bare command on a line of its
-# own (so the runner's `bash -e` makes a mismatch fatal), PATH being the
-# curl's -o; no `set +e` between them, no `shell:` without -e, no
-# `continue-on-error` that is not false on the step or its job. Mutants of
-# the real workflows must each fail: the call commented out, `|| true`,
-# `|| :`, continue-on-error on the step, continue-on-error on the job, the
-# check run on another file than the one downloaded.
-# Behavioural leg (fixtures; skipped without sha256sum): the helper passes the
-# file whose sha the pin records, and fails, naming what it refused, a copy
-# with one byte changed, a malformed sha, a missing FILE, a missing pin file
-# and a pin file with no pin line; unset KR_CAP_PIN_FILE it reads the
-# token_caps.txt next to itself, not a decoy in the current directory.
+# own, PATH being the curl's -o, and unconditionally: at the curl's
+# indentation, inside no if/for/while/until/case/select, not the tail of a
+# continued line. Between the curl and the check PATH is only inspected
+# (`wc -c <`, `head -c N`): not run, copied or chmod-ed. No `set +e` between
+# them, no `continue-on-error` that is not false on the step or its job, and
+# the step's shell (its own, else the job's or the workflow's `defaults`, else
+# bash) stops at a failed command: bare bash or sh (GitHub adds -e), or a
+# bash/sh template with -e. Mutants of the real workflows must each fail: the
+# call commented out, `|| true`, `|| :`, continue-on-error on the step and on
+# the job, the check on another file, the check moved after the first use,
+# cp and chmod moved above it, an `if false` wrapper, a continued line,
+# workflow and job `defaults` shell `bash {0}`, a step `shell: pwsh`, and a
+# new .yaml workflow without the check. Controls that must pass: a step
+# `shell: bash`, a step `shell: sh`, workflow defaults `bash -eo pipefail {0}`.
+# Behavioural leg (fixtures; the row is skipped without sha256sum): the helper
+# passes the file whose sha the pin records, and fails, naming what it
+# refused, a copy with one byte changed, a malformed sha, a missing FILE, a
+# missing pin file, a pin file with no pin line and (not as root) a file it
+# cannot read; unset KR_CAP_PIN_FILE it reads the token_caps.txt next to
+# itself, not a decoy in the current directory.
 TOTAL=$((TOTAL + 1))
 TC_WHY=$(cd "$DIR/.." && python3 -I - .github/workflows <<'PY'
 import glob, os, re, sys
@@ -14519,7 +14530,10 @@ URL = re.compile(r'releases/download/v[0-9.]+/krc-linux-x86_64')
 CALL = re.compile(r'^\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+(\S+)\s*$')
 STEP = re.compile(r'^(\s*)- (?:name|uses|run):')
 JOB = re.compile(r'^  [A-Za-z0-9_-]+:\s*$')
+SHELL = re.compile(r'^\s*(?:- )?shell:\s*(.*?)\s*$')
 REQ = ['ci.yml', 'cross-platform.yml', 'release.yml', 'macos-verify.yml']
+OPEN = {'if', 'for', 'while', 'until', 'case', 'select'}
+CLOSE = {'fi', 'done', 'esac'}
 def ind(l):
     return len(l) - len(l.lstrip())
 def code(l):
@@ -14534,12 +14548,32 @@ def step_of(L, u):   # (start, end) of the step holding line u
     while e < len(L) and not (L[e].strip() and (ind(L[e]) < ind(L[s]) or (ind(L[e]) == ind(L[s]) and L[e].lstrip().startswith('- ')))):
         e += 1
     return s, e
+def shell_ok(v):   # GitHub runs bare bash as bash -eo pipefail, bare sh as sh -e; a template needs its own -e
+    v = v.strip().strip('"\'')
+    if v in ('bash', 'sh'):
+        return True
+    w = v.split()
+    return len(w) > 1 and w[0] in ('bash', 'sh') and any(re.match(r'^-[a-z]*e[a-z]*$', x) for x in w[1:])
+def depth(lines):   # shell compound commands left open by these lines
+    d = 0
+    for l in lines:
+        if not code(l):
+            continue
+        for t in re.split(r'[\s;()&|]+', l.split(' #')[0]):
+            if t in OPEN:
+                d += 1
+            elif t in CLOSE:
+                d -= 1
+    return d
+INSPECT = re.compile(r'(?:wc -c <|head -c \d+)\s+([^\s)|;]+)')
 def check(name, text):
     bad = []
     L = text.split('\n')
     urls = [i for i, l in enumerate(L) if URL.search(l) and code(l)]
     if not urls and name in REQ:
         bad.append(name + ': no bootstrap download')
+    jobs_at = next((i for i, l in enumerate(L) if re.match(r'^jobs:', l)), len(L))
+    wf_shell = [(i, SHELL.match(L[i]).group(1)) for i in range(jobs_at) if SHELL.match(L[i]) and code(L[i])]
     for u in urls:
         se = step_of(L, u)
         if not se:
@@ -14573,11 +14607,21 @@ def check(name, text):
                     bad.append('%s:%d: the check runs on %s, the download went to %s' % (name, i + 1, mm.group(1), out))
             continue
         g = good[0]
+        # Unconditional: at the curl's indentation, no compound command open around it, not the tail of a continued line.
+        if ind(L[g]) != ind(L[c]) or depth(L[k + 1:g]) != 0 or re.search(r'(\\|&&|\|\||\|)\s*$', L[g - 1]):
+            bad.append('%s:%d: the check is not run unconditionally (inside a compound command or a continued line)' % (name, g + 1))
+        # Check before use: between the download and the check, the file is only inspected (wc -c <, head -c N).
+        for i in range(k + 1, g):
+            if not code(L[i]) or out not in L[i]:
+                continue
+            rest = L[i]
+            for mm in INSPECT.finditer(L[i]):
+                if mm.group(1) == out:
+                    rest = rest.replace(mm.group(0), '')
+            if out in rest:
+                bad.append('%s:%d: %s is used before the check at line %d: %s' % (name, i + 1, out, g + 1, L[i].strip()))
         if any(re.match(r'^\s*set\s+\+e\b', L[i]) for i in range(k + 1, g)):
             bad.append('%s: set +e before the check at line %d' % (name, g + 1))
-        for i in range(s, e):
-            if re.match(r'^\s*(?:- )?shell:', L[i]) and '-e' not in L[i]:
-                bad.append('%s:%d: the step overrides the shell without -e: %s' % (name, i + 1, L[i].strip()))
         j = s
         while j >= 0 and not JOB.match(L[j]):
             j -= 1
@@ -14590,52 +14634,102 @@ def check(name, text):
             mm = re.match(r'^\s*(?:- )?continue-on-error:\s*(\S+)', L[i])
             if mm and mm.group(1) != 'false':
                 bad.append('%s:%d: continue-on-error: %s lets a failed check pass' % (name, i + 1, mm.group(1)))
+        # The shell the step runs in: its own shell:, else the job's defaults, else the workflow's, else bash.
+        sh = [(i, SHELL.match(L[i]).group(1)) for i in range(s, e) if SHELL.match(L[i]) and code(L[i])] \
+            or [(i, SHELL.match(L[i]).group(1)) for i in hdr if SHELL.match(L[i]) and code(L[i])] or wf_shell
+        for i, v in sh[:1]:
+            if not shell_ok(v):
+                bad.append('%s:%d: the step runs under shell %s, which does not stop at a failed command (-e)' % (name, i + 1, v))
     return bad
-wf = {os.path.basename(p): open(p, encoding='utf-8').read() for p in sorted(glob.glob(sys.argv[1] + '/*.yml'))}
+wf = {os.path.basename(p): open(p, encoding='utf-8').read()
+      for p in sorted(glob.glob(sys.argv[1] + '/*.yml') + glob.glob(sys.argv[1] + '/*.yaml'))}
 bad = []
 for r in REQ:
     if r not in wf:
         bad.append(r + ' is missing')
 for n, t in wf.items():
     bad += check(n, t)
-# The mutants, each a change to one real workflow.
+# The mutants, each a change to one real workflow (or a new one).
+CL = r'^(\s*)((?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+\S+)\s*$'
 def sub1(t, pat, rep):
     t2, n = re.subn(pat, rep, t, count=1, flags=re.M)
     return t2 if n else None
-def step_line(t, dl):   # insert line dl (relative indent) after the download step's first line
+def dl_step(t):
     L = t.split('\n')
     u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
-    se = step_of(L, u) if u is not None else None
+    return L, (step_of(L, u) if u is not None else None), u
+def step_line(t, dl):   # a line (relative indent) after the download step's first line
+    L, se, u = dl_step(t)
     if not se:
         return None
-    s = se[0]
-    L.insert(s + 1, ' ' * (ind(L[s]) + 2) + dl)
+    L.insert(se[0] + 1, ' ' * (ind(L[se[0]]) + 2) + dl)
     return '\n'.join(L)
-def job_line(t, dl):
-    L = t.split('\n')
-    u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
+def job_lines(t, dls):   # lines right under the download step's job key
+    L, se, u = dl_step(t)
     j = u
     while j is not None and j >= 0 and not JOB.match(L[j]):
         j -= 1
     if u is None or j < 0:
         return None
-    L.insert(j + 1, '    ' + dl)
+    L[j + 1:j + 1] = ['    ' + x for x in dls]
     return '\n'.join(L)
-CL = r'^(\s*)((?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+\S+)\s*$'
+def move_call_after(t, pat):   # the check line moved to just after the first line matching pat
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    if g is None:
+        return None
+    line = L.pop(g)
+    a = next((i for i in range(g, len(L)) if re.search(pat, L[i])), None)
+    if a is None:
+        return None
+    L.insert(a + 1, line)
+    return '\n'.join(L)
+def move_before_call(t, pat):   # the first line after the check matching pat moved to just above it
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    a = next((i for i in range(g + 1, len(L)) if re.search(pat, L[i])), None) if g is not None else None
+    if a is None:
+        return None
+    L.insert(g, L.pop(a))
+    return '\n'.join(L)
+NEW = 'jobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n'
 mut = [
     ('call-commented-out', 'ci.yml', lambda t: sub1(t, CL, r'\1# \2')),
     ('or-true', 'ci.yml', lambda t: sub1(t, CL, r'\1\2 || true')),
     ('or-colon', 'release.yml', lambda t: sub1(t, CL, r'\1\2 || :')),
     ('step-continue-on-error', 'cross-platform.yml', lambda t: step_line(t, 'continue-on-error: true')),
-    ('job-continue-on-error', 'release.yml', lambda t: job_line(t, 'continue-on-error: true')),
+    ('job-continue-on-error', 'release.yml', lambda t: job_lines(t, ['continue-on-error: true'])),
     ('other-file', 'macos-verify.yml', lambda t: sub1(t, r'^(\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+)\S+\s*$', r'\1build/krc2')),
+    ('check-after-first-use', 'release.yml', lambda t: move_call_after(t, r'^\s*\./build/krc-bootstrap\s')),
+    ('cp-before-check', 'macos-verify.yml', lambda t: move_before_call(t, r'^\s*cp build/krc-bootstrap ')),
+    ('chmod-before-check', 'ci.yml', lambda t: move_before_call(t, r'^\s*chmod \+x build/krc-bootstrap')),
+    ('if-false-wrapper', 'ci.yml', lambda t: sub1(t, CL, r'\1if false; then\n\1\2\n\1fi')),
+    ('continued-line', 'cross-platform.yml', lambda t: sub1(t, CL, r'\1false &&  \\\n\1\2')),
+    ('workflow-defaults-shell-no-e', 'ci.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash {0}\njobs:')),
+    ('job-defaults-shell-no-e', 'cross-platform.yml', lambda t: job_lines(t, ['defaults:', '  run:', '    shell: bash {0}'])),
+    ('step-shell-pwsh', 'release.yml', lambda t: step_line(t, 'shell: pwsh')),
+    ('new-yaml-workflow-unchecked', 'extra.yaml', lambda t: NEW),
 ]
 for leg, f, fn in mut:
     t2 = fn(wf.get(f, ''))
     if t2 is None:
-        bad.append('mutant %s: could not apply it to %s (no check line or download step to change)' % (leg, f))
+        bad.append('mutant %s: could not apply it to %s' % (leg, f))
     elif not check(f, t2):
         bad.append('mutant %s of %s passed the check' % (leg, f))
+# Changes that must still pass: GitHub's bare `shell: bash` / `shell: sh` and a template with -e all stop on failure.
+ok = [
+    ('step-shell-bash', 'ci.yml', lambda t: step_line(t, 'shell: bash')),
+    ('step-shell-sh', 'release.yml', lambda t: step_line(t, 'shell: sh')),
+    ('workflow-defaults-shell-template-e', 'cross-platform.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash -eo pipefail {0}\njobs:')),
+]
+for leg, f, fn in ok:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('control %s: could not apply it to %s' % (leg, f))
+    else:
+        r = check(f, t2)
+        if r:
+            bad.append('control %s of %s failed the check: %s' % (leg, f, r[0]))
 print('; '.join(bad)[:2000])
 PY
 )
@@ -14644,7 +14738,7 @@ if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
     skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
 else
     if [ -z "$TC_WHY" ]; then
-        TC_N="static + 6 mutants, behavioural 7 legs"
+        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs"
         TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
         rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
         printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
@@ -14667,6 +14761,11 @@ else
         tc_vb 1 "$TC_VD/none" missing-file "$TC_VD/caps.txt" "$TC_VD/none"
         tc_vb 1 "$TC_VD/nocaps.txt" missing-pin-file "$TC_VD/nocaps.txt" "$TC_VD/krc"
         tc_vb 1 "$TC_VD/nopin.txt" no-pin-line "$TC_VD/nopin.txt" "$TC_VD/krc"
+        if [ "$(id -u)" != 0 ]; then   # root reads a mode-000 file anyway
+            cp "$TC_VD/krc" "$TC_VD/krc0"; chmod 000 "$TC_VD/krc0"
+            tc_vb 1 "could not hash $TC_VD/krc0" unreadable-file "$TC_VD/caps.txt" "$TC_VD/krc0"
+            chmod 600 "$TC_VD/krc0"
+        else TC_N="${TC_N/8 legs/7 legs (unreadable-file not as root)}"; fi
         # The default pin file is the token_caps.txt next to the helper: a copy
         # of the helper beside the fixture pin, run from a directory holding a
         # decoy tests/helpers/token_caps.txt (and token_caps.txt) with another sha.
