@@ -195,9 +195,15 @@ fn dn_run() {
         store64(vec, 0)
         uint64 st = alloc(8)
         store64(st, 0)
-        // positive control: A is mapped and was written, so mincore says resident (bit 0)
+        // positive control: A is mapped and written, so mincore says resident (MINCORE_INCORE,
+        // bit 0; XNU sets other MINCORE_* bits too, e.g. 0x80 ANONYMOUS, so only bit 0 is
+        // judged). The MAP_FIXED control above replaced A with a fresh, never-touched page --
+        // the second CI run saw resident=0 here for that reason (Linux does the same: a
+        // MAP_FIXED page is not in core until written) -- so A is written again first.
+        store64(a, 0x6b726e756d73)
         uint64 rc_in = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
-        uint64 in_core = load8(vec) & 1
+        uint64 v_in = load8(vec)
+        uint64 in_core = v_in & 1
         store64(vec, 0xFF)
         uint64 me = syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0)
         // munmap 73, then mincore 78 on the hole
@@ -220,16 +226,17 @@ fn dn_run() {
         }
         ok = 0
         if rc_in == 0 && in_core == 1 { ok = 1 }
-        dn_line("mincore_78_mapped_control", rc_in, "resident", in_core, ok)
+        dn_line("mincore_78_mapped_control", rc_in, "vec0", v_in, ok)
         ok = 0
         if rc_mu == 0 { ok = 1 }
         dn_line("munmap_73", rc_mu, 0, 0, ok)
         // The hole: the mincore(2) page says ENOMEM; the line prints what XNU does and passes on
-        // ENOMEM, or on rc 0 with the page reported not resident (vec[0] == 0) where the control
-        // above said resident -- the fork line below checks the unmapping itself either way.
+        // ENOMEM, or on rc 0 with the page reported not resident (bit 0 of vec[0] clear) where
+        // the control above said resident -- the fork line below checks the unmapping itself
+        // either way. (The second CI run, before the control was fixed, saw rc 0, vec0 = 0x80.)
         ok = 0
         if dn_errno(rc_mc) == 12 { ok = 1 }
-        if rc_mc == 0 && v_mc == 0 && in_core == 1 { ok = 1 }
+        if rc_mc == 0 && (v_mc & 1) == 0 && in_core == 1 { ok = 1 }
         dn_line("mincore_78_unmapped", rc_mc, "vec0", v_mc, ok)
         ok = 0
         if rc_w == f && (sig == 11 || sig == 10) { ok = 1 }
