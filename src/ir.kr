@@ -6494,12 +6494,17 @@ fn ir_dump() {
                 nlen = fmt_uint(nbuf, imm)
                 write(1, nbuf, nlen)
             } else if op == 41 {
-                // br_cond: cond, target block
+                // br_cond: cond, the block taken when it is non-zero, then the
+                // one taken when it is zero (the block's succ0). Printing only
+                // the first hid which arm a path takes (C5).
                 write(1, " v", 2)
                 nlen = fmt_uint(nbuf, s1)
                 write(1, nbuf, nlen)
                 write(1, ", bb", 4)
                 nlen = fmt_uint(nbuf, imm)
+                write(1, nbuf, nlen)
+                write(1, ", bb", 4)
+                nlen = fmt_uint(nbuf, ir_bb_succ0(bi))
                 write(1, nbuf, nlen)
             } else if op == 42 {
                 // ret: source
@@ -6523,10 +6528,12 @@ fn ir_dump() {
                 nlen = fmt_uint(nbuf, imm)
                 write(1, nbuf, nlen)
             } else if op == 50 {
-                // call: func token in imm
+                // call: the callee's name token in imm, then its name
                 write(1, " @", 2)
                 nlen = fmt_uint(nbuf, imm)
                 write(1, nbuf, nlen)
+                write(1, " ", 1)
+                write(1, cg_source + tok_text_start(imm), tok_text_len(imm))
             } else if op == 61 {
                 // copy: source (param index in imm for params)
                 if s1 != 0 {

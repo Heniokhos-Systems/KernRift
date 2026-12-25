@@ -1582,7 +1582,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
-    // ir.kr:11674). There is no `subi` in RV32I: SUB_IMM negates and uses
+    // ir.kr:11681). There is no `subi` in RV32I: SUB_IMM negates and uses
     // addi. An immediate outside −2048..2047 (or a SUB_IMM of −2048,
     // whose negation +2048 doesn't fit) is materialized into t5 with
     // rv_li and emitted as the R-type — never truncated. The li masks to
@@ -1715,7 +1715,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // offsets are folded into a prior ADD by the IR lowering, so the
     // address is entirely in src1. Width can arrive in imm OR src2 (struct
     // field loads reuse the src2 slot the same way the x86/arm64 backends
-    // read it — ir_aarch64.kr:1695, ir.kr:12235); the float-backstop block
+    // read it — ir_aarch64.kr:1695, ir.kr:12242); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
     // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
     // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
@@ -2183,7 +2183,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/13506): dest = (memcmp(src1, src2, imm) == 0) ? 1
+    // Semantics (ir.kr:95/13513): dest = (memcmp(src1, src2, imm) == 0) ? 1
     // : 0. src1/src2 = pointers, imm = a COMPILE-TIME byte count (not a
     // vreg — struct_total_size() folded in at the one emit site,
     // ir.kr:2453). Mirrors ir_aarch64.kr:2576-2614: assume-equal result
@@ -2238,7 +2238,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_MEMCPY (72): byte copy loop -----
     // Semantics (ir.kr:79, emit sites e.g. ir.kr:3232): dest = returned dst
     // pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
-    // (not a literal — confirmed against both x86 (ir.kr:12610-12611) and
+    // (not a literal — confirmed against both x86 (ir.kr:12617-12618) and
     // arm64 (ir_aarch64.kr:2212-2221) twins' identical comment/resolution:
     // "len vreg in imm" / "Resolve len from imm (stored as vreg index)").
     // Mirrors ir_aarch64.kr:2213-2249: a0=dst(cur), a1=src(cur), a2=len,
@@ -2299,7 +2299,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // Semantics (ir.kr:83, emit sites e.g. ir.kr:3244): dest = returned dst
     // pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same "len vreg in imm" convention as MEMCPY above —
-    // confirmed against x86 ir.kr:12854-12859 and the arm64 twin's identical
+    // confirmed against x86 ir.kr:12861-12866 and the arm64 twin's identical
     // ir_aarch64.kr:2384-2391 resolution). Mirrors ir_aarch64.kr:2384-2413:
     // a0=dst(cur), a1=val, a2=len, count-tested at the TOP of the loop
     // (CBZ x2,done before the first STRB) so a zero-length call is a
@@ -2351,7 +2351,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_FMT_UINT (74): format uint to buffer -----
     // Semantics (ir.kr:3255-3264, "fmt_uint(buf, val) -> IR_FMT_UINT"):
     // dest = digit count, src1 = output buffer pointer, src2 = value.
-    // Confirmed identical on both existing twins: x86 ir.kr:12690-12768
+    // Confirmed identical on both existing twins: x86 ir.kr:12697-12775
     // ("IR_FMT_UINT: buf in src1, val in src2" ... "rax = digit count
     // (return value)") and arm64 ir_aarch64.kr:2275-2333 ("format uint to
     // buffer" ... "Return digit count (x6)"). Mirrors arm64's two-pass
@@ -2579,7 +2579,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ROR (137): dst = right-rotate(src1, src2) mod imm(=32) -----
     // RV32IM has NO rotate instruction (Zbb's ror/rori is not in the
     // accepted ISA), so synthesize per audit §7. Produced ONLY by the shared
-    // optimizer's ir_opt_recognize_rotate (ir.kr:16990) from the canonical
+    // optimizer's ir_opt_recognize_rotate (ir.kr:16997) from the canonical
     // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom; imm
     // is always 32 today, so no 64-bit case. Contract (ir.kr:159):
     //   dst = ((x >> n) | (x << (W - n))) & ((1<<W)-1),  W = 32.

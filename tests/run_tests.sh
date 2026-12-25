@@ -23486,6 +23486,29 @@ if printf '%s' "$SNR_H" | grep -q 'selftest-syscall-nr'; then FAIL=$((FAIL + 1))
 elif [ -z "$SNR_H" ]; then FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_hidden (no --help output)"
 else PASS=$((PASS + 1)); echo "  syscall_nr_selftest_hidden: PASS"; fi
 
+# --emit=ir prints BOTH targets of a br_cond -- `br_cond vC, bbT, bbE`, the
+# else target being the block's succ0, which the dump used to leave out --
+# and the callee's name after a call's token index (`call @N name`). The
+# fixture has an if/else (taken bb1, else bb3), an if with no else (taken
+# bb4, else the join bb5) and a call to nr_x. The blocks the first br_cond
+# names must hold the arms' constants, so the targets are not just shaped
+# right but the right blocks.
+TOTAL=$((TOTAL + 1))
+IRD_IR=$($KRC --emit=ir --arch=x86_64 "$DIR/fixtures/ir_dump_cfg.kr" 2>/dev/null)
+IRD_MAIN=$(printf '%s\n' "$IRD_IR" | sed -n '/^function main:/,$p')
+IRD_WHY=""
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    br_cond v[0-9]+, bb1, bb3$' || IRD_WHY="$IRD_WHY [no 'br_cond vN, bb1, bb3']"
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    br_cond v[0-9]+, bb4, bb5$' || IRD_WHY="$IRD_WHY [no 'br_cond vN, bb4, bb5']"
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    v[0-9]+ = call @[0-9]+ nr_x$' || IRD_WHY="$IRD_WHY [no 'call @N nr_x']"
+irdblk() { printf '%s\n' "$IRD_MAIN" | sed -n "/^  $1:\$/,/^  bb[0-9]*:\$/p"; }
+irdblk bb1 | grep -q 'const 2$' || IRD_WHY="$IRD_WHY [bb1 is not the then arm]"
+irdblk bb3 | grep -q 'const 3$' || IRD_WHY="$IRD_WHY [bb3 is not the else arm]"
+if [ -z "$IRD_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_dump_names_both_targets_and_callee: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_dump_names_both_targets_and_callee$IRD_WHY"
+fi
+
 # `krc lc --ci` applies a DEFAULT fitness gate of 50, so it does not fail on
 # every pattern. docs/LIVING_COMPILER.md said it did, which is the dangerous
 # direction: anyone wiring the bare form into CI gets a gate that silently

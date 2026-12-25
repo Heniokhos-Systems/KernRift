@@ -339,6 +339,12 @@ x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows 
 fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
 wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
 
+**`--emit=ir` names both targets of a `br_cond` and the callee of a `call`.** A `br_cond` line showed only the
+block taken when the condition is non-zero; the other one (the block's `succ0`) was not printed, so a dump could not
+say where an `if` without an `else` went. It is now `br_cond vC, bbT, bbE`. A `call` printed only the callee's token
+index (`call @62`); it is now `call @62 nr_x`. Row `ir_dump_names_both_targets_and_callee`
+(tests/fixtures/ir_dump_cfg.kr). docs/IR_REFERENCE.md and docs/DEBUGGING.md show the new lines.
+
 ### Tests / infrastructure
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite

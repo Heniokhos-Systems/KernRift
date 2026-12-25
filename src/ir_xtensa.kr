@@ -2593,7 +2593,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/13506, mirror of ir_riscv.kr:2185-2236): dest =
+    // Semantics (ir.kr:95/13513, mirror of ir_riscv.kr:2185-2236): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
     // the one emit site, ir.kr:2453). Assume-equal result preset AFTER the
