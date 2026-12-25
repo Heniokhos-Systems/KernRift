@@ -354,10 +354,10 @@ retries and ELF check. Row `cap_headroom_pin_matches_workflows` now finds the bo
 (5645 tests) requires each one to run the check on the downloaded file as a bare, unconditional command before
 anything runs, copies or chmods it, under a shell that stops on failure, with fifteen mutants and three controls,
 and runs the helper on fixtures: one changed byte, a malformed sha, a missing or unreadable file, a missing pin
-file and a pin file with no pin line each fail. It also replays every download step for real with a curl shim
-serving a file of the wrong sha: each must stop at the helper's FAIL line, and eight edits that defuse the check
-(`set +e`, `( … ) || true`, `exit 0` before it, …) must not. The `@export`s in src/format_apk.kr that only v2.11.0
-needed stay for now (#666).
+file and a pin file with no pin line each fail. It also replays every download step for real, in a
+GitHub-Actions-like environment, with a curl shim serving a file of the wrong sha: each must stop at the helper's
+FAIL line, and nine edits that defuse the check (`set +e`, `( … ) || true`, `exit 0` before it, …) must not. The
+`@export`s in src/format_apk.kr that only v2.11.0 needed stay for now (#666).
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
 with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.

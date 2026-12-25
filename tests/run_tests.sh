@@ -14527,10 +14527,13 @@ else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY
 # step is run for real, in its effective shell, in a scratch directory with
 # shims for curl (a 1 MiB file that passes the ELF/size check but not the
 # fixture pin's sha), xxd and make; no network, no krc. It must exit non-zero
-# with the helper's FAIL line last. Eight replay mutants must not: `set +e` at
-# the top, `set +o errexit`, `( check ) || true`, `{ check } || true`, the
-# check in an uncalled function, in a heredoc, `exit 0` before it, and a
-# `head -c` copy run before it.
+# with the helper's FAIL line last; the environment says GitHub Actions
+# (GITHUB_ACTIONS, CI, RUNNER_OS, RUNNER_ARCH), so a step that behaves
+# differently on a runner is replayed as it runs there. Nine replay mutants
+# must not pass: `set +e` at the top, `set +e` at the top only when
+# GITHUB_ACTIONS is set, `set +o errexit`, `( check ) || true`,
+# `{ check } || true`, the check in an uncalled function, in a heredoc,
+# `exit 0` before it, and a `head -c` copy run before it.
 TOTAL=$((TOTAL + 1))
 cat > "$TC_D/bdsv.py" <<'PY'
 import glob, os, re, sys
@@ -14784,6 +14787,7 @@ if len(sys.argv) > 2:
         ('heredoc', 'release.yml', lambda t: call_wrap(t, ["cat > /dev/null <<'XX'"], ['XX'])),
         ('exit-0-before', 'ci.yml', lambda t: call_wrap(t, ['exit 0'], [])),
         ('head-copy-run-before', 'release.yml', lambda t: call_wrap(t, ['head -c 99999999 build/krc-bootstrap > build/krc2; ./build/krc2 --version'], [])),
+        ('set-e-off-only-on-ci', 'cross-platform.yml', lambda t: first_run_line(t, '[ -n "${GITHUB_ACTIONS:-}" ] && set +e || :')),
     ]
     muts = []
     for leg, f, fn in rmut:
@@ -14808,7 +14812,7 @@ if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
     skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
 else
     if [ -z "$TC_WHY" ]; then
-        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs, replay of every download step + 8 mutants"
+        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs, replay of every download step + 9 mutants"
         TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
         rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
         printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
@@ -14864,13 +14868,15 @@ else
             cp "$TC_VB" "$W/tests/helpers/verify_bootstrap.sh"; tc_vpin "$TC_VS" "$W/tests/helpers/token_caps.txt"
             local SH; SH=$(cat "$1.shell")
             case "$SH" in
-                bash) set -- bash --noprofile --norc -eo pipefail "$1.sh" ;;
+                bash) set -- "${TC_BASH_E[@]}" "$1.sh" ;;   # GitHub's bare `shell: bash`
                 sh) set -- sh -e "$1.sh" ;;
                 *) set -- ${SH//\{0\}/$1.sh} ;;
             esac
-            TC_RO=$(cd "$W" && env PATH="$TC_RP/bin:$PATH" HOME="$W" timeout 30 "$@" 2>&1); TC_RR=$?
+            TC_RO=$(cd "$W" && env PATH="$TC_RP/bin:$PATH" HOME="$W" GITHUB_ACTIONS=true CI=true RUNNER_OS=Linux RUNNER_ARCH=X64 \
+                    timeout 30 "$@" 2>&1); TC_RR=$?
             [ "$TC_RR" != 0 ] && printf '%s\n' "$TC_RO" | grep -v '^[[:space:]]*$' | tail -1 | grep -q '^FAIL: verify_bootstrap:'
         }
+        TC_BASH_E=(bash --noprofile --norc -eo pipefail)
         TC_RN=0; TC_MN=0
         for TC_F in "$TC_RP/in"/real.*.sh; do
             [ -f "$TC_F" ] || continue; TC_RN=$((TC_RN + 1))
@@ -14881,7 +14887,7 @@ else
             tc_replay "${TC_F%.sh}" && TC_WHY="$TC_WHY [replay mutant $(cat "${TC_F%.sh}.name") ($TC_F) stopped at the helper's FAIL line: the replay leg cannot see it]"
         done
         [ "$TC_RN" -ge 4 ] || TC_WHY="$TC_WHY [replay: $TC_RN download steps replayed, want 4+]"
-        [ "$TC_MN" = 8 ] || TC_WHY="$TC_WHY [replay: $TC_MN mutants, want 8]"
+        [ "$TC_MN" = 9 ] || TC_WHY="$TC_WHY [replay: $TC_MN mutants, want 9]"
         rm -rf "$TC_VD"
     fi
     if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  bootstrap_download_sha_verified: PASS ($TC_N)"
