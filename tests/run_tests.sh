@@ -23374,6 +23374,64 @@ else
 fi
 rm -f "$BEX_BIN" "$SUITE_TMP/kr_tutorial_btree.db" "$SUITE_TMP/krc_btree_argv_$$.db"
 
+# #650: pager.kr's syscall numbers per target. It used to pick
+# `get_arch_id() == 2 ? arm64 : x86_64`, so Android arm64 (aid 7) issued the
+# x86_64 numbers (openat as 257: the open fails, exit 1) and the macOS slices
+# Linux ones. Now: macOS Darwin numbers (the macOS run is the CI push), arm64
+# Linux/Android 56/46/222/227/57, x86_64 Linux/Android 257/77/9/26/3, and any
+# other target a refusal line. Rows: the example on arm64 Linux, on Android
+# arm64 and x86_64 (the Android binary with its PT_INTERP, /system/bin/linker64,
+# made PT_NULL in a scratch copy -- it needs no loader otherwise, as in
+# static_block_single_copy_runs), each writing a 64 KiB db that survives
+# msync + reopen; and a 32-bit (arm32) build, which prints the refusal and
+# exits 1 (db_open failed). Red on 2.13.0: Android arm64 exits 1.
+BTP_D=$SUITE_TMP/krc_btp_$$; mkdir -p "$BTP_D"
+BTP_OK='pager: pages 0 and 1 survived msync + reopen at 8 KiB stride'
+for BTP_V in "arm64 linux" "arm64 android" "x86_64 android"; do
+    set -- $BTP_V
+    BTP_A=$1; BTP_T=$2; BTP_R=tutorial_btree_runs_${BTP_T}_$BTP_A
+    TOTAL=$((TOTAL + 1))
+    if ! arch_runner $BTP_A; then skip_row $BTP_R "$ARCH_NORUN"; continue; fi
+    BTP_RUN="$ARCH_RUNNER"
+    rm -f "$BTP_D/p" "$BTP_D/p.run" "$BTP_D/t.db"
+    if ! $KRC --arch=$BTP_A --target=$BTP_T "$BEX_DIR/main.kr" -o "$BTP_D/p" > "$BTP_D/err" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $BTP_R (build: $(grep -m1 error "$BTP_D/err" | cut -c1-140))"; continue
+    fi
+    if [ $BTP_T = android ]; then
+        python3 -I - "$BTP_D/p" "$BTP_D/p.run" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+phoff = struct.unpack_from('<Q', d, 32)[0]
+es, n = struct.unpack_from('<HH', d, 54)
+for i in range(n):
+    if struct.unpack_from('<I', d, phoff + i * es)[0] == 3:      # PT_INTERP -> PT_NULL
+        struct.pack_into('<I', d, phoff + i * es, 0)
+open(sys.argv[2], 'wb').write(d)
+PY
+    else cp "$BTP_D/p" "$BTP_D/p.run"; fi
+    chmod +x "$BTP_D/p.run"
+    BTP_O=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $BTP_RUN "$BTP_D/p.run" "$BTP_D/t.db" 2>&1); BTP_RC=$?
+    if [ "$BTP_RC" = 0 ] && [ "$BTP_O" = "$BTP_OK" ] && [ "$(stat -c %s "$BTP_D/t.db" 2>/dev/null)" = 65536 ]; then
+        PASS=$((PASS + 1)); echo "  $BTP_R: PASS (64 KiB db, pages 0 and 1 survived)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: $BTP_R (exit $BTP_RC (1=open 2=msync 3=reopen 4=magic 5=value), output '$(printf '%s' "$BTP_O" | head -c 80)', db $(stat -c %s "$BTP_D/t.db" 2>/dev/null || echo absent))"
+    fi
+done
+TOTAL=$((TOTAL + 1))
+if ! BTP_Q=$(qemu_bin arm); then skip_row tutorial_btree_refuses_arm32 "no qemu-arm"
+elif ! $KRC --arch=arm32 "$BEX_DIR/main.kr" -o "$BTP_D/p32" > "$BTP_D/err" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: tutorial_btree_refuses_arm32 (build: $(grep -m1 error "$BTP_D/err" | cut -c1-140))"
+else
+    chmod +x "$BTP_D/p32"
+    BTP_O=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $BTP_Q "$BTP_D/p32" "$BTP_D/t32.db" 2>&1); BTP_RC=$?
+    if [ "$BTP_RC" = 1 ] && [ "$BTP_O" = "pager: no syscall numbers for this target" ] && [ ! -e "$BTP_D/t32.db" ]; then
+        PASS=$((PASS + 1)); echo "  tutorial_btree_refuses_arm32: PASS (refusal line, exit 1, no db)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: tutorial_btree_refuses_arm32 (exit $BTP_RC, output '$(printf '%s' "$BTP_O" | head -c 80)', want the refusal line and exit 1, no db)"
+    fi
+fi
+rm -rf "$BTP_D"
+
 # `krc lc --ci` applies a DEFAULT fitness gate of 50, so it does not fail on
 # every pattern. docs/LIVING_COMPILER.md said it did, which is the dangerous
 # direction: anyone wiring the bare form into CI gets a gate that silently

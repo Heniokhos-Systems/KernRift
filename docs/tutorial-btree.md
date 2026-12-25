@@ -58,21 +58,46 @@ Opening the file:
 **There is no `open`, `ftruncate`, `mmap` or `msync` in the standard
 library** — `std/io.kr` gives you whole-file `read_file`/`write_file` and
 nothing memory-mapped. For a page manager you go through `syscall_raw`
-directly, and you supply the syscall numbers yourself because they differ per
-architecture:
+directly, and you supply the syscall numbers yourself: `syscall_raw` passes
+its number through unchanged, and the numbers (and some flags) differ per
+architecture and per OS:
 
 ```kernrift
-// get_arch_id(): 1 = linux-x86_64, 2 = linux-arm64.
-// arm64 has no plain `open`; it only has `openat`.
-fn nr_openat()    -> u64 { u64 a = get_arch_id()  if a == 2 { return 56 }   return 257 }
-fn nr_ftruncate() -> u64 { u64 a = get_arch_id()  if a == 2 { return 46 }   return 77 }
-fn nr_mmap()      -> u64 { u64 a = get_arch_id()  if a == 2 { return 222 }  return 9 }
-fn nr_msync()     -> u64 { u64 a = get_arch_id()  if a == 2 { return 227 }  return 26 }
-fn nr_close()     -> u64 { u64 a = get_arch_id()  if a == 2 { return 57 }   return 3 }
+// target                       open  ftruncate  mmap  msync  close
+// macOS (get_target_os() 1)       5        201   197     65      6
+//   (x86_64 adds Darwin's 0x2000000 class bit: get_arch_id() 5)
+// arm64 Linux / Android (2, 7)   56         46   222    227     57   (openat)
+// x86_64 Linux / Android (1, 8) 257        77     9     26      3   (openat)
+// Anything else gets 0, which db_open refuses.
+fn nr_pick(u64 mac, u64 a64, u64 x64) -> u64 {
+    if get_target_os() == 1 {
+        if get_arch_id() == 5 { return 0x2000000 + mac }
+        return mac
+    }
+    u64 a = get_arch_id()
+    if a == 2 || a == 7 { return a64 }
+    if a == 1 || a == 8 { return x64 }
+    return 0
+}
+fn nr_openat()    -> u64 { return nr_pick(5, 56, 257) }
+fn nr_ftruncate() -> u64 { return nr_pick(201, 46, 77) }
+fn nr_mmap()      -> u64 { return nr_pick(197, 222, 9) }
+fn nr_msync()     -> u64 { return nr_pick(65, 227, 26) }
+fn nr_close()     -> u64 { return nr_pick(6, 57, 3) }
 
 fn db_open(u64 path, u64 size) -> u64 {
-    // openat(AT_FDCWD, path, O_RDWR|O_CREAT, 0644). AT_FDCWD is -100.
-    u64 fd = syscall_raw(nr_openat(), 0xFFFFFFFFFFFFFF9C, path, 0x42, 420, 0, 0)
+    if nr_openat() == 0 {
+        println_str("pager: no syscall numbers for this target")
+        return 0
+    }
+    u64 fd = 0
+    if get_target_os() == 1 {
+        // macOS: open(path, O_RDWR|O_CREAT, 0644) -- no dirfd, O_CREAT is 0x200
+        fd = syscall_raw(nr_openat(), path, 0x202, 420, 0, 0, 0)
+    } else {
+        // openat(AT_FDCWD, path, O_RDWR|O_CREAT, 0644). AT_FDCWD is -100.
+        fd = syscall_raw(nr_openat(), 0xFFFFFFFFFFFFFF9C, path, 0x42, 420, 0, 0)
+    }
     if fd > 0xFFFFFFFFFFFFF000 { return 0 }          // -errno
     if syscall_raw(nr_ftruncate(), fd, size, 0, 0, 0, 0) > 0xFFFFFFFFFFFFF000 { return 0 }
     // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
@@ -82,8 +107,10 @@ fn db_open(u64 path, u64 size) -> u64 {
 }
 
 fn db_sync(u64 base, u64 size) -> u64 {
-    // msync(base, size, MS_SYNC)
-    return syscall_raw(nr_msync(), base, size, 4, 0, 0, 0)
+    // msync(base, size, MS_SYNC); MS_SYNC is 0x10 on macOS, 4 on Linux
+    u64 ms_sync = 4
+    if get_target_os() == 1 { ms_sync = 0x10 }
+    return syscall_raw(nr_msync(), base, size, ms_sync, 0, 0, 0)
 }
 ```
 
