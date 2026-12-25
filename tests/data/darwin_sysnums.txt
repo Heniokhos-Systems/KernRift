@@ -1,0 +1,70 @@
+# Darwin syscall numbers KernRift's compiler, std, runner and tests rely on (#620 #636 #650 #619 #621).
+# Read by tests/helpers/macho_trap_numbers.py (the traps the compiler emits) and
+# tests/helpers/ir_syscall_raw_nums.py (the numbers syscall_raw is handed, from the IR).
+#
+#   NAME NUMBER KIND USED-BY PINNED-BY
+#
+# KIND     bsd    a BSD syscall: x86_64 passes 0x2000000 | NUMBER, arm64 NUMBER in x16
+#          mach   a Mach trap: x86_64 0x1000000 | NUMBER, arm64 -NUMBER
+#          flag / errno: a value, listed for the probe; neither helper checks these
+# USED-BY  compiler = a builtin's trap; otherwise the .kr file whose code computes the number
+#          (src/runner.kr kx_nr, src/format_apk.kr apk_nr, std/alloc.kr, the tutorial's pager.kr,
+#          tests/macos_errno/gtod.kr and darwin_nums.kr, the real-macOS probe)
+# PINNED-BY where the number is witnessed: transcript:<file>#<line> run:<id> (a darwin_nums.kr run
+#          on a macOS runner, tests/data/darwin_probe/), xnu:<file>@<tag>, or none yet
+#
+# allow FUNCTION unresolved|N[,N] REASON   a site the check accepts anyway (N as the dump prints it)
+# floor ARCH N                             the resolved syscall_raw sites must be at least N
+exit                  1   bsd   compiler,darwin_nums.kr                                  none
+fork                  2   bsd   runner.kr,darwin_nums.kr                                 none
+read                  3   bsd   compiler,darwin_nums.kr                                  none
+write                 4   bsd   compiler,runner.kr                                       none
+open                  5   bsd   compiler,runner.kr,format_apk.kr,pager.kr,darwin_nums.kr none
+close                 6   bsd   compiler,runner.kr,pager.kr,darwin_nums.kr               none
+wait4                 7   bsd   runner.kr,darwin_nums.kr                                 none
+unlink               10   bsd   runner.kr,format_apk.kr,darwin_nums.kr                   none
+chmod                15   bsd   compiler                                                 none
+getpid               20   bsd   runner.kr,darwin_nums.kr                                 none
+fchflags             35   bsd   darwin_nums.kr                                           none
+kill                 37   bsd   runner.kr                                                none
+sigaction            46   bsd   runner.kr                                                none
+sigprocmask          48   bsd   runner.kr                                                none
+execve               59   bsd   compiler                                                 none
+msync                65   bsd   pager.kr,darwin_nums.kr                                  none
+munmap               73   bsd   compiler,darwin_nums.kr                                  none
+mprotect             74   bsd   alloc.kr                                                 none
+mincore              78   bsd   darwin_nums.kr                                           none
+fcntl                92   bsd   runner.kr,format_apk.kr                                  none
+select               93   bsd   format_apk.kr,darwin_nums.kr                             none
+fsync                95   bsd   format_apk.kr,darwin_nums.kr                             none
+gettimeofday        116   bsd   compiler,gtod.kr,darwin_nums.kr                          none
+fchmod              124   bsd   runner.kr                                                none
+mkdir               136   bsd   format_apk.kr,darwin_nums.kr                             none
+rmdir               137   bsd   darwin_nums.kr                                           none
+mmap                197   bsd   compiler,pager.kr,darwin_nums.kr                         none
+lseek               199   bsd   compiler                                                 none
+ftruncate           201   bsd   pager.kr,darwin_nums.kr                                  none
+fgetattrlist        228   bsd   darwin_nums.kr                                           none
+fstat64             339   bsd   format_apk.kr,darwin_nums.kr                             none
+mach_timebase_info   89   mach  darwin_nums.kr                                           none
+MAP_SHARED          0x1   flag  pager.kr,darwin_nums.kr                                  none
+MAP_PRIVATE         0x2   flag  compiler,darwin_nums.kr                                  none
+MAP_FIXED          0x10   flag  darwin_nums.kr                                           none
+MAP_ANON         0x1000   flag  compiler,darwin_nums.kr                                  none
+O_RDWR|O_CREAT    0x202   flag  pager.kr,darwin_nums.kr                                  none
+MS_SYNC            0x10   flag  pager.kr,darwin_nums.kr                                  none
+ENOENT                2   errno darwin_nums.kr                                           none
+EBADF                 9   errno darwin_nums.kr                                           none
+ENOMEM               12   errno darwin_nums.kr                                           none
+
+# Linux numbers in code that never runs on macOS:
+allow guard_alloc 9,10,222,226 krc's KRC_TEST__GUARD_ARENAS hook (src/main.kr); guard_hook_init turns it on only under Linux
+allow guard_free 11,215 the same hook
+allow stk_fault 13,39,62,129,134,172 the out-of-stack handler (src/main.kr); stk_guard_init installs it only on Linux and Android
+# Known wrong, each with its own fix:
+allow save_proposal_override 83 BUG: src/living.kr passes Linux x86_64 mkdir (83) on macOS too; Darwin's mkdir is 136 (reported with this table)
+allow time_now 228 #619: std/time.kr calls fgetattrlist (x86_64: no class bit) for clock_gettime; removed by the #619 fix
+allow time_sleep_ns 35 #619: std/time.kr calls fchflags (x86_64: no class bit) for nanosleep; removed by the #619 fix
+
+floor x86_64 75
+floor arm64 75

@@ -7318,21 +7318,22 @@ for DNW_M in IR --legacy; do
         else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (the message is not in the image)"; fi
     done
 done
+# The macOS slices keep no syscall_raw: every trap takes an immediate number, and each is one of
+# the compiler's entries in tests/data/darwin_sysnums.txt (tests/helpers/macho_trap_numbers.py,
+# the shared decoder; a number taken from a register is a syscall_raw site).
 for DNW_A in x86_64 arm64; do
     DNW_R=device_narrow_width_macos_no_raw_trap_$DNW_A
-    TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.s"
-    if ! krc_raw --arch=$DNW_A --target=macos --emit=asm "$DNW_SRC" -o "$DNW_D/p.s" > "$DNW_D/err" 2>&1 || [ ! -s "$DNW_D/p.s" ]; then
+    TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.macho"
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+        skip_row $DNW_R "needs python3 and llvm-objdump (tests/helpers/macho_trap_numbers.py)"; continue
+    fi
+    if ! krc_raw --arch=$DNW_A --emit=macho "$DNW_SRC" -o "$DNW_D/p.macho" > "$DNW_D/err" 2>&1 || [ ! -s "$DNW_D/p.macho" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"; continue
     fi
-    # per trap: the listing line before it. A number taken from a register is a syscall_raw site.
-    DNW_O=$(awk -v a=$DNW_A '
-        a == "x86_64" && / 0f 05 / { n++; if (prev !~ / b8 .. .. .. 02 /) { bad++; b = b " " substr(prev, 1, 40) } }
-        a == "arm64" && / d4001001 / { n++; if (prev !~ / d28...[13579bdf]0 /) { bad++; b = b " " substr(prev, 1, 40) } }
-        { prev = $0 }
-        END { printf "%d %d%s", n, bad, b }' "$DNW_D/p.s")
-    set -- $DNW_O
-    if [ "$1" -ge 2 ] && [ "$2" = 0 ]; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS ($1 traps, every one with an immediate number)"
-    else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R ($1 traps, $2 with a register number:${DNW_O#* * })"; fi
+    DNW_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$DIR/helpers/macho_trap_numbers.py" --table "$DIR/data/darwin_sysnums.txt" --no-raw "$DNW_D/p.macho" 2>&1 ); DNW_RC=$?
+    DNW_T=$(printf '%s\n' "$DNW_O" | grep -oE '^files=1 traps=[0-9]+' | grep -oE '[0-9]+$')
+    if [ $DNW_RC = 0 ] && [ "${DNW_T:-0}" -ge 2 ]; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS ($DNW_T traps, every one with an immediate compiler number)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (rc $DNW_RC: $(printf '%s\n' "$DNW_O" | grep -E 'BAD|traps=|macho_trap' | head -3 | tr '\n' ';'))"; fi
 done
 rm -rf "$DNW_D"
 
@@ -23508,6 +23509,196 @@ if [ -z "$IRD_WHY" ]; then
 else
     FAIL=$((FAIL + 1)); echo "FAIL: ir_dump_names_both_targets_and_callee$IRD_WHY"
 fi
+
+# --- #620 L1/L2: the syscall numbers checked against tests/data/{darwin,linux}_sysnums.txt -----
+# (a) tests/helpers/macho_trap_numbers.py: every trap the compiler emits in a macOS image takes an
+#     immediate number that is one of the table's compiler entries, and every compiler entry is
+#     seen; (b) tests/helpers/ir_syscall_raw_nums.py: the numbers that reach syscall_raw, from
+#     `--emit=ir` (a constant pass over the dump), for macOS and for the Linux / Android targets.
+# The build set: the diff corpus, gtod.kr, time_basic.kr, std_together.kr, the B-tree tutorial,
+# darwin_nums.kr (the real-macOS probe), and krc and kr themselves. The 32-bit targets leave out
+# krc and kr (never built for one) and device_narrow_width.kr (64-bit only, says its header).
+SN_D=$SUITE_TMP/sysnums; rm -rf $SN_D; mkdir -p $SN_D
+SN_DT="$DIR/data/darwin_sysnums.txt"; SN_LT="$DIR/data/linux_sysnums.txt"
+SN_A="$DIR/helpers/macho_trap_numbers.py"; SN_B="$DIR/helpers/ir_syscall_raw_nums.py"
+SN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || SN_NA="needs python3, llvm-objdump and llvm-mc"
+sn_row() {     # sn_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$SN_NA" ]; then skip_row "$1" "$SN_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+cat "$DIR/../src/bcj.kr" "$DIR/../src/runner.kr" > $SN_D/kr.kr
+SN_SET64="$(ls "$DIR"/diff/corpus/*.kr) $DIR/macos_errno/gtod.kr $DIR/fixtures/time_basic.kr $DIR/fixtures/std_together.kr $DIR/../examples/tutorial-btree/main.kr $DIR/macos_errno/darwin_nums.kr $SN_D/kr.kr $DIR/../build/krc.kr"
+SN_SET32="$(ls "$DIR"/diff/corpus/*.kr | grep -v /device_narrow_width.kr) $DIR/macos_errno/gtod.kr $DIR/fixtures/time_basic.kr $DIR/fixtures/std_together.kr $DIR/../examples/tutorial-btree/main.kr $DIR/macos_errno/darwin_nums.kr"
+SN_SRC=""
+for SN_F in "$DIR"/../std/*.kr "$DIR"/../src/*.kr "$DIR"/../examples/tutorial-btree/*.kr "$DIR"/macos_errno/*.kr \
+            "$DIR"/fixtures/std_together.kr "$DIR"/fixtures/time_basic.kr "$DIR"/diff/corpus/*.kr; do
+    SN_SRC="$SN_SRC --src $SN_F"
+done
+sn_build() {   # sn_build OUTDIR SET FLAGS...: one file per program in OUTDIR; SN_E lists what failed
+    local o=$1 set=$2 f n; shift 2
+    mkdir -p "$o"; SN_E=""
+    for f in $set; do
+        n=$(basename "$f" .kr)
+        ( cd "$(dirname "$f")" && ulimit -v 4000000 && timeout -k 5 120 $KRC_RAW_CC "$@" "$(basename "$f")" > "$o/$n.out" 2> "$o/$n.err" ) \
+            || SN_E="$SN_E $n"
+    done
+}
+sn_why() {     # the helper's verdict lines, short
+    printf '%s\n' "$1" | grep -E '^BAD|^sites=|^files=|^ir_syscall_raw_nums:|^macho_trap_numbers:' | head -4 | cut -c1-200 | tr '\n' ';'
+}
+
+# (a) the compiler's traps, both macOS arches
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_A" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_traps_selftest "$SN_W" "$SN_O"
+SN_W=""; SN_O=""; SN_BINS=""
+if [ -z "$SN_NA" ]; then
+    for SN_ARCH in x86_64 arm64; do
+        mkdir -p $SN_D/mac-$SN_ARCH
+        for SN_F in $SN_SET64; do
+            SN_N=$(basename "$SN_F" .kr)
+            ( cd "$(dirname "$SN_F")" && ulimit -v 4000000 && timeout -k 5 120 $KRC_RAW_CC --arch=$SN_ARCH --emit=macho \
+                "$(basename "$SN_F")" -o $SN_D/mac-$SN_ARCH/$SN_N > /dev/null 2>&1 ) || SN_W="$SN_W [$SN_N $SN_ARCH does not build]"
+            SN_BINS="$SN_BINS $SN_D/mac-$SN_ARCH/$SN_N"
+        done
+    done
+    if [ -z "$SN_W" ]; then
+        SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_A" --table "$SN_DT" --all $SN_BINS 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+    fi
+fi
+sn_row syscall_nums_compiler_traps_in_table "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+# mutant: write's number + 1000 in a copy of a corpus image -> red
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in x86_64:33554436 arm64:4; do
+        SN_ARCH=${SN_V%%:*}
+        if ! python3 -I "$SN_A" --mutate ${SN_V#*:} $SN_D/mac-$SN_ARCH/string_ops $SN_D/mut-$SN_ARCH > $SN_D/merr 2>&1; then
+            SN_W="$SN_W [$SN_ARCH: --mutate failed: $(head -c 120 $SN_D/merr)]"
+        else
+            SN_O=$( timeout -k 2 60 python3 -I "$SN_A" --table "$SN_DT" $SN_D/mut-$SN_ARCH 2>&1 ); SN_RC=$?
+            { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q "^BAD mut-$SN_ARCH: trap number $(( ${SN_V#*:} + 1000 ))"; } \
+                || SN_W="$SN_W [$SN_ARCH mutant: rc $SN_RC, $(sn_why "$SN_O")]"
+        fi
+    done
+fi
+sn_row syscall_nums_traps_mutant_red "$SN_W" "write's number + 1000 is refused on both arches"
+
+# (b) the numbers syscall_raw is handed
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_B" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_raw_selftest "$SN_W" "$SN_O"
+for SN_V in macos:x86_64:x86_64:darwin macos:arm64:arm64:darwin linux:x86_64:x86_64:linux android:x86_64:x86_64:linux \
+            linux:arm64:arm64:linux android:arm64:arm64:linux linux:arm32:arm32:linux android:arm32:arm32:linux linux:x86:x86:linux; do
+    IFS=: read -r SN_OS SN_ARCH SN_COL SN_TAB <<< "$SN_V"
+    SN_W=""; SN_O=""
+    if [ -z "$SN_NA" ]; then
+        SN_S=$SN_SET64; case $SN_ARCH in arm32|x86) SN_S=$SN_SET32 ;; esac
+        sn_build $SN_D/ir-$SN_OS-$SN_ARCH "$SN_S" --target=$SN_OS --arch=$SN_ARCH --emit=ir
+        if [ -n "$SN_E" ]; then SN_W="no IR dump for:$SN_E"
+        else
+            SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+            SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_B" --table "$SN_T" --os $SN_TAB --arch $SN_COL $SN_SRC \
+                $SN_D/ir-$SN_OS-$SN_ARCH/*.out 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+        fi
+    fi
+    sn_row syscall_nums_raw_in_table_${SN_OS}_$SN_ARCH "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+done
+# mutants: (1) a scratch std/time.kr whose clock_gettime is 229, not the allowed 228; (2) a number
+# the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    mkdir -p $SN_D/m1/tests/fixtures; cp -r "$DIR/../std" $SN_D/m1/std
+    cp "$DIR/fixtures/time_basic.kr" $SN_D/m1/tests/fixtures/
+    sed -i 's/u64 nr = 228  \/\/ clock_gettime on x86_64/u64 nr = 229  \/\/ clock_gettime on x86_64/' $SN_D/m1/std/time.kr
+    grep -q 'u64 nr = 229' $SN_D/m1/std/time.kr || SN_W="$SN_W [the time.kr mutant did not apply]"
+    ( cd $SN_D/m1/tests/fixtures && $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir time_basic.kr > $SN_D/m1.ir 2> /dev/null )
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 --src $SN_D/m1/std/time.kr $SN_D/m1.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*time_now.*229'; } || SN_W="$SN_W [time.kr 229: rc $SN_RC, $(sn_why "$SN_O")]"
+    printf 'fn sn_mut() {\n    uint64 p = alloc(8)\n    store64(p, 4)\n    syscall_raw(load64(p), 1, 0, 0, 0, 0, 0)\n}\nfn main() {\n    sn_mut()\n    exit(0)\n}\n' > $SN_D/m2.kr
+    $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir $SN_D/m2.kr > $SN_D/m2.ir 2> /dev/null
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m2.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*sn_mut.*not resolved'; } || SN_W="$SN_W [unresolved: rc $SN_RC, $(sn_why "$SN_O")]"
+    sed -E 's/^(    br_cond v[0-9]+, bb[0-9]+), bb[0-9]+$/\1/' $SN_D/m1.ir > $SN_D/m3.ir
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m3.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 2 ] && printf '%s\n' "$SN_O" | grep -q 'dump format too old'; } || SN_W="$SN_W [old dump: rc $SN_RC, $(sn_why "$SN_O")]"
+fi
+sn_row syscall_nums_raw_mutants_red "$SN_W" "time.kr 229, an unresolved number and an old-format dump are refused"
+
+# linux_sysnums.txt's compiler rows agree with the compiler's own tables (--selftest-syscall-nr)
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    $KRC_RAW_CC --selftest-syscall-nr > $SN_D/snr.txt 2>&1 || SN_W="--selftest-syscall-nr failed"
+    SN_W="$SN_W$(python3 -I - "$SN_LT" $SN_D/snr.txt <<'PYEOF'
+import sys
+rows = [l.split() for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith('#') and not l.startswith(('allow', 'floor'))]
+st = {}
+for l in open(sys.argv[2]):
+    f = l.split()
+    if len(f) == 5 and f[3] == '->':
+        st[(f[0], f[1], int(f[2]))] = int(f[4], 16)
+bad, n = [], 0
+for r in rows:
+    if 'compiler' not in r[5].split(','):
+        continue
+    src = int(r[1])
+    for col, v in zip(('x86_64', 'arm64', 'arm32', 'x86'), r[1:5]):
+        for os_ in ('linux', 'android'):
+            if col == 'x86' and os_ == 'android':
+                continue
+            got = st.get((col, os_, src))
+            want = None if v == '-' else int(v)
+            n += 1
+            if got != want:
+                bad.append('%s %s %s: table %s, compiler %s' % (r[0], col, os_, v, got))
+print(' [' + '; '.join(bad[:4]) + ']' if bad else '', end='')
+if not bad and n < 40:
+    print(' [only %d comparisons]' % n, end='')
+PYEOF
+)"
+fi
+sn_row linux_sysnums_agree_with_compiler "$SN_W" "every compiler row, linux and android"
+
+# The real-macOS side: build.sh builds every probe, run_macos.sh parses, and its judge reports a
+# probe that exits 41 as FAIL (stub binaries: perl and the shell are all it needs here).
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    if ! ( ulimit -v 4000000; TMPDIR=$SN_D bash "$DIR/macos_errno/build.sh" "$KRC_RAW_CC" $SN_D/bins/macos-errno > $SN_D/build.log 2>&1 ); then
+        SN_W="build.sh: $(tail -2 $SN_D/build.log | tr '\n' ' ')"
+    else
+        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic; do
+            [ -s $SN_D/bins/macos-errno/$SN_P-$SN_ARCH-$SN_BE ] || SN_W="$SN_W [$SN_P-$SN_ARCH-$SN_BE missing]"
+        done; done; [ -s $SN_D/bins/macos-errno/lasterr-$SN_ARCH-ir ] || SN_W="$SN_W [lasterr-$SN_ARCH-ir missing]"; done
+    fi
+    bash -n "$DIR/macos_errno/run_macos.sh" 2> $SN_D/n.err || SN_W="$SN_W [bash -n: $(head -1 $SN_D/n.err)]"
+fi
+sn_row macos_probes_build_and_runner_parses "$SN_W" "26 probes for both arches, IR and --legacy; run_macos.sh parses"
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    if ! command -v perl > /dev/null 2>&1; then SN_W="no perl (run_macos.sh's go needs it)"
+    else
+        mkdir -p $SN_D/fake/macos-errno
+        printf '#!/bin/sh\necho "probe line ok"\nexit 42\n' > $SN_D/fake/macos-errno/darwin_nums-x86_64-legacy
+        printf '#!/bin/sh\necho "probe line FAIL"\nexit 41\n' > $SN_D/fake/macos-errno/darwin_nums-x86_64-ir
+        SN_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $SN_D/fake x86_64 darwin_nums 2>&1 ); SN_RC=$?
+        { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^FAIL: mac_darwin_nums_ir (rc=41' \
+            && printf '%s\n' "$SN_O" | grep -q '^PASS: mac_darwin_nums_legacy'; } \
+            || SN_W="$SN_W [exit 41: rc $SN_RC, $(printf '%s\n' "$SN_O" | grep -E 'PASS|FAIL|===' | tr '\n' ';' | cut -c1-200)]"
+        cp $SN_D/fake/macos-errno/darwin_nums-x86_64-legacy $SN_D/fake/macos-errno/darwin_nums-x86_64-ir
+        SN_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $SN_D/fake x86_64 darwin_nums 2>&1 ); SN_RC=$?
+        { [ $SN_RC = 0 ] && printf '%s\n' "$SN_O" | grep -q '2 rows (want 2), 0 failed'; } \
+            || SN_W="$SN_W [both 42: rc $SN_RC, $(printf '%s\n' "$SN_O" | tail -1)]"
+    fi
+fi
+sn_row run_macos_judge_reports_probe_fail "$SN_W" "a probe exiting 41 is FAIL, exit 1; both 42 pass"
+rm -rf $SN_D
 
 # `krc lc --ci` applies a DEFAULT fitness gate of 50, so it does not fail on
 # every pattern. docs/LIVING_COMPILER.md said it did, which is the dangerous

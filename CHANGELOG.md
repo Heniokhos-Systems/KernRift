@@ -500,6 +500,19 @@ covers the low 4 GiB). The macOS slices now print "device access not supported o
 leaves no raw syscall in them. The seven inline 0x66666000 rows lose their dead aid 4/6 lines and a false comment.
 Rows `device_narrow_width_macos_message_*` and `device_narrow_width_macos_no_raw_trap_{x86_64,arm64}`.
 
+**Syscall numbers are checked against tables (#620 L1/L2).** `tests/data/darwin_sysnums.txt` and
+`tests/data/linux_sysnums.txt` list every number the compiler, std, the runner, `--emit=apk`, the tutorial and the
+tests use, with who uses each. `tests/helpers/macho_trap_numbers.py` decodes the macOS images of a build set (the
+corpus, gtod.kr, time_basic.kr, std_together.kr, the tutorial, darwin_nums.kr, krc and kr) and checks that every trap
+the compiler emits takes a compiler entry's number; `tests/helpers/ir_syscall_raw_nums.py` runs a constant pass over
+`--emit=ir` (it needs the C5 dump lines) and checks the numbers that reach `syscall_raw`, for macOS and for seven
+Linux / Android targets. The compiler rows of the Linux table are compared with `--selftest-syscall-nr`. Known
+wrong numbers are on allow lines with their bug: #619 / #641 (std/time.kr) and `save_proposal_override` (src/living.kr
+passes Linux's mkdir, 83, on macOS). `tests/macos_errno/darwin_nums.kr` calls each Darwin number with `syscall_raw`
+on a real Mac (run_macos.sh, both arches and, new, x86_64 under Rosetta); run_macos.sh also has the #619 row
+`mac_time_basic_prefix_619_*` (exit 2 until the fix). The C2 `device_narrow_width_macos_no_raw_trap_*` rows use the
+same decoder.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added

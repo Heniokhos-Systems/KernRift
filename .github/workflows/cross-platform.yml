@@ -170,8 +170,8 @@ jobs:
           done
           cp $F/c_macos.c $F/abi_*.h $F/abi_main_macos.c $O/src/
 
-          # #164: the errno probes, the script that runs them and the stdlib
-          # (the macOS jobs have no checkout)
+          # #164: the errno probes (with #620's darwin_nums.kr and #619's time_basic.kr), the
+          # script that runs them and the stdlib (the macOS jobs have no checkout)
           bash tests/macos_errno/build.sh build/krc2 /tmp/test-bins/macos-errno
           cp tests/macos_errno/run_macos.sh /tmp/test-bins/macos-errno/
           cp -r std /tmp/test-bins/macos-errno/std
@@ -515,6 +515,12 @@ jobs:
       - name: "#164: errno convention and krc std imports"
         if: ${{ !cancelled() }}
         run: bash bins/macos-errno/run_macos.sh bins arm64
+
+      # #620: the x86_64 probes again under Rosetta (darwin_nums.kr's tick-ratio line settles
+      # whether mach_absolute_time and mach_timebase_info agree there).
+      - name: "#620: x86_64 probes under Rosetta"
+        if: ${{ !cancelled() }}
+        run: bash bins/macos-errno/run_macos.sh bins x86_64-rosetta
 
   test-windows-x64:
     name: Windows x86_64
