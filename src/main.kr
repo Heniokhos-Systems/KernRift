@@ -5108,7 +5108,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // --emit=image: raw headerless flat binary. header_size = 0 FROM THE
         // START — the rv_raw shape (:3490-3494) — never truncation of an
         // emitted ELF. a64_compute_va maps file offset -> 0x400000 + offset
-        // (codegen_aarch64.kr:7819) and the ADRP page arithmetic is baked
+        // (codegen_aarch64.kr:7880) and the ADRP page arithmetic is baked
         // from that map, so chopping a 0x78-byte header off a finished ELF
         // shifts every offset by a non-page amount and leaves every baked
         // page_off 0x78 too large — the image boots to SILENCE at any
@@ -5268,7 +5268,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // 64 bytes at file offset 0, EMITTED BEFORE THE FUNCTION EMIT LOOP, and
     // that ordering is the entire design. a64_compute_va maps a file offset
     // to 0x400000 + offset with no notion of a header
-    // (codegen_aarch64.kr:7819), and every ADRP page computation is baked
+    // (codegen_aarch64.kr:7880), and every ADRP page computation is baked
     // from that map DURING codegen. Emitting the prefix first therefore moves
     // the payload and re-bakes the page arithmetic around it in one step, with
     // no VA-map change and not one line in codegen_aarch64.kr. Glue the same
@@ -5604,7 +5604,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16213 / codegen_aarch64.kr:6918).
+                    // early-return, codegen.kr:16277 / codegen_aarch64.kr:6979).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -11675,6 +11675,22 @@ fn main() {
                     fatal_exit()
                 }
                 krc_test_ast_realloc = 1
+            } else if str_eq_full(arg, "--test-darwin-ticks-to-ns") != 0 {
+                // Internal, undocumented in --help, test-only (#621): accept
+                // the hidden builtin __kr_darwin_ticks_to_ns(ticks, numer,
+                // denom), which runs the arithmetic tail of macOS time_ns
+                // (emit_x86/emit_a64_darwin_ticks_to_ns) on any x86_64 or
+                // arm64 target, so tests/fixtures/darwin_ticks_to_ns.kr can
+                // check those exact bytes on Linux against a 128-bit
+                // reference. Refused without KRC_TEST__DARWIN_TICKS=1, so no
+                // build picks up the name by accident.
+                uint64 dtv = initial_env_value("KRC_TEST__DARWIN_TICKS=", 23)
+                if dtv == 0 || str_eq_full(dtv, "1") == 0 {
+                    uint64 dtm = "krc: --test-darwin-ticks-to-ns is a test flag and needs KRC_TEST__DARWIN_TICKS=1\n"
+                    write(2, dtm, str_len(dtm))
+                    fatal_exit()
+                }
+                cg_test_darwin_ticks = 1
             } else if str_eq_full(arg, "--test-out-audit") != 0 {
                 // Internal, undocumented in --help, test-only (#143 option C,
                 // A19d): in every Windows legacy function the pre-scan judged

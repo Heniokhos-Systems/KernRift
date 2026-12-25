@@ -95,9 +95,10 @@ for be in ir legacy; do
     [ "$RC" = 42 ] && [ "$(cat "$D/out")" = xy ]; row "mac_debug_inbounds_no_syscall_$be" $?
 done
 
-# --- 2b. #618: time_ns passes gettimeofday's third argument (gtod.kr: 42 correct, 11 implausible
-# time, 12 the sentinel that arg 3 pointed at was overwritten, 13 the raw call failed).
-# s: arg 3 = a sentinel's address -- before the fix XNU copied mach_absolute_time into it (12).
+# --- 2b. #618 / #621: time_ns (gtod.kr: 42 correct, 11 implausible time -- 0 or going backwards,
+# 12 the sentinel that arg 3 pointed at was overwritten, 13 a raw gettimeofday failed, 14 the 200 ms
+# select() slept under 150 ms of wall time, 15 the monotonic delta is 10% or more off the wall delta).
+# s: arg 3 = a sentinel's address -- before #618 XNU copied mach_absolute_time into it (12).
 # z: arg 3 = 0xb (what iDroid faulted on; real XNU only returned EFAULT). r: gettimeofday by
 # syscall_raw with arg 3 = 0, to tell the kernel's own behaviour from the compiler's.
 for be in ir legacy; do

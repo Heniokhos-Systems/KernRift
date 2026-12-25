@@ -221,7 +221,10 @@ win_entry_shape
 # not Windows ones -- tests/data/darwin_probe and darwin_sysnums.txt, the helper
 # tests/helpers/darwin_probe_check.py, the probe tests/macos_errno/darwin_nums.kr
 # and its real-macOS rows (mac_darwin_nums_*, run_macos.sh), and the three
-# Linux-host darwin_probe_* rows; plus io637's Wine runner function
+# Linux-host darwin_probe_* rows; plus io637's Wine runner function; and
+# #621's hidden builtin __kr_darwin_ticks_to_ns and its fixture
+# tests/fixtures/darwin_ticks_to_ns.kr (rows macos_ticks_to_ns_*)
+__kr_darwin_ticks_to_ns
 darwin_nums
 darwin_probe
 darwin_probe_check
@@ -229,6 +232,7 @@ darwin_probe_check_selftest
 darwin_probe_transcript_mutant_red
 darwin_probe_transcripts_back_the_pins
 darwin_sysnums
+darwin_ticks_to_ns
 io637_wine
 mac_darwin_nums_ir
 mac_darwin_nums_legacy

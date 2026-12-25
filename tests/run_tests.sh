@@ -26121,8 +26121,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5144 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5153, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -32868,7 +32868,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9433) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9486) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -48391,16 +48391,18 @@ for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
 
-# --- #618: macOS time_ns passes gettimeofday's THIRD argument -----------------
-# Darwin's gettimeofday is (tp, tzp, uint64_t *mach_absolute_time) and XNU writes
-# the third pointer when it is non-NULL; time_ns left rdx / x2 holding whatever
-# the previous call put there (iDroid faulted at 0xb; real XNU wrote 8 bytes into
-# it). tests/helpers/macho_time_ns.py decodes the emitted sequence (its header
-# defines every field). gtod.kr has exactly 3 time_ns() calls and one write right
-# before the first, in the same basic block. Real macOS: run_macos.sh (mac_time_ns_*).
+# --- #618 / #621: macOS time_ns -------------------------------------------------
+# time_ns on macOS is monotonic (#621): gettimeofday(NULL, NULL, &mabs) -- XNU
+# writes mach_absolute_time through the third pointer (#618: it used to get
+# whatever the previous call left in rdx / x2) -- then the timebase from Mach trap
+# 89, scaled by a shared helper. tests/helpers/macho_time_ns.py decodes the
+# emitted sequence (its header defines every field and mutant). gtod.kr has
+# exactly 5 time_ns() calls (3 in every build, 2 more in its macOS-only arm) and
+# one write right before the first, in the same basic block. Real macOS:
+# run_macos.sh (mac_time_ns_*).
 TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
 TN_H="$DIR/helpers/macho_time_ns.py"
-TN_GOOD="gtod=3 gtod_raw=0 arg3_zero=3 arg3_unwritten=0 tv_zeroed=3 usec32=3 masked=3 sentinel_arg3=1"
+TN_GOOD="time_ns=5 gtod_raw=0 args=5 arg3_slot=5 slot_zeroed=5 mask_gtod=5 tb_arg=5 nofix89=5 mask_trap=5 tb_loads=5 mask_denom=5 unsigned=5 remainder=5 sentinel_arg3=1"
 tn_build() {   # tn_build OUT FLAGS... -> TN_E: why it did not build ("" when it did)
     local o=$1 e; shift
     rm -f "$o"
@@ -48423,8 +48425,8 @@ for TN_A in x86_64 arm64; do for TN_B in ir legacy obj; do
     TN_W=""; TN_O=""
     if [ -z "$TN_NA" ]; then
         TN_F=--emit=macho; [ $TN_B = legacy ] && TN_F="--legacy --emit=macho"; [ $TN_B = obj ] && TN_F="--target=macos -c"
-        tn_build $TN_D/i --arch=$TN_A $TN_F
-        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
+        tn_build $TN_D/i_${TN_A}_$TN_B --arch=$TN_A $TN_F
+        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i_${TN_A}_$TN_B); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
     fi
     tn_row macos_time_ns_${TN_A}_$TN_B "$TN_W" "$TN_O"
 done; done
@@ -48441,7 +48443,7 @@ if [ -z "$TN_NA" ]; then
             TN_O=$(tn_scan $TN_D/sl/$TN_P)
             case "$TN_P $TN_O" in "mac-x64 $TN_GOOD"|"mac-arm64 $TN_GOOD") TN_S="$TN_S $TN_P" ;;
                 mac-*) TN_W="$TN_W $TN_P: $TN_O;" ;;
-                *" gtod=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
+                *" time_ns=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
                 *) TN_W="$TN_W $TN_P: $TN_O;" ;; esac
         done
     fi
@@ -48455,48 +48457,150 @@ if [ -z "$TN_NA" ]; then
         tn_build $TN_D/c --arch=$TN_A --target=$TN_T $TN_B
         if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_E;"; continue; fi
         TN_O=$(tn_scan $TN_D/c)
-        case "$TN_O" in "gtod=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
+        case "$TN_O" in "time_ns=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
     done; done; done
 fi
 tn_row linux_no_time_ns_gtod "$TN_W" "$TN_C Linux and Android images: no gettimeofday trap"
 
-# Mutants: each in-place patch must turn exactly its own field red. arg3 also
-# leaves arg 3 unwritten in the window (arg3_unwritten = 3): that IS the old
-# behaviour. x86_64 has no same-length 64-bit tv_usec load: --mutate usec must
-# refuse (exit 2); the helper's --selftest carries that mutant as a buffer.
+# The hidden builtin __kr_darwin_ticks_to_ns (--test-darwin-ticks-to-ns, refused
+# without KRC_TEST__DARWIN_TICKS=1) emits the same helper every macOS time_ns
+# site ends in. tests/fixtures/darwin_ticks_to_ns.kr runs it on Linux, natively
+# or under qemu, on the IR and the legacy backend, and every printed line must
+# equal floor(ticks * numer / denom) mod 2^64 by Python's exact integers (35
+# table cases, then the spilled case + 1 + ... + 13).
+TK_F="$DIR/fixtures/darwin_ticks_to_ns.kr"
+tk_build() {   # tk_build OUT FLAGS... -> TN_E
+    local o=$1 e; shift
+    rm -f "$o"
+    e=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns "$@" "$TK_F" -o "$o" 2>&1)
+    if [ -s "$o" ]; then TN_E=""; else TN_E="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; fi
+}
+TK_WANT=""
+command -v python3 > /dev/null 2>&1 && TK_WANT=$(python3 -I -c '
+M = [0, 1, 2, 3, 2**40, 2**63 - 1, 2**64 - 1]
+ND = [(1, 1), (125, 3), (3, 125), (0xFFFFFFFF, 1), (1, 0xFFFFFFFF)]
+for m in M:
+    for n, d in ND:
+        print((m * n // d) % 2**64)
+print(((2**64 - 1) * 125 // 3 + sum(range(1, 14))) % 2**64)')
+for TN_A in x86_64 arm64; do for TN_B in ir legacy; do
+    TK_R=macos_ticks_to_ns_${TN_A}_$TN_B; TOTAL=$((TOTAL + 1))
+    [ -n "$TK_WANT" ] || { skip_row $TK_R "needs python3"; continue; }
+    or_runner $TN_A $TK_R || continue
+    TK_L=""; [ $TN_B = legacy ] && TK_L=--legacy
+    tk_build $TN_D/tk_${TN_A}_$TN_B --arch=$TN_A $TK_L
+    if [ -n "$TN_E" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $TK_R ($TN_E)"; continue; fi
+    TK_O=$(timeout -k 2 20 $OR_R $TN_D/tk_${TN_A}_$TN_B < /dev/null 2> /dev/null); TK_RC=$?
+    TK_N=$(diff <(printf '%s\n' "$TK_WANT") <(printf '%s\n' "$TK_O") | grep -c '^>')
+    if [ $TK_RC = 0 ] && [ "$TK_O" = "$TK_WANT" ]; then PASS=$((PASS + 1)); echo "  $TK_R: PASS (36 lines equal to the 128-bit reference)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TK_R (status $TK_RC, $TK_N of 36 lines differ; first: $(diff <(printf '%s\n' "$TK_WANT") <(printf '%s\n' "$TK_O") | grep -m2 '^[<>]' | tr '\n' ' '))"; fi
+done; done
+
+# R3: in spilled() the ticks and the packed numer/denom reach the builtin from
+# spill slots, each reloaded straight into its input register (x86 rax, r8;
+# arm64 x9, x11) right before the split into ecx/r8d (w10/w11). --emit=asm of
+# the IR build shows it; the run above proves the value.
+for TN_A in x86_64 arm64; do
+    TK_R=macos_ticks_to_ns_spilled_$TN_A; TK_W=""
+    rm -f $TN_D/tk.s
+    KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns --arch=$TN_A --emit=asm "$TK_F" -o $TN_D/tk.s > /dev/null 2>&1
+    if [ ! -s $TN_D/tk.s ]; then TK_W="--emit=asm wrote nothing"
+    else
+        if [ $TN_A = x86_64 ]; then TK_P='44 89 c1 *$'; TK_1='mov rax, \[rsp+'; TK_2='mov r8, \[rsp+'
+        else TK_P='2a0b03ea'; TK_1='ldr x9, \[sp, #'; TK_2='ldr x11, \[sp, #'; fi
+        TK_X=$(awk '/^spilled:/{p=1} /^main:/{p=0} p' $TN_D/tk.s | grep -B2 -m1 "$TK_P" | head -2)
+        { grep -q "$TK_1" <<< "$(head -1 <<< "$TK_X")" && grep -q "$TK_2" <<< "$(sed -n 2p <<< "$TK_X")"; } \
+            || TK_W="the two instructions before the split are not the two reloads: $(tr '\n' '|' <<< "$TK_X" | tr -s ' ')"
+    fi
+    tn_row $TK_R "$TK_W" "both operands reloaded from spill slots into their input registers"
+done
+
+# The helper exists for x86_64 and arm64 only: elsewhere the builtin is a
+# located refusal (never a silent 0), exit 1 and no output. The env gate and
+# the flag: without KRC_TEST__DARWIN_TICKS=1 the flag is refused; without the
+# flag the name is an ordinary, undefined function; --help does not list it.
+TK_W=""; TK_X=""
+printf 'fn main() {\n    uint64 r = __kr_darwin_ticks_to_ns(1, 2, 3)\n    store64(0x1000, r)\n}\n' > $TN_D/tk_min.kr
+for TK_V in "arm32|$TK_F" "x86|$TK_F" "riscv32|$TK_F" "xtensa --freestanding|$TN_D/tk_min.kr"; do
+    IFS='|' read -r TK_A TK_S <<< "$TK_V"
+    rm -f $TN_D/tk.bin
+    TK_O=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns --arch=$TK_A "$TK_S" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+    TK_N=${TK_A%% *}
+    if [ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && grep -q "^[^ ]*:[0-9]*:[0-9]*: error: \`__kr_darwin_ticks_to_ns\` is not available on $TK_N " <<< "$TK_O"; then TK_X="$TK_X $TK_N"
+    else TK_W="$TK_W $TK_N: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-120);"; fi
+done
+tn_row macos_ticks_to_ns_refused_32bit "$TK_W" "located refusal, exit 1, no output on:$TK_X"
+TK_W=""
+for TK_E in "env -u KRC_TEST__DARWIN_TICKS" "env KRC_TEST__DARWIN_TICKS=2"; do
+    rm -f $TN_D/tk.bin
+    TK_O=$($TK_E timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns "$TK_F" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+    [ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && [ "$TK_O" = "krc: --test-darwin-ticks-to-ns is a test flag and needs KRC_TEST__DARWIN_TICKS=1" ] \
+        || TK_W="$TK_W [$TK_E]: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-100);"
+done
+rm -f $TN_D/tk.bin
+TK_O=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC "$TK_F" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+[ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && grep -q "error: undefined function '__kr_darwin_ticks_to_ns'" <<< "$TK_O" \
+    || TK_W="$TK_W [no flag]: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-100);"
+$KRC_RAW_CC --help 2>&1 | grep -qi 'darwin-ticks\|ticks_to_ns' && TK_W="$TK_W --help names it;"
+tn_row macos_ticks_to_ns_env_gate "$TK_W" "the flag needs KRC_TEST__DARWIN_TICKS=1; without it the name is undefined; not in --help"
+
+# The byte link: the helper bytes the fixture runs are the bytes at every
+# macOS time_ns site (fixture IR and --legacy builds x the IR, --legacy and -c
+# images above).
 for TN_A in x86_64 arm64; do
     TN_W=""; TN_N=0
     if [ -z "$TN_NA" ]; then
-        for TN_B in "" --legacy; do
-            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
-            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
-            for TN_K in arg3 tv usec mask; do
-                rm -f $TN_D/m1
-                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
-                if [ $TN_A = x86_64 ] && [ $TN_K = usec ]; then
-                    [ $TN_RC = 2 ] && [ ! -e $TN_D/m1 ] || TN_W="$TN_W $TN_B usec: rc $TN_RC, want 2 and no output;"
-                    TN_N=$((TN_N + 1)); continue
-                fi
-                case $TN_K in
-                    arg3) TN_X2="${TN_GOOD/arg3_zero=3 arg3_unwritten=0/arg3_zero=0 arg3_unwritten=3}" ;;
-                    tv)   TN_X2="${TN_GOOD/tv_zeroed=3/tv_zeroed=0}" ;;
-                    usec) TN_X2="${TN_GOOD/usec32=3/usec32=0}" ;;
-                    mask) TN_X2="${TN_GOOD/masked=3/masked=0}" ;;
-                esac
-                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
-                TN_O=$(tn_scan $TN_D/m1)
-                [ "$TN_O" = "$TN_X2" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"
+        for TN_B in ir legacy; do
+            TK_L=""; [ $TN_B = legacy ] && TK_L=--legacy
+            tk_build $TN_D/tkl --arch=$TN_A $TK_L
+            if [ -n "$TN_E" ]; then TN_W="$TN_W fixture $TN_B: $TN_E;"; continue; fi
+            for TN_I in ir legacy obj; do
+                TN_O=$(python3 -I "$TN_H" --link $TN_D/tkl $TN_D/i_${TN_A}_$TN_I 2>&1)
+                [ "$TN_O" = "link=5/5" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W fixture $TN_B x $TN_I: $TN_O;"
             done
         done
     fi
-    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only"
+    tn_row macos_time_ns_helper_link_$TN_A "$TN_W" "$TN_N pairs: link=5/5"
+done
+
+# Mutants: each in-place patch must turn exactly its own field red; tail
+# changes one helper byte, which no field reads and the byte link catches.
+for TN_A in x86_64 arm64; do
+    TN_W=""; TN_N=0
+    if [ -z "$TN_NA" ]; then
+        tk_build $TN_D/tkm --arch=$TN_A
+        [ -n "$TN_E" ] && TN_W="fixture: $TN_E;"
+        for TN_B in "" --legacy; do
+            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
+            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
+            for TN_K in arg12 arg3 slot maskg tbarg fix89 maskt offs maskd idiv rem tail; do
+                rm -f $TN_D/m1
+                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
+                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
+                case $TN_K in
+                    arg12) TN_F=args ;; arg3) TN_F=arg3_slot ;; slot) TN_F=slot_zeroed ;; maskg) TN_F=mask_gtod ;;
+                    tbarg) TN_F=tb_arg ;; fix89) TN_F=nofix89 ;; maskt) TN_F=mask_trap ;; offs) TN_F=tb_loads ;;
+                    maskd) TN_F=mask_denom ;; idiv) TN_F=unsigned ;; rem) TN_F=remainder ;; tail) TN_F="" ;;
+                esac
+                TN_X2="$TN_GOOD"; [ -n "$TN_F" ] && TN_X2="${TN_GOOD/ $TN_F=5 / $TN_F=0 }"
+                TN_O=$(tn_scan $TN_D/m1)
+                if [ "$TN_O" != "$TN_X2" ]; then TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"; continue; fi
+                if [ $TN_K = tail ]; then
+                    TN_O=$(python3 -I "$TN_H" --link $TN_D/tkm $TN_D/m1 2>&1)
+                    [ "$TN_O" = "link=0/5" ] || { TN_W="$TN_W $TN_B tail: $TN_O, want link=0/5;"; continue; }
+                fi
+                TN_N=$((TN_N + 1))
+            done
+        done
+    fi
+    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only (tail: the link only)"
 done
 
 TN_W=""; TN_O=""
 if [ -z "$TN_NA" ]; then
-    TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
+    TN_O=$( ulimit -v 2000000; timeout -k 2 120 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
     # The exact count: a dropped or short-circuited case must turn this red.
-    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 64" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 64'"
+    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 105" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 105'"
 fi
 tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
 

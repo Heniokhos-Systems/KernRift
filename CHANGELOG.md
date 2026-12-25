@@ -374,6 +374,22 @@ say where an `if` without an `else` went. It is now `br_cond vC, bbT, bbE`. A `c
 index (`call @62`); it is now `call @62 nr_x`. Row `ir_dump_names_both_targets_and_callee`
 (tests/fixtures/ir_dump_cfg.kr). docs/IR_REFERENCE.md and docs/DEBUGGING.md show the new lines.
 
+**`time_ns()` on macOS is monotonic (#621).** It was `gettimeofday`, a wall clock that jumps when the clock is set.
+It is now `mach_absolute_time` scaled by the timebase, on all four backends (IR and `--legacy`, x86_64 and arm64), with
+two raw traps: `gettimeofday(NULL, NULL, &mabs)`, which writes `mach_absolute_time` through its third argument, and
+Mach trap 89 `mach_timebase_info_trap` (no errno fix-up after it: Mach traps have no carry convention). The result is
+`(mabs / denom) * numer + ((mabs % denom) * numer) / denom`, unsigned, so it cannot overflow before the true value
+does. It returns 0 when either trap fails or the denominator is 0, and on kernels before macOS 10.12, which do not
+report `mach_absolute_time`. One helper per arch emits the arithmetic (`emit_x86_darwin_ticks_to_ns`,
+`emit_a64_darwin_ticks_to_ns`). Hidden test switch, not in `--help`: `--test-darwin-ticks-to-ns` (refused without
+`KRC_TEST__DARWIN_TICKS=1`) makes `__kr_darwin_ticks_to_ns(ticks, numer, denom)` a builtin that runs exactly that helper,
+on x86_64 and arm64 only (elsewhere a located error). Rows: `macos_time_ns_*` (tests/helpers/macho_time_ns.py, rewritten,
+decodes every field of the sequence; 12 mutants, each red in its own field; selftest 105), `macos_ticks_to_ns_*`
+(tests/fixtures/darwin_ticks_to_ns.kr on Linux, natively and under qemu, against Python's exact integers, with a
+spilled-operand case; refusals; the env gate) and `macos_time_ns_helper_link_*` (the fixture's helper bytes are the bytes
+at every macOS site). tests/macos_errno/gtod.kr now checks on a real Mac that time_ns is non-zero, does not go back, and
+moves within 10% of the wall clock over a 200 ms `select()` sleep.
+
 ### Tests / infrastructure
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite

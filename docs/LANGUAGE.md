@@ -2155,7 +2155,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. If the program declares `static u64 exec_errno`, a failed `execve` (Linux, Android, macOS) returns with −errno in it. Not on the 32-bit targets: there the call is a compile error. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
-| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). On macOS it is the wall clock (`gettimeofday`, microsecond resolution), not monotonic (#621), and it returns 0 if that call fails. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). On macOS: `mach_absolute_time` scaled by the timebase (#621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The number is passed as it is; a failure is −errno on every Unix target, macOS included. On a 32-bit target 0xFFFFF001 to 0xFFFFFFFF is sign-extended to the 64-bit −errno and any other value zero-extended, as for the I/O builtins. |
@@ -3172,7 +3172,7 @@ paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
 (`src/main.kr:5551`–`5557`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+`uint64[64]` (`src/ir.kr:3783`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
 legacy backend — every argument arrives (measured on this tree). Calling a
 boot service from KernRift code is still not shown working here.
@@ -4358,7 +4358,11 @@ in `rax`; arguments go in `rdi rsi rdx rcx r8 r9` like Linux.
 | `write`    | `0x2000004` | `write`  |
 | `read`     | `0x2000003` | `read`   |
 | `alloc`    | `0x20000C5` | `mmap`   |
-| `time_ns`  | `0x2000074` | `gettimeofday` |
+| `time_ns`  | `0x2000074`, then `0x1000059` | `gettimeofday(NULL, NULL, &mach_absolute_time)`, then Mach trap 89 `mach_timebase_info_trap` |
+
+A Mach trap is class 1 (`0x1000000 | n`) and reports failure as a non-zero
+`kern_return_t` in `rax`, without the carry flag, so the compiler adds no
+errno fix-up after it.
 
 ### macOS arm64
 
@@ -4371,7 +4375,9 @@ Linux). Numbers are the plain Darwin numbers, not the class-tagged form.
 | `write`    | 4   |
 | `read`     | 3   |
 | `alloc`    | 197 |
-| `time_ns`  | 116 |
+| `time_ns`  | 116 (`gettimeofday`), then -89 (Mach trap 89, `mach_timebase_info_trap`) |
+
+A Mach trap's number is negative in `x16` (`movn x16, #88` is -89).
 
 Darwin syscall table (both arches): xnu
 [`bsd/kern/syscalls.master`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master).

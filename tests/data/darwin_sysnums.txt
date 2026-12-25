@@ -43,7 +43,7 @@ munmap               73   bsd   compiler,darwin_nums.kr                         
 mprotect             74   bsd   alloc.kr                                                 none
 mincore              78   bsd   darwin_nums.kr                                           probe:L16@51704561526
 fcntl                92   bsd   runner.kr,format_apk.kr                                  none
-select               93   bsd   format_apk.kr,darwin_nums.kr                             probe:L7@51704561526
+select               93   bsd   format_apk.kr,gtod.kr,darwin_nums.kr                     probe:L7@51704561526
 fsync                95   bsd   format_apk.kr,darwin_nums.kr                             probe:L26@51704561526
 gettimeofday        116   bsd   compiler,gtod.kr,darwin_nums.kr                          probe:L5@51704561526
 fchmod              124   bsd   runner.kr                                                none
@@ -54,7 +54,7 @@ lseek               199   bsd   compiler                                        
 ftruncate           201   bsd   pager.kr,darwin_nums.kr                                  probe:L23@51704561526
 fgetattrlist        228   bsd   darwin_nums.kr                                           probe:L33@51704561526
 fstat64             339   bsd   format_apk.kr,darwin_nums.kr                             probe:L27@51704561526
-mach_timebase_info   89   mach  darwin_nums.kr                                           probe:L8@51704561526
+mach_timebase_info   89   mach  compiler,darwin_nums.kr                                  probe:L8@51704561526
 MAP_SHARED          0x1   flag  pager.kr,darwin_nums.kr                                  probe:L24@51704561526
 MAP_PRIVATE         0x2   flag  compiler,darwin_nums.kr                                  probe:L11@51704561526
 MAP_FIXED          0x10   flag  darwin_nums.kr                                           probe:L12@51704561526

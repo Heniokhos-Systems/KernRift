@@ -902,29 +902,81 @@ fn emit_x86_darwin_errno_fixup() {
     emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
-// #618: the argument set-up of macOS time_ns, shared by BOTH x86_64 backends.
-// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
-// uint64_t *mach_absolute_time), and XNU copies mach_absolute_time out to the
-// third pointer when it is non-NULL. With rdi = &tv already set, this zeroes
-// the 16-byte timeval with its own immediates (so a failed call leaves zeros,
-// and the 4 padding bytes after the int32 tv_usec are defined), then sets
-// rsi = rdx = 0. The tv zeros deliberately do not come from rdx: the suite's
-// mutants patch each of the three steps on its own (tests/helpers/macho_time_ns.py).
-fn emit_x86_darwin_gtod_args() {
-    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)               // mov qword [rdi], 0
-    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8); emit_u32_le(0) // mov qword [rdi+8], 0
-    emit_byte(0x31); emit_byte(0xF6)                                                // xor esi, esi (tzp)
-    emit_byte(0x31); emit_byte(0xD2)                                                // xor edx, edx (mach time)
+// #621: macOS time_ns, shared by BOTH x86_64 backends. Monotonic: the
+// mach_absolute_time ticks scaled by the timebase, through two raw traps (the
+// x86_64 Mach-O is static, nothing to call). rsp points at a 16-byte area the
+// caller reserved: [rsp] = mabs, [rsp+8] = struct mach_timebase_info
+// { u32 numer; u32 denom }. Result in rax; clobbers rcx, rdx, rsi, rdi, r8,
+// r9, r11 (no register is relied on across either trap, only rsp).
+//   1. gettimeofday(NULL, NULL, &mabs) (0x2000074): XNU writes the third
+//      pointer when it is non-NULL (the #618 sentinel row saw it). Kernels
+//      before 10.12 return the time in rax:rdx and do not write it: rax != 0
+//      or mabs == 0, both give 0.
+//   2. mach_timebase_info_trap(&tb), Mach trap 89 (0x1000059): a Mach trap
+//      has no carry convention, so no #164 fixup (emit_x86_mach_trap).
+//   3. ns = (mabs / denom) * numer + ((mabs % denom) * numer) / denom.
+// Every failure gives 0: a failed trap (rax != 0, whatever its sign
+// convention, so ML before #622 too) zeroes mabs; denom == 0 makes numer 0
+// and denom 1 (no #DE); mabs == 0 needs no test, the formula maps it to 0.
+// tests/helpers/macho_time_ns.py decodes this sequence (each field, mutants).
+fn emit_x86_darwin_time_ns() {
+    emit_byte(0x48); emit_byte(0x89); emit_byte(0xE2)                                           // mov rdx, rsp (&mabs)
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x04); emit_byte(0x24); emit_u32_le(0)          // mov qword [rsp], 0
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x44); emit_byte(0x24); emit_byte(8); emit_u32_le(0) // mov qword [rsp+8], 0
+    emit_byte(0x31); emit_byte(0xFF)                                                            // xor edi, edi (tp)
+    emit_byte(0x31); emit_byte(0xF6)                                                            // xor esi, esi (tzp)
+    emit_byte(0xB8); emit_u32_le(0x2000074)                                                     // mov eax, gettimeofday
+    emit_x86_syscall_insn("time_ns")                                                            // syscall (+ #164 fixup)
+    emit_x86_darwin_fail_clears_mabs()
+    emit_byte(0x48); emit_byte(0x8D); emit_byte(0x7C); emit_byte(0x24); emit_byte(8)            // lea rdi, [rsp+8] (&tb)
+    emit_x86_mach_trap(89)                                                                      // mach_timebase_info_trap
+    emit_x86_darwin_fail_clears_mabs()
+    emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)                          // mov rax, [rsp] (mabs)
+    emit_byte(0x8B); emit_byte(0x4C); emit_byte(0x24); emit_byte(8)                             // mov ecx, [rsp+8] (numer)
+    emit_byte(0x44); emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(12)           // mov r8d, [rsp+12] (denom)
+    emit_byte(0x41); emit_byte(0x83); emit_byte(0xF8); emit_byte(1)                             // cmp r8d, 1 (CF = denom == 0)
+    emit_byte(0x19); emit_byte(0xD2)                                                            // sbb edx, edx (-1 when 0)
+    emit_byte(0x41); emit_byte(0x29); emit_byte(0xD0)                                           // sub r8d, edx (0 -> 1)
+    emit_byte(0xF7); emit_byte(0xD2)                                                            // not edx
+    emit_byte(0x21); emit_byte(0xD1)                                                            // and ecx, edx (0 -> numer 0)
+    emit_x86_darwin_ticks_to_ns()
 }
 
-// #618: right after the gettimeofday trap (and its #164 fixup): rdx = -1 when
-// the call succeeded (rax == 0), else 0. time_ns ANDs its result with rdx, so a
-// failed call returns 0 rather than whatever the timeval holds. Works with
-// either errno convention: success is rax == 0, failure is non-zero.
-fn emit_x86_darwin_gtod_mask() {
-    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax       (CF = rax != 0)
-    emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)       // sbb rdx, rdx  (-1 on failure)
-    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)       // not rdx       (-1 on success)
+// #621: right after a trap of emit_x86_darwin_time_ns: when it failed
+// (rax != 0) zero mabs, so the result is 0.
+fn emit_x86_darwin_fail_clears_mabs() {
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)                   // neg rax       (CF = rax != 0)
+    emit_byte(0x48); emit_byte(0x19); emit_byte(0xC0)                   // sbb rax, rax  (-1 on failure)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD0)                   // not rax       (-1 on success)
+    emit_byte(0x48); emit_byte(0x21); emit_byte(0x04); emit_byte(0x24)  // and [rsp], rax
+}
+
+// #621: a Mach trap (macOS x86_64, class 1). Mach traps return a
+// kern_return_t in rax and do not use the BSD carry convention, so unlike
+// emit_x86_syscall_insn this never appends the #164 fixup.
+fn emit_x86_mach_trap(uint64 nr) {
+    emit_byte(0xB8); emit_u32_le(0x1000000 | nr)            // mov eax, 0x1000000 | nr
+    emit_x86_syscall_insn(0)                                // syscall (raw)
+}
+
+// #621: ticks -> ns, the arithmetic of macOS time_ns, with a register
+// interface and no memory access so its bytes are the same at every site:
+// in rax = ticks, ecx = numer, r8d = denom (both zero-extended, denom != 0);
+// out rax = floor(ticks * numer / denom) mod 2^64 as
+// (ticks / denom) * numer + ((ticks % denom) * numer) / denom, all unsigned
+// (the remainder product is < 2^64, so the second div cannot fault).
+// Clobbers rdx, r9. The hidden __kr_darwin_ticks_to_ns builtin
+// (--test-darwin-ticks-to-ns) runs exactly these bytes against a 128-bit
+// reference (tests/fixtures/darwin_ticks_to_ns.kr).
+fn emit_x86_darwin_ticks_to_ns() {
+    emit_byte(0x31); emit_byte(0xD2)                        // xor edx, edx
+    emit_byte(0x49); emit_byte(0xF7); emit_byte(0xF0)       // div r8        rax = q, rdx = r
+    emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1)       // mov r9, rax
+    emit_byte(0x48); emit_byte(0x89); emit_byte(0xD0)       // mov rax, rdx
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xE1)       // mul rcx       rdx:rax = r * numer (rdx = 0)
+    emit_byte(0x49); emit_byte(0xF7); emit_byte(0xF0)       // div r8
+    emit_byte(0x4C); emit_byte(0x0F); emit_byte(0xAF); emit_byte(0xC9) // imul r9, rcx
+    emit_byte(0x4C); emit_byte(0x01); emit_byte(0xC8)       // add rax, r9
 }
 
 // ---------------------------------------------------------------------------
@@ -5630,6 +5682,7 @@ static uint64 cg_win_ps_arm = 0        // the walk sizes for: 0 = x86_64, 1 = ar
 static uint64 cg_win_out_bias = 0      // added to every frame-slot offset (0 until a fold, A19d(ii)/(iii))
 static uint64 cg_win_folded = 0        // the current function is folded (A19d(ii)/(iii))
 static uint64 cg_test_out_audit = 0    // --test-out-audit (hidden, test-only)
+static uint64 cg_test_darwin_ticks = 0 // --test-darwin-ticks-to-ns (hidden, test-only, #621)
 static uint64 cg_win_ps_name = 0       // the current function's name token (audit messages)
 
 // x86_64 named call / call_ptr: 32 bytes of shadow plus 8 per argument after
@@ -11445,6 +11498,32 @@ fn gen_expr_node(uint64 node) {
             return
         }
 
+        // __kr_darwin_ticks_to_ns(ticks, numer, denom): the hidden #621 test
+        // builtin (--test-darwin-ticks-to-ns; see ir.kr's lowering). The
+        // macOS time_ns helper on rax = ticks, ecx = numer, r8d = denom.
+        if is_extern_call == 0 && cg_test_darwin_ticks != 0 && tok_matches(wct, "__kr_darwin_ticks_to_ns", 23) != 0 {
+            uint64 pk0_dt = arg_park_slot(node, temp_slot_0)
+            uint64 pk1_dt = arg_park_slot(node, temp_slot_1)
+            uint32 dta1 = ast_child(node)
+            uint64 wdt1 = dta1
+            gen_expr(wdt1)
+            emit_store_rax_to_stack(pk0_dt)
+            uint32 dta2 = ast_next(wdt1)
+            uint64 wdt2 = dta2
+            gen_expr(wdt2)
+            emit_store_rax_to_stack(pk1_dt)
+            uint32 dta3 = ast_next(wdt2)
+            uint64 wdt3 = dta3
+            gen_expr(wdt3)
+            emit_byte(0x41); emit_byte(0x89); emit_byte(0xC0)       // mov r8d, eax (denom)
+            emit_load_rax_from_stack(pk1_dt)
+            emit_byte(0x89); emit_byte(0xC1)                        // mov ecx, eax (numer)
+            emit_load_rax_from_stack(pk0_dt)                        // rax = ticks
+            emit_x86_darwin_ticks_to_ns()
+            rax_invalidate()
+            return
+        }
+
         // Built-in: time_ns() → monotonic nanosecond counter.
         // Linux x86_64: clock_gettime(CLOCK_MONOTONIC, &ts) via syscall 228.
         //   result = sec * 1_000_000_000 + nsec
@@ -11464,26 +11543,11 @@ fn gen_expr_node(uint64 node) {
                 emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 1 {
-                // macOS x86_64: gettimeofday(rdi=&tv, rsi=0) via syscall 0x2000074
-                // timeval: tv_sec(8) + tv_usec(4 on macOS x86_64 = int32)
-                // #618: gettimeofday's third argument (mach_absolute_time,
-                // written when non-NULL) is zeroed; see emit_x86_darwin_gtod_args.
+                // macOS x86_64 (#621): monotonic, mach_absolute_time scaled by
+                // the timebase (emit_x86_darwin_time_ns). 16 bytes of stack,
+                // as before: [rsp] = mabs, [rsp+8] = the timebase.
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xEC, 16) // sub rsp, 16
-                emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)  // mov rdi, rsp (&tv)
-                emit_x86_darwin_gtod_args()                        // zero tv; NULL tz; NULL mach time
-                emit_mov_rax_imm(0x2000074)                        // mov eax, gettimeofday
-                emit_x86_syscall_insn("time_ns")                   // syscall
-                emit_x86_darwin_gtod_mask()                        // rdx = success ? -1 : 0
-                emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24) // mov rax, [rsp] (sec)
-                emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)  // imul rax, rax, 1e9
-                emit_u32_le(1000000000)
-                // macOS timeval.tv_usec is i32: load as 32-bit, zero-extend
-                emit_byte(0x8B); emit_byte(0x4C); emit_byte(0x24); emit_byte(8) // mov ecx, [rsp+8]
-                // imul rcx, rcx, 1000 (usec→nsec)
-                emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)
-                emit_u32_le(1000)
-                emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
-                emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)  // and rax, rdx (#618: failure -> 0)
+                emit_x86_darwin_time_ns()
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 2 {
                 // Windows x86_64: QueryPerformanceCounter(&counter),
