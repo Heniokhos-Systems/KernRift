@@ -35129,6 +35129,131 @@ else
     echo "  lkm_checker_discriminates: PASS (plain .o correctly rejected)"
 fi
 
+# --- #649: relocatable outputs list only the externs they call ---
+# Every DECLARED extern used to be written as a GLOBAL UND symbol in every
+# relocatable writer (ELF obj x86_64/arm64/Android, --emit=lkm, Mach-O, COFF,
+# i686, arm32, riscv32), called or not. ld and lld ignore such a symbol; the
+# kernel module loader does not -- it resolves every undefined symbol of a .ko,
+# so an unused extern fails insmod with "Unknown symbol" -- and ld64 is not
+# expected to either. Fixtures and goldens: tests/fixtures/ext_unref/ (legs.txt
+# lists every leg; scripts/gen-ext-unref-goldens.sh KRC writes NAME.relocs, the
+# relocation list of the base compiler's object). tests/helpers/reloc_tuples.py
+# resolves each relocation through its symbol INDEX to (name, section, value,
+# binding): a writer that drops an unused UND but keeps the old index points the
+# relocation at another symbol, and for statics (`$krs`, ELF section symbols) the
+# name alone does not show it. Each relocation list is compared with the golden
+# AND with the current compiler's build of the same program without the unused
+# externs: a difference from the second is the bug; a difference only from the
+# golden says the golden is stale.
+EU_D=$(mktemp -d "$SUITE_TMP/krc_extunref_XXXXXX"); EU_F="$DIR/fixtures/ext_unref"
+EU_RT() { python3 -B -I "$DIR/helpers/reloc_tuples.py" "$@"; }
+eu_src() { case "$1" in examples/*) echo "$DIR/../$1" ;; *) echo "$EU_F/$1" ;; esac; }
+eu_build() {   # OUT SRC FLAGS...: krc_raw FLAGS SRC -o OUT, its first error line in EU_ERR
+    local out="$1" src="$2"; shift 2
+    rm -f "$out"
+    if krc_raw "$@" "$src" -o "$out" > "$EU_D/err" 2>&1 && [ -s "$out" ]; then return 0; fi
+    EU_ERR=$(grep -m1 -i error "$EU_D/err" | cut -c1-100); [ -n "$EU_ERR" ] || EU_ERR=$(head -1 "$EU_D/err" | cut -c1-100)
+    return 1
+}
+eu_strip() {   # SRC OUT: SRC without its `extern fn kr_unused...` lines
+    grep -v '^extern fn kr_unused' "$1" > "$2"
+}
+eu_cmp() {   # LEG OBJ REFOBJ: OBJ's relocation list against REFOBJ's (the bug) and the golden (stale); sets EU_WHY
+    local leg="$1" obj="$2" ref="$3"
+    EU_RT relocs "$obj" > "$EU_D/$leg.r" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples: $(head -1 "$EU_D/$leg.r")]"; return; }
+    EU_RT relocs "$ref" > "$EU_D/$leg.rr" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples (reference): $(head -1 "$EU_D/$leg.rr")]"; return; }
+    if ! cmp -s "$EU_D/$leg.r" "$EU_D/$leg.rr"; then
+        EU_WHY="$EU_WHY [$leg: relocations differ from the same program without the unused externs: $(diff "$EU_D/$leg.rr" "$EU_D/$leg.r" | grep -m1 '^[<>]' | cut -c1-110)]"
+    elif ! cmp -s "$EU_D/$leg.r" "$EU_F/$leg.relocs"; then
+        EU_WHY="$EU_WHY [$leg: golden stale (today's output agrees with itself but not with $leg.relocs): rerun scripts/gen-ext-unref-goldens.sh <base krc>]"
+    fi
+}
+eu_leg() { awk -v n="$1" '$1 == n { $1 = ""; print substr($0, 2) }' "$EU_F/legs.txt"; }
+
+# ext_unref_symbols: every relocatable writer, on ext_unref.kr (externs
+# kr_unused0, kr_used_a, kr_unused1, kr_used_b, kr_unused2; main calls the two
+# used ones) and ext_unref_lkm.kr. The undefined symbols are exactly the two
+# called (Mach-O spells them with `_`); exactly two relocations name an extern,
+# one each, at the offsets in the golden.
+TOTAL=$((TOTAL + 1)); EU_WHY=""; EU_N=0
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row ext_unref_symbols "needs llvm-readobj"
+else
+    for leg in elf_x64 elf_a64 android_x64 android_a64 lkm_x64 macho_x64 macho_a64 coff_x64 coff_a64 i686 arm32 rv32 rv32_free; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        pre=""; case "$leg" in macho_*) pre="_" ;; esac
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "${pre}kr_used_a ${pre}kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want ${pre}kr_used_a ${pre}kr_used_b]"
+        n=$(EU_RT relocs "$EU_D/$leg.o" | grep -cE " ${pre}kr_(used|unused)")
+        [ "$n" = 2 ] || EU_WHY="$EU_WHY [$leg: $n relocations name an extern, want 2]"
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        EU_N=$((EU_N + 1))
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  ext_unref_symbols: PASS ($EU_N writers/targets: only the two called externs are undefined, each named by exactly its own call's relocation)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: ext_unref_symbols ($EU_WHY )"; fi
+fi
+
+# coff_unref_symbol_shift: in a COFF object the symbols after the extern block
+# -- the section symbols with their aux records, the statics (`$krs`, so only
+# the tuple tells them apart), the .bss symbol (#401) and the .pdata/.xdata
+# targets -- must follow the shorter block. ext_unref_coff.kr, x86_64 and
+# arm64: every relocation's tuple as in the golden and in the copy without the
+# unused externs, only the two called externs undefined, section symbols for
+# exactly .text/.pdata/.xdata/.bss (.data has none), each with exactly one aux
+# record that describes its section -- a check shown to reject a copy whose
+# .text symbol lost its aux record.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row coff_unref_symbol_shift "needs llvm-readobj"
+else
+    for leg in coffstat_x64 coffstat_a64; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "kr_used_a kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want kr_used_a kr_used_b]"
+        aux=$(EU_RT coffaux "$EU_D/$leg.o" 2>&1) || EU_WHY="$EU_WHY [$leg: $(printf '%s' "$aux" | head -1)]"
+        ss=$(EU_RT coffsecsyms "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$ss" = ".bss .pdata .text .xdata " ] || EU_WHY="$EU_WHY [$leg: section symbols for '${ss% }', want .bss .pdata .text .xdata]"
+        # The aux check's own mutant: the same object with .text's aux record removed must fail it.
+        if EU_RT coffdropaux "$EU_D/$leg.o" "$EU_D/${leg}_na.o" > "$EU_D/na" 2>&1; then
+            EU_RT coffaux "$EU_D/${leg}_na.o" > /dev/null 2>&1 \
+                && EU_WHY="$EU_WHY [$leg: the aux check passed a copy whose .text section symbol lost its aux record]"
+        else EU_WHY="$EU_WHY [$leg: coffdropaux: $(head -1 "$EU_D/na")]"; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  coff_unref_symbol_shift: PASS (x86_64 + arm64: statics, .bss, .pdata/.xdata and section aux records follow the shorter extern block)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: coff_unref_symbol_shift ($EU_WHY )"; fi
+fi
+
+# lkm_generated_relocs: --emit=lkm writes relocations the program never spells
+# -- misc_register/misc_deregister (misc-device mode), __pci_register_driver /
+# pci_unregister_driver (PCI-driver mode), __kmalloc_noprof/kfree for
+# alloc()/dealloc() -- and they must survive the change. Each example is built
+# as it is and with `extern fn kr_unused_lkm() -> u64` prepended: the second's
+# relocations must equal the first's (the bug) and the golden (stale), and its
+# undefined symbols must be exactly the names its relocations target (the
+# loader would fail on any other). lkm_misc_device_abi above stays as it is.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row lkm_generated_relocs "needs llvm-readobj"
+else
+    for leg in lkm_misc lkm_pci lkm_kmalloc; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/${leg}_s.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        { echo 'extern fn kr_unused_lkm() -> u64'; cat "$(eu_src "$fix")"; } > "$EU_D/$leg.kr"
+        if ! eu_build "$EU_D/$leg.o" "$EU_D/$leg.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the copy with an unused extern is refused: $EU_ERR]"; continue; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        und=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        tgt=$(EU_RT relocs "$EU_D/$leg.o" | awk '{ split($4, t, "|"); if (t[2] ~ /^Undefined/) print t[1] }' | LC_ALL=C sort -u | tr '\n' ' ')
+        [ "$und" = "$tgt" ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${und% }', but the relocations target '${tgt% }']"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_generated_relocs: PASS (misc, PCI and kmalloc modules: generated relocations unchanged by an unused extern; undefined symbols = relocation targets)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: lkm_generated_relocs ($EU_WHY )"; fi
+fi
+rm -rf "$EU_D"
+
 # Real-world LKM drivers. These are work-in-progress PCI substrate modules for
 # MLRift (BAR mmap, IOMMU map at a caller-chosen IOVA, MSI-X/eventfd, PCI
 # probe), ~800 lines each, importing 31 kernel symbols. They are the strongest

@@ -1,0 +1,2 @@
+.rel.text 0x1C R_386_PC32 kr_used_a|Undefined (0x0)|0|Global (0x1) -
+.rel.text 0x23 R_386_PC32 kr_used_b|Undefined (0x0)|0|Global (0x1) -
