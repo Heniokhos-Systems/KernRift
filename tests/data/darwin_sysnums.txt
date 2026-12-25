@@ -15,6 +15,8 @@
 #
 # allow FUNCTION unresolved|N[,N] REASON   a site the check accepts anyway (N as the dump prints it)
 # floor ARCH N                             the resolved syscall_raw sites must be at least N
+# trap ARCH N[,N] REASON                  a trap number written by inline asm that macho_trap_numbers.py
+#                                          accepts anyway (none in KernRift)
 exit                  1   bsd   compiler,darwin_nums.kr                                  none
 fork                  2   bsd   runner.kr,darwin_nums.kr                                 none
 read                  3   bsd   compiler,darwin_nums.kr                                  none

@@ -16,7 +16,9 @@ Usage:
     macho_trap_numbers.py --selftest
 
 Each immediate must be the encoding of a table entry of kind bsd (x86_64: 0x2000000 | n, arm64: n)
-or mach (x86_64: 0x1000000 | n, arm64: -n) whose used-by names `compiler`. With --all, every
+or mach (x86_64: 0x1000000 | n, arm64: -n) whose used-by names `compiler`, or be on a
+`trap ARCH N[,N...] REASON` line of the table (a number std's inline asm writes, e.g. a Linux
+thread module; the REASON names its bug; listed as `allowed`, not judged). With --all, every
 `compiler` entry must be seen at least once over the FILEs. With --no-raw, a FILE with a raw trap is
 an error. Output: one line per FILE (`FILE arch numbers=n:count,... raw=N`), the BAD lines, then
 `files=N traps=N raw=N bad=N`; exit 1 when bad > 0, 2 when a FILE cannot be read or decoded.
@@ -36,10 +38,17 @@ MASK = (1 << 64) - 1
 
 
 def load_table(path):
+    """(want, trap_ok): want = {arch: {encoded number: [(name, used-by)]}}, trap_ok = {arch: {N}}"""
     want = {'x86_64': {}, 'arm64': {}}
+    trap_ok = {'x86_64': set(), 'arm64': set()}
     for ln, line in enumerate(open(path, encoding='utf-8'), 1):
         f = [] if line.lstrip().startswith('#') else line.split()
         if not f or f[0] in ('allow', 'floor'):
+            continue
+        if f[0] == 'trap':
+            if len(f) < 4 or f[1] not in trap_ok:
+                raise Bad('%s:%d: trap x86_64|arm64 N[,N] REASON' % (path, ln))
+            trap_ok[f[1]].update(int(x, 0) & MASK for x in f[2].split(','))
             continue
         if len(f) != 5:
             raise Bad('%s:%d: NAME NUMBER KIND USED-BY PINNED-BY' % (path, ln))
@@ -52,7 +61,7 @@ def load_table(path):
             continue
         for a in want:
             want[a].setdefault(enc[a], []).append((name, used))
-    return want
+    return want, trap_ok
 
 
 def number_reg(arch, op):
@@ -107,8 +116,8 @@ def scan(path):
     return arch, code, base, ins, traps(arch, ins)
 
 
-def check(scans, want, need_all, no_raw, out):
-    """scans: [(label, arch, traps)]"""
+def check(scans, want, need_all, no_raw, out, trap_ok=None):
+    """scans: [(label, arch, traps)]; trap_ok: {arch: {numbers a `trap` line accepts}}"""
     bad = n_traps = n_raw = 0
     seen, archs = set(), set()
     for label, arch, ts in scans:
@@ -125,7 +134,9 @@ def check(scans, want, need_all, no_raw, out):
                                                 ','.join('%d:%d' % kv for kv in sorted(counts.items())) or '-', raw))
         for nr in sorted(counts):
             ents = [e for e in want[arch].get(nr, []) if 'compiler' in e[1]]
-            if not ents:
+            if not ents and nr in (trap_ok or {}).get(arch, ()):
+                out.append('allowed %s: trap number %d (%#x), on a trap line' % (label, nr, nr))
+            elif not ents:
                 bad += 1
                 out.append('BAD %s: trap number %d (%#x) is no compiler entry of the table' % (label, nr, nr))
             else:
@@ -209,6 +220,11 @@ def selftest():
         if check([('t', arch, [])], want, True, False, out) != 1:          # write never seen
             raise Bad('selftest all %s: %s' % (arch, out))
         n += 1
+        five = 0x2000005 if arch == 'x86_64' else 5                       # open: no compiler entry
+        out = []
+        if check([('t', arch, ts)], want, False, False, out, {arch: {five}}) != 0:
+            raise Bad('selftest trap_line %s: %s' % (arch, out))
+        n += 1
     return n
 
 
@@ -243,7 +259,8 @@ def main():
         for f in files:
             arch, _, _, _, ts = scan(f)
             scans.append((os.path.basename(f), arch, ts))
-        bad = check(scans, load_table(table), need_all, no_raw, out)
+        want, trap_ok = load_table(table)
+        bad = check(scans, want, need_all, no_raw, out, trap_ok)
     except (Bad, OSError, struct.error, ValueError) as e:
         print('macho_trap_numbers: %s' % e, file=sys.stderr)
         sys.exit(2)

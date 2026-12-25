@@ -51,6 +51,7 @@ Table lines (both files; a line starting with `#` is a comment):
     allow [ARCH,...:]FUNCTION unresolved|N[,N...] REASON...   (N as the dump prints it;
                                           with ARCHs, only for those columns / arches)
     floor ARCH N
+    trap ARCH N[,N...] REASON            (darwin; read by macho_trap_numbers.py, skipped here)
 """
 import os
 import re
@@ -83,6 +84,10 @@ def load_table(path, osname):
             spec = 'unresolved' if f[2] == 'unresolved' else {int(x, 0) for x in f[2].split(',')}
             archs, fn = (f[1].split(':', 1)[0].split(','), f[1].split(':', 1)[1]) if ':' in f[1] else (None, f[1])
             allow.setdefault(fn, []).append((archs, spec))
+            continue
+        if f[0] == 'trap':                       # macho_trap_numbers.py's (inline-asm traps)
+            if len(f) < 4:
+                raise Bad('%s:%d: trap ARCH N[,N] REASON' % (path, ln))
             continue
         if f[0] == 'floor':
             if len(f) != 3:
