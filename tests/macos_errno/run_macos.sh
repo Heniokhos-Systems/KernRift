@@ -1,5 +1,5 @@
 #!/bin/bash
-# run_macos.sh BINS ARCH [darwin_nums] -- the #164, #618, #619 and #620 rows, on real macOS
+# run_macos.sh BINS ARCH [darwin_nums] -- the #164, #618, #619, #620, #636, #650 and #637 rows, on real macOS
 # (cross-platform.yml, test-macos-x64 and test-macos-arm). BINS is the unpacked test-bins artifact;
 # ARCH is x86_64, arm64, or x86_64-rosetta: the x86_64 binaries run under `arch -x86_64` on an
 # arm64 Mac (Rosetta; the krc std-layout rows of section 3 are not run there: they need the Intel
@@ -17,10 +17,10 @@ BINS=$(cd "$1" && pwd); ARCH=$2; ONLY=${3:-}
 P=$BINS/macos-errno
 RUNP=; A=$ARCH
 case $ARCH in
-    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=49 ;;
-    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=53 ;;
+    x86_64) KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=/usr/local/share/kernrift;    WANT=55 ;;
+    arm64)  KRC=$BINS/krc-macos-arm64; KR=$BINS/kr-macos-arm64; BREW=/opt/homebrew/share/kernrift; WANT=59 ;;
     x86_64-rosetta)
-            KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=;  WANT=43; RUNP="arch -x86_64"; A=x86_64 ;;
+            KRC=$BINS/krc-macos-x64;   KR=$BINS/kr-macos-x64;   BREW=;  WANT=49; RUNP="arch -x86_64"; A=x86_64 ;;
     *) echo "run_macos.sh: unknown arch '$ARCH'" >&2; exit 2 ;;
 esac
 case $ONLY in
@@ -70,6 +70,45 @@ for be in ir legacy; do
     go "$P/time_basic-$A-$be"; row "mac_time_basic_$be" "$(is 0)"
     go "$P/w_sleep-$A-$be"; SAW="$SAW $(tr '\n' ' ' < "$D/out" | cut -c1-120)"
     row "mac_w_sleep_$be" "$(is 42)"
+done
+
+# --- 0c. three programs the Linux suite can only build for macOS.
+# device_narrow_width (#636, tests/diff/corpus): no mapping at its fixed device address is possible
+# under __PAGEZERO, so the mac slices print the skip line and exit 0 before touching the device.
+# The tutorial pager (#650, examples/tutorial-btree): with Darwin's open/ftruncate/mmap/msync/close
+# numbers it writes a 64 KiB db (argv[1]) that survives msync + reopen (exit 1 open, 2 msync, 3
+# reopen, 4 magic, 5 value, 6 page 1). read_line with stdin a pipe (#637/#644/#645/#655,
+# tests/fixtures/io_read_line_eof.kr): the first byte picks the case; one row for every case.
+# MAC_RL_CASES is the suite's IO637_CASES, Linux input and want (row
+# macos_probes_build_and_runner_parses checks the two lists agree).
+MAC_DNW_OK='device access not supported on macOS (__PAGEZERO covers the fixed address)'
+MAC_PAGER_OK='pager: pages 0 and 1 survived msync + reopen at 8 KiB stride'
+MAC_RL_CASES=(
+    'Aab|len=2 hex=6162;'
+    'A|len=0 hex=;'
+    'Bx\n7|len=1 hex=78;int=7;'
+    'C12\r\nab\r\n|int=12;len=2 hex=6162;'
+    'Aa\rb\n|len=3 hex=610d62;'
+    'Aab\r|len=2 hex=6162;'
+    'D7\r\n8\n|int=7;int=8;'
+    'Eabcd\r\n|len=2 hex=6162;len=2 hex=6364;'
+    'Fab\r\n|len=3 hex=61620d;len=0 hex=;'
+    'G|null;'
+)
+for be in ir legacy; do
+    go "$P/device_narrow_width-$A-$be"
+    [ "$RC" = 0 ] && [ "$(cat "$D/out")" = "$MAC_DNW_OK" ]; row "mac_device_narrow_width_message_$be" $?
+    rm -f "$D/t.db"; go "$P/pager-$A-$be" "$D/t.db"
+    SZ=$(wc -c < "$D/t.db" 2> /dev/null | tr -d ' '); SAW="$SAW db=${SZ:-absent}"
+    [ "$RC" = 0 ] && [ "$(cat "$D/out")" = "$MAC_PAGER_OK" ] && [ "${SZ:-0}" = 65536 ]; row "mac_tutorial_pager_$be" $?
+    rl=""; n=0
+    for c in "${MAC_RL_CASES[@]}"; do
+        inp=${c%%|*}; want=${c#*|}; n=$((n + 1))
+        printf "$inp" | perl -e 'alarm 60; exec @ARGV or exit 127' $RUNP "$P/io_read_line_eof-$A-$be" > "$D/out" 2> "$D/err"; RC=$?
+        got=$(tr '\n' ';' < "$D/out")
+        [ "$RC" = 0 ] && [ "$got" = "$want" ] || rl="$rl [$inp] got '$got' rc=$RC;"
+    done
+    SAW="$n cases, stdin a pipe${rl:+:$rl}"; [ -z "$rl" ]; row "mac_read_line_pipe_$be" $?
 done
 
 # --- 1. what a failing builtin returns (calls.kr, lasterr.kr: 42 = -errno, 10 = +errno)

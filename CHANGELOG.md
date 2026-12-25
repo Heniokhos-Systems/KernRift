@@ -554,6 +554,14 @@ same decoder. The table's pins are the transcripts of the first passing run (CI 
 Rosetta and Intel), checked in as tests/data/darwin_probe/macos-26-{arm64,arm64-rosetta,intel}.txt;
 tests/helpers/darwin_probe_check.py checks each `probe:L<n>@<run>` pin against them (rows `darwin_probe_*`).
 
+**Three more programs run on a real Mac.** run_macos.sh (cross-platform.yml's macOS jobs: arm64, x86_64 under
+Rosetta, Intel) now also runs `device_narrow_width` (#636: the skip line, exit 0), the tutorial pager (#650: a 64 KiB
+db that survives msync + reopen) and `io_read_line_eof.kr` with stdin a pipe (#637/#644/#645/#655: every case of the
+suite's `IO637_CASES`), IR and `--legacy` (rows `mac_device_narrow_width_message_*`, `mac_tutorial_pager_*`,
+`mac_read_line_pipe_*`; WANT 55 / 59 / 49). Until now the Linux suite only built them for macOS. The Windows ARM64
+job also runs `time_basic.kr` (std/time.kr's Sleep). Row `macos_probes_build_and_runner_parses` checks the 42 probes
+and that run_macos.sh's read_line cases equal `IO637_CASES`.
+
 ## v2.13.0 (2026-12-21)
 
 ### Added

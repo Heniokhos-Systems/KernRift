@@ -23711,13 +23711,17 @@ if [ -z "$SN_NA" ]; then
     if ! ( ulimit -v 4000000; TMPDIR=$SN_D bash "$DIR/macos_errno/build.sh" "$KRC_RAW_CC" $SN_D/bins/macos-errno > $SN_D/build.log 2>&1 ); then
         SN_W="build.sh: $(tail -2 $SN_D/build.log | tr '\n' ' ')"
     else
-        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic w_sleep; do
+        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic w_sleep device_narrow_width pager io_read_line_eof; do
             [ -s $SN_D/bins/macos-errno/$SN_P-$SN_ARCH-$SN_BE ] || SN_W="$SN_W [$SN_P-$SN_ARCH-$SN_BE missing]"
         done; done; [ -s $SN_D/bins/macos-errno/lasterr-$SN_ARCH-ir ] || SN_W="$SN_W [lasterr-$SN_ARCH-ir missing]"; done
     fi
     bash -n "$DIR/macos_errno/run_macos.sh" 2> $SN_D/n.err || SN_W="$SN_W [bash -n: $(head -1 $SN_D/n.err)]"
+    # run_macos.sh's read_line cases are the IO637_CASES below (Linux input and want), case for case.
+    SN_RL1=$(awk '/^IO637_CASES=\(/{p=1; next} p && /^\)/{exit} p' "$DIR/run_tests.sh" | sed -E "s/^ *'([^|]*)\|[^|]*\|(.*)'$/\1|\2/")
+    SN_RL2=$(awk '/^MAC_RL_CASES=\(/{p=1; next} p && /^\)/{exit} p' "$DIR/macos_errno/run_macos.sh" | sed -E "s/^ *'(.*)'$/\1/")
+    [ -n "$SN_RL1" ] && [ "$SN_RL1" = "$SN_RL2" ] || SN_W="$SN_W [run_macos.sh MAC_RL_CASES differ from IO637_CASES]"
 fi
-sn_row macos_probes_build_and_runner_parses "$SN_W" "30 probes for both arches, IR and --legacy; run_macos.sh parses"
+sn_row macos_probes_build_and_runner_parses "$SN_W" "42 probes for both arches, IR and --legacy; run_macos.sh parses; its read_line cases are IO637_CASES"
 SN_W=""
 if [ -z "$SN_NA" ]; then
     if ! command -v perl > /dev/null 2>&1; then SN_W="no perl (run_macos.sh's go needs it)"
