@@ -3825,8 +3825,11 @@ done
 #    IR and --legacy, in three modes (its HBR_MODE line, sed here): exhaustion
 #    prints "HEAP HALT reason=2 request=1048576 END" and exits 2; use before
 #    heap_bump_init prints "... reason=1 request=64 END" and exits 1; a reporter
-#    that allocates (the contract forbids it) prints nothing and hangs, which
-#    is all that leg asserts (timeout 2 -> 124). With no reporter registered the
+#    that allocates (the contract forbids it) prints exactly its entry line,
+#    "HBR REPORTER IN reason=2 request=1048576", before that alloc, then no
+#    HEAP HALT line, and hangs (timeout 2, 5 under qemu -> 124): the entry line
+#    tells "the reporter ran and its alloc parked" from a reporter never called,
+#    a hang before the first alloc, or a qemu that never started. With no reporter registered the
 #    module behaves as before: rows heap_bump_hosted_single_cpu_* and
 #    heap_bump_halt_first_reason_kept below.
 HBR_F="$DIR/fixtures/heap_bump_report.kr"
@@ -3850,7 +3853,7 @@ for HBR_V in "x86_64|x86_64" "arm64|aarch64" "arm32|arm" "x86|i386" "riscv32|ris
             case $HBR_M in
                 0) HBR_T=10; HBR_WANT="2|HEAP HALT reason=2 request=1048576 END" ;;
                 1) HBR_T=10; HBR_WANT="1|HEAP HALT reason=1 request=64 END" ;;
-                2) HBR_T=2; HBR_WANT="124|" ;;
+                2) HBR_T=2; [ -n "$HBR_Q" ] && HBR_T=5; HBR_WANT="124|HBR REPORTER IN reason=2 request=1048576" ;;
             esac
             HBR_OUT=$(timeout -k 2 $HBR_T $HBR_Q "$HBR_O" < /dev/null 2>&1); HBR_RC=$?
             [ "$HBR_RC|$HBR_OUT" = "$HBR_WANT" ] || HBR_W="$HBR_W mode $HBR_M ${HBR_L:-IR}: exit $HBR_RC '$(printf '%s' "$HBR_OUT" | head -2 | tr '\n' ' ' | cut -c1-100)', want '$HBR_WANT';"
@@ -3858,7 +3861,7 @@ for HBR_V in "x86_64|x86_64" "arm64|aarch64" "arm32|arm" "x86|i386" "riscv32|ris
         done
         rm -f "$HBR_S"
     done
-    if [ -z "$HBR_W" ]; then PASS=$((PASS + 1)); echo "  $HBR_R: PASS (IR and --legacy${HBR_Q:+, under $(basename "$HBR_Q")}: exhaustion reports reason=2 request=1048576 and exits 2, use before init reports reason=1 request=64 and exits 1, a reporter that allocates hangs silently)"
+    if [ -z "$HBR_W" ]; then PASS=$((PASS + 1)); echo "  $HBR_R: PASS (IR and --legacy${HBR_Q:+, under $(basename "$HBR_Q")}: exhaustion reports reason=2 request=1048576 and exits 2, use before init reports reason=1 request=64 and exits 1, a reporter that allocates prints only its entry line and hangs)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $HBR_R ($HBR_W)"; fi
 done
 

@@ -7,9 +7,11 @@
 //      "HEAP HALT reason=2 request=1048576 END", exit 2
 //   1  never initialised: the first alloc(64) -> "... reason=1 request=64 END",
 //      exit 1
-//   2  a reporter that allocates (the contract says it must not): its own
-//      alloc halts again, the first-halt-wins compare-and-swap fails, and that
-//      CPU parks -- no line, a hang (the row's timeout, 124)
+//   2  a reporter that allocates (the contract says it must not): it prints
+//      "HBR REPORTER IN reason=2 request=1048576" (so the row knows it ran),
+//      then its own alloc halts again, the first-halt-wins compare-and-swap
+//      fails, and that CPU parks -- no HEAP HALT line, a hang (the row's
+//      timeout, 124)
 // The reporter prints with print/println_str only: nothing that allocates.
 import "../../std/heap_bump.kr"
 
@@ -26,6 +28,7 @@ fn hbr_report(u64 reason, u64 request) {
 }
 
 fn hbr_report_allocates(u64 reason, u64 request) {
+    print("HBR REPORTER IN reason=") print(reason) print(" request=") print(request) println_str("")
     u64 p = alloc(1048576)
     hbr_line(reason, request + p)
     exit(reason)
