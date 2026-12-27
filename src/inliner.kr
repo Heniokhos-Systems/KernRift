@@ -489,15 +489,16 @@ fn inline_param_index(uint64 fn_node, uint64 pname_tok) -> uint64 {
 //   * Floats and structs are not integers and pass through unchanged; so does
 //     a float alias.
 //   * A type parameter is one unsigned word through the call (LANGUAGE.md
-//     section 6), on every target -- but only when the value is provably a
-//     scalar (inline_value_scalar): a struct passed to `T` stays as it is
-//     today (#690).
+//     section 6), on every target -- but only when the value is a scalar
+//     (inline_value_scalar): a struct passed to `T` stays as it is today
+//     (#690).
+//   * A struct Ident reaching an integer parameter or result is left as it
+//     is too (inline_maybe_struct, #690/#696); every other value is wrapped,
+//     whether or not its own signedness is provable (a loop variable, a
+//     `let`, a name bound twice: the call converts those as well).
 //   * No wrapper carries a bool/char print hint (#683): a call's result never
 //     does, so the IR lowering gives the wrapper a plain integer kind.
-// `scal_req` = 1 makes a 64-bit wrap conditional on inline_value_scalar too:
-// the result wrap, which can land on a struct-valued body (`fn f(P p) -> u64
-// { return p }`, #696), where wrapping would change nothing but bytes.
-fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok, uint64 scal_req) -> uint64 {
+fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok) -> uint64 {
     if expr == 0 { return expr }
     if kind >= 94 && kind <= 96 { return expr }
     if kind == 1 && struct_lookup(type_tok) != 0xFFFFFFFF { return expr }
@@ -516,7 +517,6 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok, uint64 scal_req) -> 
         if target_word_size() == 4 && (ak == 83 || ak == 87) { return expr }
     }
     if target_word_size() == 4 { return inline_wrap(expr, wide, signed) }
-    if scal_req != 0 && inline_value_scalar(expr) == 0 { return expr }
     if inline_maybe_struct(expr) != 0 { return expr }
     if inline_skip_ok(expr, kind, signed) != 0 { return expr }
     return inline_wrap(expr, 0, signed)
@@ -596,9 +596,9 @@ fn inline_wrap(uint64 expr, uint64 wide, uint64 signed) -> uint64 {
     return w
 }
 
-fn inline_coerce_to(uint64 expr, uint64 type_tok, uint64 scal_req) -> uint64 {
+fn inline_coerce_to(uint64 expr, uint64 type_tok) -> uint64 {
     if type_tok == 0 { return expr }
-    return inline_coerce(expr, tok_kind_at_raw(type_tok), type_tok, scal_req)
+    return inline_coerce(expr, tok_kind_at_raw(type_tok), type_tok)
 }
 
 // ---- What a caller's Ident names (#670) ------------------------------------
@@ -626,6 +626,8 @@ static uint64 iic_node = 0
 static uint64 iic_bad = 0
 static uint64 iic_asm_out = 0   // the name is an asm block's out() target (inline_skip_ok)
 static uint64 iic_struct = 0    // some binding of the name is struct-typed (inline_maybe_struct)
+static uint64 iic_nonscalar = 0 // some binding is an array or a slice (inline_value_scalar)
+static uint64 iic_rebind = 0    // the name is a `-> v` / destructure target (a scalar binding)
 
 fn iic_stmt(uint64 node) {
     uint64 cur = node
@@ -638,20 +640,24 @@ fn iic_stmt(uint64 node) {
                 iic_count = iic_count + 1
                 iic_node = cur
                 if ast_data4(cur) != 0 { iic_struct = 1 }
+                if ast_data3(cur) != 0 { iic_nonscalar = 1 }      // an array
             }
         } else if k == 41 {
             uint32 dn = ast_data2(cur)
             uint64 wdn = dn
-            if tok_text_eq(wdn, iic_name) != 0 { iic_bad = 1 }
+            if tok_text_eq(wdn, iic_name) != 0 { iic_bad = 1  iic_rebind = 1 }
         } else if k == 44 || k == 47 {
             uint32 n1 = ast_data2(cur)
             uint32 n2 = ast_data4(cur)
             uint64 w1 = n1
             uint64 w2 = n2
-            if tok_text_eq(w1, iic_name) != 0 || tok_text_eq(w2, iic_name) != 0 { iic_bad = 1 }
+            // a destructure target is a scalar: the parser takes only type
+            // keywords there (`(P a, u64 b) = f()` does not parse); the 3-tuple
+            // form drops its third type token, but that is a keyword too
+            if tok_text_eq(w1, iic_name) != 0 || tok_text_eq(w2, iic_name) != 0 { iic_bad = 1  iic_rebind = 1 }
             if k == 47 {
                 uint64 w3 = ast_tok(cur)
-                if tok_text_eq(w3, iic_name) != 0 { iic_bad = 1 }
+                if tok_text_eq(w3, iic_name) != 0 { iic_bad = 1  iic_rebind = 1 }
             }
         } else if k == 13 {
             iic_stmt(ast_data1(cur))
@@ -716,9 +722,11 @@ fn inline_ident_class(uint64 name_tok) -> uint64 {
     uint64 fnn = inline_current_fn_node
     iic_asm_out = 0
     iic_struct = 0
+    iic_nonscalar = 0
+    iic_rebind = 0
+    iic_count = 0
     if fnn == 0 || name_tok == 0 { return 0 }       // not provable: no skip, and no local to be a struct
     iic_name = name_tok
-    iic_count = 0
     iic_node = 0
     iic_bad = 0
     uint64 p = ast_child(fnn)
@@ -732,6 +740,7 @@ fn inline_ident_class(uint64 name_tok) -> uint64 {
                 uint32 ptt = ast_data1(p)
                 uint64 wptt = ptt
                 if wptt != 0 && struct_lookup(wptt) != 0xFFFFFFFF { iic_struct = 1 }
+                if ast_data4(p) != 0 { iic_nonscalar = 1 }        // a slice
             }
         }
         uint32 pnx = ast_next(p)
@@ -765,9 +774,13 @@ fn inline_ident_class(uint64 name_tok) -> uint64 {
     return 0
 }
 
-// 1 when `expr` (already substituted, in the caller's terms) is provably a
-// scalar value: a literal, an operator result, a wrapper, or an Ident whose
-// caller binding or static is a declared scalar (class 1..4).
+// 1 when `expr` (already substituted, in the caller's terms) is a scalar
+// value: a literal, an operator result, a wrapper, or an Ident that has a
+// binding in the caller or is a static, and none of whose bindings is a
+// struct, an array or a slice (nor is it a struct or array static). Whether
+// its SIGNEDNESS is provable (inline_ident_class's 1/2) does not matter here:
+// a loop variable, a `let`, an alias-typed or twice-bound name is a scalar the
+// call converts all the same (the type-parameter wrap needs only this).
 fn inline_value_scalar(uint64 expr) -> uint64 {
     if expr == 0 { return 0 }
     uint64 k = ast_kind(expr)
@@ -775,8 +788,16 @@ fn inline_value_scalar(uint64 expr) -> uint64 {
     if k == 33 || k == 34 || k == 38 || k == 39 || k == 40 { return 1 }
     if k == 32 {
         uint32 nt = ast_data1(expr)
-        uint64 c = inline_ident_class(nt)
-        if c >= 1 && c <= 4 { return 1 }
+        uint64 wnt = nt
+        inline_ident_class(wnt)
+        if iic_struct != 0 || iic_nonscalar != 0 { return 0 }
+        uint64 is_static = 0
+        if static_index_of(wnt) != 0xFFFFFFFF {
+            is_static = 1
+            if static_struct_lookup(wnt) != 0xFFFFFFFF { return 0 }
+            if static_array_size_of(wnt) != 0 { return 0 }
+        }
+        if iic_count != 0 || iic_rebind != 0 || is_static != 0 { return 1 }
     }
     return 0
 }
@@ -862,7 +883,7 @@ fn inline_clone_subst(uint64 expr, uint64 fn_node, uint64 args_first) -> uint64 
                 uint32 zero = 0
                 ast_set_next(c, zero)
             }
-            return inline_coerce_to(c, inline_param_type(fn_node, pidx), 0)
+            return inline_coerce_to(c, inline_param_type(fn_node, pidx))
         }
         // Body-local (rotation-shape inliner only): recursively
         // clone-subst its init expression so its embedded params get
@@ -877,7 +898,7 @@ fn inline_clone_subst(uint64 expr, uint64 fn_node, uint64 args_first) -> uint64 
             }
             uint64 lk = vardecl_resolved_kind(decl)
             if lk == 0 { return sub }                // an inferred type is the value's own
-            return inline_coerce(sub, lk, ast_data1(decl), 0)
+            return inline_coerce(sub, lk, ast_data1(decl))
         }
         // Free variable — copy as-is.
         uint64 idn = ast_alloc(32)
@@ -1102,7 +1123,7 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
     // Build the substituted expression.
     uint64 new_expr = inline_clone_subst(body_expr, fn_node, wargs)
     if new_expr == 0 { return 0 }
-    new_expr = inline_coerce_to(new_expr, ast_data2(fn_node), 1)
+    new_expr = inline_coerce_to(new_expr, ast_data2(fn_node))
     if new_expr == 0 { return 0 }
 
     // Mutate the Call node IN PLACE so its slot in any sibling chain

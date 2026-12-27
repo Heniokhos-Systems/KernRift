@@ -358,7 +358,9 @@ legacy builds stay byte-identical wherever nothing changes (the compiler's own s
 `--emit=lkm` build we have, compile to the same bytes as before). A variable an `asm` block writes through
 `out()` keeps its wrapper, because the IR rebinds such a variable unsigned whatever its declaration (#699).
 Callers that store through an index or a field (`a[i] = v`, `a[i] += v`, `p.f = v`) are covered like any
-other. The bool/char change also makes a program that passes a bool to an inlined function build on riscv32,
+other, and so are `for` variables, destructured and `->`-bound names passed through a type parameter, and a
+result the inliner could not prove scalar (a `for` variable returned through `fst<T>` compared signed,
+unlike the call). The bool/char change also makes a program that passes a bool to an inlined function build on riscv32,
 where printing the bool failed with "IR op 124 not yet implemented" (#684 remains for a bool printed
 directly). Folded in: the IntCoerce clone case from Pantelis23's 9c052a11. Unchanged by this fix, as through
 a call: 64-bit targets do not narrow 8/16/32-bit parameters (#210), and an alias is unsigned on a 64-bit

@@ -24571,7 +24571,11 @@ ivc_want() {   # <arch> <flags> <fixture> <expected text>: one leg against an ex
 }
 
 # R1. Signedness (sig), a float argument (float, float_twin), a loop
-# variable argument (loopvar) and callers with `arr[i] = v`, `arr[i] += v` and
+# variable argument (loopvar; through a type parameter and a u64 result: lv,
+# lv2 -- IR only, #687), names whose signedness is not provable through a
+# type parameter (lv3: a name declared twice, a `-> v` target; a `let`, an
+# alias, destructure targets and a static as guards; lv4, IR only: an array
+# query before a loop variable leaves no flag behind) and callers with `arr[i] = v`, `arr[i] += v` and
 # `p.a = v` statements (store), every back end. On a 32-bit target --legacy is
 # the IR back end: its build must be byte-identical.
 TOTAL=$((TOTAL + 1))
@@ -24582,9 +24586,13 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" sig.kr "$(cat "$IVC_FX/sig.64.expected")"
         ivc_want $IVC_A "$IVC_M" float.kr "$(cat "$IVC_FX/float.64.expected")"
         ivc_want $IVC_A "$IVC_M" store.kr "$IVC_ST"
+        ivc_want $IVC_A "$IVC_M" lv3.kr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1')"
         [ "$IVC_M" = "--legacy" ] && continue
         ivc_want $IVC_A "$IVC_M" float_twin.kr "$(cat "$IVC_FX/float_twin.64.expected")"
         ivc_want $IVC_A "$IVC_M" loopvar.kr "2 2"
+        ivc_want $IVC_A "$IVC_M" lv.kr "$(printf '1 1 0 0\n1 1 0 0\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv2.kr "1 1 1 1"
+        ivc_want $IVC_A "$IVC_M" lv4.kr "$(printf '0\n1 1')"
     done
 done
 for IVC_A in arm32 x86 riscv32; do
@@ -24621,6 +24629,8 @@ IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
 # sparam/sstatic: the same for a caller's struct parameter and a struct static
 # (each against its _manual.kr). These pin today's inlined result, which is
 # not the call's (#690: the call passes the address).
+# nsc: an array, a slice parameter and a struct static given to a type
+# parameter are not scalars and are left as they are too.
 # struct_pass: such a struct passed on to a struct parameter still arrives as
 # the struct (a wrapper there made the legacy back ends pass a pointer).
 # asmout_<arch>: a signed variable an asm out() writes keeps its wrapper.
@@ -24632,7 +24642,7 @@ done
 ivc_want arm32 "" gs2.kr "$(printf '5\n5\n5\n5')"
 for IVC_A in x86_64 arm64; do
     for IVC_M in "" "--legacy"; do
-        for IVC_F in gs3 rs sparam sstatic; do
+        for IVC_F in gs3 rs sparam sstatic nsc; do
             rm -f "$IVC_D/m1" "$IVC_D/m2"
             timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/m1" > /dev/null 2>&1
             timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.kr" -o "$IVC_D/m2" > /dev/null 2>&1
@@ -24643,17 +24653,21 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" struct_int.kr "10"
     done
 done
-# Guard against the loops doing nothing: 2 x (4 + 4 + 4 + 3 + 3 + 2 + 2 + 2)
-# 64-bit legs and 3 x 5 + 1 32-bit legs, less those with no runner (named in
-# the PASS text).
-IVC_WANT=$((48 + 16))
+# Guard against the loops doing nothing: 2 x (4 + 4 + 4 + 4 + 3 + 3 + 3 + 3 +
+# 3 + 2 + 2 + 2) 64-bit legs and 3 x 5 + 1 32-bit legs, less those with no runner
+# (named in the skip reason; a run with any of them is a skip, not a pass).
+IVC_WANT=$((74 + 16))
 IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
 [ $((IVC_RAN + IVC_SKIPPED)) = "$IVC_WANT" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $IVC_WANT]"
 [ "$IVC_RAN" -ge 14 ] || IVC_WHY="$IVC_WHY [only $IVC_RAN legs ran]"
-if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  inliner_param_signedness: PASS ($IVC_RAN legs ran${IVC_NORUN:+; no runner for:$IVC_NORUN})"
-else
+if [ -n "$IVC_WHY" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    # the legs that ran agreed, but a leg with no runner is unchecked work:
+    # a skip naming the missing runners, never a pass (a full toolchain runs all)
+    skip_row inliner_param_signedness "$IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN"
+else
+    PASS=$((PASS + 1)); echo "  inliner_param_signedness: PASS (all $IVC_RAN legs ran)"
 fi
 
 # R1b. The same in an --emit=obj object (the legacy back end, the default for
@@ -24693,10 +24707,14 @@ done
 for IVC_A in arm32 x86 riscv32; do ivc_want $IVC_A "" hint.kr "$IVC_PH"; ivc_want $IVC_A "" cmp.kr "$IVC_CMP"; done
 IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
 [ $((IVC_RAN + IVC_SKIPPED)) = 22 ] && [ "$IVC_RAN" -ge 8 ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want 22]"
-if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  inliner_print_hint: PASS ($IVC_RAN legs ran${IVC_NORUN:+; no runner for:$IVC_NORUN})"
-else
+if [ -n "$IVC_WHY" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_print_hint$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    # the legs that ran agreed, but a leg with no runner is unchecked work:
+    # a skip naming the missing runners, never a pass (a full toolchain runs all)
+    skip_row inliner_print_hint "$IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN"
+else
+    PASS=$((PASS + 1)); echo "  inliner_print_hint: PASS (all $IVC_RAN legs ran)"
 fi
 
 # R4. One '>>' warning: shs's own (4:40). The inlined sh(64, c) has an
@@ -52076,8 +52094,10 @@ rc_tools() {
 # the suite uses ($(...) and `&& return 0`), a variable-argument call and a
 # comment naming the helper must list the probed tool and both qemu-<name>s,
 # and nothing for the variable or the comment; over this file it must list
-# exactly the three qemu-user binaries the suite resolves (so prose here is
-# never mistaken for a tool, which would make every run a partial one).
+# exactly the five qemu-user binaries the suite resolves by literal name
+# (qemu-arm and qemu-i386 since the #670 inliner rows, which run their arm32
+# and x86 legs under them; CI's qemu-user package carries both), so prose here
+# is never mistaken for a tool, which would make every run a partial one.
 TOTAL=$((TOTAL + 1))
 RCQ_F=$(mktemp "$SUITE_TMP/rcq.XXXXXX")
 # qemu_%s, so these fixture calls are not themselves calls rc_tools finds here
@@ -52089,10 +52109,10 @@ RCQ_SELF=$(rc_tools "$DIR/run_tests.sh" | grep '^qemu-[a-z0-9_]*$' | grep -v '^q
 # qemu-...`), not a tool; the gate would wait for it forever (a "-" prefix is
 # the one shape the gate itself skips)
 RCQ_ODD=$(rc_tools "$DIR/run_tests.sh" | grep -v -- '-$' | grep -v '[A-Za-z0-9]$' | tr '\n' ' ')
-if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
+if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
     PASS=$((PASS + 1)); echo "  readme_count_gate_sees_qemu_bin: PASS (fixture -> $RCQ_GOT; run_tests.sh qemu-user -> $RCQ_SELF)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
+    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
 # --- Wine prefixes at the summary (#535) ---------------------------------------
