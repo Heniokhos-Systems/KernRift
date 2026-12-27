@@ -1,0 +1,27 @@
+// tests/helpers/uefi_fnchk.py selftest (#160 §7.1): main first, then cb, walk and a naked stub0 whose
+// first bytes `push 0` (6A 00) make it literal-shaped; first-used literal "" then "hello". Named by RVA
+// the stub is enumerated and the pool starts at the ""; unnamed, the pool swallows it (the hole the naming
+// rule closes). Its marker after the push is caught by --naked-marker.
+static uint64 g = 0
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    g = str_len("")
+    g = g + fn_addr("cb") + fn_addr("stub0")
+    g = g + walk(g)
+    g = g + str_len("hello")
+    return 0
+}
+fn cb(u64 x) -> u64 {
+    return x * 3 + g
+}
+fn walk(u64 n) -> u64 {
+    if n == 0 { return 0 }
+    return walk(n - 1) + 1
+}
+@naked
+fn stub0() {
+    asm {
+        "0x6A 0x00";
+        "0xB8 0x01 0x00 0x4B 0x4E";
+        "0xC3";
+    }
+}

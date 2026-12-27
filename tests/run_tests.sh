@@ -16445,7 +16445,7 @@ rm -f "$DIR/../idtflt_in_$$.kr" "$DIR/../idtflt_tmp_$$.kr" "$SUITE_TMP/idtflt_$$
 #
 # THE ASSERTION THAT CARRIES THIS ROW IS `cs=`, not the custom marker. A
 # retarget that worked but handed the handler a frame at the wrong offset would
-# still print MINE, so the handler reads [rsp+0x118] and the test demands the
+# still print MINE, so the handler reads [rsp+0x120] and the test demands the
 # LIVE code selector -- which is 0x8 under multiboot and 0x18 from the reset
 # vector. A hardcoded offset that happens to be right for one image form fails
 # the other, and reading the neighbouring slots gives RIP (0x1xxxxx) or RFLAGS
@@ -16483,10 +16483,10 @@ fn idthk_common() {
     u64 err = 0
     u64 rip = 0
     u64 cs = 0
-    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
-    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
-    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
-    asm { "mov rax, [rsp+0x118]" } out(rax -> cs)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x118]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x120]" } out(rax -> cs)
     idthk_report(vec, err, rip, cs)
 }
 fn main() -> uint32 {
@@ -16572,6 +16572,316 @@ else
     fi
 fi
 rm -f "$DIR/../idthk_in_$$.kr" "$DIR/../idthk_tmp_$$.kr" "$SUITE_TMP/idthk_$$.log"
+
+# idt_stub_alignment (#160 row U9, KernRift #607): the stubs must enter the
+# common handler at RSP = 0 (mod 16), so that the handler's plain `call` enters
+# a non-naked KernRift function at RSP = 8 (mod 16), as the ABI requires (#160's
+# UEFI register saves use movaps and fault otherwise). hk_check reads its BODY
+# RSP: its prologue (six pushes, it holds asm, plus a parity-padded frame)
+# moves RSP by 8 mod 16, so the body is at 0 mod 16 exactly when it was entered
+# at 8 mod 16. Before #607 the stub's `sub rsp, 0x100` left the handler at 8
+# mod 16 and this printed ALIGN BAD. The handler calls hk_check FIRST and reads
+# the frame after (reading it into registers before the call would hold a
+# value across the call), at #607's offset: the vector at [rsp+0x108].
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../idtal_tmp_$$.kr" <<'IDTALEOF'
+import "std/idt.kr"
+static u8[32] idtal_buf
+fn hk_check() {
+    u64 r = 0
+    asm { "mov rax, rsp" } out(rax -> r)
+    if (r & 15) == 0 { serial_putsn("ALIGN OK") } else {
+        u64 b = idtal_buf
+        serial_puts("ALIGN BAD ")
+        cstr_u64_hex0x(b, 32, r, 0)
+        serial_putsn(b)
+    }
+}
+@noreturn
+fn hk_report(u64 vec) {
+    u64 b = idtal_buf
+    serial_puts("MINE vec=")
+    cstr_u64_dec(b, 32, vec)
+    serial_putsn(b)
+    halt_forever()
+}
+@naked
+fn hk_common() {
+    hk_check()
+    u64 vec = 0
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    hk_report(vec)
+}
+fn main() -> uint32 {
+    serial_init()
+    idt_init()
+    idt_install_default_handlers()
+    idt_set_common_handler(fn_addr("hk_common"))
+    idt_load()
+    asm { "int3" }
+    serial_putsn("NOFAULT")
+    halt_forever()
+    return 0
+}
+IDTALEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row idt_stub_alignment "no qemu-system-x86_64"
+else
+    idtal_k="$SUITE_TMP/idtal_k_$$.img"
+    if ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+              --stack-top=0x90000 "$DIR/../idtal_tmp_$$.kr" -o "$idtal_k" >/dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: compile"
+    else
+        idt_boot_wait -kernel "$idtal_k" "$SUITE_TMP/idtal_$$.log" "MINE"
+        idtal_txt=$(tr -d '\r' < "$SUITE_TMP/idtal_$$.log" 2>/dev/null)
+        idtal_al=$(printf '%s\n' "$idtal_txt" | grep -o 'ALIGN [A-Z]*.*' | head -1)
+        idtal_mn=$(printf '%s\n' "$idtal_txt" | grep -o 'MINE .*' | head -1)
+        # ALIGN OK, then the handler's own report with the right vector (3,
+        # #BP), and neither the default reporter nor a return past the int3.
+        if [ "$idtal_al" = "ALIGN OK" ] && [ "$idtal_mn" = "MINE vec=3" ] \
+           && ! printf '%s' "$idtal_txt" | grep -q 'EXCEPTION\|NOFAULT'; then
+            PASS=$((PASS + 1)); echo "  idt_stub_alignment: PASS (the common handler's call enters KR code at RSP = 8 mod 16; vector at [rsp+0x108])"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: '${idtal_al:-<no ALIGN line>}' then '${idtal_mn:-<no MINE line>}' (want 'ALIGN OK' then 'MINE vec=3')"
+        fi
+        rm -f "$idtal_k"
+    fi
+fi
+rm -f "$DIR/../idtal_tmp_$$.kr" "$SUITE_TMP/idtal_$$.log"
+
+# --- #160 stage 1 (Win64/UEFI nonvolatile registers): the UEFI function finder and its controls ---
+#
+# uefi_fnchk_selftest: tests/helpers/uefi_fnchk.py finds every function of a
+# --emit=uefi image without a listing (the design note's §7.1: the entry, call
+# rel32 targets, rip-relative lea targets below the one literal pool) and says
+# which ones carry the --check-stack-align sequence and which push rsi/rdi;
+# rows U1, U6, U8 and U10 read images through it. Its selftest judges
+# synthetic images (a check missing, a stray check, a naked function with the
+# check, a call into the pool, a marker in the pool) and the shapes the note
+# measured, rebuilt from tests/fixtures/uefi_nv/ with $KRC: u8n (two marked
+# naked functions, a recursive call-only function, the "" first), its trap
+# twin (a decodable lea after the pool aiming into the entry), pe, lay with
+# its push-0 stub named, unnamed (the hole the naming rule closes) and caught
+# by its marker, and lay2.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_fnchk_selftest "needs python3 and an x86-capable objdump"
+else
+    UFC_D="$SUITE_TMP/ufc_$$"; rm -rf "$UFC_D"
+    UFC_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --selftest "$KRC" \
+            "$DIR/fixtures/uefi_nv" "$UFC_D" 2>&1); UFC_RC=$?
+    UFC_N=$(printf '%s\n' "$UFC_O" | grep -c ': ok$')
+    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 19 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
+        PASS=$((PASS + 1)); echo "  uefi_fnchk_selftest: PASS ($UFC_N cases)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 19 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
+    fi
+    rm -rf "$UFC_D"
+fi
+
+# uefi_nv_image_unchanged (#160 row U5, control): --emit=image and --emit=arx
+# (emit modes 8 and 10) are not boundary contexts, so a source with every
+# boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
+# base compiler (d107c7b9) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
+# them. The pins are always the BASE compiler's output (task 1.0's BASE_KRC),
+# never this branch's: after a rebase they are regenerated from the new base's
+# BASE_KRC, or a #160 change leaking into image/arx output would be pinned.
+TOTAL=$((TOTAL + 1))
+if ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row uefi_nv_image_unchanged "needs sha256sum"
+else
+    U5_WHY=""
+    for U5_K in image arx; do
+        U5_B="$SUITE_TMP/u5_$$.bin"; rm -f "$U5_B"; U5_X=""; [ $U5_K = image ] && U5_X="--load-addr=0x100000"
+        if ! $KRC --emit=$U5_K --arch=x86_64 --target=none $U5_X "$DIR/fixtures/uefi_nv/nv_ctl.kr" -o "$U5_B" > /dev/null 2>&1; then
+            U5_WHY="$U5_WHY [$U5_K: compile failed]"
+        else
+            U5_H=$(sha256sum < "$U5_B" | cut -c1-64)
+            U5_P=$(sed -n "s/^$U5_K \([0-9a-f]\{64\}\)\$/\1/p" "$DIR/fixtures/uefi_nv/u5_sha256.txt")
+            [ -n "$U5_P" ] && [ "$U5_H" = "$U5_P" ] || U5_WHY="$U5_WHY [$U5_K: sha256 $U5_H, pinned ${U5_P:-<none>}]"
+        fi
+        rm -f "$U5_B"
+    done
+    if [ -z "$U5_WHY" ]; then PASS=$((PASS + 1)); echo "  uefi_nv_image_unchanged: PASS (--emit=image and --emit=arx byte-identical to the base compiler's)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_image_unchanged:$U5_WHY"; fi
+fi
+
+# uefi_nv_naked_target (#160 row U6, control): a @naked fn_addr target in a
+# --emit=uefi image (tests/fixtures/uefi_nv/nv_naked.kr) gets no register
+# saves: uefi_fnchk.py finds it by its marker, and its bytes up to the next
+# function or the literal pool are exactly its asm body.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_naked_target "needs python3 and an x86-capable objdump"
+else
+    U6_B="$SUITE_TMP/u6_$$.efi"; rm -f "$U6_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/nv_naked.kr" -o "$U6_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: compile"
+    else
+        U6_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --naked-marker=004B4E --fn-bytes "$U6_B" 2>&1); U6_RC=$?
+        U6_NK=$(printf '%s\n' "$U6_O" | sed -n 's/^\(0x[0-9a-f]*\) naked .*/\1/p')
+        U6_BY=$(printf '%s\n' "$U6_O" | sed -n "s/^bytes $U6_NK //p")
+        if [ $U6_RC = 0 ] && [ -n "$U6_NK" ] && [ "$(printf '%s\n' "$U6_NK" | wc -l)" = 1 ] && [ "$U6_BY" = b806004b4e31c0c3 ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_naked_target: PASS (the naked fn_addr target at $U6_NK is its asm body, no saves)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: rc $U6_RC, naked '${U6_NK:-<none>}', bytes '${U6_BY:-<none>}' (want b806004b4e31c0c3): $(printf '%s\n' "$U6_O" | tail -1 | cut -c1-300)"
+        fi
+    fi
+    rm -f "$U6_B"
+fi
+
+# uefi_nv_prepass_diagnostics (#160 row U7, control): the boundary pre-pass
+# adds no diagnostic of its own and moves none. An unresolved fn_addr name, a
+# non-literal fn_addr argument, an unresolved name in a constant-pruned arm and
+# one in a DCE-dead function give, under --emit=uefi and under
+# --target=linux, exactly the exit status and stderr the base compiler
+# (d107c7b9) gave: tests/fixtures/uefi_nv/u7_expected.txt.
+TOTAL=$((TOTAL + 1))
+U7_T="$SUITE_TMP/u7_$$.txt"; : > "$U7_T"
+for U7_S in unresolved nonliteral pruned dead; do
+    for U7_M in uefi linux; do
+        case $U7_M in uefi) U7_F="--emit=uefi --target=none --arch=x86_64";; *) U7_F="--target=linux --arch=x86_64";; esac
+        U7_E=$($KRC $U7_F "$DIR/fixtures/uefi_nv/u7_$U7_S.kr" -o "$SUITE_TMP/u7_$$.bin" 2>&1 > /dev/null); U7_RC=$?
+        { echo "== u7_$U7_S.kr $U7_M rc=$U7_RC"; [ -z "$U7_E" ] || printf '%s\n' "${U7_E//"$DIR/fixtures/uefi_nv/"/}"; } >> "$U7_T"
+        rm -f "$SUITE_TMP/u7_$$.bin"
+    done
+done
+if cmp -s "$U7_T" "$DIR/fixtures/uefi_nv/u7_expected.txt"; then
+    PASS=$((PASS + 1)); echo "  uefi_nv_prepass_diagnostics: PASS (8 builds: exit status and stderr as the base compiler's)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_prepass_diagnostics: differs from u7_expected.txt: $(diff "$DIR/fixtures/uefi_nv/u7_expected.txt" "$U7_T" | head -6 | paste -sd'|' | cut -c1-400)"
+fi
+rm -f "$U7_T"
+
+# uefi_nv_listing_x64 (#160 row U1): under --emit=uefi the functions a Win64
+# caller can enter -- the entry and the fn_addr targets -- keep the Microsoft
+# x64 ABI's nonvolatiles that KernRift code treats as volatile: rsi and rdi
+# (`push rsi; push rdi` after every other callee-saved push but rbp, popped in
+# mirror before the ret) and xmm6-15 (movaps to a 16-aligned save area at the
+# top of the frame right after `sub rsp`, back before `add rsp`; all ten when
+# the function calls, else the ones it uses). tests/fixtures/uefi_nv/u1.kr:
+# boundaries 0 cb, 1 rt (fn_addr behind a run-time test; its asm block makes
+# it push every callee-saved register), 5 cb7 (reads its 7th, stack,
+# argument), 7 fl (calls nothing: only its xmm homes), 8 main (the entry, reads
+# its 5th, Win64 stack, parameter); not boundaries 2 dtgt (fn_addr only in a
+# DCE-dead function), 3 handler (fn_addr only in a constant-pruned
+# `get_target_os() == 2` arm), 4 helper and 6 tw7 (cb7's twin).
+# A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
+# order) and prints their frames and instructions modulo displacements
+# (--norm), and tests/helpers/uefi_u1_check.py judges them against
+# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (d107c7b9; like
+# U5's pins, always regenerated from the BASE compiler, never this branch's):
+# non-boundaries equal to it; boundaries equal to it once the saves are taken
+# out, with every incoming stack-argument load moved by exactly the two pushes
+# plus the frame growth (both offset formulas: cb7's SysV-internal one and
+# main's Win64 one).
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_listing_x64 "needs python3 and an x86-capable objdump"
+else
+    U1_B="$SUITE_TMP/u1_$$.efi"; rm -f "$U1_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/u1.kr" -o "$U1_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: compile"
+    else
+        python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --frames --norm "$U1_B" > "$SUITE_TMP/u1_$$.txt" 2>&1
+        U1_WHY=$(python3 -I "$DIR/helpers/uefi_u1_check.py" "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" 2>&1)
+        if [ -z "$U1_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi and xmm6-15 kept by the entry and the four fn_addr targets; stack arguments moved by the pushes and the save area; the dead-site, pruned-arm, plain and twin functions as base)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-2000)"
+        fi
+    fi
+    rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
+fi
+
+# check_stack_align_flag (#160 row U8): --check-stack-align (off by default)
+# puts `test spl, 0x0F; jz +2; ud2` (40 F6 C4 0F 74 02 0F 0B) in every non-naked
+# function of x86_64 UEFI code, right after its `sub rsp` (before any xmm save)
+# or, in a function with no frame, after its last push -- so a function entered
+# with RSP off the ABI's 8 mod 16 faults with #UD at a known prologue offset.
+# (The frameless arm is placement by construction: today's IR gives every
+# function with a value a spill slot, and an asm-only function pushes an even
+# 6 or 8 registers, so every function measured has a `sub rsp`.)
+#   (i)  tests/fixtures/uefi_nv/u8n.kr built --emit=uefi without the flag has
+#        the sequence nowhere in .text;
+#   (ii) with it, tests/helpers/uefi_u8_check.py: every non-naked function
+#        (main, the fn_addr target cb, the recursive call-only walk) has the
+#        check right after its prologue and no naked one (nk_a, nk_b: found by
+#        their B8 nn 00 4B 4E markers, nk_a then doing `push 0`) has it; every
+#        check in .text belongs to a function; the pool starts at the ""; and
+#        without the check each function is the plain build's;
+#   (iii) on a build with no x86_64 UEFI code (tests/fixtures/uefi_nv/u8f.kr as
+#        --emit=image, arm64 --emit=uefi, a Linux executable, and a fat image
+#        whose UEFI path is arm64 or none) the flag changes no byte and stderr
+#        is exactly the one-line no-op warning (and empty under -w);
+#   (iv) a fat image with its default x86_64 UEFI slice: no warning, the slice
+#        (read in place: its .text sits at file offset 0x1000) has the check in
+#        all three functions, and the x86_64 multiboot and arm64 slices that
+#        follow it are byte-identical to the build without the flag.
+# Base: the flag is unknown (`error: unknown option '--check-stack-align'`),
+# which is this row's red.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row check_stack_align_flag "needs python3 and an x86-capable objdump"
+else
+    U8_D=$(mktemp -d "$SUITE_TMP/u8.XXXXXX"); U8_WHY=""
+    U8_W="warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)"
+    U8_N="$DIR/fixtures/uefi_nv/u8n.kr"; U8_F="$DIR/fixtures/uefi_nv/u8f.kr"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$U8_N" -o "$U8_D/p.efi" > /dev/null 2> "$U8_D/pe"; then
+        U8_WHY="$U8_WHY [(i) build: $(head -1 "$U8_D/pe" | cut -c1-160)]"
+    elif ! $KRC --emit=uefi --arch=x86_64 --target=none --check-stack-align "$U8_N" -o "$U8_D/f.efi" > /dev/null 2> "$U8_D/fe"; then
+        U8_WHY="$U8_WHY [(ii) build with the flag: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fe" ] && U8_WHY="$U8_WHY [(ii) stderr: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+        U8_J=$(python3 -I "$DIR/helpers/uefi_u8_check.py" --objdump="$X86_OBJDUMP" "$U8_D/p.efi" "$U8_D/f.efi" 2>&1)
+        [ -z "$U8_J" ] || U8_WHY="$U8_WHY [$(printf '%s' "$U8_J" | cut -c1-1200)]"
+    fi
+    U8_K=0
+    while IFS='|' read -r U8_L U8_A; do
+        U8_K=$((U8_K + 1))
+        rm -f "$U8_D/a" "$U8_D/b"
+        $KRC $U8_A "$U8_F" -o "$U8_D/a" > /dev/null 2> "$U8_D/ae"; U8_RA=$?
+        $KRC $U8_A --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be"; U8_RB=$?
+        if [ $U8_RA != 0 ] || [ $U8_RB != 0 ]; then
+            U8_WHY="$U8_WHY [(iii) $U8_L: exit $U8_RA without the flag, $U8_RB with it: $(cat "$U8_D/ae" "$U8_D/be" | head -1 | cut -c1-160)]"
+        else
+            [ -s "$U8_D/ae" ] && U8_WHY="$U8_WHY [(iii) $U8_L: stderr without the flag: $(head -1 "$U8_D/ae" | cut -c1-120)]"
+            cmp -s "$U8_D/a" "$U8_D/b" || U8_WHY="$U8_WHY [(iii) $U8_L: the flag changed the output]"
+            [ "$(cat "$U8_D/be")" = "$U8_W" ] || U8_WHY="$U8_WHY [(iii) $U8_L: stderr with the flag is '$(head -2 "$U8_D/be" | paste -sd'|' | cut -c1-200)', want exactly the warning]"
+        fi
+    done <<'U8EOF'
+--emit=image|--emit=image --arch=x86_64 --target=none --load-addr=0x100000
+arm64 --emit=uefi|--emit=uefi --arch=arm64 --target=none
+linux|--target=linux --arch=x86_64
+fatimage --fat-uefi=arm64|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=arm64
+fatimage --fat-uefi=none|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=none
+U8EOF
+    # -w suppresses warnings, this one too: same no-op build, stderr empty.
+    rm -f "$U8_D/b"
+    if ! $KRC --emit=image --arch=x86_64 --target=none --load-addr=0x100000 -w --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be" || [ -s "$U8_D/be" ]; then
+        U8_WHY="$U8_WHY [(iii) -w: stderr '$(head -1 "$U8_D/be" | cut -c1-160)', want none]"
+    fi
+    if ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none "$U8_F" -o "$U8_D/fa" > "$U8_D/fao" 2> "$U8_D/fae" \
+       || ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none --check-stack-align "$U8_F" -o "$U8_D/fb" > "$U8_D/fbo" 2> "$U8_D/fbe"; then
+        U8_WHY="$U8_WHY [(iv) fatimage build: $(cat "$U8_D/fae" "$U8_D/fbe" 2>/dev/null | head -1 | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fbe" ] && U8_WHY="$U8_WHY [(iv) stderr with the flag: $(head -1 "$U8_D/fbe" | cut -c1-160)]"
+        U8_FC=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --expect=check "$U8_D/fb" 2>&1 | tail -1)
+        case $U8_FC in *" functions=3 naked=0 check=3 "*"verdict=ok") ;; *) U8_WHY="$U8_WHY [(iv) the UEFI slice: $(printf '%s' "$U8_FC" | cut -c1-300)]" ;; esac
+        U8_MA=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fao"); U8_MB=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fbo")
+        if [ -z "$U8_MA" ] || [ "$U8_MA" != "$U8_MB" ]; then
+            U8_WHY="$U8_WHY [(iv) multiboot slice at '${U8_MA:-?}' without the flag, '${U8_MB:-?}' with it]"
+        elif ! cmp -s <(tail -c +$((U8_MA + 1)) "$U8_D/fa") <(tail -c +$((U8_MB + 1)) "$U8_D/fb"); then
+            U8_WHY="$U8_WHY [(iv) the slices from file offset $U8_MA on differ]"
+        fi
+    fi
+    if [ -z "$U8_WHY" ] && [ $U8_K = 5 ]; then
+        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning, none under -w; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: check_stack_align_flag:$U8_WHY (no-op builds run: $U8_K of 5)"
+    fi
+    rm -rf "$U8_D"
+fi
 
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
@@ -27591,8 +27901,8 @@ XT_E_SRC="$SUITE_TMP/krc_xt_exit_$$.kr"
 printf 'fn main() { exit(42) }\n' > "$XT_E_SRC"
 # esp32 must REFUSE, with the new wording, and must exit non-zero: a
 # print-and-continue regression would still match the grep below while
-# happily emitting SIMCALL into an ESP32 image (xtensa_framecap_guard,
-# tests/run_tests.sh:16561, checks its rc the same way).
+# happily emitting SIMCALL into an ESP32 image (the row
+# xtensa_framecap_guard checks its rc the same way).
 XT_REFUSE_ERR=$($KRC --arch=xtensa --freestanding --target=esp32 "$XT_E_SRC" -o /dev/null 2>&1)
 XT_REFUSE_RC=$?
 if [ $XT_REFUSE_RC -ne 0 ] && echo "$XT_REFUSE_ERR" | grep -q "no OS to return an exit status to"; then
@@ -27651,7 +27961,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:511) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:513) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
@@ -30242,6 +30552,20 @@ ue_hex() { od -An -tx1 -j "$2" -N"$3" -v "$1" 2>/dev/null | tr -d ' \n'; }
 #        a leaf that returns a constant has no fixups to resolve, so it would
 #        pass this row with the static-fixup and call-fixup passes skipped
 #        entirely.
+#
+#        #160: ON x86_64 THE UEFI CODE IS 4 BYTES LONGER THAN THE IMAGE'S. The
+#        entry a UEFI firmware calls is a boundary function and keeps the
+#        Microsoft x64 ABI's rsi and rdi (push rsi, push rdi / pop rdi, pop
+#        rsi: 56 57 / 5F 5E); --emit=image is not a boundary context. This
+#        source's main has helper inlined, so it calls nothing and has no f64
+#        values: no xmm saves, exactly 4 bytes. So the code length the gap
+#        starts after is the image's + 4 on x86_64 (arm64: + 0). The image's
+#        code region ends in up to 7 zero bytes that align its statics; they
+#        are not code, so on x86_64 the UEFI code is the image's code up to
+#        its last non-zero byte (main's ret) + 4, and the UEFI byte right
+#        before that edge must be main's ret (C3): a delta too small leaves
+#        code bytes in the gap (text_pad_not_zero), one too large finds a zero
+#        there.
 for UA in x86_64 arm64; do
     ULOAD=0x400000
     if [ "$UA" = "arm64" ]; then ULOAD=0x40400000; fi
@@ -30266,6 +30590,11 @@ for UA in x86_64 arm64; do
         fi
         # the alignment gap inside .text, between the code and the page boundary
         up_code=$((ui_n - up_dvs))
+        if [ "$UA" = "x86_64" ]; then
+            up_ipad=$(ue_hex $SUITE_TMP/krc_ui_$$ $((up_code - 8)) 8 | sed 's/^.*[^0]\(\(00\)*\)$/\1/')
+            up_code=$((up_code - ${#up_ipad} / 2 + 4))
+            [ "$(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1)" = "c3" ] || up_bad="$up_bad code_end_not_ret(at $((up_code - 1)): $(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1))"
+        fi
         up_gapnz=$(dd if=$SUITE_TMP/krc_ue_$$ bs=1 skip=$((4096 + up_code)) count=$((up_tvs - up_code)) status=none 2>/dev/null | tr -d '\000' | wc -c)
         [ "$up_gapnz" = "0" ] || up_bad="$up_bad text_pad_not_zero($up_gapnz)"
         # the file-alignment tail after .data's content
@@ -30277,7 +30606,7 @@ for UA in x86_64 arm64; do
         up_bad=" one of the two builds produced no artifact"
     fi
     if [ -z "$up_bad" ]; then
-        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; statics byte-identical in .data; $((up_tvs - (ui_n - up_dvs))) B alignment gap and the tail both zero)"
+        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; UEFI code $up_code; statics byte-identical in .data; $((up_tvs - up_code)) B alignment gap and the tail both zero)"
     else
         echo "FAIL: uefi_payload_completeness_$UA:$up_bad"; FAIL=$((FAIL + 1))
     fi
@@ -32848,8 +33177,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5570 and arm64 through the one at
-# src/main.kr:5585 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5572 and arm64 through the one at
+# src/main.kr:5587 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
