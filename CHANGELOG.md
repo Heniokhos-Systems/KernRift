@@ -340,6 +340,30 @@ the six are kernel32 imports.
 
 ### Fixed
 
+**An inlined call keeps the parameter's and the result's declared type (#670, #683).** The inliner replaces
+a call of a small function (`fn hi(u64 x) -> u64 { return x >> 32 }`) with the function's expression, and
+the copy used to compute with the argument's type instead of the parameter's. On x86_64 and arm64 an `int32 n
+= -1` passed to `hi` shifted arithmetically (18446744073709551615 instead of the call's 4294967295), and the
+same went for `<`, `/`, `%` and every other signedness-directed operation, for a declared result type, for an
+alias parameter and for a type parameter; a float argument stayed a float (`2.500000` where the call gives its
+bits); a bool or char argument or result printed `true` / `A` where the call prints 1 / 65 (#683); and
+`sh(64, c)` with an `i64 c` warned about a shift `sh` does not make. Every 64-bit back end was affected, the
+IR path and `--legacy` -- and so are default `--emit=obj` / `-c` and `--emit=lkm` builds, which use the
+legacy code generators. On the 32-bit targets (#451 already converted widths there) a type parameter now
+takes one word, inlined or called, and the bool/char hint is gone too. The copy now converts where the call
+does: each substituted argument, body local and result gets an IntCoerce node on every target; on a 64-bit
+one it carries only the declared signedness, and it is left out where it provably changes nothing (an
+unsigned literal, a variable declared with the same signedness, a comparison into an unsigned parameter), so
+legacy builds stay byte-identical wherever nothing changes (the compiler's own source, and every
+`--emit=lkm` build we have, compile to the same bytes as before). Folded in: the IntCoerce clone case from
+Pantelis23's 9c052a11. Unchanged by this fix, as through a call: 64-bit targets do not narrow 8/16/32-bit
+parameters (#210); an alias is unsigned on a 64-bit target (#516); a struct passed to an integer or type
+parameter, or returned through an integer result, is passed on as it is (#690, #696); and the open #685
+(should `-> bool` print `true`?), #687 (a `for` variable is signed in the IR, unsigned under `--legacy`),
+#688 (a `--legacy` call of a float argument into an integer parameter) and #689 (an integer argument to an
+`f64` parameter is not refused). Seven new suite rows (5658 tests), with programs in
+`tests/fixtures/inline_types/`, and a type-parameter column in `tests/32bit_inline.sh`.
+
 **macOS `time_ns()` passes gettimeofday's third argument (#618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
 *mach_absolute_time)` and XNU writes the third pointer when it is non-NULL. Every macOS `time_ns()` -- IR and
 `--legacy`, x86_64 and arm64, so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding whatever the

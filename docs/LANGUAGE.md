@@ -450,6 +450,11 @@ signed when its **declared** type is `int8`..`int64`, wherever it comes from:
 - the target of a compound assignment (`g >>= 4`, `a[i] /= 7` and `s.f %= 3`
   read their target with its declared type).
 
+A parameter has its declared type whatever the argument: in `fn hi(u64 x) ->
+u64 { return x >> 32 }`, `hi(n)` with an `int32 n = -1` shifts an unsigned
+`x` and gives 4294967295, and so does the copy the compiler inlines in place
+of a small function's call (#670). A type parameter is one unsigned word.
+
 An `int8`, `int16` or `int32` field, array element or static is
 sign-extended when it is read, so `-100` stored in an `int8` reads back as
 `-100`. These stay unsigned: a `call_ptr(...)` result, the result of a
@@ -734,8 +739,9 @@ time. There is no monomorphization and no type checking across
 instantiations — `max_t(3, 42)` and `max_t(struct_ptr_a, struct_ptr_b)`
 compile to the same machine code. Use the syntax when it makes the
 caller clearer; don't rely on it for type safety. In its function, a type
-parameter hides a `type` alias of the same name. On a 32-bit target a generic
-that is called takes and returns one 32-bit word per `T`.
+parameter hides a `type` alias of the same name. A `T` is unsigned, and on a
+32-bit target a generic, called or inlined, takes and returns one 32-bit word
+per `T`.
 
 ### Tuple return and destructure (2 or 3 elements)
 
