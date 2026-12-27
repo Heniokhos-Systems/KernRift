@@ -1,0 +1,16 @@
+// #160 U8 (iii) and (iv) fixture: no asm block, so every --check-stack-align no-op build (--emit=image, arm64
+// --emit=uefi, a hosted Linux build, a fat image without an x86_64 UEFI slice) and the fat image WITH one compile it.
+// An fn_addr target and a recursive call-only function, as u8n.kr has.
+static uint64 g = 0
+fn main() -> uint64 {
+    g = g + fn_addr("cb")
+    g = g + walk(g & 7)
+    return 0
+}
+fn cb(u64 x) -> u64 {
+    return x * 3 + g
+}
+fn walk(u64 n) -> u64 {
+    if n == 0 { return 0 }
+    return walk(n - 1) + 1
+}

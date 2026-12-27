@@ -18,9 +18,21 @@ jobs:
       - name: Build krc2 and cross-compile macOS ARM64 binaries
         run: |
           mkdir -p build
-          curl --fail --location --silent --show-error --retry 5 \
-            -o build/krc2 \
-            https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
+          # Hardened download (see ci.yml for rationale), checked against the
+          # pin's sha256 (#661) before it becomes build/krc2.
+          curl --fail --location --silent --show-error \
+               --retry 8 --retry-delay 5 --retry-all-errors --connect-timeout 15 \
+               -o build/krc-bootstrap \
+               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.13.0/krc-linux-x86_64
+          SIZE=$(wc -c < build/krc-bootstrap)
+          MAGIC=$(head -c 4 build/krc-bootstrap | xxd -p)
+          if [ "$MAGIC" != "7f454c46" ] || [ "$SIZE" -lt 1048576 ]; then
+            echo "FAIL: krc-bootstrap download is not a valid ELF (size=$SIZE magic=0x$MAGIC)"
+            head -c 256 build/krc-bootstrap | cat -v
+            exit 1
+          fi
+          bash tests/helpers/verify_bootstrap.sh build/krc-bootstrap
+          cp build/krc-bootstrap build/krc2
           chmod +x build/krc2
           make build
           ./build/krc2 --arch=arm64 --target=macos build/krc.kr -o /tmp/krc_macos_arm64

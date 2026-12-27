@@ -17615,6 +17615,7 @@ fn dce_has(uint64 name_tok) -> uint64 {
 // triggers growth), then capacity is ensured, and only then is the insert
 // position probed — dce_capacity_ensure may rehash, which changes the mask.
 fn dce_add(uint64 name_tok) -> uint64 {
+    if bnd_scan_on != 0 { return 0 }   // #160: bnd_prepass reuses dce_scan_node's walk and adds nothing live
     if dce_has(name_tok) != 0 { return 0 }
     dce_capacity_ensure()
     uint64 mask = dce_hash_cap - 1
@@ -17847,7 +17848,9 @@ fn const_os_call_value(uint64 node) -> uint64 {
 // cannot resolve it. std/sys.kr must use `if`.
 // Consumers: dce_scan_node's If case (below) and ir_lower_stmt's If case
 // (src/ir.kr), which must prune the SAME arm or a call kept live by one is
-// lowered against a callee the other dropped.
+// lowered against a callee the other dropped; and bnd_prepass (#160, end of
+// this file), which walks through dce_scan_node so that an fn_addr in a pruned
+// arm makes no boundary function.
 fn const_os_cond(uint64 cond_node) -> uint64 {
     // Defensive, unreachable from the parser (an If always has a condition,
     // a Compare always both operands); kept because Tasks 3/4 call this on
@@ -17899,7 +17902,8 @@ fn dce_scan_node(uint64 node) {
             // First argument is a string literal with the target function name
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
-            if wfa != 0 {
+            if bnd_scan_on != 0 { bnd_note_fn_addr(wct, wfa) }   // #160: bnd_prepass's walk
+            else if wfa != 0 {
                 uint32 str_tok = ast_data1(wfa)
                 dce_add_by_str(str_tok)
             }
@@ -23120,7 +23124,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1951 (asm listing) and
-// main.kr:6210 (esp32 image) call this directly and bypass
+// main.kr:6212 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
@@ -24305,4 +24309,150 @@ fn asm_a64_crc32c(uint64 sptr, uint64 slen, uint64 off, uint64 base, uint64 src_
     uint64 rm = asm_a64_crcreg(sptr, o, slen, src_x)
     asm_a64_end(sptr, slen, o + a64_tok_len)
     emit_a64(base | (rm << 16) | (rn << 5) | rd)
+}
+
+// ---------------------------------------------------------------------------
+// #160: BOUNDARY FUNCTIONS -- the functions a foreign (Microsoft x64 ABI)
+// caller can enter, which must therefore preserve that ABI's nonvolatile
+// registers (rsi, rdi, xmm6-xmm15) that KernRift's internal convention treats
+// as volatile. Design: docs/superpowers/specs/2026-12-23-160-win64-callee-saved.md
+// §4.3/§4.4. A function is a boundary iff it is not @naked and it is
+//   - BND_ENTRY: the entry a foreign caller CALLs (find_entry_node: `_start`
+//     if live, else `main`; the function firmware enters under --emit=uefi),
+//   - BND_EXPORT: a global symbol (`main`, or a function with the @export
+//     flag, ast_data4 & 4 -- NOT export_fn_is_exported(), whose table is only
+//     filled during generation), or
+//   - BND_FN_ADDR: named by an fn_addr("name") string literal in a LIVE
+//     function (dce_is_live, so keep-all builds see every site), outside any
+//     if/else arm a constant OS/arch test prunes (const_os_cond), at a site
+//     where the backend in use takes fn_addr's builtin arm.
+// bnd_prepass() refills the table once per code-generation pass (compile()
+// and every compile_fat slice), right after dce_scan and before any function
+// is generated, from the AST alone. It emits NO diagnostics: an unresolved or
+// malformed fn_addr stays the resolvers' and arms' job, so error order and
+// text are unchanged (row uefi_nv_prepass_diagnostics). The fn_addr walk is
+// dce_scan_node's own traversal run with bnd_scan_on set, so it prunes exactly
+// the arms DCE and ir_lower_stmt prune and visits every node kind DCE visits;
+// in that mode dce_scan_node adds nothing to the live set.
+// bnd_is() answers 0 outside a boundary context (bnd_context): stage 1 has
+// one, x86_64 UEFI code. bnd_win_container is stage 2's Windows-container
+// key; it stays 0 here and bnd_context has no Windows disjunct yet.
+// ---------------------------------------------------------------------------
+static uint64 BND_ENTRY = 1
+static uint64 BND_EXPORT = 2
+static uint64 BND_FN_ADDR = 4
+static uint64 bnd_tbl = 0            // bnd_count entries of 8 bytes: u32 FnDecl node, u32 reason bits
+static uint64 bnd_cap = 0
+static uint64 bnd_count = 0
+static uint64 bnd_entry_node = 0     // find_entry_node's answer in this pass (0: none)
+static uint64 bnd_scan_on = 0        // dce_scan_node is walking for bnd_prepass
+static uint64 bnd_backend_ir = 1     // the backend of this pass: 1 IR, 0 legacy
+static uint64 bnd_win_container = 0  // stage 2: 1 PE, 2 COFF; 0 = not a Windows container
+
+// Is the code being generated in a context whose functions a foreign Win64
+// caller can enter? Stage 1: x86_64 UEFI code (--emit=uefi, and the x86_64
+// UEFI slice of --emit=fatimage, which compile()s with emit mode 9) -- the
+// same key as ir.kr's UEFI arms.
+fn bnd_context() -> uint64 {
+    if cg_emit_mode == 9 && target_arch == 0 { return 1 }
+    return 0
+}
+
+// Record `why` for fn_node (a FnDecl), unless it is @naked (never a boundary).
+fn bnd_mark(uint64 fn_node, uint64 why) {
+    if fn_node == 0 { return }
+    uint32 ann = ast_data4(fn_node)
+    if (ann & 2) != 0 { return }
+    uint64 i = 0
+    while i < bnd_count {
+        uint64 e = bnd_tbl + i * 8
+        if load32(e) == fn_node {
+            store32(e + 4, load32(e + 4) | why)
+            return
+        }
+        i = i + 1
+    }
+    if bnd_count >= bnd_cap {
+        uint64 ncap = 64
+        if bnd_cap != 0 { ncap = bnd_cap * 2 }
+        if bnd_tbl == 0 { bnd_tbl = cg_alloc_or_die(ncap * 8, "a compiler table") }
+        else { bnd_tbl = grow_buf(bnd_tbl, bnd_cap * 8, ncap * 8) }
+        bnd_cap = ncap
+    }
+    uint64 ne = bnd_tbl + bnd_count * 8
+    store32(ne, fn_node)
+    store32(ne + 4, why)
+    bnd_count = bnd_count + 1
+}
+
+// dce_scan_node, walking for bnd_prepass, found fn_addr(arg) called through
+// the token callee_tok. Counted only where the backend takes fn_addr's
+// builtin arm -- IR: no @builtin_override of the name (ir.kr's skip_builtin);
+// legacy: neither an extern fn nor an override of it (codegen.kr's
+// is_extern_call) -- and only for a string literal naming a function of the
+// program. Anything else is left to the arms, silently.
+fn bnd_note_fn_addr(uint64 callee_tok, uint64 arg_node) {
+    if builtin_override_lookup(callee_tok) != 0 { return }
+    if bnd_backend_ir == 0 && extern_fn_lookup(callee_tok) != 0xFFFFFFFF { return }
+    if arg_node == 0 { return }
+    if ast_kind(arg_node) != 31 { return }   // StrLit
+    uint32 str_tok = ast_data1(arg_node)
+    uint64 wfn = dce_fn_by_str(str_tok)
+    if wfn == 0xFFFFFFFF { return }
+    bnd_mark(dce_lookup_fn(wfn), BND_FN_ADDR)
+}
+
+// Refill the boundary table for this pass. Called right after dce_scan(root)
+// in compile() and in every compile_fat slice loop; ir_backend is
+// emit_ir_mode != 0 for the pass.
+@export
+fn bnd_prepass(uint64 root, uint64 ir_backend) {
+    bnd_count = 0
+    bnd_backend_ir = 0
+    if ir_backend != 0 { bnd_backend_ir = 1 }
+    bnd_entry_node = find_entry_node(root)
+    bnd_mark(bnd_entry_node, BND_ENTRY)
+    uint32 c32 = ast_child(root)
+    uint64 c = c32
+    while c != 0 {
+        if ast_kind(c) == 2 {
+            uint32 nt32 = ast_data1(c)
+            uint64 nt = nt32
+            if dce_is_live(nt) != 0 {
+                uint32 ann = ast_data4(c)
+                if tok_matches(nt, "main", 4) != 0 || (ann & 4) != 0 { bnd_mark(c, BND_EXPORT) }
+                bnd_scan_on = 1
+                dce_scan_node(c)
+                bnd_scan_on = 0
+            }
+        }
+        uint32 nx = ast_next(c)
+        c = nx
+    }
+}
+
+// The reasons fn_node is a boundary in this pass (BND_* bits), 0 when it is
+// not one or the pass is not a boundary context.
+@export
+fn bnd_is(uint64 fn_node) -> uint64 {
+    if bnd_context() == 0 { return 0 }
+    uint64 i = 0
+    while i < bnd_count {
+        uint64 e = bnd_tbl + i * 8
+        if load32(e) == fn_node { return load32(e + 4) }
+        i = i + 1
+    }
+    return 0
+}
+
+// compile()'s UEFI entry (the node cg_uefi_entry_tok is taken from, found
+// ~600 lines after the pre-pass) must be the entry the pre-pass marked: the
+// two use the same rule on the same DCE'd AST, and a divergence would leave
+// the function firmware calls without its saves.
+@export
+fn bnd_check_uefi_entry(uint64 entry_node) {
+    if entry_node == bnd_entry_node { return }
+    uint64 m = "internal error: #160 boundary pre-pass: the UEFI entry is not the function the pre-pass marked\n"
+    write(2, m, str_len(m))
+    fatal_exit()
 }
