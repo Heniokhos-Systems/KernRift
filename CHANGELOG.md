@@ -340,6 +340,26 @@ the six are kernel32 imports.
 
 ### Fixed
 
+**The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
+xtensa build failure (#711, #714, #715).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) | ((x << (32 - n)) &
+0xFFFFFFFF)` into one 32-bit rotate. It never checked that x fits in 32 bits: x86_64 and arm64 rotate x's low
+half, while the source's `x >> n` also brings x's bits 32..31+n down, so `x = 0x1E1E1E1EE, n = 4` printed
+3994951198 instead of 4263386654 (`--legacy` and `--O0` were right) (#711). Nor did it bound n: for n > 32,
+`32 - n` is a negative count (undefined), and the rewrite made the result depend on the optimizer on x86_64,
+arm64 and arm32 (#714). Xtensa has no rotate lowering, so any program with the idiom failed to build with
+"IR op 137 not yet implemented" (#715). The rewrite now needs x proven 32-bit (on x86_64 and arm64 the
+optimizer's existing 32-bit-clean flag; on riscv32, arm32 and x86 every value is a 32-bit register) and, on
+x86_64, arm64 and arm32, n proven <= 32 (a constant, or `n & c` with c <= 32); x86 and riscv32 take shift
+counts mod 32 exactly as their rotate does. It also accepts the bare-SHR form `(x >> n) | ((x << (32 - n)) &
+0xFFFFFFFF)` when x is proven 32-bit, which is exact and is what code that masks x first looks like. It no
+longer runs on xtensa. Cost: a rotate over a value the optimizer cannot prove 32-bit (a loop-carried variable,
+a parameter) or by an unbounded count is no longer one instruction on x86_64/arm64 (benchmarks/sha256.kr:
+about 20% slower on x86_64, same digest). `docs/UNDEFINED_BEHAVIOR.md` says the rewrite does not change
+results for n > 32. 56 new suite rows (5714 tests): fixtures in `tests/fixtures/rot711/`, each built with and
+without `--O0` on x86_64, arm64, arm32, x86 and riscv32 and required to print the same (and the correct value
+where the input is defined); `tests/helpers/ror_sites.py` counts rotate instructions to check the rewrite
+still fires where it is sound and not where it is not; xtensa builds the idiom with and without `--O0`.
+
 **`--emit=lkm`: two heap overflows in the .ko writer (#692).** The `.strtab` buffer was sized for
 `init_module`, `cleanup_module` and `__this_module` only, while a misc-device module also writes
 `_lkm_miscdev` / `_lkm_fops` / `_lkm_name_str`, a PCI module `_lkm_pci_drv` / `_lkm_pci_name`, and a module

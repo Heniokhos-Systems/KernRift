@@ -16344,8 +16344,10 @@ fn ir_optimize() {
     ir_opt_licm()
     if ir_opt_rewrites != rw1 { ir_opt_dce() }
     // ROR pattern recognition: collapse the canonical 32-bit rotation
-    // idiom (`OR(AND(SHR(x,n), 0xFFFFFFFF), AND(SHL(x, 32-n), 0xFFFFFFFF))`)
-    // into a single IR_ROR. After this pass, the inner ANDs / SHL / SHR /
+    // idiom (`OR(AND(SHR(x,n), 0xFFFFFFFF), AND(SHL(x, 32-n), 0xFFFFFFFF))`,
+    // or its bare-SHR form) into a single IR_ROR where that is provably a
+    // rotate (see ir_opt_recognize_rotate). Reads the w32-clean flags the
+    // first const-fold above set. After this pass, the inner ANDs / SHL / SHR /
     // CONST(0xFFFFFFFF) feed nothing live and DCE can clean them up. A
     // second const-fold pass sees the new IR_ROR (which is w32-clean) and
     // elides any consumer `& 0xFFFFFFFF` that the first pass left in.
@@ -16803,12 +16805,113 @@ fn ir_def_skip_copy(uint64 vreg) -> uint64 {
 // LICM + DCE so the copy chains this traces are already cleaned up. (It does
 // NOT run on "canonical SSA form" -- the IR is not SSA; see ir.kr's header.
 // What it relies on is that temporaries are single-assignment, which they are
-// by construction.) For each OR
-// instruction whose operands trace through copies to AND-with-0xFFFFFFFF
-// of SHR/SHL of the same source vreg with complementary shift amounts
-// (n and 32-n), rewrite the OR to an IR_ROR and let DCE drop the dead
-// SHR/SHL/AND chain.
+// by construction.) For each OR of a right and a left shift of the SAME vreg
+// x, by n and 32-n (or two constants summing to 32):
+//
+//   Form A   ((x >> n) & 0xFFFFFFFF) | ((x << (32 - n)) & 0xFFFFFFFF)
+//   Form B    (x >> n)               | ((x << (32 - n)) & 0xFFFFFFFF)
+//
+// either OR operand order, it rewrites the OR to IR_ROR (width 32) and lets
+// DCE drop the dead SHR/SHL/AND chain. That is a rotate only when it can
+// PROVE two things (#711, #714):
+//
+//   P1 x fits in 32 bits (ir_rot_x_fits32). The 64-bit back ends lower ROR32
+//      as a 32-bit rotate, which reads x's low half; the source's `x >> n`
+//      also brings x's bits 32..31+n down. Form B's bare SHR side needs P1
+//      anyway (x >> n is then already <= 0xFFFFFFFF). Form B is accepted
+//      because once x is proven clean, the first const-fold has already
+//      dropped Form A's SHR-side mask, so Form A alone would almost never
+//      fire on a 64-bit target (std/sha256.kr's rotr has the Form B shape).
+//   P2 n <= 32 where the target's shifts do not take their count mod 32 the
+//      way ROR does (ir_rot_n_le32). Beyond 32, `32 - n` is a negative count
+//      (undefined, docs/UNDEFINED_BEHAVIOR.md), but the optimizer must not
+//      change what such a program prints.
+//
+// The SHL side must always be masked: a bare `x << (32 - n)` keeps bits
+// above 31. Xtensa has no IR_ROR lowering, so the pass does not run there
+// (#715); it could be two instructions (`ssr n; src d, x, x`), deliberately
+// not done.
+//
+// If `v` (through COPYs) is `AND(inner, CONST 0xFFFFFFFF)` -- the constant
+// possibly behind COPYs, since CSE folds the idiom's 0xFFFFFFFF constants
+// into one canonical CONST -- returns `inner`, else 0xFFFFFFFF.
+fn ir_rot_unmask32(uint64 v) -> uint64 {
+    uint64 d = ir_def_skip_copy(v)
+    if d == 0xFFFFFFFF { return 0xFFFFFFFF }
+    if ir_insn_opcode(d) != 7 { return 0xFFFFFFFF }
+    uint64 m_def = ir_def_skip_copy(ir_insn_src2(d))
+    if m_def == 0xFFFFFFFF { return 0xFFFFFFFF }
+    if ir_insn_opcode(m_def) != 1 { return 0xFFFFFFFF }
+    if ir_insn_imm(m_def) != 0xFFFFFFFF { return 0xFFFFFFFF }
+    return ir_insn_src1(d)
+}
+
+// P1. On riscv32, arm32 and x86 every value is one 32-bit register by now
+// (ir_legalize_i64 split the 64-bit ones into pairs, whose shifts are not
+// plain SHR/SHL), so x always fits. On x86_64 and arm64 it fits when the
+// first const-fold marked it 32-bit clean -- the same proof the `& 0xFFFFFFFF`
+// mask elision uses (set only on single-def vregs, from ops whose result is
+// <= 0xFFFFFFFF; no pass between that fold and this one mints a vreg or
+// changes a def's value). The bounds check keeps the read inside the 64 KiB
+// ir_w32_clean buffer.
+fn ir_rot_x_fits32(uint64 x) -> uint64 {
+    if target_arch == 2 || target_arch == 4 || target_arch == 5 { return 1 }
+    if x == 0 || x >= 65536 || x >= ir_vreg_next { return 0 }
+    uint64 p = ir_w32_clean + x
+    uint8 f = 0
+    unsafe { *(p as uint8) -> f }
+    if f != 0 { return 1 }
+    return 0
+}
+
+// The defining instruction of `v` through COPYs, or 0xFFFFFFFF -- but only
+// if every vreg on the way is single-def: ir_def_idx keeps a vreg's LAST def
+// only, which says nothing about a named variable assigned twice.
+fn ir_rot_def_single(uint64 v) -> uint64 {
+    uint64 cur = v
+    uint64 guard = 0
+    while guard < 64 {
+        if ir_w32_single_def(cur) == 0 { return 0xFFFFFFFF }
+        uint64 d = ir_def_idx(cur)
+        if d == 0xFFFFFFFF { return 0xFFFFFFFF }
+        if ir_insn_opcode(d) != 61 { return d }
+        cur = ir_insn_src1(d)
+        guard = guard + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn ir_rot_const_le32(uint64 v) -> uint64 {
+    uint64 d = ir_rot_def_single(v)
+    if d == 0xFFFFFFFF { return 0 }
+    if ir_insn_opcode(d) != 1 { return 0 }
+    if ir_insn_imm(d) <= 32 { return 1 }
+    return 0
+}
+
+// P2. x86 and riscv32 shift by the count mod 32, exactly as their ROR
+// lowering rotates, so any n gives the same answer there. Elsewhere n must be
+// provably <= 32: a constant, or an AND with a constant <= 32 (`n & 31`).
+// Other bounded forms (`n % 32`, ...) are not recognised -- that only costs
+// the rotate, never correctness.
+fn ir_rot_n_le32(uint64 n) -> uint64 {
+    if target_arch == 2 || target_arch == 5 { return 1 }
+    uint64 d = ir_rot_def_single(n)
+    if d == 0xFFFFFFFF { return 0 }
+    uint64 op = ir_insn_opcode(d)
+    if op == 1 {
+        if ir_insn_imm(d) <= 32 { return 1 }
+        return 0
+    }
+    if op == 7 {
+        if ir_rot_const_le32(ir_insn_src2(d)) != 0 { return 1 }
+        if ir_rot_const_le32(ir_insn_src1(d)) != 0 { return 1 }
+    }
+    return 0
+}
+
 fn ir_opt_recognize_rotate() {
+    if target_arch == 3 { return }
     ir_build_def_idx()
     uint64 ii = 0
     while ii < ir_insn_count {
@@ -16816,49 +16919,52 @@ fn ir_opt_recognize_rotate() {
         if op != 8 { ii = ii + 1; continue }      // not OR
         uint64 or_s1 = ir_insn_src1(ii)
         uint64 or_s2 = ir_insn_src2(ii)
-        uint64 d1 = ir_def_skip_copy(or_s1)
-        uint64 d2 = ir_def_skip_copy(or_s2)
-        if d1 == 0xFFFFFFFF || d2 == 0xFFFFFFFF { ii = ii + 1; continue }
-        // Both must be AND.
-        if ir_insn_opcode(d1) != 7 { ii = ii + 1; continue }
-        if ir_insn_opcode(d2) != 7 { ii = ii + 1; continue }
-        // Each AND's src2 must be (after copy-skipping) a CONST whose
-        // imm equals 0xFFFFFFFF. CSE folds the three 0xFFFFFFFF
-        // constants in the rotr32 idiom into a single canonical CONST
-        // and rewrites the inner ANDs' src2 to COPY-of-canonical, so we
-        // need to skip COPYs to find the underlying CONST.
-        uint64 m1_def = ir_def_skip_copy(ir_insn_src2(d1))
-        uint64 m2_def = ir_def_skip_copy(ir_insn_src2(d2))
-        if m1_def == 0xFFFFFFFF || m2_def == 0xFFFFFFFF { ii = ii + 1; continue }
-        if ir_insn_opcode(m1_def) != 1 { ii = ii + 1; continue }
-        if ir_insn_opcode(m2_def) != 1 { ii = ii + 1; continue }
-        if ir_insn_imm(m1_def) != 0xFFFFFFFF { ii = ii + 1; continue }
-        if ir_insn_imm(m2_def) != 0xFFFFFFFF { ii = ii + 1; continue }
-        // Each AND's src1 must trace to an SHR (one) and an SHL (the other).
-        uint64 sh1_def = ir_def_skip_copy(ir_insn_src1(d1))
-        uint64 sh2_def = ir_def_skip_copy(ir_insn_src1(d2))
+        // Peel a `& 0xFFFFFFFF` off each OR operand, remembering which were
+        // masked; what is left must be one SHR and one SHL.
+        uint64 mask1 = 0
+        uint64 mask2 = 0
+        uint64 sh1_v = or_s1
+        uint64 sh2_v = or_s2
+        uint64 u1 = ir_rot_unmask32(or_s1)
+        uint64 u2 = ir_rot_unmask32(or_s2)
+        if u1 != 0xFFFFFFFF { mask1 = 1; sh1_v = u1 }
+        if u2 != 0xFFFFFFFF { mask2 = 1; sh2_v = u2 }
+        uint64 sh1_def = ir_def_skip_copy(sh1_v)
+        uint64 sh2_def = ir_def_skip_copy(sh2_v)
         if sh1_def == 0xFFFFFFFF || sh2_def == 0xFFFFFFFF { ii = ii + 1; continue }
         uint64 sh1_op = ir_insn_opcode(sh1_def)
         uint64 sh2_op = ir_insn_opcode(sh2_def)
         uint64 shr_def = 0xFFFFFFFF
         uint64 shl_def = 0xFFFFFFFF
+        uint64 shl_masked = 0
         if sh1_op == 11 && sh2_op == 10 {
             shr_def = sh1_def
             shl_def = sh2_def
+            shl_masked = mask2
         } else {
             if sh1_op == 10 && sh2_op == 11 {
                 shr_def = sh2_def
                 shl_def = sh1_def
+                shl_masked = mask1
             } else {
                 ii = ii + 1
                 continue
             }
         }
+        // The SHL side is always masked (Form A and Form B alike).
+        if shl_masked == 0 { ii = ii + 1; continue }
         // Same x vreg in both shifts.
         uint64 x = ir_insn_src1(shr_def)
         if ir_insn_src1(shl_def) != x { ii = ii + 1; continue }
+        // P1: x fits in 32 bits. This is also what makes a bare SHR side
+        // (Form B) exact.
+        if ir_rot_x_fits32(x) == 0 { ii = ii + 1; continue }
         uint64 n = ir_insn_src2(shr_def)
         uint64 m = ir_insn_src2(shl_def)
+        // P2: n <= 32 where the target needs it. Checked before the shape:
+        // it also bounds the constant shape below, whose `m + n == 32` would
+        // otherwise accept n = 33 with m = 32 - 33 = 0xFFFFFFFFFFFFFFFF.
+        if ir_rot_n_le32(n) == 0 { ii = ii + 1; continue }
         // Two acceptable shapes for the SHL amount `m`:
         //   (a) m is defined as `SUB(const_32, n)` — the variable form
         //       inside rotr32 itself, where n is the rotation amount param.

@@ -1,0 +1,22 @@
+// R7 (#715): the rotate idiom must build for xtensa, which has no IR_ROR.
+static u32 g = 0
+fn r32u(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return r32u(x, n, d - 1) }
+    u32 lo = (x >> n) & 0xFFFFFFFF
+    u32 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+// Form B over a clean x with a bounded n: everything the peephole needs, so
+// only the xtensa skip keeps IR_ROR out.
+fn fb(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return fb(x, n, d - 1) }
+    u32 xm = x & 0xFFFFFFFF
+    u32 k = n & 31
+    u32 lo = xm >> k
+    u32 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn main() {
+    g = r32u(0xE1E1E1EE, 4, 1) ^ fb(0xE1E1E1EE, 7, 1)
+    while 1 == 1 { }
+}

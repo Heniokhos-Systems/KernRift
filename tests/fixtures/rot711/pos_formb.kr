@@ -1,0 +1,35 @@
+// R6/R8 positive: Form B over a clean x (`x & 0xFFFFFFFF`), with n bounded by
+// `& 31` and with a constant n (the std/sha256.kr shape). Must still become
+// ROR on every KR target (riscv32: the `& 31` functions only -- its constant
+// shifts are immediates). u32, so the 32-bit targets keep plain 32-bit shifts
+// instead of 64-bit register pairs. Values: rotr32(0xE1E1E1EE, 7) = 3720594371.
+fn fb_and31(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return fb_and31(x, n, d - 1) }
+    u32 xm = x & 0xFFFFFFFF
+    u32 k = n & 31
+    u32 lo = xm >> k
+    u32 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_and31_rev(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return fb_and31_rev(x, n, d - 1) }
+    u32 xm = x & 0xFFFFFFFF
+    u32 k = n & 31
+    u32 lo = xm >> k
+    u32 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return hi | lo
+}
+fn fb_const(u32 x, u64 d) -> u32 {
+    if d > 0 { return fb_const(x, d - 1) }
+    u32 xm = x & 0xFFFFFFFF
+    u32 left = xm >> 7
+    u32 right = (xm << (32 - 7)) & 0xFFFFFFFF
+    return (left | right) & 0xFFFFFFFF
+}
+fn main() {
+    println(fb_and31(0xE1E1E1EE, 7, 1))
+    println(fb_and31(0xE1E1E1EE, 39, 1))
+    println(fb_and31_rev(0xE1E1E1EE, 7, 1))
+    println(fb_const(0xE1E1E1EE, 1))
+    exit(0)
+}

@@ -2581,8 +2581,10 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ROR (137): dst = right-rotate(src1, src2) mod imm(=32) -----
     // RV32IM has NO rotate instruction (Zbb's ror/rori is not in the
     // accepted ISA), so synthesize per audit §7. Produced ONLY by the shared
-    // optimizer's ir_opt_recognize_rotate (ir.kr:16811) from the canonical
-    // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom; imm
+    // optimizer's ir_opt_recognize_rotate (ir.kr) from the canonical
+    // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom (or
+    // its bare-SHR form); any n is fine here, since rv32's srl/sll take the
+    // count mod 32 exactly as this sequence does (ir_rot_n_le32); imm
     // is always 32 today, so no 64-bit case. Contract (ir.kr:159):
     //   dst = ((x >> n) | (x << (W - n))) & ((1<<W)-1),  W = 32.
     // On rv32 the `& 0xFFFFFFFF` is free (registers ARE 32-bit).

@@ -24,7 +24,7 @@ reasoning for anything non-obvious.
 | `i64` / `i32` / `i16` / `i8`  add / sub / mul overflow | Defined in release; trap under `--legacy --debug` | Two's-complement wrap in release. Signed add/sub overflow traps with `exit(1)` only on the legacy backend under `--debug`; the default IR backend wraps in all modes. |
 | Divide / modulo by zero                 | **Undefined** | x86 raises `#DE` (SIGFPE); ARM64 returns 0 for both `udiv` and `sdiv` (ARMv8 division never traps). Under `--debug`, the ARM64 IR backend and the legacy backend (both arches) emit an explicit `exit(1)` guard; the x86_64 IR backend has no check (you get the hardware SIGFPE). |
 | Divide `INT_MIN / -1`                   | **Undefined** | x86 traps; ARM64 produces `INT_MIN`. |
-| Shift by amount `>= bit-width`          | **Undefined** | x86 masks the count mod 64 / 32; ARM64 masks mod 64 / 32. Results differ. |
+| Shift by amount `>= bit-width`          | **Undefined** | x86 masks the count mod 64 / 32; ARM64 masks mod 64 / 32. Results differ between targets. The optimizer's 32-bit rotate rewrite does not change them: `(x >> n) \| (x << (32 - n))`, masked to 32 bits, gives the same result with and without `--O0` for any n, including n > 32 where `32 - n` is a negative count (#714). |
 | Shift by negative amount                | **Undefined** | The count is treated as u64, so "negative" means a huge positive shift. |
 | Signed right-shift of negative          | Defined  | Arithmetic shift (sign-extended). |
 | Integer literal larger than its type    | Defined  | Truncated to the destination type at codegen. No diagnostic. |

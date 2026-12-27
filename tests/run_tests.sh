@@ -6977,6 +6977,9 @@ fn main() {
     # (variable `32 - n` and constant complementary shifts, like sha256).
     # Expected value precomputed with Python's matching semantics:
     #   acc = 0x592D7436, s = 0x3A9A6225.
+    # Since #711 this program no longer becomes IR_ROR (acc is not provably
+    # 32-bit and n is unbounded), so it now pins only the values; the
+    # rot711_ror_pos_formb_arm64 row is what checks arm64's IR_ROR lowering.
     run_test_a64 "a64_ror_recognize_rotate" 'fn rotr32(uint64 x, uint64 n) -> uint64 {
     uint64 lo = (x >> n) & 0xFFFFFFFF
     uint64 hi = (x << (32 - n)) & 0xFFFFFFFF
@@ -48965,6 +48968,110 @@ for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
 rm -rf $ME_D
+
+# --- #711 / #714 / #715: the 32-bit rotate peephole -------------------------
+# ir_opt_recognize_rotate (src/ir.kr) turns `(x >> n) | (x << (32 - n))`, each
+# side masked to 32 bits, into one IR_ROR. That is only a rotate when
+#   P1 x fits in 32 bits (#711: x86_64/arm64 rotated the low half of a wider
+#      x, dropping the bits `x >> n` brings down), and
+#   P2 n <= 32 where the target's shifts do not wrap their count mod 32 the
+#      way ROR does (#714: x86_64, arm64, arm32 -- `32 - n` < 0 is undefined
+#      behaviour, so those rows pin only that the optimizer does not change
+#      the answer),
+# and xtensa has no IR_ROR at all (#715: the build failed with "IR op 137 not
+# yet implemented"). Each fixture prints its values; every row builds it
+# with the default pipeline and with --O0 (which never runs the peephole) and
+# wants identical output, plus the fixture's correct value where the input is
+# defined. The rot711_ror_* rows check the peephole still FIRES where it is
+# sound (and not where it is not): tests/helpers/ror_sites.py counts the
+# IR_ROR lowerings in the default build against its --O0 build.
+R711_F="$DIR/fixtures/rot711"
+R711_T="$SUITE_TMP/rot711"
+mkdir -p "$R711_T"
+# r711_runner ARCH ROW -> R711_R (runner prefix); skips ROW (already in
+# TOTAL) and returns 1 when the needed qemu is missing.
+r711_runner() {
+    R711_R=""
+    case $1 in
+        x86_64|arm64) arch_runner $1 || { skip_row "$2" "$ARCH_NORUN"; return 1; }; R711_R="$ARCH_RUNNER" ;;
+        arm32) R711_R=$(qemu_bin arm) || { skip_row "$2" "no qemu-arm"; return 1; } ;;
+        x86) R711_R=$(qemu_bin i386) || { skip_row "$2" "no qemu-i386"; return 1; } ;;
+        riscv32) [ -n "$ARCH_QEMU_RV32" ] || { skip_row "$2" "no qemu-riscv32"; return 1; }; R711_R="$ARCH_QEMU_RV32 -R 0x20000000" ;;
+    esac
+    return 0
+}
+# r711_build ARCH FLAGS SRC OUT: 0 when OUT was built.
+r711_build() {
+    rm -f "$4"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 $2 "$3" -o "$4" > "$4.err" 2>&1 && [ -s "$4" ] && chmod +x "$4"
+}
+# r711_out ARCH FLAGS SRC: the program's stdout joined with ',' and its exit
+# status, or "CE(<first error line>)".
+r711_out() {
+    local b="$R711_T/b$$"
+    if ! r711_build $1 "$2" "$3" "$b"; then printf 'CE(%s)' "$(grep -m1 -i error "$b.err" | cut -c1-120)"; return; fi
+    ( ulimit -c 0; timeout -k 5 "$RUN_TEST_TIMEOUT" $R711_R "$b" < /dev/null 2> /dev/null | tr '\n' ','; echo "rc${PIPESTATUS[0]}" ) 2> /dev/null
+    rm -f "$b" "$b.err"
+}
+# r711_val_row FIXTURE WANT: one row per KR Linux target; WANT is the
+# expected output ("" = undefined input, only default == --O0 is checked).
+r711_val_row() {
+    local fx=$1 want=$2 a row d o
+    for a in x86_64 arm64 arm32 x86 riscv32; do
+        row="rot711_${fx}_$a"
+        TOTAL=$((TOTAL + 1))
+        r711_runner $a $row || continue
+        d=$(r711_out $a "" "$R711_F/$fx.kr")
+        o=$(r711_out $a --O0 "$R711_F/$fx.kr")
+        if [ "$d" != "$o" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
+        elif [ -n "$want" ] && [ "$d" != "$want" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
+        else
+            PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
+        fi
+    done
+}
+R711_W=4263386654
+r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0"
+r711_val_row nbig ""
+r711_val_row formb_wide "$R711_W,$R711_W,rc0"
+r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0"
+r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0"
+r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0"
+r711_val_row pos_param "3720594371,rc0"
+r711_val_row pos_varn "3720594371,rc0"
+# rot711_ror_<fixture>_<arch>: "yes" = the default build has more IR_ROR
+# lowerings than its --O0 build, "no" = the same number. Compile-only.
+r711_ror_row() {
+    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row $row "no python3"; return; fi
+    if ! r711_build $a "" "$R711_F/$fx.kr" "$R711_T/d" || ! r711_build $a --O0 "$R711_F/$fx.kr" "$R711_T/o"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (does not build: $(cat "$R711_T/d.err" "$R711_T/o.err" 2> /dev/null | grep -m1 -i error | cut -c1-120))"; return
+    fi
+    nd=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/d" 2>&1)
+    no=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/o" 2>&1)
+    case "$nd:$no" in *[!0-9:]*|:*|*:) FAIL=$((FAIL + 1)); echo "FAIL: $row (ror_sites.py: $nd / $no)"; return ;; esac
+    got=no; [ "$nd" -gt "$no" ] && got=yes
+    if [ $got = $want ]; then PASS=$((PASS + 1)); echo "  $row: PASS (ROR: $want; $nd sites vs $no at --O0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (want ROR: $want; $nd sites vs $no at --O0)"; fi
+    rm -f "$R711_T/d" "$R711_T/o" "$R711_T/d.err" "$R711_T/o.err"
+}
+for R711_A in x86_64 arm64 arm32 x86 riscv32; do r711_ror_row pos_formb $R711_A yes; done
+for R711_V in x86_64:no arm64:no arm32:yes x86:yes riscv32:no; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
+for R711_V in x86_64:no arm64:no arm32:no x86:yes riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+# rot711_xtensa_builds: #715, default and --O0.
+TOTAL=$((TOTAL + 1))
+R711_X=""
+for R711_C in "" --O0; do
+    rm -f "$R711_T/x.elf"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=xtensa --freestanding $R711_C "$R711_F/xtensa.kr" -o "$R711_T/x.elf" > "$R711_T/x.err" 2>&1
+    [ -s "$R711_T/x.elf" ] || R711_X="$R711_X ${R711_C:-default}: $(grep -m1 -i error "$R711_T/x.err" | cut -c1-100);"
+done
+if [ -z "$R711_X" ]; then PASS=$((PASS + 1)); echo "  rot711_xtensa_builds: PASS (the rotate idiom builds for xtensa, default and --O0)"
+else FAIL=$((FAIL + 1)); echo "FAIL: rot711_xtensa_builds ($R711_X)"; fi
+rm -rf "$R711_T"
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
