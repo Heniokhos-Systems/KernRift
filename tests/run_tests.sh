@@ -35666,13 +35666,13 @@ if [ -z "$PKR_WHY" ]; then
     if [ -s "$PKR/build.err" ]; then
         : > "$PKR/build.out"
     else
-    PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
-    cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
-    { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
-    pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
-    chmod +x "$PKR_D"/*
-    (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
-    PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
+        PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+        cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
+        { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
+        pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
+        chmod +x "$PKR_D"/*
+        (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
+        PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
     fi
 fi
 PKR_L_amd64="$PKR/out/kernrift_${PKR_VER}_amd64_local.deb"; PKR_L_arm64="$PKR/out/kernrift_${PKR_VER}_arm64_local.deb"

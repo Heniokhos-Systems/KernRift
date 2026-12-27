@@ -42,22 +42,22 @@ OUT="${1:?usage: native_suite.sh [--summary-only] <out dir>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"; TREE="$(cd "$HERE/../.." && pwd)"
 mkdir -p "$OUT" || exit 2
 if [ "$SUMONLY" = 0 ]; then
-if ! make -C "$TREE" --no-print-directory build/krc2 build/kr-bin > "$OUT/prereq.log" 2>&1; then
-    echo "native_suite.sh: cannot build the suite's prerequisites (make build/krc2 build/kr-bin) -- see $OUT/prereq.log" >&2
-    exit 2
-fi
-for f in build/krc.kr build/krc2 build/kr-bin; do
-    if [ ! -f "$TREE/$f" ] || { [ "$f" != build/krc.kr ] && [ ! -x "$TREE/$f" ]; }; then
-        echo "native_suite.sh: make succeeded but $f is missing" >&2
+    if ! make -C "$TREE" --no-print-directory build/krc2 build/kr-bin > "$OUT/prereq.log" 2>&1; then
+        echo "native_suite.sh: cannot build the suite's prerequisites (make build/krc2 build/kr-bin) -- see $OUT/prereq.log" >&2
         exit 2
     fi
-done
-export NATIVE_SESSION="suite$$"
-printf '#!/bin/bash\nexec "%s/build/krc2" --arch=x86_64 "$@"\n' "$TREE" > "$OUT/krc-test"; chmod +x "$OUT/krc-test"
-( cd "$TREE" && KRC="$OUT/krc-test" KRC_RAW="$TREE/build/krc2" KR_WINE="$HERE/native_exec.sh" NATIVE_SESSION="$NATIVE_SESSION" timeout 14400 bash tests/run_tests.sh < /dev/null ) > "$OUT/suite.log" 2>&1
-"$HERE/native_exec.sh" --end-session || echo "native_suite.sh: session cleanup failed" >&2
-timeout -k 60 4070 bash "$HERE/native_concurrent.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/concurrent.txt" 2>&1
-bash "$HERE/native_hostrows.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/hostrows.txt" 2>&1
-bash "$HERE/native_handles.sh" "$TREE/build/krc2" "$TREE/tests/threads" > "$OUT/handles.txt" 2>&1
+    for f in build/krc.kr build/krc2 build/kr-bin; do
+        if [ ! -f "$TREE/$f" ] || { [ "$f" != build/krc.kr ] && [ ! -x "$TREE/$f" ]; }; then
+            echo "native_suite.sh: make succeeded but $f is missing" >&2
+            exit 2
+        fi
+    done
+    export NATIVE_SESSION="suite$$"
+    printf '#!/bin/bash\nexec "%s/build/krc2" --arch=x86_64 "$@"\n' "$TREE" > "$OUT/krc-test"; chmod +x "$OUT/krc-test"
+    ( cd "$TREE" && KRC="$OUT/krc-test" KRC_RAW="$TREE/build/krc2" KR_WINE="$HERE/native_exec.sh" NATIVE_SESSION="$NATIVE_SESSION" timeout 14400 bash tests/run_tests.sh < /dev/null ) > "$OUT/suite.log" 2>&1
+    "$HERE/native_exec.sh" --end-session || echo "native_suite.sh: session cleanup failed" >&2
+    timeout -k 60 4070 bash "$HERE/native_concurrent.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/concurrent.txt" 2>&1
+    bash "$HERE/native_hostrows.sh" "$TREE/build/krc2" "$TREE/tests/fixtures" > "$OUT/hostrows.txt" 2>&1
+    bash "$HERE/native_handles.sh" "$TREE/build/krc2" "$TREE/tests/threads" > "$OUT/handles.txt" 2>&1
 fi
 python3 -B "$HERE/native_judge.py" "$OUT"
