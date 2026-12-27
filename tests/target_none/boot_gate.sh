@@ -3803,6 +3803,13 @@ leg9() {
 #        loop ~3x longer), 2-4/25 when they did not. With the lockstep rounds
 #        it is 98/100 over both layouts and two runs. The a64 control
 #        overlapped in 25/25 boots under the same load before and after.
+#        #634's halt-report hook changed the images (memsz a64 subject
+#        8688 -> 9360, control 8552 -> 9280; x86 subject 15472 -> 15456,
+#        control 15304 -> 15336; the x86 statics still share page 0x403000
+#        with relax()'s callers, the a64 ones still do not). Re-measured
+#        under the same #631 load, one boot of each image per round, 20
+#        rounds: every control boot overlapped (a64 20/20, x86 20/20,
+#        x86 overlap counts 25-656) and every subject boot passed (40/40).
 #
 #        The row judgements live in column-0 functions (l10_boot,
 #        l10_host_expect, l10_image_end, l10_make_control, l10_judge_x86,
