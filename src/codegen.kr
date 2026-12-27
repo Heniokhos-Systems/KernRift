@@ -4040,74 +4040,125 @@ fn export_fn_is_exported(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// An annotation's string argument, decoded (#701): the source span
+// [start, start+len) is a string literal's text without its quotes, so its
+// escapes follow string literals' rules -- escape_char_to_byte plus \xHH;
+// the lexer has already refused any other. The result is NUL-terminated in
+// a buffer of len + 1 bytes (decoding never lengthens), its length stored in
+// ann_str_len. On the trimmed span a \x has its two digits when si + 2 < len
+// (a literal token's own loop says si + 2 < tlen because its tlen counts the
+// closing quote).
+static uint64 ann_str_len = 0
+
+@export
+fn ann_str_decode(uint64 start, uint64 len) -> uint64 {
+    uint64 out = cg_alloc(len + 1)
+    uint64 n = 0
+    uint64 si = 0
+    while si < len {
+        uint64 ch = load8(cg_source + start + si)
+        if ch == 92 && si + 1 < len {
+            si = si + 1
+            uint64 esc = load8(cg_source + start + si)
+            if esc == 120 && si + 2 < len {
+                ch = hex_digit_pair_to_byte(load8(cg_source + start + si + 1),
+                                            load8(cg_source + start + si + 2))
+                si = si + 2
+            } else {
+                uint64 mapped = escape_char_to_byte(esc)
+                if mapped != 0xFFFFFFFFFFFFFFFF { ch = mapped } else { ch = esc }
+            }
+        }
+        store8(out + n, ch)
+        n = n + 1
+        si = si + 1
+    }
+    store8(out + n, 0)
+    ann_str_len = n
+    return out
+}
+
+@export
+fn ann_str_decoded_len() -> uint64 { return ann_str_len }
+
+// 1 when the decoded string at p (n bytes) holds byte b.
+@export
+fn ann_str_has_byte(uint64 p, uint64 n, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(p + i) == b { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
 // Per-function `@section("name")` annotation storage. Each entry is 16
-// bytes: u32 fn_name_tok, u32 section_text_start, u32 section_text_len,
-// u32 reserved. Keyed by the function's name token (not its index in
-// fn_table because this may be populated before fn_register runs).
+// bytes: u32 fn_name_tok, u32 decoded name length, u64 pointer to the
+// decoded name (#701: the name is decoded at capture, so it no longer fits
+// the u32 source offset the entry used to hold). Keyed by the function's
+// name token (not its index in fn_table because this may be populated
+// before fn_register runs). The table grows (#710): it used to stop at 1024
+// entries and drop every later @section without a word.
 static uint64 fn_section_table = 0
 static uint64 fn_section_count = 0
+static uint64 fn_section_cap = 0
 
 fn fn_section_init() {
     if fn_section_table == 0 {
-        fn_section_table = cg_alloc(1024 * 16)
+        fn_section_cap = 1024
+        fn_section_table = cg_alloc(fn_section_cap * 16)
     }
 }
 
 @export
-fn fn_section_set(uint64 name_tok, uint64 str_start, uint64 str_len) {
+fn fn_section_set(uint64 name_tok, uint64 name_ptr, uint64 name_len) {
     fn_section_init()
-    if fn_section_count >= 1024 { return }
+    if fn_section_count >= fn_section_cap {
+        fn_section_table = grow_buf(fn_section_table, fn_section_cap * 16, fn_section_cap * 32)
+        fn_section_cap = fn_section_cap * 2
+    }
     uint64 entry = fn_section_table + fn_section_count * 16
-    uint32 nt = name_tok
-    unsafe { *(entry as uint32) = nt }
-    uint64 e4 = entry + 4
-    uint32 ss = str_start
-    unsafe { *(e4 as uint32) = ss }
-    uint64 e8 = entry + 8
-    uint32 sl = str_len
-    unsafe { *(e8 as uint32) = sl }
+    store32(entry, name_tok)
+    store32(entry + 4, name_len)
+    store64(entry + 8, name_ptr)
     fn_section_count = fn_section_count + 1
 }
 
-// Returns the section string's byte range as (start << 32) | len, or
-// 0 if the function has no @section annotation.
+// The function's @section entry as index + 1, or 0 if it has none; read it
+// with fn_section_ptr / fn_section_len.
 @export
 fn fn_section_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
     while i < fn_section_count {
         uint64 entry = fn_section_table + i * 16
-        uint32 stored = 0
-        unsafe { *(entry as uint32) -> stored }
-        uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 e4 = entry + 4
-            uint32 ss = 0
-            unsafe { *(e4 as uint32) -> ss }
-            uint64 e8 = entry + 8
-            uint32 sl = 0
-            unsafe { *(e8 as uint32) -> sl }
-            uint64 wss = ss
-            uint64 wsl = sl
-            return (wss << 32) | wsl
-        }
+        if tok_text_eq(load32(entry), name_tok) != 0 { return i + 1 }
         i = i + 1
     }
     return 0
 }
+
+@export
+fn fn_section_ptr(uint64 ref) -> uint64 { return load64(fn_section_table + (ref - 1) * 16 + 8) }
+
+@export
+fn fn_section_len(uint64 ref) -> uint64 { return load32(fn_section_table + (ref - 1) * 16 + 4) }
 
 // =====================================================================
 // LKM (Linux Kernel Module) metadata. Populated by the parser when
 // it encounters @module_license/@module_author/@module_description/
 // @module_name annotations (module-wide singletons) and @module_init/
 // @module_exit (per-function markers). Consumed by emit_elf_lkm.
+// The strings (license, author, description, name, misc device, PCI
+// driver) are stored decoded (#701): a pointer to ann_str_decode's buffer
+// and its decoded length, not an offset into cg_source.
 // =====================================================================
-static uint64 module_info_license_start_v = 0
+static uint64 module_info_license_ptr_v = 0
 static uint64 module_info_license_len_v = 0
-static uint64 module_info_author_start_v = 0
+static uint64 module_info_author_ptr_v = 0
 static uint64 module_info_author_len_v = 0
-static uint64 module_info_description_start_v = 0
+static uint64 module_info_description_ptr_v = 0
 static uint64 module_info_description_len_v = 0
-static uint64 module_info_name_start_v = 0
+static uint64 module_info_name_ptr_v = 0
 static uint64 module_info_name_len_v = 0
 // Init / exit function name tokens. 0 = none registered yet. Stored
 // as uint64 (the 32-bit token index extended) so the API matches the
@@ -4117,22 +4168,22 @@ static uint64 module_info_exit_fn_tok_v = 0
 
 @export
 fn module_info_set_license(uint64 start, uint64 len) {
-    module_info_license_start_v = start
+    module_info_license_ptr_v = start
     module_info_license_len_v = len
 }
 @export
 fn module_info_set_author(uint64 start, uint64 len) {
-    module_info_author_start_v = start
+    module_info_author_ptr_v = start
     module_info_author_len_v = len
 }
 @export
 fn module_info_set_description(uint64 start, uint64 len) {
-    module_info_description_start_v = start
+    module_info_description_ptr_v = start
     module_info_description_len_v = len
 }
 @export
 fn module_info_set_name(uint64 start, uint64 len) {
-    module_info_name_start_v = start
+    module_info_name_ptr_v = start
     module_info_name_len_v = len
 }
 @export
@@ -4141,13 +4192,13 @@ fn module_info_set_init_fn(uint64 tok) { module_info_init_fn_tok_v = tok }
 fn module_info_set_exit_fn(uint64 tok) { module_info_exit_fn_tok_v = tok }
 
 // Getters — consumed by emit_elf_lkm in this same file.
-@export fn module_info_license_start() -> uint64 { return module_info_license_start_v }
+@export fn module_info_license_ptr() -> uint64 { return module_info_license_ptr_v }
 @export fn module_info_license_len() -> uint64   { return module_info_license_len_v }
-@export fn module_info_author_start() -> uint64  { return module_info_author_start_v }
+@export fn module_info_author_ptr() -> uint64  { return module_info_author_ptr_v }
 @export fn module_info_author_len() -> uint64    { return module_info_author_len_v }
-@export fn module_info_description_start() -> uint64 { return module_info_description_start_v }
+@export fn module_info_description_ptr() -> uint64 { return module_info_description_ptr_v }
 @export fn module_info_description_len() -> uint64   { return module_info_description_len_v }
-@export fn module_info_name_start() -> uint64    { return module_info_name_start_v }
+@export fn module_info_name_ptr() -> uint64    { return module_info_name_ptr_v }
 @export fn module_info_name_len() -> uint64      { return module_info_name_len_v }
 @export fn module_info_init_fn_tok() -> uint64   { return module_info_init_fn_tok_v }
 @export fn module_info_exit_fn_tok() -> uint64   { return module_info_exit_fn_tok_v }
@@ -4158,16 +4209,16 @@ fn module_info_set_exit_fn(uint64 tok) { module_info_exit_fn_tok_v = tok }
 // misc_deregister on an auto-emitted struct miscdevice. The handler
 // function tagged with @lkm_ioctl_handler is referenced from the
 // auto-emitted struct file_operations.
-static uint64 module_info_misc_device_start_v = 0
+static uint64 module_info_misc_device_ptr_v = 0
 static uint64 module_info_misc_device_len_v = 0
 static uint64 module_info_ioctl_handler_fn_tok_v = 0
 
 @export
 fn module_info_set_misc_device(uint64 start, uint64 len) {
-    module_info_misc_device_start_v = start
+    module_info_misc_device_ptr_v = start
     module_info_misc_device_len_v = len
 }
-@export fn module_info_misc_device_start() -> uint64 { return module_info_misc_device_start_v }
+@export fn module_info_misc_device_ptr() -> uint64 { return module_info_misc_device_ptr_v }
 @export fn module_info_misc_device_len() -> uint64   { return module_info_misc_device_len_v }
 
 @export
@@ -4189,20 +4240,20 @@ fn module_info_set_mmap_handler_fn(uint64 tok) { module_info_mmap_handler_fn_tok
 // __pci_register_driver / pci_unregister_driver. The functions tagged
 // with @pci_probe_handler / @pci_remove_handler are referenced from the
 // auto-emitted struct pci_driver's .probe / .remove fields.
-static uint64 module_info_pci_driver_start_v = 0
+static uint64 module_info_pci_driver_ptr_v = 0
 static uint64 module_info_pci_driver_len_v   = 0
 static uint64 module_info_pci_probe_fn_v      = 0
 static uint64 module_info_pci_remove_fn_v     = 0
 @export
 fn module_info_set_pci_driver(uint64 start, uint64 len) {
-    module_info_pci_driver_start_v = start
+    module_info_pci_driver_ptr_v = start
     module_info_pci_driver_len_v = len
 }
 @export
 fn module_info_set_pci_probe_fn(uint64 tok)  { module_info_pci_probe_fn_v = tok }
 @export
 fn module_info_set_pci_remove_fn(uint64 tok) { module_info_pci_remove_fn_v = tok }
-@export fn module_info_pci_driver_start() -> uint64 { return module_info_pci_driver_start_v }
+@export fn module_info_pci_driver_ptr() -> uint64 { return module_info_pci_driver_ptr_v }
 @export fn module_info_pci_driver_len()   -> uint64 { return module_info_pci_driver_len_v }
 @export fn module_info_pci_probe_fn()  -> uint64 { return module_info_pci_probe_fn_v }
 @export fn module_info_pci_remove_fn() -> uint64 { return module_info_pci_remove_fn_v }
@@ -18785,9 +18836,16 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     while zi < 24 { emit_byte(0); zi = zi + 1 }
 
     // Build strtab: collect all function names into a temp buffer to know offsets
-    uint64 name_buf = cg_alloc(fn_count * 64 + 64)
+    // #709: both used to be fixed guesses -- name_buf fn_count * 64 + 64
+    // (a unit whose names average 64 bytes or more ran past it) and
+    // name_offsets a 512-entry STACK array (a unit with more than 512
+    // functions wrote past the frame: SIGSEGV with 1500). name_buf is sized
+    // from the names (reloc_strtab_bytes() covers every fn name with slack),
+    // name_offsets from the count.
+    uint64 name_buf_cap = reloc_strtab_bytes()
+    uint64 name_buf = cg_alloc(name_buf_cap)
     uint64 name_buf_pos = 1  // offset 0 is \0
-    uint64[512] name_offsets  // strtab offset per function
+    uint64 name_offsets = cg_alloc(fn_count * 8 + 8)  // strtab offset per function
 
     uint64 fi = 0
     while fi < fn_count {
@@ -18818,6 +18876,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         name_buf_pos = name_buf_pos + 1
         fi = fi + 1
     }
+    if name_buf_pos > name_buf_cap { writer_buf_overrun("-g", "the debug .strtab", name_buf_pos, name_buf_cap) }
 
     // Emit Elf64_Sym entries (24 bytes each)
     fi = 0
@@ -19071,11 +19130,16 @@ fn lkm_strtab_bytes() -> uint64 {
     return reloc_strtab_bytes() + 12 + 15 + 14 + 13 + 10 + 14 + 13 + 14 + 17 + 6
 }
 
-// The internal error for an LKM buffer that its size computation did not
-// cover (#692): what wrote how many bytes into how many reserved.
-fn lkm_buf_overrun(uint64 what, uint64 used, uint64 cap) {
+// The internal error for a writer buffer that its size computation did not
+// cover (#692, #697): who wrote how many bytes of what into how many
+// reserved. Every caller checks right after its last append and before the
+// buffer is copied into the output, so a corrupt object is never written;
+// the sizing is what prevents the overrun, this is the backstop.
+fn writer_buf_overrun(uint64 who, uint64 what, uint64 used, uint64 cap) {
     uint8[24] nb
-    c1_w("internal error: --emit=lkm wrote ")
+    c1_w("internal error: ")
+    c1_w(who)
+    c1_w(" wrote ")
     uint64 nl = fmt_uint(nb, used)
     write(2, nb, nl)
     c1_w(" bytes of ")
@@ -19085,6 +19149,10 @@ fn lkm_buf_overrun(uint64 what, uint64 used, uint64 cap) {
     write(2, nb, nl)
     c1_w("-byte buffer (its size computation misses a part)\n")
     fatal_exit()
+}
+
+fn lkm_buf_overrun(uint64 what, uint64 used, uint64 cap) {
+    writer_buf_overrun("--emit=lkm", what, used, cap)
 }
 
 // Emit a Linux loadable kernel module (.ko). Phase A.1.3 — currently a
@@ -19129,8 +19197,9 @@ fn _lkm_read_osrelease(uint64 out_buf, uint64 cap) -> uint64 {
 }
 
 // Build a key=value\0 string in `buf` at offset `off`. Pulls bytes for
-// `key` from a NUL-terminated literal and for `value` from cg_source
-// at [val_start, val_start+val_len). Writes a trailing 0 byte. Returns
+// `key` from a NUL-terminated literal and for `value` from the decoded
+// annotation string at [val_start, val_start+val_len) (#701: an absolute
+// pointer, no longer an offset into cg_source). Writes a trailing 0 byte. Returns
 // the new offset past the trailing NUL.
 fn _lkm_modinfo_kv(uint64 buf, uint64 off, uint64 key_lit, uint64 key_len,
                    uint64 val_start, uint64 val_len) -> uint64 {
@@ -19151,7 +19220,7 @@ fn _lkm_modinfo_kv(uint64 buf, uint64 off, uint64 key_lit, uint64 key_len,
     off = off + key_len + 1
     uint64 vi = 0
     while vi < val_len {
-        uint64 vsp = cg_source + val_start + vi
+        uint64 vsp = val_start + vi
         uint64 vc = 0
         unsafe { *(vsp as uint8) -> vc }
         uint8 vb = vc
@@ -19250,7 +19319,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // statically-emitted struct miscdevice. The user supplies only an
     // @lkm_ioctl_handler — @module_init/@module_exit are forbidden in
     // this mode (would conflict with our auto-generation).
-    uint64 misc_dev_name_start = module_info_misc_device_start()
+    uint64 misc_dev_name_ptr = module_info_misc_device_ptr()
     uint64 misc_dev_name_len = module_info_misc_device_len()
     uint64 misc_dev_mode = 0
     if misc_dev_name_len > 0 { misc_dev_mode = 1 }
@@ -19343,7 +19412,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // its name/probe/remove fields wired via .rela.data. The struct is
     // not yet registered (that is Task 3 / init_module wiring); this task
     // only lands the struct + relocations in the .ko.
-    uint64 pci_drv_name_start = module_info_pci_driver_start()
+    uint64 pci_drv_name_ptr = module_info_pci_driver_ptr()
     uint64 pci_drv_name_len = module_info_pci_driver_len()
     uint64 pci_drv_mode = 0
     if pci_drv_name_len > 0 { pci_drv_mode = 1 }
@@ -19524,7 +19593,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // Resolve user-supplied module name once, up front — both .modinfo
     // (name= field) and .gnu.linkonce.this_module (struct module.name)
     // need it.
-    uint64 user_name_start = module_info_name_start()
+    uint64 user_name_ptr = module_info_name_ptr()
     uint64 user_name_len = module_info_name_len()
 
     // ---- Build .modinfo content ----
@@ -19556,28 +19625,28 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     uint64 modinfo_len = 0
 
-    uint64 lic_start = module_info_license_start()
+    uint64 lic_ptr = module_info_license_ptr()
     uint64 lic_len = module_info_license_len()
     if lic_len == 0 {
         modinfo_len = _lkm_modinfo_kv_lit(modinfo_buf, modinfo_len,
                                            "license", 7, "GPL", 3)
     } else {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
-                                       "license", 7, lic_start, lic_len)
+                                       "license", 7, lic_ptr, lic_len)
     }
 
     uint64 aut_len = module_info_author_len()
     if aut_len != 0 {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "author", 6,
-                                       module_info_author_start(), aut_len)
+                                       module_info_author_ptr(), aut_len)
     }
 
     uint64 desc_len = module_info_description_len()
     if desc_len != 0 {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "description", 11,
-                                       module_info_description_start(),
+                                       module_info_description_ptr(),
                                        desc_len)
     }
 
@@ -19606,7 +19675,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     } else {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "name", 4,
-                                       user_name_start, user_name_len)
+                                       user_name_ptr, user_name_len)
     }
 
     // retpoline=Y: declares that this module was built with retpoline
@@ -19690,7 +19759,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         sm_zi = sm_zi + 1
     }
     // name @ offset 24, up to 56 bytes. Truncate or use a default if
-    // the user didn't supply @module_name. (user_name_start/len were
+    // the user didn't supply @module_name. (user_name_ptr/len were
     // resolved at the top of this function.)
     uint64 name_off_in_sm = 24
     uint64 name_max = 55  // MODULE_NAME_LEN-1, reserve a byte for NUL
@@ -19712,7 +19781,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         if nc_len > name_max { nc_len = name_max }
         uint64 nci = 0
         while nci < nc_len {
-            uint64 nsp = cg_source + user_name_start + nci
+            uint64 nsp = user_name_ptr + nci
             uint64 nc = 0
             unsafe { *(nsp as uint8) -> nc }
             uint8 nb = nc
@@ -20265,7 +20334,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // Device name string at offset misc_name_data_off.
         uint64 nsi = 0
         while nsi < misc_dev_name_len {
-            uint64 sp = cg_source + misc_dev_name_start + nsi
+            uint64 sp = misc_dev_name_ptr + nsi
             uint64 sc = 0
             unsafe { *(sp as uint8) -> sc }
             uint8 sb = sc
@@ -20298,7 +20367,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // PCI driver name string at offset pci_name_data_off.
         uint64 pnsi = 0
         while pnsi < pci_drv_name_len {
-            uint64 sp = cg_source + pci_drv_name_start + pnsi
+            uint64 sp = pci_drv_name_ptr + pnsi
             uint64 sc = 0
             unsafe { *(sp as uint8) -> sc }
             uint8 sb = sc
@@ -21309,7 +21378,8 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // idx 1: function names from fn_table, each null-terminated
     // We'll also compute symtab entries count.
     // Allocate temp buffer for strtab content
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1  // start at 1 (index 0 = null byte)
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -21394,6 +21464,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             ei = ei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (ELF64 object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout:
     // 0x00: ELF header (64 bytes)
@@ -22122,7 +22193,11 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     //   idx 0: \0 (null)
     //   idx 1: _<fn_name>\0 for each local/main
     //   idx N: _<extern_name>\0 for each extern
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes() + mo_extra_count * 16)
+    // #712: + 18 for ltmp0\0 ltmp1\0 ltmp2\0 (n_ltstr <= 3): "_" + name + NUL
+    // uses up reloc_strtab_bytes()'s +2 per name, so its slack is 15 bytes,
+    // and the three ltmp strings ran 3 bytes past the buffer.
+    uint64 strtab_cap = reloc_strtab_bytes() + 18 + mo_extra_count * 16
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -22267,6 +22342,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         strtab_len = strtab_len + 13
         mxn = mxn + 1
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (Mach-O object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout offsets
     uint64 hdr_size = 288  // mach_header + LC_SEGMENT_64 + LC_SYMTAB + LC_DYSYMTAB
@@ -22758,7 +22834,8 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Build string table up front so we know its size.
     // String table starts with a 4-byte length field (inclusive of itself).
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 4  // reserve first 4 bytes for length
     // Store 4 bytes of zeros initially (we'll fill at the end)
     uint64 sb0 = strtab_buf
@@ -22880,6 +22957,8 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         esi = esi + 1
     }
+
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (COFF object)", ".strtab", strtab_len, strtab_cap) }
 
     // Now write the 4-byte length into strtab_buf[0..4]
     uint64 sbp0 = strtab_buf

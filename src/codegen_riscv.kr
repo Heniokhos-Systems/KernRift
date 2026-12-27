@@ -118,7 +118,12 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
     // idx 1: function names from fn_table, each null-terminated
     // We'll also compute symtab entries count.
     // Allocate temp buffer for strtab content
-    uint64 strtab_buf = cg_alloc(8192)
+    // #697: sized from the names written (16 + each fn/extern name's len + 2,
+    // reloc_strtab_bytes() in codegen.kr); it was a fixed 8192 bytes, and a
+    // unit with more symbol-name bytes than that wrote past it -- into the
+    // saved .text, exit 0.
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1  // start at 1 (index 0 = null byte)
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -196,6 +201,7 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
             ei = ei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (riscv32 ELF object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout:
     // 0x00: ELF header (52 bytes)

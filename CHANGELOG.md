@@ -358,6 +358,39 @@ the user's (kr-fatpar 427b3aa7).
 name was cut to 55 bytes there but written whole to `.modinfo` `name=`. It is now an error located at the
 string.
 
+**`-c` on riscv32, arm32 and x86: unbounded `.strtab` buffer (#697).** The three 32-bit ELF object
+writers built `.strtab` in a fixed buffer (8 KB on riscv32, 16 KB on arm32 and x86) with no bound, so a
+unit whose function and extern names passed it wrote name bytes over the neighbouring buffer: 300 functions
+with 100-character names put names into the object's `.text` (exit 0), or crashed the compiler under the
+bottom-up mmap layout. The buffer is now sized from the names, as the 64-bit writers' is, and each writer
+stops with an internal error if it is ever outgrown; the ELF64, Mach-O and COFF writers get the same check.
+Output is byte-identical for every unit that did not overflow.
+
+**`-g`: the debug `.symtab`/`.strtab` footer overflowed (#709).** It kept the name offsets in a 512-entry
+stack array (a unit with more than 512 functions crashed the compiler) and the names in `fn_count * 64 + 64`
+bytes (longer names ran past it). Both are now sized from the functions, with the same internal-error bound.
+
+**Mach-O `-c`: `.strtab` was sized 3 bytes short (#712).** The writer adds `ltmp0`, `ltmp1` and `ltmp2`
+(18 bytes with their NULs) and the size left them out, so every Mach-O object wrote 3 bytes past the
+reservation's slack. The overrun stayed in the buffer's last page and the output was right; the size now
+counts them.
+
+**`@module_*` and `@section` strings are decoded like string literals (#701).** Their escapes were written
+as they appear in the source: `@module_license("G\x50L")` gave `license=G\x50L` (not GPL to the kernel),
+`@section(".text.a\x62c")` the listing line `.section .text.a\x62c`. Every `@module_*` string (license,
+author, description, name, misc device, PCI driver) and `@section` name is now decoded, and #698's 55-byte
+limit counts the decoded bytes, the bytes written. A NUL (`\0`, `\x00`) in a `@module_*` string is refused
+at the string (`.modinfo` and struct module strings end at the first NUL), and so is a NUL, line feed or
+carriage return in a `@section` name (it is written on one line of the listing).
+
+**`@section` past the 1024th was dropped (#710).** The table of function sections held 1024 entries and
+ignored every later `@section` without a word, so the listing lost those functions' `.section` lines. It
+grows now.
+
+**`--emit=so`: an import past the 256th is a hard error (#713).** The import table skipped imports past
+256 without a word. That cannot happen today (externs are capped at 256), so it is now an internal error
+rather than a silent skip.
+
 **macOS `time_ns()` passes gettimeofday's third argument (#618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
 *mach_absolute_time)` and XNU writes the third pointer when it is non-NULL. Every macOS `time_ns()` -- IR and
 `--legacy`, x86_64 and arm64, so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding whatever the
@@ -427,6 +460,15 @@ default and the `setarch -L` layouts; red before), `lkm_strtab_min_shapes_x86_64
 misc/PCI/both x alloc/dealloc modules), `lkm_modinfo_long_strings_x86_64` (4100/20000-character description,
 4100 author and license: same `.text`, whole strings in `.modinfo`; red before) and
 `lkm_module_name_too_long_refused` (red before). Sources from `tests/helpers/lkm_gen.py`.
+
+**Rows for #697 / #701 / #709 / #710 / #712.** `obj32_strtab_large_x86_riscv_arm` (300 x 100-character
+names on each 32-bit arch: well-formed `.symtab`, no name bytes in `.text`, same `.text` as with 6-character
+names; default and `setarch -L` layouts; red before), `debug_footer_many_and_long_names` (`-g` with 3000
+functions, and with 40 x 200-character names; red before), `macho_obj_strtab_ltmp_arm64` (green before: it
+guards the bound, which fires on it if the 18 bytes are dropped), `asm_listing_section_escapes`,
+`asm_listing_section_past_1024`, `lkm_module_strings_escapes_decoded` and `lkm_module_string_nul_refused`
+(red before); `lkm_module_name_too_long_refused` gains decoded-length legs. Sources from
+`tests/helpers/obj_gen.py`, symbol names read by `tests/helpers/obj_check.py`. Seven new rows (5665 tests).
 
 **`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
 end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings

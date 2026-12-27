@@ -1984,10 +1984,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         // listing round-trips cleanly through an external assembler.
         uint64 sect_info = fn_section_lookup(fn_tok)
         if sect_info != 0 {
-            uint64 sect_start = (sect_info >> 32) & 0xFFFFFFFF
-            uint64 sect_len = sect_info & 0xFFFFFFFF
+            // The table holds the name decoded, as a string literal is (#701).
+            uint64 sect_ptr = fn_section_ptr(sect_info)
             write(fd, "\n.section ", 10)
-            write(fd, source + sect_start, sect_len)
+            write(fd, sect_ptr, fn_section_len(sect_info))
             if arch == 0 {
                 write(fd, ",\"ax\",@progbits\n", 16)
             } else if arch == 1 {
@@ -5606,7 +5606,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16213 / codegen_aarch64.kr:6918).
+                    // early-return, codegen.kr:16264 / codegen_aarch64.kr:6918).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at

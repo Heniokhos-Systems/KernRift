@@ -101,13 +101,19 @@ fn so_emit_extern_stub(uint64 arch, uint64 fn_name) {
     }
     uint64 stub_off = codegen_output_len()
     fn_register(fn_name, stub_off)
-    if so_imp_count < so_imp_cap {
-        uint64 pt = so_imp_toks + so_imp_count * 8
-        uint64 ps = so_imp_stubs + so_imp_count * 8
-        unsafe { *(pt as uint64) = fn_name }
-        unsafe { *(ps as uint64) = stub_off }
-        so_imp_count = so_imp_count + 1
+    // #713: an import past the table was skipped without a word (its stub
+    // never patched). Unreachable while extern declarations are capped at 256
+    // (the same number), so it is an internal error, not a user diagnostic:
+    // raising the extern cap without growing this table now stops loudly.
+    if so_imp_count >= so_imp_cap {
+        c1_w("internal error: --emit=so: more imports than the import table's 256 entries (raise so_imp_cap with the extern cap)\n")
+        fatal_exit()
     }
+    uint64 pt = so_imp_toks + so_imp_count * 8
+    uint64 ps = so_imp_stubs + so_imp_count * 8
+    unsafe { *(pt as uint64) = fn_name }
+    unsafe { *(ps as uint64) = stub_off }
+    so_imp_count = so_imp_count + 1
     if arch == 0 {
         // x86_64: jmp qword ptr [rip + disp32] (6 bytes, patched in finalize_elf_so)
         emit_byte(0xFF)

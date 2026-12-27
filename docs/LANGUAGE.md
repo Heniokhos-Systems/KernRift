@@ -2257,7 +2257,9 @@ Places the function in a named section for kernel / bare-metal
 layouts. Under `--emit=asm` the listing emits a gas-style directive
 (`.section .text.init,"ax",@progbits`) before the function's label,
 so the output round-trips through GNU as + ld with a user-supplied
-linker script.
+linker script. The name is a string literal, escapes decoded
+(`".text.a\x62c"` is `.text.abc`); a NUL, line feed or carriage
+return in it is refused, since it is written on one line of the listing.
 
 ```kr
 @section(".text.init")

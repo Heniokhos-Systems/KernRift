@@ -6068,6 +6068,150 @@ else
 fi
 rm -f "$DIR/../test_tmp_nosect_$$.kr" $SUITE_TMP/krc_nosect_$$.s
 
+# asm_listing_section_escapes (#701): an @section name is a string literal, so
+# its escapes are decoded like any other; it used to be listed as written
+# (`.section .text.a\x62c`). A NUL, line feed or carriage return cannot be
+# written on one line of the listing and is refused at the string. Red: the
+# listing kept the raw escape and the three bad names built.
+TOTAL=$((TOTAL + 1))
+SX_WHY=""
+printf '@section(".text.a\\x62c")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' > $SUITE_TMP/sx_ok.kr
+rm -f $SUITE_TMP/sx_ok.s
+if ! $KRC --emit=asm $KRC_FLAGS $SUITE_TMP/sx_ok.kr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
+    SX_WHY="$SX_WHY [.text.a\\x62c: $(grep -m1 "error:" $SUITE_TMP/sx.err | cut -c1-120)]"
+elif ! grep -qxF '.section .text.abc,"ax",@progbits' $SUITE_TMP/sx_ok.s; then
+    SX_WHY="$SX_WHY [.text.a\\x62c: no '.section .text.abc,\"ax\",@progbits' line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+fi
+for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "$SX_S" > $SUITE_TMP/sx_bad.kr
+    rm -f $SUITE_TMP/sx_bad.s
+    $KRC --emit=asm $KRC_FLAGS $SUITE_TMP/sx_bad.kr -o $SUITE_TMP/sx_bad.s > $SUITE_TMP/sx.err 2>&1; SX_RC=$?
+    SX_WANT="$SUITE_TMP/sx_bad.kr:1:10: error: @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing"
+    if [ $SX_RC != 1 ] || [ -e $SUITE_TMP/sx_bad.s ] || ! grep -qxF "$SX_WANT" $SUITE_TMP/sx.err; then
+        SX_WHY="$SX_WHY [$SX_S: exit $SX_RC, want 1, no output and the refusal at 1:10; got: $(head -1 $SUITE_TMP/sx.err | cut -c1-120)]"
+    fi
+done
+if [ -z "$SX_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_listing_section_escapes: PASS (\\x62 decoded; \\n \\r \\x00 \\0 refused at 1:10)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_escapes ($SX_WHY)"; fi
+rm -f $SUITE_TMP/sx_*
+
+# asm_listing_section_past_1024 (#710): the @section table held 1024 entries
+# and fn_section_set dropped every later one without a word, so function
+# 1025 on lost its .section line. The table grows now. 1100 functions, each
+# in its own section, called from main: the listing has a .section line for
+# each. Red: 1024 lines.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row asm_listing_section_past_1024 "no python3"
+else
+    python3 "$DIR/helpers/obj_gen.py" sections 1100 > $SUITE_TMP/sp.kr
+    rm -f $SUITE_TMP/sp.s
+    if ! $KRC --emit=asm $KRC_FLAGS $SUITE_TMP/sp.kr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error:" $SUITE_TMP/sp.err | cut -c1-120))"
+    else
+        SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s)
+        SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+        if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qxF '.section .text.s1099,"ax",@progbits' $SUITE_TMP/sp.s; then
+            PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
+        fi
+    fi
+fi
+rm -f $SUITE_TMP/sp.kr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
+
+# --- object writers' string tables (#697 #709 #712) ---
+# obj32_strtab_large_x86_riscv_arm (#697): the riscv32, arm32 and x86 -c
+# writers built .strtab in a fixed cg_alloc of 8 KB (riscv32) or 16 KB, with
+# no bound, so long or many function names ran past it. 300 functions with
+# 100-character names (30 KB of names) per arch: every .symtab name must be
+# well-formed, all 300 there, .text free of name bytes and equal to the
+# .text of the same program with 6-character names. Red under the default
+# top-down mmap layout: the names overwrote .text (exit 0); under the legacy
+# layout (`setarch -L`, run when setarch works here): SIGSEGV. On macOS and
+# Windows hosts the allocator differs and the row is a green guard only.
+OB_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && OB_LAYOUTS="default legacy"
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row obj32_strtab_large_x86_riscv_arm "no python3"
+else
+    OB_WHY=""
+    python3 "$DIR/helpers/obj_gen.py" names 300 100 > $SUITE_TMP/ob_long.kr
+    python3 "$DIR/helpers/obj_gen.py" names 300 6 > $SUITE_TMP/ob_short.kr
+    for OB_A in riscv32 arm32 x86; do
+        rm -f $SUITE_TMP/ob_s.o
+        if ! $KRC --arch=$OB_A -c $SUITE_TMP/ob_short.kr -o $SUITE_TMP/ob_s.o > $SUITE_TMP/ob.err 2>&1 \
+           || ! OB_REF=$(python3 "$DIR/helpers/obj_check.py" names $SUITE_TMP/ob_s.o 300 6 2>&1); then
+            OB_WHY="$OB_WHY [$OB_A short names: $(tail -1 $SUITE_TMP/ob.err | cut -c1-100) $OB_REF]"; continue
+        fi
+        for OB_L in $OB_LAYOUTS; do
+            OB_PFX=""; [ $OB_L = legacy ] && OB_PFX="setarch $(uname -m) -L"
+            rm -f $SUITE_TMP/ob_l.o
+            $OB_PFX $KRC --arch=$OB_A -c $SUITE_TMP/ob_long.kr -o $SUITE_TMP/ob_l.o > $SUITE_TMP/ob.err 2>&1; OB_RC=$?
+            if [ $OB_RC != 0 ]; then OB_WHY="$OB_WHY [$OB_A $OB_L: exit $OB_RC $(grep -m1 "error:" $SUITE_TMP/ob.err | cut -c1-100)]"
+            elif ! OB_T=$(python3 "$DIR/helpers/obj_check.py" names $SUITE_TMP/ob_l.o 300 100 2>&1); then OB_WHY="$OB_WHY [$OB_A $OB_L: $(tail -1 <<< "$OB_T")]"
+            elif [ "$OB_T" != "$OB_REF" ]; then OB_WHY="$OB_WHY [$OB_A $OB_L: .text differs from the 6-character build]"; fi
+        done
+    done
+    if [ -z "$OB_WHY" ]; then PASS=$((PASS + 1)); echo "  obj32_strtab_large_x86_riscv_arm: PASS (300 x 100-character names on riscv32, arm32, x86; layouts: $OB_LAYOUTS)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: obj32_strtab_large_x86_riscv_arm ($OB_WHY)"; fi
+fi
+
+# debug_footer_many_and_long_names (#709): -g's .symtab/.strtab footer kept
+# the name offsets in a 512-entry stack array and the names in fn_count * 64
+# + 64 bytes, neither bounded. Leg 1: 3000 functions (past 512; each runs a
+# loop, so the inliner keeps it). Leg 2: 40 functions with 200-character
+# names (8 KB of names into 2.6 KB). Each leg must build, run (exit 0) and
+# list every name, well-formed, in .symtab. Red: leg 1 SIGSEGV in both
+# layouts; leg 2 SIGSEGV under the legacy layout -- under the default layout
+# the overrun lands in buffers the footer no longer reads and the output is
+# right, so there leg 2 guards the hard check (-g's internal error when the
+# names outgrow name_buf). Green guard only on macOS and Windows hosts.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row debug_footer_many_and_long_names "no python3"
+else
+    DF_WHY=""
+    for DF_C in "3000 10" "40 200"; do
+        python3 "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.kr
+        for DF_L in $OB_LAYOUTS; do
+            DF_PFX=""; [ $DF_L = legacy ] && DF_PFX="setarch $(uname -m) -L"
+            rm -f $SUITE_TMP/df.bin
+            $DF_PFX $KRC --arch=x86_64 -g $SUITE_TMP/df.kr -o $SUITE_TMP/df.bin > $SUITE_TMP/df.err 2>&1; DF_RC=$?
+            if [ $DF_RC != 0 ]; then DF_WHY="$DF_WHY [$DF_C $DF_L: exit $DF_RC $(grep -m1 "error:" $SUITE_TMP/df.err | cut -c1-100)]"
+            elif ! DF_O=$(python3 "$DIR/helpers/obj_check.py" names $SUITE_TMP/df.bin $DF_C 2>&1); then DF_WHY="$DF_WHY [$DF_C $DF_L: $(tail -1 <<< "$DF_O")]"
+            elif [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+                $SUITE_TMP/df.bin; DF_X=$?
+                [ $DF_X = 0 ] || DF_WHY="$DF_WHY [$DF_C $DF_L: the binary exited $DF_X, want 0]"
+            fi
+        done
+    done
+    if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; layouts: $OB_LAYOUTS)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
+fi
+
+# macho_obj_strtab_ltmp_arm64 (#712): the Mach-O relocatable writer adds
+# ltmp0/1/2 (section-start locals for .text/.data/.bss, 18 bytes with their
+# NULs) to .strtab, and its buffer size left them out: 3 bytes short with
+# reloc_strtab_bytes()'s 15 bytes of slack. The overrun stayed inside the
+# buffer's last page, so the output was right and the row is green before
+# the fix too; it guards the hard check (-c's internal error when the
+# writes outgrow the buffer), which fires on this program if the 18 bytes
+# are dropped from the size again. The symbol names must be exactly
+# ltmp0 ltmp1 ltmp2 _main.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row macho_obj_strtab_ltmp_arm64 "no python3"
+else
+    printf 'static uint64[4] zb\nstatic uint64 g = 5\nfn main() {\n    zb[1] = g\n    exit(zb[1])\n}\n' > $SUITE_TMP/mo.kr
+    rm -f $SUITE_TMP/mo.o
+    if ! $KRC --arch=arm64 --target=macos -c $SUITE_TMP/mo.kr -o $SUITE_TMP/mo.o > $SUITE_TMP/mo.err 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: macho_obj_strtab_ltmp_arm64 (did not build: $(grep -m1 "error:" $SUITE_TMP/mo.err | cut -c1-140))"
+    elif MO_N=$(python3 "$DIR/helpers/obj_check.py" macho $SUITE_TMP/mo.o 2>&1 | tr '\n' ' ') && [ "$MO_N" = "ltmp0 ltmp1 ltmp2 _main " ]; then
+        PASS=$((PASS + 1)); echo "  macho_obj_strtab_ltmp_arm64: PASS (ltmp0 ltmp1 ltmp2 _main)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: macho_obj_strtab_ltmp_arm64 (names: $MO_N, want ltmp0 ltmp1 ltmp2 _main)"
+    fi
+fi
+rm -f $SUITE_TMP/ob_* $SUITE_TMP/df.* $SUITE_TMP/mo.*
+
 # --- Many-parameter functions ---
 run_test "fn_7args" 'fn sum7(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g) -> uint64 { return a + b + c + d + e + f + g }
 fn main() { exit(sum7(1,2,3,4,5,6,7)) }' 28
@@ -33222,7 +33366,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9433) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9484) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -36008,26 +36152,102 @@ else FAIL=$((FAIL + 1)); echo "FAIL: lkm_modinfo_long_strings_x86_64 ($LKM_WHY)"
 # lkm_module_name_too_long_refused (#698): struct module.name is char[56]
 # (MODULE_NAME_LEN), so a longer @module_name was cut to 55 bytes in
 # .gnu.linkonce.this_module but written whole to .modinfo name=. Refused now,
-# located at the string; 55 bytes still builds. Red: 56 built, exit 0.
+# located at the string; 55 bytes still builds. Red: 56 built, exit 0. The
+# limit counts decoded bytes, the bytes written (#701): 50 n + \x41\x41 is
+# 52 bytes and builds with name nnn...AA in both places; 54 n + \x41\x41 is
+# 56 and is refused. Red for #701: the 50-byte one was refused (58 source
+# bytes).
 TOTAL=$((TOTAL + 1))
 LKM_WHY=""
-for LKM_N in 55 56; do
-    { printf '@module_license("GPL")\n@module_name("%s")\n' "$(printf 'n%.0s' $(seq $LKM_N))"
+for LKM_N in 55 56 50x 54x; do
+    LKM_NS="$(printf 'n%.0s' $(seq ${LKM_N%x}))"; [ $LKM_N != ${LKM_N%x} ] && LKM_NS="$LKM_NS\\x41\\x41"
+    { printf '@module_license("GPL")\n@module_name("%s")\n' "$LKM_NS"
       printf '@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n'; } > "$LKM_DIR/nm$LKM_N.kr"
     rm -f "$LKM_DIR/nm$LKM_N.ko"
     $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/nm$LKM_N.kr" -o "$LKM_DIR/nm$LKM_N.ko" > "$LKM_DIR/nm.err" 2>&1; LKM_RC=$?
-    if [ $LKM_N = 55 ]; then
-        if [ $LKM_RC != 0 ]; then LKM_WHY="$LKM_WHY [55 bytes: exit $LKM_RC: $(grep -m1 "error:" "$LKM_DIR/nm.err" | cut -c1-120)]"
-        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/nm55.ko" basic 2>&1); then LKM_WHY="$LKM_WHY [55 bytes: $(tail -1 <<< "$LKM_O")]"; fi
+    if [ $LKM_N = 55 ] || [ $LKM_N = 50x ]; then
+        if [ $LKM_RC != 0 ]; then LKM_WHY="$LKM_WHY [$LKM_N: exit $LKM_RC: $(grep -m1 "error:" "$LKM_DIR/nm.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/nm$LKM_N.ko" basic 2>&1); then LKM_WHY="$LKM_WHY [$LKM_N: $(tail -1 <<< "$LKM_O")]"
+        elif [ $LKM_N = 50x ] && ! tr '\0' '\n' < "$LKM_DIR/nm50x.ko" | grep -qx "name=$(printf 'n%.0s' $(seq 50))AA"; then LKM_WHY="$LKM_WHY [50x: no .modinfo name=nnn...AA (52 bytes)]"; fi
     else
-        LKM_WANT="$LKM_DIR/nm56.kr:2:14: error: @module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)"
-        if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nm56.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nm.err"; then
-            LKM_WHY="$LKM_WHY [56 bytes: exit $LKM_RC, want 1, no output and '$LKM_WANT'; got: $(head -1 "$LKM_DIR/nm.err" | cut -c1-160)]"
+        LKM_WANT="$LKM_DIR/nm$LKM_N.kr:2:14: error: @module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)"
+        if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nm$LKM_N.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nm.err"; then
+            LKM_WHY="$LKM_WHY [$LKM_N: exit $LKM_RC, want 1, no output and '$LKM_WANT'; got: $(head -1 "$LKM_DIR/nm.err" | cut -c1-160)]"
         fi
     fi
 done
-if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_name_too_long_refused: PASS (55-byte @module_name builds; 56 refused at 2:14, no output)"
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_name_too_long_refused: PASS (55-byte @module_name builds, 56 refused at 2:14; decoded bytes counted: 50 + \\x41\\x41 builds, 54 + \\x41\\x41 refused)"
 else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_name_too_long_refused ($LKM_WHY)"; fi
+# lkm_module_strings_escapes_decoded (#701): @module_* strings are string
+# literals, but their escapes were written as source bytes -- license=G\x50L
+# (which the kernel does not read as GPL), a misc device named d\x41. They are
+# decoded now like any other literal, into .modinfo, struct module.name and
+# the misc device name. Red: the raw escapes in all three.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+{ printf '@module_license("G\\x50L")\n@module_name("ab\\x41")\n@module_author("\\\\")\n'
+  printf '@module_description("x\\ny\\t\\"q\\"")\n@module_register_misc_device("d\\x41")\n'
+  printf 'extern fn misc_register(uint64 dev) -> int32\nextern fn misc_deregister(uint64 dev) -> int32\n'
+  printf '@lkm_ioctl_handler\nfn a(uint64 f, uint64 c, uint64 x) -> int64 { return 0 }\n'; } > "$LKM_DIR/esc.kr"
+rm -f "$LKM_DIR/esc.ko"
+if ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/esc.kr" -o "$LKM_DIR/esc.ko" > "$LKM_DIR/esc.err" 2>&1; then
+    LKM_WHY="did not build: $(grep -m1 "error:" "$LKM_DIR/esc.err" | cut -c1-120)"
+elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/esc.ko" misc 2>&1); then
+    LKM_WHY="$(tail -1 <<< "$LKM_O")"
+else
+    LKM_WHY=$(python3 - "$LKM_DIR/esc.ko" <<'LKMESCPY' 2>&1
+import struct, sys
+f = open(sys.argv[1], 'rb').read()
+shoff, = struct.unpack_from('<Q', f, 0x28)
+ent, n, si = struct.unpack_from('<HHH', f, 0x3a)
+sh = [struct.unpack_from('<IIQQQQIIQQ', f, shoff + i * ent) for i in range(n)]
+so = sh[si][4]
+nm = lambda s: f[so + s[0]:f.index(b'\0', so + s[0])].decode()
+secs = {nm(s): s for s in sh}
+modinfo = f[secs['.modinfo'][4]:secs['.modinfo'][4] + secs['.modinfo'][5]].split(b'\0')
+bad = []
+for k in (b'license=GPL', b'name=abA', b'author=\\', b'description=x\ny\t"q"'):
+    if k not in modinfo:
+        bad.append('.modinfo lacks %r' % k)
+sym, strtab = secs['.symtab'], secs['.strtab']
+for i in range(1, sym[5] // 24):
+    st_name, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', f, sym[4] + i * 24)
+    if f[strtab[4] + st_name:f.index(b'\0', strtab[4] + st_name)] == b'_lkm_name_str':
+        o = sh[shndx][4] + val
+        got = f[o:o + size]
+        if got != b'dA\0':
+            bad.append('misc device name %r, want dA' % got)
+        break
+else:
+    bad.append('no _lkm_name_str symbol')
+print('; '.join(bad))
+LKMESCPY
+)
+fi
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_strings_escapes_decoded: PASS (license=GPL, name=abA, author=\\, description with LF/TAB/quotes, misc name dA)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_strings_escapes_decoded ($LKM_WHY)"; fi
+
+# lkm_module_string_nul_refused (#701): a decoded NUL (\0 or \x00) would end a
+# .modinfo entry or a struct module / misc device string early, so the rest
+# would be silently lost; refused at the string, for every @module_* string.
+# Red: built, exit 0.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_S in 'description:a\0b' 'author:a\x00b' 'name:n\0' 'license:GPL\0x'; do
+    LKM_A=${LKM_S%%:*}
+    { [ $LKM_A = license ] || printf '@module_license("GPL")\n'
+      printf '@module_%s("%s")\n@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n' "$LKM_A" "${LKM_S#*:}"; } > "$LKM_DIR/nul.kr"
+    LKM_LN=2; [ $LKM_A = license ] && LKM_LN=1
+    LKM_COL=$(( ${#LKM_A} + 10 ))
+    rm -f "$LKM_DIR/nul.ko"
+    $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/nul.kr" -o "$LKM_DIR/nul.ko" > "$LKM_DIR/nul.err" 2>&1; LKM_RC=$?
+    LKM_WANT="$LKM_DIR/nul.kr:$LKM_LN:$LKM_COL: error: @module_$LKM_A contains a NUL byte (\\0 or \\x00): .modinfo and struct module strings end at the first NUL"
+    if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nul.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nul.err"; then
+        LKM_WHY="$LKM_WHY [$LKM_S: exit $LKM_RC, want 1, no output and the refusal at $LKM_LN:$LKM_COL; got: $(head -1 "$LKM_DIR/nul.err" | cut -c1-140)]"
+    fi
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_string_nul_refused: PASS (description, author, name, license with \\0 / \\x00 refused at the string)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_string_nul_refused ($LKM_WHY)"; fi
 
 # The checker must REJECT a plain relocatable object, else it proves nothing.
 TOTAL=$((TOTAL + 1))

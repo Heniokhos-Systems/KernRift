@@ -3933,38 +3933,64 @@ fn parse_module() -> uint64 {
                         captured_start = st_s + 1
                         captured_len = st_l - 2
                     }
+                    // #701: the string is decoded as a string literal is
+                    // (escapes, \xHH) before anything uses it; it used to be
+                    // written byte for byte as it appears in the source.
+                    uint64 ann_ptr = ann_str_decode(captured_start, captured_len)
+                    uint64 ann_len = ann_str_decoded_len()
+                    uint64 is_module_str = is_module_license | is_module_author | is_module_description | is_module_name | is_module_register_misc_device | is_module_register_pci_driver
                     if is_section != 0 {
-                        ann_section_start = captured_start
-                        ann_section_len = captured_len
+                        // The name is written on one line of the --emit=asm
+                        // listing (`.section <name>,"ax",...`): a NUL, LF or
+                        // CR in it would break that line.
+                        if (ann_str_has_byte(ann_ptr, ann_len, 0) | ann_str_has_byte(ann_ptr, ann_len, 10) | ann_str_has_byte(ann_ptr, ann_len, 13)) != 0 {
+                            if ann_err_begin(str_tok) != 0 {
+                                ann_err_str("@section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing")
+                                ann_err_end()
+                            }
+                        }
+                        ann_section_start = ann_ptr
+                        ann_section_len = ann_len
+                    }
+                    if is_module_str != 0 && ann_str_has_byte(ann_ptr, ann_len, 0) != 0 {
+                        // .modinfo's key=value strings and struct module's
+                        // name end at the first NUL: the rest would be lost
+                        // without a word.
+                        if ann_err_begin(str_tok) != 0 {
+                            ann_err_str("@")
+                            write(2, cg_source + tok_text_start(ann_tok), tok_text_len(ann_tok))
+                            ann_err_str(" contains a NUL byte (\\0 or \\x00): .modinfo and struct module strings end at the first NUL")
+                            ann_err_end()
+                        }
                     }
                     if is_module_license != 0 {
-                        module_info_set_license(captured_start, captured_len)
+                        module_info_set_license(ann_ptr, ann_len)
                     }
                     if is_module_author != 0 {
-                        module_info_set_author(captured_start, captured_len)
+                        module_info_set_author(ann_ptr, ann_len)
                     }
                     if is_module_description != 0 {
-                        module_info_set_description(captured_start, captured_len)
+                        module_info_set_description(ann_ptr, ann_len)
                     }
                     if is_module_name != 0 {
                         // #698: struct module.name is char[56] (the kernel's
                         // MODULE_NAME_LEN), so .gnu.linkonce.this_module held
                         // the first 55 bytes while .modinfo name= held all of
-                        // them -- a module whose two names disagree.
-                        // Counts source bytes, which are the bytes written until #701 decodes the escapes.
-                        if captured_len > 55 {
+                        // them -- a module whose two names disagree. Counts
+                        // decoded bytes, the bytes written (#701).
+                        if ann_len > 55 {
                             if ann_err_begin(str_tok) != 0 {
                                 ann_err_str("@module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)")
                                 ann_err_end()
                             }
                         }
-                        module_info_set_name(captured_start, captured_len)
+                        module_info_set_name(ann_ptr, ann_len)
                     }
                     if is_module_register_misc_device != 0 {
-                        module_info_set_misc_device(captured_start, captured_len)
+                        module_info_set_misc_device(ann_ptr, ann_len)
                     }
                     if is_module_register_pci_driver != 0 {
-                        module_info_set_pci_driver(captured_start, captured_len)
+                        module_info_set_pci_driver(ann_ptr, ann_len)
                     }
                 }
                 // Capture the analysis-annotation arguments. Identifiers only;
@@ -4101,10 +4127,10 @@ fn parse_module() -> uint64 {
             if ann_pci_remove != 0 {
                 module_info_set_pci_remove_fn(wfn_name)
             }
-            // If the user wrote `@section("name")`, stash the (start, len)
-            // pair in the side-table keyed by the function's name token.
-            // The ELF relocatable writer will read this when it supports
-            // multi-section emission.
+            // If the user wrote `@section("name")`, stash the decoded name
+            // (pointer, length; #701) in the side-table keyed by the
+            // function's name token. The --emit=asm listing writes it as a
+            // `.section` line; the inliner leaves such functions alone.
             if ann_section_len != 0 {
                 fn_section_set(wfn_name, ann_section_start, ann_section_len)
             }
