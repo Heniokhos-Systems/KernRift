@@ -49041,6 +49041,7 @@ r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0"
 r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0"
 r711_val_row pos_param "3720594371,rc0"
 r711_val_row pos_varn "3720594371,rc0"
+r711_val_row pos_andl "3720594371,rc0"
 # rot711_ror_<fixture>_<arch>: "yes" = the default build has more IR_ROR
 # lowerings than its --O0 build, "no" = the same number. Compile-only.
 r711_ror_row() {
@@ -49061,6 +49062,7 @@ r711_ror_row() {
 for R711_A in x86_64 arm64 arm32 x86 riscv32; do r711_ror_row pos_formb $R711_A yes; done
 for R711_V in x86_64:no arm64:no arm32:yes x86:yes riscv32:no; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
 for R711_V in x86_64:no arm64:no arm32:no x86:yes riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+for R711_A in x86_64 arm64 arm32 x86 riscv32; do r711_ror_row pos_andl $R711_A yes; done
 # rot711_xtensa_builds: #715, default and --O0.
 TOTAL=$((TOTAL + 1))
 R711_X=""

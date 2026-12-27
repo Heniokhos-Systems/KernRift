@@ -353,9 +353,9 @@ x86_64, arm64 and arm32, n proven <= 32 (a constant, or `n & c` with c <= 32); x
 counts mod 32 exactly as their rotate does. It also accepts the bare-SHR form `(x >> n) | ((x << (32 - n)) &
 0xFFFFFFFF)` when x is proven 32-bit, which is exact and is what code that masks x first looks like. It no
 longer runs on xtensa. Cost: a rotate over a value the optimizer cannot prove 32-bit (a loop-carried variable,
-a parameter) or by an unbounded count is no longer one instruction on x86_64/arm64 (benchmarks/sha256.kr:
-about 20% slower on x86_64, same digest). `docs/UNDEFINED_BEHAVIOR.md` says the rewrite does not change
-results for n > 32. 56 new suite rows (5714 tests): fixtures in `tests/fixtures/rot711/`, each built with and
+a parameter) is no longer one instruction on x86_64/arm64, nor is a rotate by an unbounded count on
+x86_64, arm64 and arm32 (benchmarks/sha256.kr: about 20% slower on x86_64, same digest).
+`docs/UNDEFINED_BEHAVIOR.md` says the rewrite does not change results for n > 32. 66 new suite rows (5724 tests): fixtures in `tests/fixtures/rot711/`, each built with and
 without `--O0` on x86_64, arm64, arm32, x86 and riscv32 and required to print the same (and the correct value
 where the input is defined); `tests/helpers/ror_sites.py` counts rotate instructions to check the rewrite
 still fires where it is sound and not where it is not; xtensa builds the idiom with and without `--O0`.

@@ -55,6 +55,22 @@ fn fb_twodef(u64 x, u64 c, u64 d) -> u64 {
     u64 hi = (xm << (32 - n)) & 0xFFFFFFFF
     return lo | hi
 }
+// `n & 33` can still exceed 32: only an AND with a constant <= 32 bounds n.
+fn fb_and33(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fb_and33(x, n, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 k = n & 33
+    u64 lo = xm >> k
+    u64 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn r32u_and33(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return r32u_and33(x, n, d - 1) }
+    u32 k = n & 33
+    u32 lo = (x >> k) & 0xFFFFFFFF
+    u32 hi = (x << (32 - k)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
 fn main() {
     println(r32u(0xE1E1E1EE, 40, 1))
     println(r32u(0xE1E1E1EE, 33, 1))
@@ -65,5 +81,7 @@ fn main() {
     println(fb_and63(0xE1E1E1EE, 40, 1))
     println(fb_andvar(0xE1E1E1EE, 40, 63, 1))
     println(fb_twodef(0xE1E1E1EE, 0, 1))
+    println(fb_and33(0xE1E1E1EE, 33, 1))
+    println(r32u_and33(0xE1E1E1EE, 33, 1))
     exit(0)
 }

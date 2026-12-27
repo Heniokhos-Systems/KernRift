@@ -16821,7 +16821,9 @@ fn ir_def_skip_copy(uint64 vreg) -> uint64 {
 //      anyway (x >> n is then already <= 0xFFFFFFFF). Form B is accepted
 //      because once x is proven clean, the first const-fold has already
 //      dropped Form A's SHR-side mask, so Form A alone would almost never
-//      fire on a 64-bit target (std/sha256.kr's rotr has the Form B shape).
+//      fire on a 64-bit target. (std/sha256.kr's sha256_rotr has the Form B
+//      shape but still gets no ROR: it is not inlined, so its n is an
+//      unbounded parameter and P2 fails.)
 //   P2 n <= 32 where the target's shifts do not take their count mod 32 the
 //      way ROR does (ir_rot_n_le32). Beyond 32, `32 - n` is a negative count
 //      (undefined, docs/UNDEFINED_BEHAVIOR.md), but the optimizer must not
