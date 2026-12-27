@@ -10944,7 +10944,13 @@ if e < 0 or bad: print('no save/reload of ' + ' '.join(bad or ['(no epilogue)'])
 print('rbp and r13 stored before the block, reloaded from the same slots before add rsp')
 LCSPY
 )
-    if [ $? = 0 ]; then lcs_ok asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; else lcs_bad asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; fi
+    LCS_RC=$?
+    # #692: the module also passes lkm_check.py (struct module, st_name and
+    # the rest of the structural rules), so this source is covered too.
+    if [ $LCS_RC = 0 ] && ! LCS_K=$(python3 "$DIR/helpers/lkm_check.py" $LCS_D/lkm.ko basic 2>&1); then
+        LCS_RC=1; LCS_O="lkm_check: $(tail -1 <<< "$LCS_K")"
+    fi
+    if [ $LCS_RC = 0 ]; then lcs_ok asm_legacy_lkm_callee_saved_x86_64 "$LCS_O; lkm_check OK"; else lcs_bad asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; fi
 fi
 # asm_legacy_callee_saved_listing_arm64_<os>: macOS and Android --legacy
 # listings: leaf f1 naming x21 saves/restores it; leaf f2 writing x30 keeps
@@ -35874,6 +35880,155 @@ else
     echo "FAIL: lkm_misc_device_abi ($(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/misc.ko" misc 2>&1 | tail -1))"
 fi
 
+# lkm_structure_more_sources: the other LKM sources the suite builds --
+# lkm_kmalloc_test (kmalloc/kfree), pci_driver_smoke (misc device + PCI) and
+# tests/fixtures/s1_lkm_naked_hook.kr (an @naked hook) -- pass the same
+# structural checks, including #692's struct module / st_name rules.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_S in examples/lkm_kmalloc_test.kr:misc examples/pci_driver_smoke.kr:misc+pci tests/fixtures/s1_lkm_naked_hook.kr:misc; do
+    LKM_F=${LKM_S%%:*}; LKM_K="$LKM_DIR/$(basename "$LKM_F" .kr).ko"
+    if ! ( cd "$DIR/../$(dirname "$LKM_F")" && $KRC --arch=x86_64 --emit=lkm "$(basename "$LKM_F")" -o "$LKM_K" ) > /dev/null 2>&1; then
+        LKM_WHY="$LKM_WHY [$LKM_F: does not build]"
+    elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_K" "${LKM_S##*:}" 2>&1); then
+        LKM_WHY="$LKM_WHY [$LKM_F: $(tail -1 <<< "$LKM_O")]"
+    fi
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_structure_more_sources: PASS (lkm_kmalloc_test, pci_driver_smoke, s1_lkm_naked_hook)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_structure_more_sources ($LKM_WHY)"; fi
+
+# lkm_strtab_page_cross_x86_64 (#692): emit_elf_lkm's .strtab buffer was
+# sized for init_module/cleanup_module/__this_module only, while a misc-device
+# module also writes _lkm_miscdev/_lkm_fops/_lkm_name_str (37 bytes), a PCI
+# module _lkm_pci_drv/_lkm_pci_name (27) and kernel alloc()/dealloc()
+# __kmalloc_noprof/kfree (23); the reservation's slack is 15 + n (n = fn +
+# extern names), so the overrun was 37m + 27p + 17k + 6f - 15 - n bytes.
+# alloc(R) is mmap(R + 8) rounded to a page, so the overrun is invisible while
+# it stays inside the buffer's last page. tests/helpers/lkm_gen.py pagecross L
+# K makes R = L + 149 (16 + the names' len+2 + 41): L = 3900, 3920 (K=1, 63
+# bytes over) and 3925 (K=0, 40 over) end R 39, 19 and 14 bytes before the
+# page end, so the overrun crosses it. Where it lands depends on the mmap
+# layout, and the row checks both: under the default top-down layout the
+# mapping above is the struct module buffer (.gnu.linkonce.this_module gets
+# name bytes: lkm_check's struct module rule); under the legacy bottom-up
+# layout (`setarch -L`, run when setarch works here) it is the name-offset
+# table (sym[1..].st_name become name bytes: lkm_check's st_name rule). Red
+# before the fix in both layouts, deterministic for a given layout. On macOS
+# and Windows hosts the allocator differs and the row is a green guard only.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+LKM_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && LKM_LAYOUTS="default legacy"
+for LKM_C in "3900 1" "3920 1" "3925 0"; do
+    python3 "$DIR/helpers/lkm_gen.py" pagecross $LKM_C > "$LKM_DIR/pc.kr"
+    for LKM_L in $LKM_LAYOUTS; do
+        LKM_PFX=""; [ $LKM_L = legacy ] && LKM_PFX="setarch $(uname -m) -L"
+        rm -f "$LKM_DIR/pc.ko"
+        if ! $LKM_PFX $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/pc.kr" -o "$LKM_DIR/pc.ko" > "$LKM_DIR/pc.err" 2>&1; then
+            LKM_WHY="$LKM_WHY [L=${LKM_C% *} $LKM_L: $(grep -m1 "error:" "$LKM_DIR/pc.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/pc.ko" misc+pci 2>&1); then
+            LKM_WHY="$LKM_WHY [L=${LKM_C% *} K=${LKM_C#* } $LKM_L: $(tail -1 <<< "$LKM_O" | cut -c1-140)]"
+        fi
+    done
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_page_cross_x86_64: PASS (3 misc+PCI modules whose .strtab ends near a page boundary, layouts: $LKM_LAYOUTS)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_page_cross_x86_64 ($LKM_WHY)"; fi
+
+# lkm_strtab_min_shapes_x86_64 (#692): the smallest module of every mode --
+# misc device, PCI driver, both -- with and without alloc()/dealloc(), 12
+# builds. Each fixed name needs a size term in lkm_strtab_bytes(), and
+# emit_elf_lkm stops with an internal error when its .strtab outgrows the
+# buffer. All ten names are reserved in every mode, so a single-mode module
+# always has the other modes' terms as slack (15 + n + the unused names); only
+# misc+PCI with alloc+dealloc (n=7, nothing unused) is tight enough to miss a
+# term: without the misc names it is 15 bytes over, without the PCI names 5,
+# without __kmalloc_noprof/kfree 1. The other 11 shapes make sure every mode
+# still builds and checks. Green on the unfixed compiler too (no check,
+# overrun inside the page): lkm_strtab_page_cross_x86_64 is the red row.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_MP in "1 0:misc" "0 1:pci" "1 1:misc+pci"; do
+    for LKM_AD in "0 0" "1 0" "0 1" "1 1"; do
+        python3 "$DIR/helpers/lkm_gen.py" min ${LKM_MP%%:*} $LKM_AD > "$LKM_DIR/ms.kr"
+        rm -f "$LKM_DIR/ms.ko"
+        if ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/ms.kr" -o "$LKM_DIR/ms.ko" > "$LKM_DIR/ms.err" 2>&1; then
+            LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(grep -m1 "error:" "$LKM_DIR/ms.err" | cut -c1-140)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/ms.ko" ${LKM_MP#*:} 2>&1); then
+            LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(tail -1 <<< "$LKM_O" | cut -c1-140)]"
+        fi
+    done
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_min_shapes_x86_64: PASS (12 minimal misc/PCI/both x alloc/dealloc modules build and check)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_min_shapes_x86_64 ($LKM_WHY)"; fi
+
+# lkm_modinfo_long_strings_x86_64 (#692): .modinfo was built in a fixed
+# 1024-byte buffer with no bound; a 4100-character @module_description ran
+# past it into the saved code+data (the mapping above) and the module's .text
+# came out with runs of 'd', exit 0. The buffer is now sized from its
+# key=value parts. Builds: description of 900 (the reference), 4100 and
+# 20000 characters, author and license of 4100. Each .text must equal the
+# reference's and the whole string must reach .modinfo. Red: 4100/20000
+# description .text differs.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_D in "900 description" "4100 description" "20000 description" "4100 author" "4100 license"; do
+    LKM_T="md${LKM_D% *}${LKM_D#* }"
+    python3 "$DIR/helpers/lkm_gen.py" desc $LKM_D > "$LKM_DIR/$LKM_T.kr"
+    $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/$LKM_T.kr" -o "$LKM_DIR/$LKM_T.ko" > "$LKM_DIR/md.err" 2>&1 \
+        || LKM_WHY="$LKM_WHY [$LKM_D: $(grep -m1 "error:" "$LKM_DIR/md.err" | cut -c1-120)]"
+done
+if [ -z "$LKM_WHY" ]; then
+    LKM_WHY=$(python3 - "$LKM_DIR" <<'LKMMDPY' 2>&1
+import struct, sys
+def secs(p):
+    f = open(p, 'rb').read()
+    shoff, = struct.unpack_from('<Q', f, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', f, 0x3a)
+    sh = [struct.unpack_from('<IIQQQQIIQQ', f, shoff + i * shentsize) for i in range(shnum)]
+    so = sh[shstrndx][4]
+    return {f[so + s[0]:f.index(b'\0', so + s[0])].decode(): f[s[4]:s[4] + s[5]] for s in sh}
+base = secs(sys.argv[1] + '/md900description.ko')['.text']
+bad = []
+for d, k in ((900, 'description'), (4100, 'description'), (20000, 'description'), (4100, 'author'), (4100, 'license')):
+    s = secs('%s/md%d%s.ko' % (sys.argv[1], d, k))
+    if s['.text'] != base:
+        bad.append('%s %d: .text differs from the 900-character build (%d runs of dddddddd)' % (k, d, s['.text'].count(b'dddddddd')))
+    if b'\0' + k.encode() + b'=' + b'd' * d + b'\0' not in b'\0' + s['.modinfo']:
+        bad.append('%s %d: .modinfo lacks the whole %s=' % (k, d, k))
+print(' '.join(bad))
+LKMMDPY
+)
+    for LKM_D in 900description 4100description 20000description 4100author 4100license; do
+        LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/md$LKM_D.ko" basic 2>&1) || LKM_WHY="$LKM_WHY [$LKM_D: $(tail -1 <<< "$LKM_O")]"
+    done
+fi
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_modinfo_long_strings_x86_64: PASS (description 900/4100/20000, author 4100, license 4100: same .text, whole strings in .modinfo)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_modinfo_long_strings_x86_64 ($LKM_WHY)"; fi
+
+# lkm_module_name_too_long_refused (#698): struct module.name is char[56]
+# (MODULE_NAME_LEN), so a longer @module_name was cut to 55 bytes in
+# .gnu.linkonce.this_module but written whole to .modinfo name=. Refused now,
+# located at the string; 55 bytes still builds. Red: 56 built, exit 0.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_N in 55 56; do
+    { printf '@module_license("GPL")\n@module_name("%s")\n' "$(printf 'n%.0s' $(seq $LKM_N))"
+      printf '@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n'; } > "$LKM_DIR/nm$LKM_N.kr"
+    rm -f "$LKM_DIR/nm$LKM_N.ko"
+    $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/nm$LKM_N.kr" -o "$LKM_DIR/nm$LKM_N.ko" > "$LKM_DIR/nm.err" 2>&1; LKM_RC=$?
+    if [ $LKM_N = 55 ]; then
+        if [ $LKM_RC != 0 ]; then LKM_WHY="$LKM_WHY [55 bytes: exit $LKM_RC: $(grep -m1 "error:" "$LKM_DIR/nm.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/nm55.ko" basic 2>&1); then LKM_WHY="$LKM_WHY [55 bytes: $(tail -1 <<< "$LKM_O")]"; fi
+    else
+        LKM_WANT="$LKM_DIR/nm56.kr:2:14: error: @module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)"
+        if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nm56.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nm.err"; then
+            LKM_WHY="$LKM_WHY [56 bytes: exit $LKM_RC, want 1, no output and '$LKM_WANT'; got: $(head -1 "$LKM_DIR/nm.err" | cut -c1-160)]"
+        fi
+    fi
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_name_too_long_refused: PASS (55-byte @module_name builds; 56 refused at 2:14, no output)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_name_too_long_refused ($LKM_WHY)"; fi
+
 # The checker must REJECT a plain relocatable object, else it proves nothing.
 TOTAL=$((TOTAL + 1))
 $KRC --arch=x86_64 --emit=obj "$DIR/../examples/hello.kr" -o "$LKM_DIR/plain.o" >/dev/null 2>&1
@@ -44742,6 +44897,31 @@ else
     PEU_OUT=$(PEU_X86_OBJDUMP="$X86_OBJDUMP" python3 "$DIR/helpers/x86_win_rbp_scan.py" "$T10_D/peu_self.asm" 2>&1); PEU_RC=$?
     if [ "$PEU_RC" = 0 ]; then pe_row_ok ir_x86_win_no_rbp_colour "$(tail -1 <<< "$PEU_OUT")"
     else pe_row_bad ir_x86_win_no_rbp_colour "$(head -2 <<< "$PEU_OUT" | tr '\n' '|')$(tail -1 <<< "$PEU_OUT")"; fi
+fi
+# ir_x86_win_rbp_scan_stops_at_code_end: the scanner above ends the last
+# function at the listing's `; uw-code-end` marker. In
+# tests/fixtures/win_rbp_code_end.kr the last function (fib) is SP-fixed and
+# main's string "]]]]]]]]" (0x5d = `pop rbp`) follows the code in the
+# --emit=asm listing; read as code, it is "fib+0x57: writes rbp (pop rbp) in
+# an SP-fixed function that did not push it" (red before 427b3aa7). Control:
+# the same listing without the marker line must still be refused, so the
+# marker is what makes the difference.
+PEU_MISS=$(peu_missing python3); [ -n "$X86_OBJDUMP" ] || PEU_MISS="${PEU_MISS:+$PEU_MISS and }an x86-64 objdump (objdump with i386:x86-64, or x86_64-linux-gnu-objdump)"
+if [ -n "$PEU_MISS" ]; then
+    pe_row_skip ir_x86_win_rbp_scan_stops_at_code_end "needs $PEU_MISS"
+elif ! $T10_KRC --arch=x86_64 --target=windows --emit=asm "$DIR/fixtures/win_rbp_code_end.kr" -o "$T10_D/peu_ce.asm" > "$T10_D/peu_ce.log" 2>&1; then
+    pe_row_bad ir_x86_win_rbp_scan_stops_at_code_end "listing build: $(grep -m1 "error:" "$T10_D/peu_ce.log" | cut -c1-120)"
+else
+    PEU_WHY=""
+    grep -q '^; uw-code-end ' "$T10_D/peu_ce.asm" || PEU_WHY="the listing has no uw-code-end line"
+    PEU_O=$(PEU_X86_OBJDUMP="$X86_OBJDUMP" python3 "$DIR/helpers/x86_win_rbp_scan.py" "$T10_D/peu_ce.asm" --want-sp-fixed=fib 2>&1) \
+        || PEU_WHY="$PEU_WHY scan: $(head -2 <<< "$PEU_O" | tr '\n' '|')"
+    grep -v '^; uw-code-end ' "$T10_D/peu_ce.asm" > "$T10_D/peu_ce_nm.asm"
+    PEU_O2=$(PEU_X86_OBJDUMP="$X86_OBJDUMP" python3 "$DIR/helpers/x86_win_rbp_scan.py" "$T10_D/peu_ce_nm.asm" --want-sp-fixed=fib 2>&1) \
+        && PEU_WHY="$PEU_WHY control: the listing without its marker passed too (the string bytes are no longer read as code: the fixture lost its point)"
+    if [ -z "$PEU_WHY" ]; then pe_row_ok ir_x86_win_rbp_scan_stops_at_code_end "$(tail -1 <<< "$PEU_O"); without the marker: $(head -1 <<< "$PEU_O2" | cut -c1-80)"
+    else pe_row_bad ir_x86_win_rbp_scan_stops_at_code_end "$PEU_WHY"; fi
+    rm -f "$T10_D/peu_ce.asm" "$T10_D/peu_ce_nm.asm"
 fi
 # Option C, x86_64 IR (#143 A19c; ruling Q12, spec 2.5.2): in
 # tests/fixtures/win_rbp_colour.kr `hp` and `outer` keep six values live

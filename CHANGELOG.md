@@ -365,6 +365,24 @@ the six are kernel32 imports.
 
 ### Fixed
 
+**`--emit=lkm`: two heap overflows in the .ko writer (#692).** The `.strtab` buffer was sized for
+`init_module`, `cleanup_module` and `__this_module` only, while a misc-device module also writes
+`_lkm_miscdev` / `_lkm_fops` / `_lkm_name_str`, a PCI module `_lkm_pci_drv` / `_lkm_pci_name`, and a module
+calling `alloc()` / `dealloc()` `__kmalloc_noprof` / `kfree` (up to 87 bytes past the reservation's slack). The
+`.modinfo` buffer was a fixed 1024 bytes for user strings of any length: a 4100-character
+`@module_description` wrote into the module's `.text`, exit 0. On Linux each buffer is its own page-rounded
+mapping, so an overrun inside the last page changed nothing; one that crossed it rewrote the neighbouring
+buffer: the struct module in `.gnu.linkonce.this_module` (or, under the bottom-up mmap layout, the symbol
+name offsets) and the saved code. Both buffers are now sized from what is written into them, every name and
+key=value included, and the writer stops with an internal error if either is ever outgrown. Output is
+byte-identical for every module that did not overflow. The vermagic scratch buffer also gets room for its
+36-byte suffix. The strtab sizing for the misc and PCI names and the `x86_win_rbp_scan.py` fix below are
+the user's (kr-fatpar 427b3aa7).
+
+**`@module_name` longer than 55 bytes is refused (#698).** `struct module.name` is `char[56]`, so the
+name was cut to 55 bytes there but written whole to `.modinfo` `name=`. It is now an error located at the
+string.
+
 **macOS `time_ns()` passes gettimeofday's third argument (#618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
 *mach_absolute_time)` and XNU writes the third pointer when it is non-NULL. Every macOS `time_ns()` -- IR and
 `--legacy`, x86_64 and arm64, so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding whatever the
@@ -424,6 +442,21 @@ fingerprints and shape-checks the `src/` line citations of the other docs and of
 wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
 
 ### Tests / infrastructure
+
+**LKM rows for #692 / #698 and a stricter `lkm_check.py`.** `tests/helpers/lkm_check.py` now requires
+`.gnu.linkonce.this_module` to be zero except `name[56]`, that name to equal `.modinfo` `name=`, and every
+`st_name` to index a NUL-terminated name inside `.strtab`; the asm callee-saved LKM row and the new
+`lkm_structure_more_sources` (lkm_kmalloc_test, pci_driver_smoke, s1_lkm_naked_hook) run it too. New rows:
+`lkm_strtab_page_cross_x86_64` (three misc+PCI modules whose `.strtab` ends near a page boundary, under the
+default and the `setarch -L` layouts; red before), `lkm_strtab_min_shapes_x86_64` (the 12 smallest
+misc/PCI/both x alloc/dealloc modules), `lkm_modinfo_long_strings_x86_64` (4100/20000-character description,
+4100 author and license: same `.text`, whole strings in `.modinfo`; red before) and
+`lkm_module_name_too_long_refused` (red before). Sources from `tests/helpers/lkm_gen.py`.
+
+**`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
+end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings
+after it: `]` (0x5d) read as `pop rbp`. Row `ir_x86_win_rbp_scan_stops_at_code_end`
+(tests/fixtures/win_rbp_code_end.kr; red before) with a no-marker control. Six new rows (5658 tests with #661's).
 
 **CI bootstraps from v2.13.0, and checks the download's sha256 (#661).** `make check`'s cap_headroom step was red
 on main: the pinned v2.11.0 compiler, whose token cap is 524,288, saw 517,186 tokens of build/krc.kr (98.6 %, over

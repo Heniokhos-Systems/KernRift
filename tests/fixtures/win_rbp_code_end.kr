@@ -1,0 +1,14 @@
+// x86_win_rbp_scan.py and the listing's `; uw-code-end` (#692 bundle, from
+// 427b3aa7): the last function, fib, is SP-fixed (no `mov rbp, rsp`, no
+// `push rbp`), and main's string literal is eight ']' -- 0x5d, `pop rbp` --
+// placed after the code in an --emit=asm listing. A scanner that runs the
+// last function to the end of the listing's bytes disassembles the string
+// and reports fib writing rbp. Row ir_x86_win_rbp_scan_stops_at_code_end.
+fn main() {
+    println("]]]]]]]]")
+    exit(fib(10) & 1)
+}
+fn fib(uint64 n) -> uint64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}

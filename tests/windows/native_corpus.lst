@@ -65,6 +65,7 @@ emit_reject_winBANANA
 image_emit_last_wins
 ir_x86_win_no_rbp_colour
 ir_x86_win_rbp_colour_when_sp_fixed
+ir_x86_win_rbp_scan_stops_at_code_end
 ir_x86_win_sp_neutral_selftest
 krc_env_windows_guard
 krc_self_builds_for_windows
