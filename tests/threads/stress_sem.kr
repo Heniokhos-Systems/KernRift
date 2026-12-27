@@ -53,13 +53,15 @@ fn lockstep(u64 r) {
 }
 
 // The racy part every row protects: a plain read-modify-write with a pause
-// inside it, so an unprotected run loses updates. #635: MID_YIELD is 0 here
-// and in the stress row; the row's control turns the `// NOLOCK:` line in
-// main into code, which sets it to 1, so the control (and only the control)
-// yields between the read and the write on MID_N evenly spaced calls: a
-// thread switched out mid-update loses the update even when the scheduler
-// puts every thread on one CPU. The locked program never yields there.
-static u64 MID_YIELD = 0
+// inside it, so an unprotected run loses updates. #635: MID_YIELD = 1, here
+// and in the row's _nolock_control alike (the control is this program minus
+// its LOCK lines): on MID_N evenly spaced calls bump yields between the read
+// and the write, so a thread switched out mid-update loses the update in the
+// control even when the scheduler puts every thread on one CPU. Here the lock
+// is held across the yield; a sleeping lock gives the CPU to a thread that
+// can run, which cost about 3 s of a 60 s bound on 2 CPUs with 6 busy loops.
+// (stress_spin.kr cannot do this: a spin lock's waiters burn the holder's CPU.)
+static u64 MID_YIELD = 1
 static u64 MID_N = 1
 static u64[8] nbump
 
@@ -120,7 +122,6 @@ fn main() {
     N = arg_n()
     MID_N = T * N / 64
     if MID_N == 0 { MID_N = 1 }
-    // NOLOCK: MID_YIELD = 1
     R = 256
     if N < R { R = N }
     P = 1

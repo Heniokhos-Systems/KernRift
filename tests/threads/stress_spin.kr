@@ -58,7 +58,11 @@ fn lockstep(u64 r) {
 // main into code, which sets it to 1, so the control (and only the control)
 // yields between the read and the write on MID_N evenly spaced calls: a
 // thread switched out mid-update loses the update even when the scheduler
-// puts every thread on one CPU. The locked program never yields there.
+// puts every thread on one CPU. The locked program never yields there:
+// unlike stress_mutex/sem/cond (MID_YIELD = 1 in the program itself), a
+// holder that yields while the other threads spin for the ticket lock gives
+// its CPU to a spinner, and on 2 CPUs with 6 busy loops the program then went
+// past the row's 60 s bound in 5 runs of 5. So here the yield is control-only.
 static u64 MID_YIELD = 0
 static u64 MID_N = 1
 static u64[8] nbump

@@ -3,6 +3,13 @@
 // under qemu). Exit 42 = correct. The row's _nolock_control deletes every line
 // tagged `// LOCK`, turns each `// NOLOCK: <code>` line into <code>, and requires the result to be wrong (exit != 42, or a
 // bounded timeout): that is what shows the primitive is what made it right.
+// Here the row wants a code, not the bound. A lost item leaves a consumer
+// waiting for good, and the producers then wait in lockstep for it, so the
+// control's lock-less wait gives up: after 2^24 spins in which no item was made
+// or taken, with more made than taken and the count still 0, it exits 7 (an
+// item was lost). A lost update so shows as exit 7 (or 1/2), not as a hang.
+// The wait takes no mutex: with the LOCK lines gone a consumer that took mx in
+// its wait kept it after its last item, and the other blocked on it.
 import "../../std/sync.kr"
 import "../../std/args.kr"
 
@@ -51,13 +58,15 @@ fn lockstep(u64 r) {
 }
 
 // The racy part every row protects: a plain read-modify-write with a pause
-// inside it, so an unprotected run loses updates. #635: MID_YIELD is 0 here
-// and in the stress row; the row's control turns the `// NOLOCK:` line in
-// main into code, which sets it to 1, so the control (and only the control)
-// yields between the read and the write on MID_N evenly spaced calls: a
-// thread switched out mid-update loses the update even when the scheduler
-// puts every thread on one CPU. The locked program never yields there.
-static u64 MID_YIELD = 0
+// inside it, so an unprotected run loses updates. #635: MID_YIELD = 1, here
+// and in the row's _nolock_control alike (the control is this program minus
+// its LOCK lines): on MID_N evenly spaced calls bump yields between the read
+// and the write, so a thread switched out mid-update loses the update in the
+// control even when the scheduler puts every thread on one CPU. Here the lock
+// is held across the yield; a sleeping lock gives the CPU to a thread that
+// can run, which cost about 3 s of a 60 s bound on 2 CPUs with 6 busy loops.
+// (stress_spin.kr cannot do this: a spin lock's waiters burn the holder's CPU.)
+static u64 MID_YIELD = 1
 static u64 MID_N = 1
 static u64[8] nbump
 
@@ -90,6 +99,10 @@ static u64[1] mx
 static u64[1] cv
 static u64[8] avail
 static u64[8] taken
+// made / got: items made and taken, counted with atomics (the item count
+// itself is the plain, racy one). Only the control's wait reads them.
+static u64[8] made
+static u64[8] got
 
 fn body(u64 id) -> u64 {
     u64 i = 0
@@ -104,12 +117,15 @@ fn body(u64 id) -> u64 {
             }
             mutex_lock(mx)                    // LOCK
             bump(avail)
+            atomic_add(made, 1)
             cond_signal(cv)                   // LOCK
             mutex_unlock(mx)                  // LOCK
             i = i + 1
         }
         return 0
     }
+    u64 seen = 0
+    u64 spins = 0
     while i < N {
         if r < R {
             if i == r * P {
@@ -120,11 +136,13 @@ fn body(u64 id) -> u64 {
         mutex_lock(mx)                        // LOCK
         while load64(avail) == 0 {
             cond_wait(cv, mx)                 // LOCK
-            // NOLOCK: mutex_unlock(mx)
+            // NOLOCK: if atomic_load(made) + atomic_load(got) != seen { seen = atomic_load(made) + atomic_load(got); spins = 0 }
+            // NOLOCK: spins = spins + 1
+            // NOLOCK: if spins > 16777216 { if atomic_load(made) > atomic_load(got) { exit(7) } }
             // NOLOCK: spin_relax()
-            // NOLOCK: mutex_lock(mx)
         }
         store64(avail, load64(avail) - 1)
+        atomic_add(got, 1)
         bump(taken)
         mutex_unlock(mx)                      // LOCK
         i = i + 1
@@ -136,7 +154,6 @@ fn main() {
     N = arg_n()
     MID_N = T * N / 64
     if MID_N == 0 { MID_N = 1 }
-    // NOLOCK: MID_YIELD = 1
     R = 256
     if N < R { R = N }
     P = 1
@@ -148,5 +165,7 @@ fn main() {
     run_threads(fn_addr("body"))
     if load64(taken) != 2 * N { exit(1) }
     if load64(avail) != 0 { exit(2) }
+    // exit 7 (the _nolock_control only): a consumer's wait saw no item made or
+    // taken in 2^24 spins, the count 0 and more made than taken -- an item was lost.
     exit(42)
 }

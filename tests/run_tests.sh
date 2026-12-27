@@ -46085,23 +46085,40 @@ THPY
 }
 th_pass() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
 th_fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; }
+# th_ctl_src SRC: a stress program's _nolock_control source on stdout -- every `// LOCK` line deleted, every
+# `// NOLOCK: <code>` line turned into <code>. The one transformation: the Linux and Wine control rows and
+# threads_stress_mid_yield_control_only all use it.
+# th_lucky PROG RC: true when a control run did not show the race -- exit 42, or for cond also the bound (124),
+# since stress_cond's control exits 7 on a lost item and a bare hang shows nothing the program detected.
+th_lucky() { [ "$2" = 42 ] || { [ "$1" = cond ] && [ "$2" = 124 ]; }; }
+th_ctl_src() { sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$1"; }
 
-# threads_stress_mid_yield_control_only (#635), on every host: stress_spin/mutex/sem/cond yield between bump's read and
-# write only when MID_YIELD != 0. The program as built (the stress rows, Linux and Wine) declares it 0 and never
-# assigns it; the one `// NOLOCK: MID_YIELD = 1` line, which the _nolock_control rows (and the Wine control row) turn
-# into code with the same sed, sets it in the control alone. So every control loses updates wherever the scheduler
-# puts its threads, and the locked programs keep their fast path.
+# threads_stress_mid_yield_control_only (#635), on every host: bump in stress_spin/mutex/sem/cond yields between its
+# read and write only when MID_YIELD != 0, and every control comes from th_ctl_src.
+# - mutex, sem, cond: MID_YIELD = 1 in the program itself and no NOLOCK line touches it, so each control is exactly
+#   the program minus its LOCK lines and the stress row runs the very workload the control shows to be racy.
+# - spin: MID_YIELD = 0 in the program, and only the one `// NOLOCK: MID_YIELD = 1` line sets it, in the control
+#   alone. A ticket-lock holder that yields gives its CPU to a spinner: on 2 CPUs with 6 busy loops the program then
+#   went past the 60 s bound in 5 runs of 5, so the spin row keeps its fast path.
 TOTAL=$((TOTAL + 1)); TMY_WHY=""
 for TMY_P in spin mutex sem cond; do
     TMY_F="$DIR/threads/stress_$TMY_P.kr"
-    [ "$(grep -c '^static u64 MID_YIELD = 0$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'static u64 MID_YIELD = 0';"
     TMY_A=$(grep -v '^[[:space:]]*//' "$TMY_F" | grep -cE 'MID_YIELD[[:space:]]*=[^=]')
     [ "$TMY_A" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: $TMY_A code lines write MID_YIELD (want only its declaration);"
-    [ "$(grep -c '^[[:space:]]*// NOLOCK: MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one '// NOLOCK: MID_YIELD = 1' line;"
-    TMY_C=$(sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$TMY_F" | grep -cE '^[[:space:]]+MID_YIELD = 1$')
-    [ "$TMY_C" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: the control's sed gives $TMY_C 'MID_YIELD = 1' lines (want 1);"
+    [ "$(grep -c '^    if MID_YIELD != 0 {$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'if MID_YIELD != 0 {' in bump;"
+    TMY_N=$(grep -c '^[[:space:]]*// NOLOCK: .*MID_YIELD' "$TMY_F")
+    TMY_C=$(th_ctl_src "$TMY_F" | grep -cE '^[[:space:]]+MID_YIELD = 1$')
+    if [ $TMY_P = spin ]; then
+        [ "$(grep -c '^static u64 MID_YIELD = 0$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY spin: not exactly one 'static u64 MID_YIELD = 0';"
+        [ "$TMY_N" = 1 ] && [ "$(grep -c '^[[:space:]]*// NOLOCK: MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY spin: not exactly one NOLOCK line on MID_YIELD, '// NOLOCK: MID_YIELD = 1';"
+        [ "$TMY_C" = 1 ] || TMY_WHY="$TMY_WHY spin: th_ctl_src gives $TMY_C 'MID_YIELD = 1' lines (want 1);"
+    else
+        [ "$(grep -c '^static u64 MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'static u64 MID_YIELD = 1' (the yield must be on in the program);"
+        [ "$TMY_N" = 0 ] || TMY_WHY="$TMY_WHY $TMY_P: $TMY_N NOLOCK lines touch MID_YIELD (the control must be the program minus LOCK);"
+        [ "$TMY_C" = 0 ] || TMY_WHY="$TMY_WHY $TMY_P: th_ctl_src gives $TMY_C 'MID_YIELD = 1' code lines (want 0);"
+    fi
 done
-if [ -z "$TMY_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_stress_mid_yield_control_only: PASS (spin, mutex, sem, cond: MID_YIELD = 0 in the built program, set to 1 only by the control's NOLOCK line)"
+if [ -z "$TMY_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_stress_mid_yield_control_only: PASS (mutex, sem, cond: MID_YIELD = 1 in the program and no NOLOCK line touches it; spin: MID_YIELD = 0, set to 1 only by the control's NOLOCK line, because a ticket-lock holder that yields went past the 60 s bound under confined load)"
 else FAIL=$((FAIL + 1)); echo "FAIL: threads_stress_mid_yield_control_only ($TMY_WHY)"; fi
 for TH_A in x86_64 arm64; do
     TH_QEMU=0; [ $TH_A = arm64 ] && [ $TH_NATIVE_A64 = 0 ] && TH_QEMU=1
@@ -46132,17 +46149,20 @@ for TH_A in x86_64 arm64; do
         fi
         TH_R=threads_${TH_P}_nolock_control_$TH_A; TOTAL=$((TOTAL + 1))
         if or_runner $TH_A "$TH_R"; then
-            sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
+            th_ctl_src "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
             TH_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$TH_P.kr")
             if [ "$TH_CN" -lt 1 ]; then th_fail $TH_R "stress_$TH_P.kr has no '// LOCK' lines -- the control would be the program itself"
             elif th_build $TH_A "$DIR/threads/.ctl_$TH_P.$$.kr" $TH_D/c_$TH_P; then
                 # A race is probabilistic: up to 5 runs, and one wrong result
                 # (or no progress) is enough; 5 lucky runs in a row FAIL the row.
+                # cond wants a code: its control exits 7 on a lost item, so the
+                # bound (124) counts as a lucky run there.
                 TH_K=0; TH_RC=42
-                while [ $TH_K -lt 5 ] && [ "$TH_RC" = 42 ]; do
+                while [ $TH_K -lt 5 ] && th_lucky $TH_P "$TH_RC"; do
                     TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N); TH_K=$((TH_K + 1))
                 done
-                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result or no progress)"
+                if ! th_lucky $TH_P "$TH_RC"; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result$([ $TH_P = cond ] || printf ' or no progress'))"
+                elif [ $TH_P = cond ]; then th_fail $TH_R "the program without its synchronisation gave 42 or only the bound (last exit $TH_RC) in 5 runs out of 5 -- want exit 7 (a lost item) or another wrong result"
                 else th_fail $TH_R "the program without its synchronisation exited 42 in 5 runs out of 5 -- the stress row cannot tell the primitive from none"; fi
             else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
             rm -f "$DIR/threads/.ctl_$TH_P.$$.kr"
@@ -47492,14 +47512,16 @@ else
     for PL_P in spin mutex cond sem barrier once; do
         PL_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$PL_P.kr")
         if [ "$PL_CN" -lt 1 ]; then PL_W="$PL_W stress_$PL_P.kr has no '// LOCK' lines;"; continue; fi
-        sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
+        th_ctl_src "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
         PL_N=20000; [ $PL_P = once ] && PL_N=5000
         PL_K=0; PL_RC=42
-        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do
+        # cond wants a code (exit 7 = a lost item): the bound counts as a lucky run there.
+        while [ $PL_K -lt 5 ] && th_lucky $PL_P "$PL_RC"; do
             pl_exec "$PL_D/nl" "stress_$PL_P" 20 $PL_N || { PL_W="$PL_W the $PL_P control does not build: $(pl_berr);"; break; }
             PL_K=$((PL_K + 1))
         done
         if [ "$PL_RC" = build ]; then :
+        elif [ "$PL_RC" = 124 ] && [ $PL_P = cond ]; then PL_W="$PL_W cond without its $PL_CN lock lines gave 42 or only the bound in 5 runs of 5 (want status 7, a lost item, or another wrong result);"
         elif [ "$PL_RC" != 42 ]; then PL_T="$PL_T $PL_P: status $PL_RC on run $PL_K;"
         else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5;"; fi
     done
