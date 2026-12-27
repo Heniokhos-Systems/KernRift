@@ -3947,6 +3947,17 @@ fn parse_module() -> uint64 {
                         module_info_set_description(captured_start, captured_len)
                     }
                     if is_module_name != 0 {
+                        // #698: struct module.name is char[56] (the kernel's
+                        // MODULE_NAME_LEN), so .gnu.linkonce.this_module held
+                        // the first 55 bytes while .modinfo name= held all of
+                        // them -- a module whose two names disagree.
+                        // Counts source bytes, which are the bytes written until #701 decodes the escapes.
+                        if captured_len > 55 {
+                            if ann_err_begin(str_tok) != 0 {
+                                ann_err_str("@module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)")
+                                ann_err_end()
+                            }
+                        }
                         module_info_set_name(captured_start, captured_len)
                     }
                     if is_module_register_misc_device != 0 {

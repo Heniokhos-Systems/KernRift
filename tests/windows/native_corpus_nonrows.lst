@@ -69,6 +69,7 @@ win_import_fnaddr
 win_import_prefix
 win_import_unguarded
 win_legacy_out
+win_rbp_code_end
 win_rbp_colour
 win_sp_sites
 win_syscall_raw

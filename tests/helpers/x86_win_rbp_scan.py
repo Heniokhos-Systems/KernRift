@@ -27,8 +27,10 @@ a folded legacy function calls without per-call areas).
 
 The byte column must be gap-free (every line starts where the previous one
 ended); a gap is reported, because it means the printer dropped bytes. A
-function's bytes run to the next label; the last function's to the end of its
-epilogue (strings and statics follow it in the listing). Prints one line per
+function's bytes run to the next label; the last function's to the listing's
+`; uw-code-end <hex>` marker (strings and statics follow it in an --emit=asm
+listing, and a string byte such as 0x5d, `pop rbp`, must not be read as code),
+else to the end of the bytes. Prints one line per
 offending function and a summary; exit 0 when every function conforms.
 """
 import os

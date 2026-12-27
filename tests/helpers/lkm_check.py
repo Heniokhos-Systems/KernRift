@@ -5,6 +5,8 @@ which is exactly how the ESP32 disasm checks lost coverage."""
 import sys, struct
 
 path, mode = sys.argv[1], sys.argv[2]
+# MODE is basic, misc, pci, or misc+pci (both struct families checked).
+modes = set(mode.split('+'))
 f = open(path, 'rb').read()
 
 def die(msg):
@@ -52,11 +54,21 @@ if b'license=' not in modinfo:
 symtab = sections['.symtab']
 strtab = sh(symtab['link'])
 syms = {}
+# #692: every st_name must index a NUL-terminated name inside .strtab. An
+# overrun of the emitter's .strtab buffer that lands on its name-offset table
+# (bottom-up mmap layout, `setarch -L`) shows up here as st_name values made
+# of name bytes, far past the section's end.
+strtab_bytes = f[strtab['off']:strtab['off'] + strtab['size']]
 for i in range(symtab['size'] // 24):
     o = symtab['off'] + i * 24
     st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', f, o)
-    base = strtab['off'] + st_name
-    nm = f[base:f.index(b'\0', base)].decode()
+    if st_name >= strtab['size']:
+        die("symbol %d: st_name %d (0x%x) is past the end of .strtab (%d bytes)"
+            % (i, st_name, st_name, strtab['size']))
+    end = strtab_bytes.find(b'\0', st_name)
+    if end < 0:
+        die("symbol %d: name at .strtab+%d has no NUL inside .strtab" % (i, st_name))
+    nm = strtab_bytes[st_name:end].decode('latin-1')
     if nm:
         syms[nm] = dict(size=st_size, bind=(st_info >> 4), shndx=st_shndx)
 
@@ -66,7 +78,29 @@ for req in ('init_module', 'cleanup_module', '__this_module'):
     if syms[req]['bind'] != 1:
         die("%s must be GLOBAL (bind=1), got bind=%d" % (req, syms[req]['bind']))
 
-if mode == 'misc':
+# #692: .gnu.linkonce.this_module is struct module, which the compiler
+# leaves zero except name[56] at offset 24 (init/exit are filled by
+# .rela.gnu.linkonce.this_module, not by bytes). name must equal .modinfo's
+# name=. An overrun of the .strtab buffer that lands on this struct's buffer
+# (the default top-down mmap layout) shows up here as nonzero bytes.
+tm = sections['.gnu.linkonce.this_module']
+tmb = f[tm['off']:tm['off'] + tm['size']]
+if len(tmb) != 1280:
+    die(".gnu.linkonce.this_module is %d bytes, struct module is 1280" % len(tmb))
+stray = [k for k in range(len(tmb)) if tmb[k] and not (24 <= k < 24 + 56)]
+if stray:
+    die(".gnu.linkonce.this_module has %d nonzero bytes outside name[56] (first at +%d: %r)"
+        % (len(stray), stray[0], bytes(tmb[stray[0]:stray[0] + 16])))
+if 0 not in tmb[24:24 + 56]:
+    die("struct module name[56] has no NUL")
+tm_name = tmb[24:24 + 56].split(b'\0')[0]
+mi_names = [e[5:] for e in modinfo.split(b'\0') if e.startswith(b'name=')]
+if len(mi_names) != 1:
+    die(".modinfo has %d name= entries, want 1" % len(mi_names))
+if mi_names[0] != tm_name:
+    die("struct module name %r differs from .modinfo name=%r" % (tm_name, mi_names[0]))
+
+if 'misc' in modes:
     # Kernel ABI struct sizes. struct file_operations is 272 bytes; note that
     # codegen.kr ALSO uses 272 as the struct-table entry stride for an unrelated
     # reason, so this assertion is what stops those two being conflated.
@@ -86,7 +120,7 @@ if mode == 'misc':
         if syms[ext]['shndx'] != 0:
             die("%s must be UNDEFINED (resolved by the kernel at load)" % ext)
 
-if mode == 'pci':
+if 'pci' in modes:
     # struct pci_driver is 288 bytes on kernel 7.0 x86_64 -- BTF,
     # /sys/kernel/btf/vmlinux: STRUCT 'pci_driver' size=288. It was 280 on 6.17,
     # and the examples were ported to 7.0's layout in 6368c04 while this pin
