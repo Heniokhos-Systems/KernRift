@@ -27,6 +27,10 @@
 // worker stalled >= 20 ms inside that two-instruction window, all 4 of them
 // escaping for main to see hold == 0, and the helper still inside its 500 ms.
 // Rare, not impossible: the green rows never accept 51 or 52.
+// The mutant (no joins) has its own residual case: main stalled >= 500 ms
+// after shutdown returned and before it read hold, so the helper had set hold
+// and main took the 42 path. Like 52 that is inconclusive, not a pass: the
+// mutant row reruns on 42 and on 52 (at most 5 runs) and passes only on 51.
 //
 // Exit codes (none is the low byte of a common NTSTATUS -- 5 access violation,
 // 3 breakpoint, 0x1D, 0x94, 0xFD -- nor Wine's launch statuses 1 and 53):

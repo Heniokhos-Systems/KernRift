@@ -47570,11 +47570,16 @@ if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_
     if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
     elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
     else
-        PL_K=0; PL_RC=52
-        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 52 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 gate || break; PL_K=$((PL_K + 1)); done
+        # 52 and 42 are both inconclusive for the mutant: main stalled >= 500 ms, inside shutdown (52) or between
+        # shutdown's return and its read of hold (42, the helper had set it). Up to 5 runs; pass on the first 51.
+        PL_K=0; PL_RC=52; PL_IN=""
+        while [ $PL_K -lt 5 ] && { [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; }; do
+            pl_exec "$PL_D/m_nojoin" pool_cycles 60 gate || break; PL_K=$((PL_K + 1))
+            case $PL_RC in 52|42) PL_IN="$PL_IN $PL_RC" ;; esac
+        done
         if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
-        elif [ "$PL_RC" = 51 ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: status 51 on run $PL_K (returned while its workers were held; $((PL_K - 1)) inconclusive before)"
-        elif [ "$PL_RC" = 52 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive (status 52, main stalled >= 500 ms) in 5 runs of 5"
+        elif [ "$PL_RC" = 51 ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: status 51 on run $PL_K (returned while its workers were held; $((PL_K - 1)) inconclusive before${PL_IN:+:$PL_IN})"
+        elif [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive in 5 runs of 5 (statuses$PL_IN; 52 = main stalled >= 500 ms inside shutdown, 42 = main stalled after it, so the helper had set hold) -- never status 51"
         else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: $(pl_why), want status 51 (a crash or any other status is not detection)"; fi
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
