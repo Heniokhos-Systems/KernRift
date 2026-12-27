@@ -1,0 +1,16 @@
+// #670: float.kr's sites, each next to a recursive twin. IR back ends only (#688).
+fn show(u64 x) -> u64 { return x }
+fn showr(u64 x, u64 d) -> u64 { if d > 0 { return showr(x, d - 1) } return x }
+fn plus(u64 x) -> u64 { return x + 1 }
+fn plusr(u64 x, u64 d) -> u64 { if d > 0 { return plusr(x, d - 1) } return x + 1 }
+fn idt<T>(T x) -> u64 { return x }
+fn idtr<T>(T x, u64 d) -> u64 { if d > 0 { return idtr(x, d - 1) } return x }
+fn main() {
+    f64 h = 2.5
+    f32 g = 2.5f
+    print(show(h)) print(" ") print(showr(h, 1)) println("")
+    print(plus(h)) print(" ") print(plusr(h, 1)) println("")
+    print(show(g)) print(" ") print(showr(g, 1)) println("")
+    print(idt(h)) print(" ") print(idtr(h, 1)) println("")
+    exit(0)
+}

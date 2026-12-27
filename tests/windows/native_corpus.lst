@@ -63,6 +63,8 @@ emit_accept_windows
 emit_lkm_target_windows_refused
 emit_reject_winBANANA
 image_emit_last_wins
+inliner_frame_sp_fixed_win_legacy
+inliner_param_signedness_windows_wine
 ir_x86_win_no_rbp_colour
 ir_x86_win_rbp_colour_when_sp_fixed
 ir_x86_win_sp_neutral_selftest

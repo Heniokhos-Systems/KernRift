@@ -1294,6 +1294,20 @@ fn gen_expr_a64_node(uint64 node) {
         return
     }
 
+    // IntCoerce (58): the inliner's wrapper where a call would have converted
+    // (#670). Nothing narrows on this 64-bit target; the signedness lives in
+    // data2 (legacy_node_is_signed). A float child becomes its raw bits in x0,
+    // as a float passed to an integer parameter of an @export function does.
+    if kind == 58 {
+        uint32 ic_c_a = ast_child(node)
+        uint64 wic_c_a = ic_c_a
+        gen_expr_a64(wic_c_a)
+        emit_a64_float_bits_to_x0(expr_is_float_a64)
+        expr_is_float_a64 = 0
+        expr_is_struct_a64 = 0xFFFFFFFF
+        return
+    }
+
     // PtrLoadExpr (56): `*(addr as TYPE)` in expression position — the read
     // half of `*(addr as TYPE) OP= val`. Same load as the kind-41 statement,
     // minus the destination binding.

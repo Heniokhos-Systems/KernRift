@@ -1,0 +1,15 @@
+// #670/#690: a struct variable passed to an integer parameter of an inlined call is not
+// wrapped on a 64-bit target: `a == b` compares the first eightbyte, as the call does
+// (64-bit targets; want "10"; tests/fixtures/errno32/inline_struct.kr is the 32-bit twin).
+struct S { uint64 a }
+fn same(uint64 a, uint64 b) -> uint64 { return a == b }
+fn sames(int64 a, int64 b) -> uint64 { return a == b }
+fn main() {
+    S p  p.a = 1
+    S q  q.a = 1
+    print(same(p, q))
+    q.a = 2
+    print(sames(p, q))
+    println("")
+    exit(0)
+}

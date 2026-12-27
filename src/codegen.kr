@@ -2058,6 +2058,9 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
     if ast_node == 0 { return 0 }
     uint32 nk = ast_kind(ast_node)
     uint64 wnk = nk
+    // IntCoerce (58, #670): the inliner's wrapper carries the declared type's
+    // signedness in data2.
+    if wnk == 58 { return ast_data2(ast_node) }
     // Ident: look up declared type — int8/16/32/64 (lexer kinds 84..87) signed.
     if wnk == 32 {
         uint32 ntok = ast_data1(ast_node)
@@ -2259,8 +2262,9 @@ fn expr_may_clobber_temps(uint64 node) -> uint64 {
         return expr_may_clobber_temps(rhs)
     }
     // Single-operand transparent kinds: UnaryOp, FieldAccess, Index,
-    // PtrLoadExpr, ForEndHoist all carry their only sub-expression in `child`.
-    if k == 34 || k == 36 || k == 37 || k == 56 || k == 57 {
+    // PtrLoadExpr, ForEndHoist and IntCoerce all carry their only
+    // sub-expression in `child` (IntCoerce adds at most a register move).
+    if k == 34 || k == 36 || k == 37 || k == 56 || k == 57 || k == 58 {
         uint32 c32 = ast_child(node)
         uint64 c = c32
         return expr_may_clobber_temps(c)
@@ -5783,7 +5787,7 @@ fn cg_win_ps_node(uint64 node) {
     if kind >= 10 && kind <= 20 { known = 1 }
     if kind >= 30 && kind <= 42 { known = 1 }
     if kind == 44 || kind == 46 || kind == 47 || kind == 48 || kind == 49 { known = 1 }
-    if kind >= 51 && kind <= 57 { known = 1 }
+    if kind >= 51 && kind <= 58 { known = 1 }      // 58 IntCoerce: child only (#670)
     if known == 0 { cg_win_ps_moving = 1  return }     // asm (43), f-string (50), anything new
     if kind == 35 { cg_win_ps_call(node) }
     // children, then the node-index fields (the dce_scan_node layout)
@@ -6469,6 +6473,32 @@ fn gen_expr_node(uint64 node) {
         uint32 feh_c = ast_child(node)
         uint64 wfeh_c = feh_c
         gen_expr(wfeh_c)
+        return
+    }
+
+    // IntCoerce (58): the inliner's wrapper where a call would have converted
+    // (#670). On this 64-bit target nothing narrows; the signedness lives in
+    // data2 and is read by legacy_node_is_signed. A float child becomes its
+    // bits in rax, as a float passed to an integer parameter of an @export
+    // function does: expr_is_float 1 = f64 in xmm0, 2 = f32 in xmm0.
+    if kind == 58 {
+        uint32 ic_c = ast_child(node)
+        uint64 wic_c = ic_c
+        gen_expr(wic_c)
+        if expr_is_float == 1 {
+            // movq rax, xmm0: 66 48 0F 7E C0
+            emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F)
+            emit_byte(0x7E); emit_byte(0xC0)
+            rax_invalidate()
+        }
+        if expr_is_float == 2 {
+            // movd eax, xmm0: 66 0F 7E C0 (zero-extends into rax)
+            emit_byte(0x66); emit_byte(0x0F)
+            emit_byte(0x7E); emit_byte(0xC0)
+            rax_invalidate()
+        }
+        expr_is_float = 0
+        expr_is_struct = 0xFFFFFFFF
         return
     }
 

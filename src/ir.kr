@@ -4388,18 +4388,23 @@ fn ir_lower_expr(uint64 node) -> uint64 {
     // IntCoerce (58): the conversion a call would have made where the inliner
     // put an argument, a body local or a result. The COPY narrows, or fills the
     // high half from the value's sign or widening rule (ir_legalize_i64); a
-    // float becomes its bits, as in a call. A value that already has the type
-    // keeps its vreg: the rotation matcher wants to see both uses of `x`.
+    // float becomes its bits, as in a call. On a 64-bit target nothing narrows
+    // or widens (#210) and only the signedness changes (#670). A value that
+    // already has the type keeps its vreg: the rotation matcher wants to see
+    // both uses of `x`. "The type" includes the plain integer kind: a call's
+    // result carries no bool/char print hint, so neither does the wrapper
+    // (#683) -- a bool or char value gets a fresh vreg with fkind left INT.
     if kind == 58 {
         uint64 cw = ast_data1(node)
         uint64 cs = ast_data2(node)
         uint64 v = ir_lower_expr(ast_child(node))
         uint64 vfk = ir_vreg_fkind_get(v)
-        uint64 vfl = ir_fkind_is_float(vfk)
-        if vfl == 0 && ir_vreg_i64_get(v) == cw && ir_vreg_signed_get(v) == cs && ir_vreg_wide_get(v) == 0 { return v }
+        if vfk == FKIND_INT && ir_vreg_signed_get(v) == cs {
+            if target_word_size() != 4 { return v }
+            if ir_vreg_i64_get(v) == cw && ir_vreg_wide_get(v) == 0 { return v }
+        }
         uint64 dest = ir_new_vreg()
         ir_emit(IR_COPY, dest, v, 0, 0, ir_current_bb)
-        if vfl == 0 { ir_vreg_fkind_set(dest, vfk) }      // bool/char: how print formats it
         if cw != 0 { ir_vreg_i64_set(dest, 1) }
         if cs != 0 { ir_vreg_signed_set(dest, 1) }
         return dest

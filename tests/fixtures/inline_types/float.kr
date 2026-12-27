@@ -1,0 +1,14 @@
+// #670: a float passed to an integer or type parameter of an inlined call becomes its
+// bits, as through the call. Inlined sites only, so every back end runs it (the
+// --legacy call of a float into an integer parameter is #688).
+fn show(u64 x) -> u64 { return x }
+fn idt<T>(T x) -> u64 { return x }
+fn main() {
+    f64 h = 2.5
+    f32 g = 2.5f
+    u64 a = show(h)
+    u64 b = show(g)
+    u64 c = idt(h)
+    println(a) println(b) println(c)
+    exit(0)
+}

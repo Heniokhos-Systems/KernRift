@@ -24521,6 +24521,246 @@ else
 fi
 rm -f $SUITE_TMP/krc_inl_obj_$$.kr $SUITE_TMP/krc_inl_obj_$$.o
 
+# --- inliner: an inlined call keeps the declared types (#670, #683) ----------
+#
+# Substitution drops the parameter's and the result's declared types: the
+# inlined copy computed with the ARGUMENT's type where the call computes with
+# the parameter's. On a 64-bit target an int32 -1 passed to `u64 x` made
+# `x >> 32` an arithmetic shift, `x < 5` a signed compare and `x / 2` a signed
+# divide; an alias or a type parameter got the argument's signedness; a float
+# argument stayed a float (printed 2.500000 where the call prints its bits); a
+# bool or char argument printed `true`/`A` where the call prints 1/65 (#683);
+# and `sh(64, c)` with an i64 `c` warned about a shift the callee does not make.
+# The inliner now wraps each substituted argument, body local and result in an
+# IntCoerce (kind 58) that carries the declared signedness, on every target and
+# back end (32-bit targets also convert the width, #451). Every program in
+# tests/fixtures/inline_types prints the inlined call next to a twin that is
+# never inlined (recursive), or an absolute value where the twin is broken for
+# another reason (#687 loop variable under --legacy, #688 a --legacy call with
+# a float argument).
+echo ""
+echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
+IVC_FX="$DIR/fixtures/inline_types"
+IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
+IVC_QARM="$(qemu_bin arm)"; IVC_QRV="$(qemu_bin riscv32)"; IVC_QX86=""
+[ "$RUN_ARCH" = x86_64 ] || IVC_QX86="$(qemu_bin i386)"
+IVC_WHY=""; IVC_RAN=0
+ivc_runner() {   # <arch>: sets IVC_R (runner prefix) and returns 0, or 1 when nothing runs it
+    IVC_R=""
+    case $1 in
+        x86_64|arm64) arch_runner "$1" || return 1; IVC_R="$ARCH_RUNNER" ;;
+        arm32) [ -n "$IVC_QARM" ] || return 1; IVC_R="$IVC_QARM" ;;
+        riscv32) [ -n "$IVC_QRV" ] || return 1; IVC_R="$IVC_QRV" ;;
+        x86) [ "$RUN_ARCH" = x86_64 ] || { [ -n "$IVC_QX86" ] || return 1; IVC_R="$IVC_QX86"; } ;;
+    esac
+    return 0
+}
+ivc_out() {   # <arch> <flags> <fixture>: IVC_GOT = stdout (or BUILD FAILED / NORUN)
+    rm -f "$IVC_D/b"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 $2 "$IVC_FX/$3" -o "$IVC_D/b" > "$IVC_D/err" 2>&1; then
+        IVC_GOT="BUILD FAILED: $(grep -m1 error "$IVC_D/err" | cut -c1-100)"; return
+    fi
+    if ! ivc_runner "$1"; then IVC_GOT="NORUN"; return; fi
+    IVC_GOT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $IVC_R "$IVC_D/b" 2>&1 | tr -d '\r')
+}
+ivc_want() {   # <arch> <flags> <fixture> <expected text>: one leg against an expected transcript
+    ivc_out "$1" "$2" "$3"
+    [ "$IVC_GOT" = NORUN ] && { IVC_NORUN="$IVC_NORUN $1"; return; }
+    IVC_RAN=$((IVC_RAN + 1))
+    [ "$IVC_GOT" = "$4" ] || IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
+}
+
+# R1. Signedness (sig), a float argument (float, float_twin) and a loop
+# variable argument (loopvar), every back end. On a 32-bit target --legacy is
+# the IR back end: its build must be byte-identical.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" sig.kr "$(cat "$IVC_FX/sig.64.expected")"
+        ivc_want $IVC_A "$IVC_M" float.kr "$(cat "$IVC_FX/float.64.expected")"
+        [ "$IVC_M" = "--legacy" ] && continue
+        ivc_want $IVC_A "$IVC_M" float_twin.kr "$(cat "$IVC_FX/float_twin.64.expected")"
+        ivc_want $IVC_A "$IVC_M" loopvar.kr "2 2"
+    done
+done
+for IVC_A in arm32 x86 riscv32; do
+    ivc_want $IVC_A "" sig.kr "$(cat "$IVC_FX/sig.32.expected")"
+    ivc_want $IVC_A "" float.kr "$(cat "$IVC_FX/float.32.expected")"
+    ivc_want $IVC_A "" float_twin.kr "$(cat "$IVC_FX/float_twin.32.expected")"
+    ivc_want $IVC_A "" loopvar.kr "2 2"
+    rm -f "$IVC_D/l1" "$IVC_D/l2"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A "$IVC_FX/sig.kr" -o "$IVC_D/l1" > /dev/null 2>&1
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --legacy "$IVC_FX/sig.kr" -o "$IVC_D/l2" > /dev/null 2>&1
+    { [ -s "$IVC_D/l1" ] && cmp -s "$IVC_D/l1" "$IVC_D/l2"; } || IVC_WHY="$IVC_WHY [sig.kr $IVC_A: --legacy build differs from IR]"
+done
+# Windows arm64 --legacy builds (it has no runner here; R6 runs Windows x86_64).
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=arm64 --target=windows --emit=pe --legacy "$IVC_FX/sig.kr" -o "$IVC_D/w.exe" > "$IVC_D/err" 2>&1 \
+    || IVC_WHY="$IVC_WHY [sig.kr win-arm64 --legacy: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"
+# The --legacy float moves at the inlined sites: movq rax, xmm0 / movd eax, xmm0
+# on x86_64, fmov x0, d0 / fmov w0, s0 on arm64 (main has no other).
+rm -f "$IVC_D/a.s"
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --legacy --emit=asm "$IVC_FX/float.kr" -o "$IVC_D/a.s" > /dev/null 2>&1
+IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
+[ "$(grep -c ': 66 48 0f 7e c0 ' <<< "$IVC_S")" = 2 ] || IVC_WHY="$IVC_WHY [float.kr x86_64 --legacy: want 2 movq rax, xmm0 in main]"
+[ "$(grep -c ': 66 0f 7e c0 ' <<< "$IVC_S")" = 1 ] || IVC_WHY="$IVC_WHY [float.kr x86_64 --legacy: want 1 movd eax, xmm0 in main]"
+rm -f "$IVC_D/a.s"
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=arm64 --legacy --emit=asm "$IVC_FX/float.kr" -o "$IVC_D/a.s" > /dev/null 2>&1
+IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
+[ "$(grep -c ': 9e660000 ' <<< "$IVC_S")" = 2 ] || IVC_WHY="$IVC_WHY [float.kr arm64 --legacy: want 2 fmov x0, d0 in main]"
+[ "$(grep -c ': 1e260000 ' <<< "$IVC_S")" = 1 ] || IVC_WHY="$IVC_WHY [float.kr arm64 --legacy: want 1 fmov w0, s0 in main]"
+# A struct passed to a type parameter (#690). gs2: a struct literal or a call is
+# not an effect-free argument, so its four sites keep their calls (6 in main,
+# with the two mk() calls); arm32 prints the first field. gs3/rs: an inlined
+# struct Ident is left as it is -- the build equals the hand-inlined program's.
+# struct_pass: such a struct passed on to a struct parameter still arrives as
+# the struct (a wrapper there made the legacy back ends pass a pointer).
+# struct_int: a struct variable passed to an integer parameter is not wrapped.
+for IVC_A in x86_64 arm64 arm32 x86 riscv32 xtensa; do
+    IVC_N=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --freestanding --emit=ir "$IVC_FX/gs2.kr" 2> /dev/null | sed -n '/^function main:/,$p' | grep -c '= call @')
+    [ "$IVC_N" = 6 ] || IVC_WHY="$IVC_WHY [gs2.kr $IVC_A --emit=ir: $IVC_N calls in main, want 6]"
+done
+ivc_want arm32 "" gs2.kr "$(printf '5\n5\n5\n5')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy"; do
+        for IVC_F in gs3 rs; do
+            rm -f "$IVC_D/m1" "$IVC_D/m2"
+            timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/m1" > /dev/null 2>&1
+            timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.kr" -o "$IVC_D/m2" > /dev/null 2>&1
+            { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [$IVC_F.kr $IVC_A ${IVC_M:-IR}: differs from ${IVC_F}_manual.kr]"
+        done
+        ivc_want $IVC_A "$IVC_M" struct_pass.kr "$(printf '9\n9')"
+        ivc_want $IVC_A "$IVC_M" struct_int.kr "10"
+    done
+done
+# Guard against the loops doing nothing: 2 x (4 + 4 + 3 + 3 + 2 + 2) 64-bit
+# legs and 3 x 4 + 1 32-bit legs, less those with no runner (named in the PASS
+# text).
+IVC_WANT=$((36 + 13))
+IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+[ $((IVC_RAN + IVC_SKIPPED)) = "$IVC_WANT" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $IVC_WANT]"
+[ "$IVC_RAN" -ge 14 ] || IVC_WHY="$IVC_WHY [only $IVC_RAN legs ran]"
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_param_signedness: PASS ($IVC_RAN legs ran${IVC_NORUN:+; no runner for:$IVC_NORUN})"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness$IVC_WHY"
+fi
+
+# R1b. The same in an --emit=obj object (the legacy back end, the default for
+# -c), linked into a C caller.
+TOTAL=$((TOTAL + 1))
+if ! command -v clang > /dev/null 2>&1; then
+    skip_row inliner_param_signedness_obj "clang not installed (links the -c object into a C caller)"
+elif [ "$RUN_ARCH" != x86_64 ]; then
+    skip_row inliner_param_signedness_obj "RUN_ARCH=$RUN_ARCH, an x86_64 C caller"
+else
+    rm -f "$IVC_D/o.o" "$IVC_D/oc"
+    if $KRC --arch=x86_64 -c "$IVC_FX/obj.kr" -o "$IVC_D/o.o" > /dev/null 2>&1 && clang -O1 "$IVC_FX/obj_main.c" "$IVC_D/o.o" -o "$IVC_D/oc" > /dev/null 2>&1; then
+        IVC_GOT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$IVC_D/oc" 2>&1)
+    else
+        IVC_GOT="build failed"
+    fi
+    if [ "$IVC_GOT" = "4294967295 1" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: PASS ($IVC_GOT)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (want 4294967295 1, got $IVC_GOT)"
+    fi
+fi
+
+# R3. The print hint (#683): show(t) / show(c) / pb(t) / pc(66) / show('B')
+# print what the call prints, 1 / 65 / 1 / 66 / 66, on every back end.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_PH="$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want $IVC_A "$IVC_M" hint.kr "$IVC_PH"; done
+done
+for IVC_A in arm32 x86 riscv32; do ivc_want $IVC_A "" hint.kr "$IVC_PH"; done
+IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+[ $((IVC_RAN + IVC_SKIPPED)) = 11 ] && [ "$IVC_RAN" -ge 4 ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want 11]"
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_print_hint: PASS ($IVC_RAN legs ran${IVC_NORUN:+; no runner for:$IVC_NORUN})"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_print_hint$IVC_WHY"
+fi
+
+# R4. One '>>' warning: shs's own (4:40). The inlined sh(64, c) has an
+# unsigned count whatever c is, and used to warn at the call (3:39).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy"; do
+        IVC_W=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/warn.kr" -o "$IVC_D/b" 2>&1 > /dev/null | grep "warning: '>>'")
+        { [ "$(grep -c . <<< "$IVC_W")" = 1 ] && grep -q 'warn\.kr:4:40: warning' <<< "$IVC_W"; } \
+            || IVC_WHY="$IVC_WHY [$IVC_A ${IVC_M:-IR}: '$(tr '\n' '|' <<< "$IVC_W" | cut -c1-120)']"
+    done
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_shift_warning_once: PASS (x86_64/arm64, IR/--legacy: one warning at 4:40)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_shift_warning_once$IVC_WHY"
+fi
+
+# R5. xtensa has no runner here: its --emit=ir. gt(n) of an i32 n into a type
+# parameter shifts logically (no sar in main), hi(n) too, and fst(P{..}) keeps
+# its call.
+TOTAL=$((TOTAL + 1))
+IVC_S=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=xtensa --freestanding --emit=ir "$IVC_FX/xtensa.kr" 2> /dev/null | sed -n '/^function main:/,$p')
+if [ "$(grep -c ' = sar ' <<< "$IVC_S")" = 0 ] && [ "$(grep -c ' = shr ' <<< "$IVC_S")" = 2 ] && [ "$(grep -c ' = call @' <<< "$IVC_S")" = 1 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_xtensa_shape: PASS (2 shr, no sar, fst's call kept)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (main: $(grep -c ' = sar ' <<< "$IVC_S") sar, $(grep -c ' = shr ' <<< "$IVC_S") shr, $(grep -c ' = call @' <<< "$IVC_S") calls; want 0, 2, 1)"
+fi
+
+# R6. Windows x86_64: sig and hint as PEs, IR and --legacy, under Wine (or the
+# native harness).
+IVC_WINE="$(wine_path)"
+[ -z "$IVC_WINE" ] || wine_prefix_new IVC > /dev/null
+TOTAL=$((TOTAL + 1))
+if [ -z "$IVC_WINE" ]; then
+    wine_na inliner_param_signedness_windows_wine
+else
+    IVC_WHY=""
+    for IVC_M in "" "--legacy"; do
+        for IVC_F in sig hint; do
+            if [ "$IVC_F" = sig ]; then IVC_E="$(cat "$IVC_FX/sig.64.expected")"; else IVC_E="$IVC_PH"; fi
+            rm -f "$IVC_D/a.exe"
+            if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/a.exe" > "$IVC_D/err" 2>&1; then
+                IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: build: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"; continue
+            fi
+            for IVC_T in 1 2; do
+                (cd "$IVC_D" && WINEPREFIX="$(wine_prefix_cur IVC)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$IVC_WINE" a.exe > "$IVC_D/out" 2>/dev/null); IVC_RC=$?
+                # status 53 with no output = Wine's fresh-prefix kernel32 load race (see t10_wine)
+                if [ "$IVC_RC" = "53" ] && [ ! -s "$IVC_D/out" ] && [ "$IVC_T" = "1" ]; then wine_prefix_rebuild IVC; continue; fi
+                break
+            done
+            IVC_GOT=$(tr -d '\r' < "$IVC_D/out")
+            { [ "$IVC_RC" = 0 ] && [ "$IVC_GOT" = "$IVC_E" ]; } || IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: rc=$IVC_RC '$(tr '\n' '|' <<< "$IVC_GOT" | cut -c1-160)']"
+        done
+    done
+    if [ -z "$IVC_WHY" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: PASS (sig + hint, IR and --legacy)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine:$IVC_WHY"
+    fi
+fi
+wine_prefix_done IVC
+
+# R6b. A Windows legacy function holding an inlined call stays SP-fixed
+# (#143 option C's pre-scan walks an allow-list of node kinds; kind 58 is on it).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+for IVC_A in x86_64 arm64; do
+    IVC_W=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --target=windows --emit=pe --legacy --test-out-audit "$IVC_FX/winframe.kr" -o "$IVC_D/w.exe" 2>&1 | grep "'wrapped'")
+    grep -q "'wrapped' SP-fixed" <<< "$IVC_W" || IVC_WHY="$IVC_WHY [$IVC_A: '$IVC_W']"
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_frame_sp_fixed_win_legacy: PASS (x86_64 and arm64)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_frame_sp_fixed_win_legacy:$IVC_WHY"
+fi
+rm -rf "$IVC_D"
+
 # --- inliner: an argument's side effects survive parameter substitution ------
 #
 # inline_try_call replaces a Call with the callee's return expression, cloning
@@ -26023,8 +26263,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5106 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5115, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -32789,7 +33029,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9445) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9475) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

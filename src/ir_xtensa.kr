@@ -2190,7 +2190,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // Mirror of ir_riscv.kr:1726. Offset is always 0 — struct/array offsets
     // are folded into a prior ADD by the IR lowering, so the address is
     // entirely in src1. Width can arrive in imm OR src2 (struct field
-    // loads reuse the src2 slot — ir.kr:4624/4660/4726 — the same as the
+    // loads reuse the src2 slot — ir.kr:4629/4665/4731 — the same as the
     // riscv/arm64 backends read it). l8ui/l16ui/l32i zero-extend (as riscv's
     // lbu/lhu/lw) unless ir.kr marks the load IR_LOAD_SX (width | 0x100,
     // #399: a declared int8/int16 value): a 2-byte one takes l16si
@@ -2565,7 +2565,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
 
     // ----- IR_STACK_ADDR (32): dst = address of a compile-time local array -----
     // imm = byte offset within this function's stack-array region (rel_off,
-    // assigned by ir.kr:5096). The region sits directly above the spill
+    // assigned by ir.kr:5101). The region sits directly above the spill
     // slots — exactly matching the frame layout already folded into
     // cs_base/total_frame above (ir_xtensa_gen step 5):
     //     base_off = XT_OVERFLOW_RESERVE + ir_spill_count*4 + imm
@@ -2593,7 +2593,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/13327, mirror of ir_riscv.kr:2187-2238): dest =
+    // Semantics (ir.kr:95/13332, mirror of ir_riscv.kr:2187-2238): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
     // the one emit site, ir.kr:2453). Assume-equal result preset AFTER the

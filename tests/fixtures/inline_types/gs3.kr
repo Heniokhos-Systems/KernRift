@@ -1,0 +1,9 @@
+// #670: a struct Ident passed to a type parameter is inlined unchanged: the bytes
+// equal gs3_manual.kr's, where the call is written out by hand (64-bit targets).
+struct P { u64 a  u64 b }
+fn fst<T>(T x) -> u64 { return x }
+fn main() {
+    P p = P { 5, 9 }
+    println(fst(p))
+    exit(0)
+}
