@@ -1,0 +1,15 @@
+// #670/#690: a struct PARAMETER of the caller passed to an integer parameter of an
+// inlined call is left as it was (no wrapper): the bytes equal sparam_manual.kr's,
+// where the call is written out by hand (64-bit targets; @export keeps pr itself out
+// of the inliner in both). That is today's inlined behaviour, not the call's (#690:
+// a call passes the address).
+struct P { u64 a  u64 b }
+fn same(u64 a, u64 b) -> u64 { return a == b }
+@export
+fn pr(P x, P y) -> u64 { return x == y }
+fn main() {
+    P p = P { 1, 2 }
+    P q = P { 1, 3 }
+    println(pr(p, q))
+    exit(0)
+}

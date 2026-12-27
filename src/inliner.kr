@@ -524,17 +524,20 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok, uint64 scal_req) -> 
 
 // 1 when `expr` is an Ident that may name a struct in the caller: one of its
 // bindings is struct-typed (a VarDecl with a struct index, a parameter of a
-// struct type), it is a struct static, or the walk met a statement kind it
-// does not know. A struct passed to an integer parameter is left as it is on
-// a 64-bit target (#690): the legacy back ends evaluate a wrapped struct
-// Ident to its address, where the bare one in `a == b` compares the first
-// eightbyte as the call does (tests/fixtures/errno32/inline_struct.kr).
+// struct type) or it is a struct static. A struct passed to an integer
+// parameter is left exactly as it was before #670 on a 64-bit target, so
+// those sites keep their bytes. That is NOT the call's behaviour, and this
+// does not claim it is: a call passes the struct's address, while the bare
+// inlined Ident in `a == b` compares the first eightbytes (1 inlined, 0
+// called) -- the open #690 (tests/fixtures/inline_types/struct_int.kr pins
+// today's inlined result). A wrapper would change it into a third behaviour
+// (the legacy back ends evaluate a wrapped struct Ident to its address).
 fn inline_maybe_struct(uint64 expr) -> uint64 {
     if ast_kind(expr) != 32 { return 0 }
     uint32 nt = ast_data1(expr)
     uint64 wnt = nt
     inline_ident_class(wnt)
-    if iic_struct != 0 || iic_unknown != 0 { return 1 }
+    if iic_struct != 0 { return 1 }
     if static_struct_lookup(wnt) != 0xFFFFFFFF { return 1 }
     return 0
 }
@@ -611,16 +614,18 @@ fn inline_coerce_to(uint64 expr, uint64 type_tok, uint64 scal_req) -> uint64 {
 // name is not also a static; or it has no local binding at all and is a
 // static. Declined (0): loop variables (their signedness differs between IR
 // and legacy, #687), destructure targets, inferred (`let`) declarations,
-// arrays and slices, aliases (resolved only through the call's rule) and
-// anything inside a statement kind the walk does not know. The walk reads
-// the whole body even after a decline, for the flags below.
+// arrays and slices, and aliases (resolved only through the call's rule).
+// The walk reads the whole body even after a decline, for the flags below.
+// It knows every statement kind the parser makes (the closed set ir_lower_stmt
+// dispatches on); any other kind is an internal error, never a silent "may be
+// a struct": an unwrapped site has base's bytes, so a silent fallback would be
+// invisible to the rows, the identity check and the mutants alike.
 static uint64 iic_name = 0
 static uint64 iic_count = 0
 static uint64 iic_node = 0
 static uint64 iic_bad = 0
 static uint64 iic_asm_out = 0   // the name is an asm block's out() target (inline_skip_ok)
 static uint64 iic_struct = 0    // some binding of the name is struct-typed (inline_maybe_struct)
-static uint64 iic_unknown = 0   // the walk met a statement kind it does not know
 
 fn iic_stmt(uint64 node) {
     uint64 cur = node
@@ -676,10 +681,23 @@ fn iic_stmt(uint64 node) {
                 wc = cnx
             }
         } else if k == 11 || k == 12 || k == 16 || k == 17 || k == 18 || k == 42 {
-            // no binding
+            // no binding: Assign, Return, ExprStmt, Break, Continue, PtrStore
+        } else if k == 36 || k == 37 {
+            // a field store `p.f = v` (36, data4 = 1) or an indexed store
+            // `a[i] = v` (37, data3 = 1): parse_stmt returns the lvalue node
+            // itself as the statement. Binds no name.
         } else {
-            iic_bad = 1
-            iic_unknown = 1
+            // Every statement kind parse_stmt produces is handled above: the
+            // set ir_lower_stmt dispatches on, 10 11 12 13 14 15 16 17 18 19
+            // 36 37 41 42 43 44 47 51. A new one must be classified here.
+            uint8[64] iic_nb
+            uint64 iic_m = "internal error: inline_ident_class: statement kind "
+            write(2, iic_m, str_len(iic_m))
+            uint64 iic_n = fmt_uint(iic_nb, k)
+            write(2, iic_nb, iic_n)
+            uint64 iic_m2 = " is not classified (src/inliner.kr, iic_stmt; #670)\n"
+            write(2, iic_m2, str_len(iic_m2))
+            fatal_exit()
         }
         uint32 nx = ast_next(cur)
         cur = nx
@@ -698,8 +716,7 @@ fn inline_ident_class(uint64 name_tok) -> uint64 {
     uint64 fnn = inline_current_fn_node
     iic_asm_out = 0
     iic_struct = 0
-    iic_unknown = 0
-    if fnn == 0 || name_tok == 0 { iic_unknown = 1  return 0 }
+    if fnn == 0 || name_tok == 0 { return 0 }       // not provable: no skip, and no local to be a struct
     iic_name = name_tok
     iic_count = 0
     iic_node = 0

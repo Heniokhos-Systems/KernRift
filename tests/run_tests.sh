@@ -24570,15 +24570,18 @@ ivc_want() {   # <arch> <flags> <fixture> <expected text>: one leg against an ex
     [ "$IVC_GOT" = "$4" ] || IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
 }
 
-# R1. Signedness (sig), a float argument (float, float_twin) and a loop
-# variable argument (loopvar), every back end. On a 32-bit target --legacy is
+# R1. Signedness (sig), a float argument (float, float_twin), a loop
+# variable argument (loopvar) and callers with `arr[i] = v`, `arr[i] += v` and
+# `p.a = v` statements (store), every back end. On a 32-bit target --legacy is
 # the IR back end: its build must be byte-identical.
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_ST="$(printf '4294967295 4294967295\n4294967295 4294967295\n4294967295 4294967295')"
 for IVC_A in x86_64 arm64; do
     for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
         ivc_want $IVC_A "$IVC_M" sig.kr "$(cat "$IVC_FX/sig.64.expected")"
         ivc_want $IVC_A "$IVC_M" float.kr "$(cat "$IVC_FX/float.64.expected")"
+        ivc_want $IVC_A "$IVC_M" store.kr "$IVC_ST"
         [ "$IVC_M" = "--legacy" ] && continue
         ivc_want $IVC_A "$IVC_M" float_twin.kr "$(cat "$IVC_FX/float_twin.64.expected")"
         ivc_want $IVC_A "$IVC_M" loopvar.kr "2 2"
@@ -24589,6 +24592,7 @@ for IVC_A in arm32 x86 riscv32; do
     ivc_want $IVC_A "" float.kr "$(cat "$IVC_FX/float.32.expected")"
     ivc_want $IVC_A "" float_twin.kr "$(cat "$IVC_FX/float_twin.32.expected")"
     ivc_want $IVC_A "" loopvar.kr "2 2"
+    ivc_want $IVC_A "" store.kr "$IVC_ST"
     rm -f "$IVC_D/l1" "$IVC_D/l2"
     timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A "$IVC_FX/sig.kr" -o "$IVC_D/l1" > /dev/null 2>&1
     timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --legacy "$IVC_FX/sig.kr" -o "$IVC_D/l2" > /dev/null 2>&1
@@ -24612,7 +24616,11 @@ IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
 # A struct passed to a type parameter (#690). gs2: a struct literal or a call is
 # not an effect-free argument, so its four sites keep their calls (6 in main,
 # with the two mk() calls); arm32 prints the first field. gs3/rs: an inlined
-# struct Ident is left as it is -- the build equals the hand-inlined program's.
+# struct Ident is left as it is -- the build equals the hand-inlined program's
+# (rs: a struct returned through an integer result, #696).
+# sparam/sstatic: the same for a caller's struct parameter and a struct static
+# (each against its _manual.kr). These pin today's inlined result, which is
+# not the call's (#690: the call passes the address).
 # struct_pass: such a struct passed on to a struct parameter still arrives as
 # the struct (a wrapper there made the legacy back ends pass a pointer).
 # asmout_<arch>: a signed variable an asm out() writes keeps its wrapper.
@@ -24624,7 +24632,7 @@ done
 ivc_want arm32 "" gs2.kr "$(printf '5\n5\n5\n5')"
 for IVC_A in x86_64 arm64; do
     for IVC_M in "" "--legacy"; do
-        for IVC_F in gs3 rs; do
+        for IVC_F in gs3 rs sparam sstatic; do
             rm -f "$IVC_D/m1" "$IVC_D/m2"
             timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/m1" > /dev/null 2>&1
             timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.kr" -o "$IVC_D/m2" > /dev/null 2>&1
@@ -24635,10 +24643,10 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" struct_int.kr "10"
     done
 done
-# Guard against the loops doing nothing: 2 x (4 + 4 + 3 + 3 + 2 + 2 + 2)
-# 64-bit legs and 3 x 4 + 1 32-bit legs, less those with no runner (named in
+# Guard against the loops doing nothing: 2 x (4 + 4 + 4 + 3 + 3 + 2 + 2 + 2)
+# 64-bit legs and 3 x 5 + 1 32-bit legs, less those with no runner (named in
 # the PASS text).
-IVC_WANT=$((40 + 13))
+IVC_WANT=$((48 + 16))
 IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
 [ $((IVC_RAN + IVC_SKIPPED)) = "$IVC_WANT" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $IVC_WANT]"
 [ "$IVC_RAN" -ge 14 ] || IVC_WHY="$IVC_WHY [only $IVC_RAN legs ran]"
@@ -24755,6 +24763,8 @@ wine_prefix_done IVC
 
 # R6b. A Windows legacy function holding an inlined call stays SP-fixed
 # (#143 option C's pre-scan walks an allow-list of node kinds; kind 58 is on it).
+# This is the GUARD for mutant M20 (58 left off the allow-list): base has no
+# wrappers, so the row cannot be red on base, only on a compiler that wraps.
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""
 for IVC_A in x86_64 arm64; do
@@ -24762,7 +24772,7 @@ for IVC_A in x86_64 arm64; do
     grep -q "'wrapped' SP-fixed" <<< "$IVC_W" || IVC_WHY="$IVC_WHY [$IVC_A: '$IVC_W']"
 done
 if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  inliner_frame_sp_fixed_win_legacy: PASS (x86_64 and arm64)"
+    PASS=$((PASS + 1)); echo "  inliner_frame_sp_fixed_win_legacy: PASS (x86_64 and arm64; M20 guard)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_frame_sp_fixed_win_legacy:$IVC_WHY"
 fi
