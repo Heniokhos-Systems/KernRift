@@ -24543,7 +24543,11 @@ echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
 IVC_FX="$DIR/fixtures/inline_types"
 IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
 IVC_QARM="$(qemu_bin arm)"; IVC_QRV="$(qemu_bin riscv32)"; IVC_QX86=""
-[ "$RUN_ARCH" = x86_64 ] || IVC_QX86="$(qemu_bin i386)"
+# qemu-i386 runs the x86 legs only on a non-x86_64 host (an x86_64 one runs them
+# natively), and no such host is a full run, so the README gate must not require
+# it: a variable argument keeps it out of rc_tools' list (as QRS_Z does).
+IVC_I386=i386
+[ "$RUN_ARCH" = x86_64 ] || IVC_QX86="$(qemu_bin "$IVC_I386")"
 IVC_WHY=""; IVC_RAN=0
 ivc_runner() {   # <arch>: sets IVC_R (runner prefix) and returns 0, or 1 when nothing runs it
     IVC_R=""
@@ -52094,10 +52098,11 @@ rc_tools() {
 # the suite uses ($(...) and `&& return 0`), a variable-argument call and a
 # comment naming the helper must list the probed tool and both qemu-<name>s,
 # and nothing for the variable or the comment; over this file it must list
-# exactly the five qemu-user binaries the suite resolves by literal name
-# (qemu-arm and qemu-i386 since the #670 inliner rows, which run their arm32
-# and x86 legs under them; CI's qemu-user package carries both), so prose here
-# is never mistaken for a tool, which would make every run a partial one.
+# exactly the four qemu-user binaries the suite resolves by literal name
+# (qemu-arm since the #670 inliner rows, which run their arm32 legs under it;
+# their x86 legs need qemu-i386 only on a non-x86_64 host, never a full run, so
+# that call takes a variable and is not listed), so prose here is never
+# mistaken for a tool, which would make every run a partial one.
 TOTAL=$((TOTAL + 1))
 RCQ_F=$(mktemp "$SUITE_TMP/rcq.XXXXXX")
 # qemu_%s, so these fixture calls are not themselves calls rc_tools finds here
@@ -52109,10 +52114,10 @@ RCQ_SELF=$(rc_tools "$DIR/run_tests.sh" | grep '^qemu-[a-z0-9_]*$' | grep -v '^q
 # qemu-...`), not a tool; the gate would wait for it forever (a "-" prefix is
 # the one shape the gate itself skips)
 RCQ_ODD=$(rc_tools "$DIR/run_tests.sh" | grep -v -- '-$' | grep -v '[A-Za-z0-9]$' | tr '\n' ' ')
-if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
+if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-arm qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
     PASS=$((PASS + 1)); echo "  readme_count_gate_sees_qemu_bin: PASS (fixture -> $RCQ_GOT; run_tests.sh qemu-user -> $RCQ_SELF)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
+    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-arm qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
 # --- Wine prefixes at the summary (#535) ---------------------------------------
