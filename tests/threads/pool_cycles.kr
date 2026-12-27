@@ -15,7 +15,8 @@
 // the hook's 50 ms and loads its state). Main times thread_pool_shutdown and
 // then reads hold:
 //   hold != 0           -> shutdown waited for its workers: the usual checks, 42
-//   elapsed >= HOLD_NS  -> 52, inconclusive (main stalled 500 ms; the row reruns)
+//   elapsed >= HOLD_NS  -> 52, inconclusive: shutdown took 500 ms and hold is
+//                          still 0, so the helper was delayed (the row reruns)
 //   else                -> 51: shutdown returned while every worker was held,
 //                          i.e. it did not join them
 // With the joins, shutdown returns only after every worker exited; a worker
@@ -28,15 +29,17 @@
 // escaping for main to see hold == 0, and the helper still inside its 500 ms.
 // Rare, not impossible: the green rows never accept 51 or 52.
 // The mutant (no joins) has its own residual case: main stalled >= 500 ms
-// after shutdown returned and before it read hold, so the helper had set hold
-// and main took the 42 path. Like 52 that is inconclusive, not a pass: the
-// mutant row reruns on 42 and on 52 (at most 5 runs) and passes only on 51.
+// anywhere between setting `entering` and its read of hold (inside shutdown or
+// after it), so the helper set hold meanwhile and main took the 42 path. Like
+// 52 (the helper delayed) that is inconclusive, not a pass: the mutant row
+// reruns on 42 and on 52 (at most 5 runs) and passes only on 51.
 //
 // Exit codes (none is the low byte of a common NTSTATUS -- 5 access violation,
 // 3 breakpoint, 0x1D, 0x94, 0xFD -- nor Wine's launch statuses 1 and 53):
 //   42 pass; 1 a job lost or doubled; 2 something ran after shutdown;
 //   30 a worker (or the gate's helper) did not start; 4 tp_n not reset;
-//   51 gate: shutdown returned with its workers held; 52 gate: inconclusive.
+//   51 gate: shutdown returned with its workers held; 52 gate: inconclusive
+//   (the helper was delayed).
 import "../../std/thread.kr"
 import "../../std/args.kr"
 static u64[8] runs

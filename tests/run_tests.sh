@@ -48273,16 +48273,16 @@ else
         if [ "$PL_CN" -lt 1 ]; then PL_W="$PL_W stress_$PL_P.kr has no '// LOCK' lines;"; continue; fi
         th_ctl_src "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
         PL_N=20000; [ $PL_P = once ] && PL_N=5000
-        PL_K=0; PL_RC=42
+        PL_K=0; PL_RC=42; PL_ST=""
         # cond wants a code (exit 7 = a lost item): the bound counts as a lucky run there.
         while [ $PL_K -lt 5 ] && th_lucky $PL_P "$PL_RC"; do
             pl_exec "$PL_D/nl" "stress_$PL_P" 20 $PL_N || { PL_W="$PL_W the $PL_P control does not build: $(pl_berr);"; break; }
-            PL_K=$((PL_K + 1))
+            PL_K=$((PL_K + 1)); PL_ST="$PL_ST $PL_RC"
         done
         if [ "$PL_RC" = build ]; then :
-        elif [ "$PL_RC" = 124 ] && [ $PL_P = cond ]; then PL_W="$PL_W cond without its $PL_CN lock lines gave 42 or only the bound in 5 runs of 5 (want status 7, a lost item, or another wrong result);"
+        elif [ $PL_P = cond ] && th_lucky cond "$PL_RC"; then PL_W="$PL_W cond without its $PL_CN lock lines gave only 42 or the bound in 5 runs of 5 (statuses$PL_ST; want status 7, a lost item, or another wrong result);"
         elif [ "$PL_RC" != 42 ]; then PL_T="$PL_T $PL_P: status $PL_RC on run $PL_K;"
-        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5;"; fi
+        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5 (statuses$PL_ST);"; fi
     done
     rm -rf "$PL_D/nl"
     if [ -z "$PL_W" ]; then t10_ok threads_win_nolock_controls_wine "each stress program without its lock lines gives a wrong result or the bound within 5 runs:$PL_T"
@@ -48329,8 +48329,9 @@ if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_
     if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
     elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
     else
-        # 52 and 42 are both inconclusive for the mutant: main stalled >= 500 ms, inside shutdown (52) or between
-        # shutdown's return and its read of hold (42, the helper had set it). Up to 5 runs; pass on the first 51.
+        # 52 and 42 are both inconclusive for the mutant: 52 = the helper was delayed (shutdown took >= 500 ms and
+        # hold was still 0); 42 = main stalled >= 500 ms anywhere between `entering` and its read of hold, so the
+        # helper set hold meanwhile. Up to 5 runs; pass on the first 51.
         PL_K=0; PL_RC=52; PL_IN=""
         while [ $PL_K -lt 5 ] && { [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; }; do
             pl_exec "$PL_D/m_nojoin" pool_cycles 60 gate || break; PL_K=$((PL_K + 1))
@@ -48338,7 +48339,7 @@ if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_
         done
         if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
         elif [ "$PL_RC" = 51 ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: status 51 on run $PL_K (returned while its workers were held; $((PL_K - 1)) inconclusive before${PL_IN:+:$PL_IN})"
-        elif [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive in 5 runs of 5 (statuses$PL_IN; 52 = main stalled >= 500 ms inside shutdown, 42 = main stalled after it, so the helper had set hold) -- never status 51"
+        elif [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive in 5 runs of 5 (statuses$PL_IN; 52 = the helper was delayed, 42 = main stalled >= 500 ms between entering and its read of hold, so the helper had set it) -- never status 51"
         else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: $(pl_why), want status 51 (a crash or any other status is not detection)"; fi
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
