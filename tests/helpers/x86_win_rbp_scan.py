@@ -39,6 +39,7 @@ import tempfile
 
 LINE = re.compile(r'^\s+([0-9a-f]{8}): ((?:[0-9a-f]{2}(?: |$))+)')
 LABEL = re.compile(r'^([A-Za-z_.$][\w.$@]*):\s*$')
+CODE_END = re.compile(r'^;\s*uw-code-end\s+([0-9a-fA-F]+)\s*$')
 RBP = {'rbp', 'ebp', 'bp', 'bpl'}
 RO = {'cmp', 'test', 'push', 'bt', 'call', 'jmp'}
 
@@ -92,6 +93,7 @@ def main():
     code = bytearray()
     labels = []
     gaps = []
+    code_end = None
     for n, line in enumerate(open(args[0], encoding='latin-1'), 1):
         line = line.rstrip('\n')
         m = LINE.match(line)
@@ -104,6 +106,10 @@ def main():
         m = LABEL.match(line)
         if m:
             labels.append((len(code), m.group(1)))
+            continue
+        m = CODE_END.match(line)
+        if m:
+            code_end = int(m.group(1), 16)
     if gaps:
         for g in gaps[:5]:
             print(g)
@@ -115,7 +121,8 @@ def main():
     colour = set()
     body_rsp = {}
     for k, (start, name) in enumerate(labels):
-        end = labels[k + 1][0] if k + 1 < len(labels) else len(code)
+        last_end = code_end if (code_end is not None and code_end <= len(code)) else len(code)
+        end = labels[k + 1][0] if k + 1 < len(labels) else last_end
         if end <= start:
             continue
         nfn += 1
