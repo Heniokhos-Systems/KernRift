@@ -14453,20 +14453,447 @@ rm -rf "$TC_HD"
 
 # 10. cap_headroom_pin_matches_workflows: the pin recorded in
 # tests/helpers/token_caps.txt is the release every workflow bootstraps from.
+# The set is found by search (#661): every .github/workflows/*.yml or *.yaml that names
+# releases/download/vX/krc-linux-x86_64, and ci, cross-platform, release and
+# macos-verify must be among them, so a deleted URL still fails. Each has one
+# such URL, on the pin's tag. Four mutants (a copy of the workflows with one
+# change each) must fail: macos-verify left on another tag, a fifth workflow
+# on another tag (as .yml and as .yaml), release.yml's URL deleted.
 TOTAL=$((TOTAL + 1))
+tc_pin_wf() {   # WORKFLOW-DIR PIN-FILE -> the reasons on stdout (empty = pass)
+    local PT WHY F N V B
+    PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$2" 2> /dev/null | head -1 | awk '{print $2}')
+    WHY=""
+    [ -n "$PT" ] || WHY="$2 has no bootstrap_pin line"
+    for B in ci cross-platform release macos-verify; do
+        grep -qE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$1/$B.yml" 2> /dev/null \
+            || WHY="$WHY [$B.yml: no bootstrap download URL; it must bootstrap from the pin]"
+    done
+    for F in "$1"/*.yml "$1"/*.yaml; do
+        [ -f "$F" ] || continue
+        N=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | sort -u | grep -c .)
+        [ "$N" = 0 ] && continue
+        V=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | grep -oE 'v[0-9.]+' | head -1)
+        if [ "$N" != 1 ]; then WHY="$WHY [${F##*/}: want one bootstrap download URL, found $N]"
+        elif [ -n "$PT" ] && [ "$V" != "$PT" ]; then WHY="$WHY [${F##*/} bootstraps from $V, token_caps.txt says $PT]"; fi
+    done
+    printf '%s' "$WHY"
+}
 TC_PF="$DIR/helpers/token_caps.txt"
-TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | awk '{print $2}')
-TC_WHY=""
-[ -n "$TC_PT" ] || TC_WHY="tests/helpers/token_caps.txt has no bootstrap_pin line"
-for TC_WF in ci.yml cross-platform.yml release.yml; do
-    TC_WT=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$DIR/../.github/workflows/$TC_WF" 2> /dev/null | sort -u)
-    TC_WN=$(printf '%s\n' "$TC_WT" | grep -c .)
-    TC_WV=$(printf '%s' "$TC_WT" | grep -oE 'v[0-9.]+' | head -1)
-    if [ "$TC_WN" != 1 ]; then TC_WHY="$TC_WHY [$TC_WF: want one bootstrap download URL, found $TC_WN]"
-    elif [ -n "$TC_PT" ] && [ "$TC_WV" != "$TC_PT" ]; then TC_WHY="$TC_WHY [$TC_WF bootstraps from $TC_WV, token_caps.txt says $TC_PT]"; fi
-done
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT)"
+TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | head -1 | awk '{print $2}')
+TC_WHY=$(tc_pin_wf "$DIR/../.github/workflows" "$TC_PF")
+TC_MD="$TC_D/pinwf"
+tc_pin_mutant() {   # LEG-NAME, then a shell snippet run in the mutant copy's directory
+    rm -rf "$TC_MD"; mkdir -p "$TC_MD" && cp "$DIR/../.github/workflows/"*.y*ml "$TC_MD/" \
+        || { TC_WHY="$TC_WHY [mutant $1: could not copy the workflows]"; return; }
+    ( cd "$TC_MD" && eval "$2" ) || { TC_WHY="$TC_WHY [mutant $1: could not apply it]"; return; }
+    [ -n "$(tc_pin_wf "$TC_MD" "$TC_PF")" ] || TC_WHY="$TC_WHY [mutant $1 passed the check]"
+}
+tc_pin_mutant macos-verify-lags 'sed -i -E "s#releases/download/v[0-9.]+/krc-linux-x86_64#releases/download/v0.0.1/krc-linux-x86_64#" macos-verify.yml'
+tc_pin_mutant fifth-workflow 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yml'
+tc_pin_mutant fifth-workflow-yaml 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yaml'
+tc_pin_mutant release-url-deleted 'sed -i -E "/releases\/download\/v[0-9.]+\/krc-linux-x86_64/d" release.yml'
+rm -rf "$TC_MD"
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT; 4 mutants fail)"
 else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
+
+# 10b. bootstrap_download_sha_verified (#661): every workflow that downloads the
+# bootstrap compiler checks it against the pin's sha256 before using it.
+# Static leg: in each .github/workflows/*.yml and *.yaml that names
+# releases/download/vX/krc-linux-x86_64 (ci, cross-platform, release and
+# macos-verify required), the step holding the download runs, after the curl,
+# `tests/helpers/verify_bootstrap.sh PATH` as a bare command on a line of its
+# own, PATH being the curl's -o, and unconditionally: at the curl's
+# indentation, inside no if/for/while/until/case/select, not the tail of a
+# continued line. Between the curl and the check PATH is only inspected
+# (`wc -c <`, `head -c N`): not run, copied or chmod-ed. No `set +e` between
+# them, no `continue-on-error` that is not false on the step or its job, and
+# the step's shell (its own, else the job's or the workflow's `defaults`, else
+# bash) stops at a failed command: bare bash or sh (GitHub adds -e), or a
+# bash/sh template with -e. Mutants of the real workflows must each fail: the
+# call commented out, `|| true`, `|| :`, continue-on-error on the step and on
+# the job, the check on another file, the check moved after the first use,
+# cp and chmod moved above it, an `if false` wrapper, a continued line,
+# workflow and job `defaults` shell `bash {0}`, a step `shell: pwsh`, and a
+# new .yaml workflow without the check. Controls that must pass: a step
+# `shell: bash`, a step `shell: sh`, workflow defaults `bash -eo pipefail {0}`.
+# Behavioural leg (fixtures; the row is skipped without sha256sum): the helper
+# passes the file whose sha the pin records, and fails, naming what it
+# refused, a copy with one byte changed, a malformed sha, a missing FILE, a
+# missing pin file, a pin file with no pin line and (not as root) a file it
+# cannot read; unset KR_CAP_PIN_FILE it reads the token_caps.txt next to
+# itself, not a decoy in the current directory. Replay leg (review C6; the
+# static rules can't see every way to defuse a shell line): each download
+# step is run for real, in its effective shell, in a scratch directory with
+# shims for curl (a 1 MiB file that passes the ELF/size check but not the
+# fixture pin's sha), xxd and make; no network, no krc. It must exit non-zero
+# with the helper's FAIL line last; the environment says GitHub Actions
+# (GITHUB_ACTIONS, CI, RUNNER_OS, RUNNER_ARCH), so a step that behaves
+# differently on a runner is replayed as it runs there. Nine replay mutants
+# must not pass: `set +e` at the top, `set +e` at the top only when
+# GITHUB_ACTIONS is set, `set +o errexit`, `( check ) || true`,
+# `{ check } || true`, the check in an uncalled function, in a heredoc,
+# `exit 0` before it, and a `head -c` copy run before it.
+TOTAL=$((TOTAL + 1))
+cat > "$TC_D/bdsv.py" <<'PY'
+import glob, os, re, sys
+URL = re.compile(r'releases/download/v[0-9.]+/krc-linux-x86_64')
+CALL = re.compile(r'^\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+(\S+)\s*$')
+STEP = re.compile(r'^(\s*)- (?:name|uses|run):')
+JOB = re.compile(r'^  [A-Za-z0-9_-]+:\s*$')
+SHELL = re.compile(r'^\s*(?:- )?shell:\s*(.*?)\s*$')
+REQ = ['ci.yml', 'cross-platform.yml', 'release.yml', 'macos-verify.yml']
+OPEN = {'if', 'for', 'while', 'until', 'case', 'select'}
+CLOSE = {'fi', 'done', 'esac'}
+def ind(l):
+    return len(l) - len(l.lstrip())
+def code(l):
+    return l.strip() and not l.lstrip().startswith('#')
+def step_of(L, u):   # (start, end) of the step holding line u
+    s = u
+    while s >= 0 and not STEP.match(L[s]):
+        s -= 1
+    if s < 0:
+        return None
+    e = s + 1
+    while e < len(L) and not (L[e].strip() and ind(L[e]) <= ind(L[s])):
+        e += 1
+    return s, e
+def shell_ok(v):   # GitHub runs bare bash as bash -eo pipefail, bare sh as sh -e; a template needs its own -e
+    v = v.strip().strip('"\'')
+    if v in ('bash', 'sh'):
+        return True
+    w = v.split()
+    return len(w) > 1 and w[0] in ('bash', 'sh') and any(re.match(r'^-[a-z]*e[a-z]*$', x) for x in w[1:])
+def depth(lines):   # shell compound commands left open by these lines
+    d = 0
+    for l in lines:
+        if not code(l):
+            continue
+        for t in re.split(r'[\s;()&|]+', l.split(' #')[0]):
+            if t in OPEN:
+                d += 1
+            elif t in CLOSE:
+                d -= 1
+    return d
+def run_body(L, s, e):   # the step's `run: |` block, dedented (or its one-line run:)
+    for i in range(s, e):
+        m = re.match(r'^\s*(?:- )?run:\s*(.*?)\s*$', L[i])
+        if m:
+            if m.group(1) not in ('|', '|-', '>', '>-'):
+                return m.group(1) + '\n'
+            body = L[i + 1:e]
+            n = next((ind(l) for l in body if l.strip()), 0)
+            k = next((j for j, l in enumerate(body) if l.strip() and ind(l) < n), len(body))
+            return '\n'.join(l[n:] for l in body[:k]).rstrip() + '\n'
+    return ''
+INSPECT = re.compile(r'(?:wc -c <|head -c \d+)\s+([^\s)|;]+)')
+STEPS = []   # (name, run body, effective shell) of each download step check() looked at
+def check(name, text):
+    bad = []
+    L = text.split('\n')
+    urls = [i for i, l in enumerate(L) if URL.search(l) and code(l)]
+    if not urls and name in REQ:
+        bad.append(name + ': no bootstrap download')
+    jobs_at = next((i for i, l in enumerate(L) if re.match(r'^jobs:', l)), len(L))
+    wf_shell = [(i, SHELL.match(L[i]).group(1)) for i in range(jobs_at) if SHELL.match(L[i]) and code(L[i])]
+    for u in urls:
+        se = step_of(L, u)
+        if not se:
+            bad.append('%s:%d: the download is in no step' % (name, u + 1))
+            continue
+        s, e = se
+        c = u
+        while c > s and L[c - 1].rstrip().endswith('\\'):
+            c -= 1
+        k, cmd = c, ''
+        while k < e:
+            cmd += ' ' + L[k].rstrip().rstrip('\\')
+            if not L[k].rstrip().endswith('\\'):
+                break
+            k += 1
+        m = re.search(r'\s(?:-o|--output)\s+(\S+)', cmd)
+        if not m:
+            bad.append('%s:%d: the download has no -o PATH' % (name, u + 1))
+            continue
+        out = m.group(1)
+        calls = [i for i in range(k + 1, e) if 'verify_bootstrap.sh' in L[i] and code(L[i])]
+        good = [i for i in calls if CALL.match(L[i]) and CALL.match(L[i]).group(1) == out]
+        if not good:
+            if not calls:
+                bad.append('%s:%d: the step never runs tests/helpers/verify_bootstrap.sh on %s' % (name, u + 1, out))
+            for i in calls:
+                mm = CALL.match(L[i])
+                if not mm:
+                    bad.append('%s:%d: the check is not a bare command on its own line: %s' % (name, i + 1, L[i].strip()))
+                else:
+                    bad.append('%s:%d: the check runs on %s, the download went to %s' % (name, i + 1, mm.group(1), out))
+            continue
+        g = good[0]
+        # Unconditional: at the curl's indentation, no compound command open around it, not the tail of a continued line.
+        if ind(L[g]) != ind(L[c]) or depth(L[k + 1:g]) != 0 or re.search(r'(\\|&&|\|\||\|)\s*$', L[g - 1]):
+            bad.append('%s:%d: the check is not run unconditionally (inside a compound command or a continued line)' % (name, g + 1))
+        # Check before use: between the download and the check, the file is only inspected (wc -c <, head -c N).
+        for i in range(k + 1, g):
+            if not code(L[i]) or out not in L[i]:
+                continue
+            rest = L[i]
+            for mm in INSPECT.finditer(L[i]):
+                if mm.group(1) == out:
+                    rest = rest.replace(mm.group(0), '')
+            if out in rest:
+                bad.append('%s:%d: %s is used before the check at line %d: %s' % (name, i + 1, out, g + 1, L[i].strip()))
+        if any(re.match(r'^\s*set\s+\+e\b', L[i]) for i in range(k + 1, g)):
+            bad.append('%s: set +e before the check at line %d' % (name, g + 1))
+        j = s
+        while j >= 0 and not JOB.match(L[j]):
+            j -= 1
+        hdr = []   # the job's own keys, up to its steps:
+        for i in range(max(j, 0), s):
+            if re.match(r'^\s*steps:', L[i]):
+                break
+            hdr.append(i)
+        for i in hdr + list(range(s, e)):
+            mm = re.match(r'^\s*(?:- )?continue-on-error:\s*(\S+)', L[i])
+            if mm and mm.group(1) != 'false':
+                bad.append('%s:%d: continue-on-error: %s lets a failed check pass' % (name, i + 1, mm.group(1)))
+        # The shell the step runs in: its own shell:, else the job's defaults, else the workflow's, else bash.
+        sh = [(i, SHELL.match(L[i]).group(1)) for i in range(s, e) if SHELL.match(L[i]) and code(L[i])] \
+            or [(i, SHELL.match(L[i]).group(1)) for i in hdr if SHELL.match(L[i]) and code(L[i])] or wf_shell
+        for i, v in sh[:1]:
+            if not shell_ok(v):
+                bad.append('%s:%d: the step runs under shell %s, which does not stop at a failed command (-e)' % (name, i + 1, v))
+        STEPS.append((name, run_body(L, s, e), sh[0][1] if sh else 'bash'))
+    return bad
+wf = {os.path.basename(p): open(p, encoding='utf-8').read()
+      for p in sorted(glob.glob(sys.argv[1] + '/*.yml') + glob.glob(sys.argv[1] + '/*.yaml'))}
+bad = []
+for r in REQ:
+    if r not in wf:
+        bad.append(r + ' is missing')
+for n, t in wf.items():
+    bad += check(n, t)
+# The mutants, each a change to one real workflow (or a new one).
+CL = r'^(\s*)((?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+\S+)\s*$'
+def sub1(t, pat, rep):
+    t2, n = re.subn(pat, rep, t, count=1, flags=re.M)
+    return t2 if n else None
+def dl_step(t):
+    L = t.split('\n')
+    u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
+    return L, (step_of(L, u) if u is not None else None), u
+def step_line(t, dl):   # a line (relative indent) after the download step's first line
+    L, se, u = dl_step(t)
+    if not se:
+        return None
+    L.insert(se[0] + 1, ' ' * (ind(L[se[0]]) + 2) + dl)
+    return '\n'.join(L)
+def job_lines(t, dls):   # lines right under the download step's job key
+    L, se, u = dl_step(t)
+    j = u
+    while j is not None and j >= 0 and not JOB.match(L[j]):
+        j -= 1
+    if u is None or j < 0:
+        return None
+    L[j + 1:j + 1] = ['    ' + x for x in dls]
+    return '\n'.join(L)
+def move_call_after(t, pat):   # the check line moved to just after the first line matching pat
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    if g is None:
+        return None
+    line = L.pop(g)
+    a = next((i for i in range(g, len(L)) if re.search(pat, L[i])), None)
+    if a is None:
+        return None
+    L.insert(a + 1, line)
+    return '\n'.join(L)
+def move_before_call(t, pat):   # the first line after the check matching pat moved to just above it
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    a = next((i for i in range(g + 1, len(L)) if re.search(pat, L[i])), None) if g is not None else None
+    if a is None:
+        return None
+    L.insert(g, L.pop(a))
+    return '\n'.join(L)
+NEW = 'jobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n'
+mut = [
+    ('call-commented-out', 'ci.yml', lambda t: sub1(t, CL, r'\1# \2')),
+    ('or-true', 'ci.yml', lambda t: sub1(t, CL, r'\1\2 || true')),
+    ('or-colon', 'release.yml', lambda t: sub1(t, CL, r'\1\2 || :')),
+    ('step-continue-on-error', 'cross-platform.yml', lambda t: step_line(t, 'continue-on-error: true')),
+    ('job-continue-on-error', 'release.yml', lambda t: job_lines(t, ['continue-on-error: true'])),
+    ('other-file', 'macos-verify.yml', lambda t: sub1(t, r'^(\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+)\S+\s*$', r'\1build/krc2')),
+    ('check-after-first-use', 'release.yml', lambda t: move_call_after(t, r'^\s*\./build/krc-bootstrap\s')),
+    ('cp-before-check', 'macos-verify.yml', lambda t: move_before_call(t, r'^\s*cp build/krc-bootstrap ')),
+    ('chmod-before-check', 'ci.yml', lambda t: move_before_call(t, r'^\s*chmod \+x build/krc-bootstrap')),
+    ('if-false-wrapper', 'ci.yml', lambda t: sub1(t, CL, r'\1if false; then\n\1\2\n\1fi')),
+    ('continued-line', 'cross-platform.yml', lambda t: sub1(t, CL, r'\1false &&  \\\n\1\2')),
+    ('workflow-defaults-shell-no-e', 'ci.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash {0}\njobs:')),
+    ('job-defaults-shell-no-e', 'cross-platform.yml', lambda t: job_lines(t, ['defaults:', '  run:', '    shell: bash {0}'])),
+    ('step-shell-pwsh', 'release.yml', lambda t: step_line(t, 'shell: pwsh')),
+    ('new-yaml-workflow-unchecked', 'extra.yaml', lambda t: NEW),
+]
+for leg, f, fn in mut:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('mutant %s: could not apply it to %s' % (leg, f))
+    elif not check(f, t2):
+        bad.append('mutant %s of %s passed the check' % (leg, f))
+# Changes that must still pass: GitHub's bare `shell: bash` / `shell: sh` and a template with -e all stop on failure.
+ok = [
+    ('step-shell-bash', 'ci.yml', lambda t: step_line(t, 'shell: bash')),
+    ('step-shell-sh', 'release.yml', lambda t: step_line(t, 'shell: sh')),
+    ('workflow-defaults-shell-template-e', 'cross-platform.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash -eo pipefail {0}\njobs:')),
+]
+for leg, f, fn in ok:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('control %s: could not apply it to %s' % (leg, f))
+    else:
+        r = check(f, t2)
+        if r:
+            bad.append('control %s of %s failed the check: %s' % (leg, f, r[0]))
+# The replay leg's inputs (#661, review C6): each real download step, and the same steps with an edit that
+# disables the check without the static rules seeing it. run_tests.sh runs every one with a curl shim serving
+# a file the fixture pin does not record: the real ones must stop at the helper's FAIL line, the edited ones
+# must not. Written as <out>/<kind>.<n>.sh plus .shell (the effective shell) and .name.
+if len(sys.argv) > 2:
+    out = sys.argv[2]
+    STEPS.clear()
+    for n, t in wf.items():
+        check(n, t)
+    real = list(STEPS)
+    def call_wrap(t, before, after):   # lines around the check line, at its indentation
+        def rep(m):
+            return ''.join(m.group(1) + x + '\n' for x in before) + m.group(1) + m.group(2) + ''.join('\n' + m.group(1) + x for x in after)
+        t2, k = re.subn(CL, rep, t, count=1, flags=re.M)
+        return t2 if k else None
+    def first_run_line(t, x):   # x as the first line of the download step's run block
+        L, se, u = dl_step(t)
+        if not se:
+            return None
+        r = next((i for i in range(*se) if re.match(r'^\s*(?:- )?run:\s*\|', L[i])), None)
+        if r is None:
+            return None
+        L.insert(r + 1, ' ' * ind(L[r + 1]) + x)
+        return '\n'.join(L)
+    rmut = [
+        ('set-e-off-at-top', 'release.yml', lambda t: first_run_line(t, 'set +e')),
+        ('errexit-off', 'ci.yml', lambda t: call_wrap(t, ['set +o errexit'], [])),
+        ('subshell-or-true', 'cross-platform.yml', lambda t: call_wrap(t, ['('], [') || true'])),
+        ('group-or-true', 'ci.yml', lambda t: call_wrap(t, ['{'], ['} || true'])),
+        ('uncalled-function', 'macos-verify.yml', lambda t: call_wrap(t, ['vb() {'], ['}'])),
+        ('heredoc', 'release.yml', lambda t: call_wrap(t, ["cat > /dev/null <<'XX'"], ['XX'])),
+        ('exit-0-before', 'ci.yml', lambda t: call_wrap(t, ['exit 0'], [])),
+        ('head-copy-run-before', 'release.yml', lambda t: call_wrap(t, ['head -c 99999999 build/krc-bootstrap > build/krc2; ./build/krc2 --version'], [])),
+        ('set-e-off-only-on-ci', 'cross-platform.yml', lambda t: first_run_line(t, '[ -n "${GITHUB_ACTIONS:-}" ] && set +e || :')),
+    ]
+    muts = []
+    for leg, f, fn in rmut:
+        t2 = fn(wf.get(f, ''))
+        STEPS.clear()
+        if t2 is not None:
+            check(f, t2)
+        if t2 is None or not STEPS:
+            print('replay mutant %s: could not apply it to %s' % (leg, f))
+            sys.exit(0)
+        muts.append((leg, STEPS[0][1], STEPS[0][2]))
+    for kind, rows in (('real', [(n, b, sh) for n, b, sh in real]), ('mut', muts)):
+        for i, (n, b, sh) in enumerate(rows):
+            open('%s/%s.%d.sh' % (out, kind, i), 'w').write(b)
+            open('%s/%s.%d.shell' % (out, kind, i), 'w').write(sh.strip().strip('"\'') + '\n')
+            open('%s/%s.%d.name' % (out, kind, i), 'w').write(n + '\n')
+print('; '.join(bad)[:2000])
+PY
+TC_WHY=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows)
+TC_N=static
+if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
+else
+    if [ -z "$TC_WHY" ]; then
+        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs, replay of every download step + 9 mutants"
+        TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
+        rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
+        printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
+        printf 'BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc1"
+        TC_VS=$(sha256sum "$TC_VD/krc" | cut -c1-64); TC_VS1=$(sha256sum "$TC_VD/krc1" | cut -c1-64)
+        tc_vpin() { printf 'bootstrap_pin vtest sha256 %s tokens 1 nodes 1 margin_tokens 0 margin_nodes 0\n' "$1" > "$2"; }
+        tc_vpin "$TC_VS" "$TC_VD/caps.txt"
+        tc_vpin 0123abc "$TC_VD/badsha.txt"
+        printf '# no pin here\n' > "$TC_VD/nopin.txt"
+        tc_vb() {   # WANT-RC WANT-GREP(-F) LEG PINFILE FILE
+            TC_O=$(KR_CAP_PIN_FILE="$4" timeout 30 bash "$TC_VB" "$5" 2>&1); TC_R=$?
+            if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qF -- "$2"; then
+                TC_WHY="$TC_WHY [helper $3: rc $TC_R want $1, output lacks '$2': $TC_O]"
+            fi
+        }
+        tc_vb 0 "OK: verify_bootstrap: $TC_VD/krc" pin-matches "$TC_VD/caps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VS1" one-byte-changed "$TC_VD/caps.txt" "$TC_VD/krc1"
+        printf '%s\n' "$TC_O" | grep -qF "$TC_VS" || TC_WHY="$TC_WHY [helper one-byte-changed: the refusal does not name the recorded sha]"
+        tc_vb 1 "$TC_VD/badsha.txt" malformed-sha "$TC_VD/badsha.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/none" missing-file "$TC_VD/caps.txt" "$TC_VD/none"
+        tc_vb 1 "$TC_VD/nocaps.txt" missing-pin-file "$TC_VD/nocaps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/nopin.txt" no-pin-line "$TC_VD/nopin.txt" "$TC_VD/krc"
+        if [ "$(id -u)" != 0 ]; then   # root reads a mode-000 file anyway
+            cp "$TC_VD/krc" "$TC_VD/krc0"; chmod 000 "$TC_VD/krc0"
+            tc_vb 1 "could not hash $TC_VD/krc0" unreadable-file "$TC_VD/caps.txt" "$TC_VD/krc0"
+            chmod 600 "$TC_VD/krc0"
+        else TC_N="${TC_N/8 legs,/7 legs (unreadable-file not as root),}"; fi
+        # The default pin file is the token_caps.txt next to the helper: a copy
+        # of the helper beside the fixture pin, run from a directory holding a
+        # decoy tests/helpers/token_caps.txt (and token_caps.txt) with another sha.
+        cp "$TC_VB" "$TC_VD/own/verify_bootstrap.sh"; cp "$TC_VD/caps.txt" "$TC_VD/own/token_caps.txt"
+        mkdir -p "$TC_VD/cwd/tests/helpers"
+        tc_vpin "$TC_VS1" "$TC_VD/cwd/token_caps.txt"; cp "$TC_VD/cwd/token_caps.txt" "$TC_VD/cwd/tests/helpers/token_caps.txt"
+        TC_O=$(cd "$TC_VD/cwd" && env -u KR_CAP_PIN_FILE timeout 30 bash ../own/verify_bootstrap.sh ../krc 2>&1); TC_R=$?
+        [ "$TC_R" = 0 ] || TC_WHY="$TC_WHY [helper own-dir-pin-file: rc $TC_R want 0 (did it read the cwd's decoy?): $TC_O]"
+        # Replay leg (review C6): every download step, run for real in a scratch
+        # directory with shims for curl (serves a 1 MiB file that passes the ELF/
+        # size check but whose sha256 the fixture pin does not record), xxd and
+        # make (marks that it was reached). No network, no krc. The real steps
+        # must fail, with the helper's FAIL line as the last thing printed; each
+        # replay mutant (the check disabled in a way the static rules miss) must
+        # not.
+        TC_RP="$TC_VD/rp"; mkdir -p "$TC_RP/in" "$TC_RP/bin"
+        { printf '\177ELF'; head -c 1048572 /dev/zero; } > "$TC_RP/served"
+        printf '#!/bin/sh\nO=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { O=$2; shift; }; shift; done\n[ -n "$O" ] && cp "%s" "$O"\n' "$TC_RP/served" > "$TC_RP/bin/curl"
+        printf '#!/bin/sh\nod -An -tx1 | tr -d " \\n"\necho\n' > "$TC_RP/bin/xxd"
+        printf '#!/bin/sh\necho "replay: make reached"\n' > "$TC_RP/bin/make"
+        chmod +x "$TC_RP/bin/curl" "$TC_RP/bin/xxd" "$TC_RP/bin/make"
+        TC_O=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows "$TC_RP/in" 2>&1)
+        printf '%s' "$TC_O" | grep -q 'could not apply' && TC_WHY="$TC_WHY [$TC_O]"
+        tc_replay() {   # STEP-FILE-STEM -> 0 when the step stopped at the helper's FAIL line
+            local W="$TC_RP/w"; rm -rf "$W"; mkdir -p "$W/tests/helpers"
+            cp "$TC_VB" "$W/tests/helpers/verify_bootstrap.sh"; tc_vpin "$TC_VS" "$W/tests/helpers/token_caps.txt"
+            local SH; SH=$(cat "$1.shell")
+            case "$SH" in
+                bash) set -- "${TC_BASH_E[@]}" "$1.sh" ;;   # GitHub's bare `shell: bash`
+                sh) set -- sh -e "$1.sh" ;;
+                *) set -- ${SH//\{0\}/$1.sh} ;;
+            esac
+            TC_RO=$(cd "$W" && env PATH="$TC_RP/bin:$PATH" HOME="$W" GITHUB_ACTIONS=true CI=true RUNNER_OS=Linux RUNNER_ARCH=X64 \
+                    timeout 30 "$@" 2>&1); TC_RR=$?
+            [ "$TC_RR" != 0 ] && printf '%s\n' "$TC_RO" | grep -v '^[[:space:]]*$' | tail -1 | grep -q '^FAIL: verify_bootstrap:'
+        }
+        TC_BASH_E=(bash --noprofile --norc -eo pipefail)
+        TC_RN=0; TC_MN=0
+        for TC_F in "$TC_RP/in"/real.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_RN=$((TC_RN + 1))
+            tc_replay "${TC_F%.sh}" || TC_WHY="$TC_WHY [replay $(cat "${TC_F%.sh}.name"): rc $TC_RR, want the step to stop at the helper's FAIL line; last lines: $(printf '%s' "$TC_RO" | tail -3 | tr '\n' '|')]"
+        done
+        for TC_F in "$TC_RP/in"/mut.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_MN=$((TC_MN + 1))
+            tc_replay "${TC_F%.sh}" && TC_WHY="$TC_WHY [replay mutant $(cat "${TC_F%.sh}.name") ($TC_F) stopped at the helper's FAIL line: the replay leg cannot see it]"
+        done
+        [ "$TC_RN" -ge 4 ] || TC_WHY="$TC_WHY [replay: $TC_RN download steps replayed, want 4+]"
+        [ "$TC_MN" = 9 ] || TC_WHY="$TC_WHY [replay: $TC_MN mutants, want 9]"
+        rm -rf "$TC_VD"
+    fi
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  bootstrap_download_sha_verified: PASS ($TC_N)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: bootstrap_download_sha_verified ($TC_WHY)"; fi
+fi
+rm -f "$TC_D/bdsv.py"
 
 # 11. make_check_runs_every_step (#373), static leg: `check` no longer has
 # `test` as a prerequisite, runs its steps in one shell with set +e, takes
@@ -16018,7 +16445,7 @@ rm -f "$DIR/../idtflt_in_$$.kr" "$DIR/../idtflt_tmp_$$.kr" "$SUITE_TMP/idtflt_$$
 #
 # THE ASSERTION THAT CARRIES THIS ROW IS `cs=`, not the custom marker. A
 # retarget that worked but handed the handler a frame at the wrong offset would
-# still print MINE, so the handler reads [rsp+0x118] and the test demands the
+# still print MINE, so the handler reads [rsp+0x120] and the test demands the
 # LIVE code selector -- which is 0x8 under multiboot and 0x18 from the reset
 # vector. A hardcoded offset that happens to be right for one image form fails
 # the other, and reading the neighbouring slots gives RIP (0x1xxxxx) or RFLAGS
@@ -16056,10 +16483,10 @@ fn idthk_common() {
     u64 err = 0
     u64 rip = 0
     u64 cs = 0
-    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
-    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
-    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
-    asm { "mov rax, [rsp+0x118]" } out(rax -> cs)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x118]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x120]" } out(rax -> cs)
     idthk_report(vec, err, rip, cs)
 }
 fn main() -> uint32 {
@@ -16145,6 +16572,316 @@ else
     fi
 fi
 rm -f "$DIR/../idthk_in_$$.kr" "$DIR/../idthk_tmp_$$.kr" "$SUITE_TMP/idthk_$$.log"
+
+# idt_stub_alignment (#160 row U9, KernRift #607): the stubs must enter the
+# common handler at RSP = 0 (mod 16), so that the handler's plain `call` enters
+# a non-naked KernRift function at RSP = 8 (mod 16), as the ABI requires (#160's
+# UEFI register saves use movaps and fault otherwise). hk_check reads its BODY
+# RSP: its prologue (six pushes, it holds asm, plus a parity-padded frame)
+# moves RSP by 8 mod 16, so the body is at 0 mod 16 exactly when it was entered
+# at 8 mod 16. Before #607 the stub's `sub rsp, 0x100` left the handler at 8
+# mod 16 and this printed ALIGN BAD. The handler calls hk_check FIRST and reads
+# the frame after (reading it into registers before the call would hold a
+# value across the call), at #607's offset: the vector at [rsp+0x108].
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../idtal_tmp_$$.kr" <<'IDTALEOF'
+import "std/idt.kr"
+static u8[32] idtal_buf
+fn hk_check() {
+    u64 r = 0
+    asm { "mov rax, rsp" } out(rax -> r)
+    if (r & 15) == 0 { serial_putsn("ALIGN OK") } else {
+        u64 b = idtal_buf
+        serial_puts("ALIGN BAD ")
+        cstr_u64_hex0x(b, 32, r, 0)
+        serial_putsn(b)
+    }
+}
+@noreturn
+fn hk_report(u64 vec) {
+    u64 b = idtal_buf
+    serial_puts("MINE vec=")
+    cstr_u64_dec(b, 32, vec)
+    serial_putsn(b)
+    halt_forever()
+}
+@naked
+fn hk_common() {
+    hk_check()
+    u64 vec = 0
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    hk_report(vec)
+}
+fn main() -> uint32 {
+    serial_init()
+    idt_init()
+    idt_install_default_handlers()
+    idt_set_common_handler(fn_addr("hk_common"))
+    idt_load()
+    asm { "int3" }
+    serial_putsn("NOFAULT")
+    halt_forever()
+    return 0
+}
+IDTALEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row idt_stub_alignment "no qemu-system-x86_64"
+else
+    idtal_k="$SUITE_TMP/idtal_k_$$.img"
+    if ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+              --stack-top=0x90000 "$DIR/../idtal_tmp_$$.kr" -o "$idtal_k" >/dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: compile"
+    else
+        idt_boot_wait -kernel "$idtal_k" "$SUITE_TMP/idtal_$$.log" "MINE"
+        idtal_txt=$(tr -d '\r' < "$SUITE_TMP/idtal_$$.log" 2>/dev/null)
+        idtal_al=$(printf '%s\n' "$idtal_txt" | grep -o 'ALIGN [A-Z]*.*' | head -1)
+        idtal_mn=$(printf '%s\n' "$idtal_txt" | grep -o 'MINE .*' | head -1)
+        # ALIGN OK, then the handler's own report with the right vector (3,
+        # #BP), and neither the default reporter nor a return past the int3.
+        if [ "$idtal_al" = "ALIGN OK" ] && [ "$idtal_mn" = "MINE vec=3" ] \
+           && ! printf '%s' "$idtal_txt" | grep -q 'EXCEPTION\|NOFAULT'; then
+            PASS=$((PASS + 1)); echo "  idt_stub_alignment: PASS (the common handler's call enters KR code at RSP = 8 mod 16; vector at [rsp+0x108])"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: '${idtal_al:-<no ALIGN line>}' then '${idtal_mn:-<no MINE line>}' (want 'ALIGN OK' then 'MINE vec=3')"
+        fi
+        rm -f "$idtal_k"
+    fi
+fi
+rm -f "$DIR/../idtal_tmp_$$.kr" "$SUITE_TMP/idtal_$$.log"
+
+# --- #160 stage 1 (Win64/UEFI nonvolatile registers): the UEFI function finder and its controls ---
+#
+# uefi_fnchk_selftest: tests/helpers/uefi_fnchk.py finds every function of a
+# --emit=uefi image without a listing (the design note's §7.1: the entry, call
+# rel32 targets, rip-relative lea targets below the one literal pool) and says
+# which ones carry the --check-stack-align sequence and which push rsi/rdi;
+# rows U1, U6, U8 and U10 read images through it. Its selftest judges
+# synthetic images (a check missing, a stray check, a naked function with the
+# check, a call into the pool, a marker in the pool) and the shapes the note
+# measured, rebuilt from tests/fixtures/uefi_nv/ with $KRC: u8n (two marked
+# naked functions, a recursive call-only function, the "" first), its trap
+# twin (a decodable lea after the pool aiming into the entry), pe, lay with
+# its push-0 stub named, unnamed (the hole the naming rule closes) and caught
+# by its marker, and lay2.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_fnchk_selftest "needs python3 and an x86-capable objdump"
+else
+    UFC_D="$SUITE_TMP/ufc_$$"; rm -rf "$UFC_D"
+    UFC_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --selftest "$KRC" \
+            "$DIR/fixtures/uefi_nv" "$UFC_D" 2>&1); UFC_RC=$?
+    UFC_N=$(printf '%s\n' "$UFC_O" | grep -c ': ok$')
+    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 19 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
+        PASS=$((PASS + 1)); echo "  uefi_fnchk_selftest: PASS ($UFC_N cases)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 19 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
+    fi
+    rm -rf "$UFC_D"
+fi
+
+# uefi_nv_image_unchanged (#160 row U5, control): --emit=image and --emit=arx
+# (emit modes 8 and 10) are not boundary contexts, so a source with every
+# boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
+# base compiler (d107c7b9) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
+# them. The pins are always the BASE compiler's output (task 1.0's BASE_KRC),
+# never this branch's: after a rebase they are regenerated from the new base's
+# BASE_KRC, or a #160 change leaking into image/arx output would be pinned.
+TOTAL=$((TOTAL + 1))
+if ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row uefi_nv_image_unchanged "needs sha256sum"
+else
+    U5_WHY=""
+    for U5_K in image arx; do
+        U5_B="$SUITE_TMP/u5_$$.bin"; rm -f "$U5_B"; U5_X=""; [ $U5_K = image ] && U5_X="--load-addr=0x100000"
+        if ! $KRC --emit=$U5_K --arch=x86_64 --target=none $U5_X "$DIR/fixtures/uefi_nv/nv_ctl.kr" -o "$U5_B" > /dev/null 2>&1; then
+            U5_WHY="$U5_WHY [$U5_K: compile failed]"
+        else
+            U5_H=$(sha256sum < "$U5_B" | cut -c1-64)
+            U5_P=$(sed -n "s/^$U5_K \([0-9a-f]\{64\}\)\$/\1/p" "$DIR/fixtures/uefi_nv/u5_sha256.txt")
+            [ -n "$U5_P" ] && [ "$U5_H" = "$U5_P" ] || U5_WHY="$U5_WHY [$U5_K: sha256 $U5_H, pinned ${U5_P:-<none>}]"
+        fi
+        rm -f "$U5_B"
+    done
+    if [ -z "$U5_WHY" ]; then PASS=$((PASS + 1)); echo "  uefi_nv_image_unchanged: PASS (--emit=image and --emit=arx byte-identical to the base compiler's)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_image_unchanged:$U5_WHY"; fi
+fi
+
+# uefi_nv_naked_target (#160 row U6, control): a @naked fn_addr target in a
+# --emit=uefi image (tests/fixtures/uefi_nv/nv_naked.kr) gets no register
+# saves: uefi_fnchk.py finds it by its marker, and its bytes up to the next
+# function or the literal pool are exactly its asm body.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_naked_target "needs python3 and an x86-capable objdump"
+else
+    U6_B="$SUITE_TMP/u6_$$.efi"; rm -f "$U6_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/nv_naked.kr" -o "$U6_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: compile"
+    else
+        U6_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --naked-marker=004B4E --fn-bytes "$U6_B" 2>&1); U6_RC=$?
+        U6_NK=$(printf '%s\n' "$U6_O" | sed -n 's/^\(0x[0-9a-f]*\) naked .*/\1/p')
+        U6_BY=$(printf '%s\n' "$U6_O" | sed -n "s/^bytes $U6_NK //p")
+        if [ $U6_RC = 0 ] && [ -n "$U6_NK" ] && [ "$(printf '%s\n' "$U6_NK" | wc -l)" = 1 ] && [ "$U6_BY" = b806004b4e31c0c3 ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_naked_target: PASS (the naked fn_addr target at $U6_NK is its asm body, no saves)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: rc $U6_RC, naked '${U6_NK:-<none>}', bytes '${U6_BY:-<none>}' (want b806004b4e31c0c3): $(printf '%s\n' "$U6_O" | tail -1 | cut -c1-300)"
+        fi
+    fi
+    rm -f "$U6_B"
+fi
+
+# uefi_nv_prepass_diagnostics (#160 row U7, control): the boundary pre-pass
+# adds no diagnostic of its own and moves none. An unresolved fn_addr name, a
+# non-literal fn_addr argument, an unresolved name in a constant-pruned arm and
+# one in a DCE-dead function give, under --emit=uefi and under
+# --target=linux, exactly the exit status and stderr the base compiler
+# (d107c7b9) gave: tests/fixtures/uefi_nv/u7_expected.txt.
+TOTAL=$((TOTAL + 1))
+U7_T="$SUITE_TMP/u7_$$.txt"; : > "$U7_T"
+for U7_S in unresolved nonliteral pruned dead; do
+    for U7_M in uefi linux; do
+        case $U7_M in uefi) U7_F="--emit=uefi --target=none --arch=x86_64";; *) U7_F="--target=linux --arch=x86_64";; esac
+        U7_E=$($KRC $U7_F "$DIR/fixtures/uefi_nv/u7_$U7_S.kr" -o "$SUITE_TMP/u7_$$.bin" 2>&1 > /dev/null); U7_RC=$?
+        { echo "== u7_$U7_S.kr $U7_M rc=$U7_RC"; [ -z "$U7_E" ] || printf '%s\n' "${U7_E//"$DIR/fixtures/uefi_nv/"/}"; } >> "$U7_T"
+        rm -f "$SUITE_TMP/u7_$$.bin"
+    done
+done
+if cmp -s "$U7_T" "$DIR/fixtures/uefi_nv/u7_expected.txt"; then
+    PASS=$((PASS + 1)); echo "  uefi_nv_prepass_diagnostics: PASS (8 builds: exit status and stderr as the base compiler's)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_prepass_diagnostics: differs from u7_expected.txt: $(diff "$DIR/fixtures/uefi_nv/u7_expected.txt" "$U7_T" | head -6 | paste -sd'|' | cut -c1-400)"
+fi
+rm -f "$U7_T"
+
+# uefi_nv_listing_x64 (#160 row U1): under --emit=uefi the functions a Win64
+# caller can enter -- the entry and the fn_addr targets -- keep the Microsoft
+# x64 ABI's nonvolatiles that KernRift code treats as volatile: rsi and rdi
+# (`push rsi; push rdi` after every other callee-saved push but rbp, popped in
+# mirror before the ret) and xmm6-15 (movaps to a 16-aligned save area at the
+# top of the frame right after `sub rsp`, back before `add rsp`; all ten when
+# the function calls, else the ones it uses). tests/fixtures/uefi_nv/u1.kr:
+# boundaries 0 cb, 1 rt (fn_addr behind a run-time test; its asm block makes
+# it push every callee-saved register), 5 cb7 (reads its 7th, stack,
+# argument), 7 fl (calls nothing: only its xmm homes), 8 main (the entry, reads
+# its 5th, Win64 stack, parameter); not boundaries 2 dtgt (fn_addr only in a
+# DCE-dead function), 3 handler (fn_addr only in a constant-pruned
+# `get_target_os() == 2` arm), 4 helper and 6 tw7 (cb7's twin).
+# A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
+# order) and prints their frames and instructions modulo displacements
+# (--norm), and tests/helpers/uefi_u1_check.py judges them against
+# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (d107c7b9; like
+# U5's pins, always regenerated from the BASE compiler, never this branch's):
+# non-boundaries equal to it; boundaries equal to it once the saves are taken
+# out, with every incoming stack-argument load moved by exactly the two pushes
+# plus the frame growth (both offset formulas: cb7's SysV-internal one and
+# main's Win64 one).
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_listing_x64 "needs python3 and an x86-capable objdump"
+else
+    U1_B="$SUITE_TMP/u1_$$.efi"; rm -f "$U1_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/u1.kr" -o "$U1_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: compile"
+    else
+        python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --frames --norm "$U1_B" > "$SUITE_TMP/u1_$$.txt" 2>&1
+        U1_WHY=$(python3 -I "$DIR/helpers/uefi_u1_check.py" "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" 2>&1)
+        if [ -z "$U1_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi and xmm6-15 kept by the entry and the four fn_addr targets; stack arguments moved by the pushes and the save area; the dead-site, pruned-arm, plain and twin functions as base)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-2000)"
+        fi
+    fi
+    rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
+fi
+
+# check_stack_align_flag (#160 row U8): --check-stack-align (off by default)
+# puts `test spl, 0x0F; jz +2; ud2` (40 F6 C4 0F 74 02 0F 0B) in every non-naked
+# function of x86_64 UEFI code, right after its `sub rsp` (before any xmm save)
+# or, in a function with no frame, after its last push -- so a function entered
+# with RSP off the ABI's 8 mod 16 faults with #UD at a known prologue offset.
+# (The frameless arm is placement by construction: today's IR gives every
+# function with a value a spill slot, and an asm-only function pushes an even
+# 6 or 8 registers, so every function measured has a `sub rsp`.)
+#   (i)  tests/fixtures/uefi_nv/u8n.kr built --emit=uefi without the flag has
+#        the sequence nowhere in .text;
+#   (ii) with it, tests/helpers/uefi_u8_check.py: every non-naked function
+#        (main, the fn_addr target cb, the recursive call-only walk) has the
+#        check right after its prologue and no naked one (nk_a, nk_b: found by
+#        their B8 nn 00 4B 4E markers, nk_a then doing `push 0`) has it; every
+#        check in .text belongs to a function; the pool starts at the ""; and
+#        without the check each function is the plain build's;
+#   (iii) on a build with no x86_64 UEFI code (tests/fixtures/uefi_nv/u8f.kr as
+#        --emit=image, arm64 --emit=uefi, a Linux executable, and a fat image
+#        whose UEFI path is arm64 or none) the flag changes no byte and stderr
+#        is exactly the one-line no-op warning (and empty under -w);
+#   (iv) a fat image with its default x86_64 UEFI slice: no warning, the slice
+#        (read in place: its .text sits at file offset 0x1000) has the check in
+#        all three functions, and the x86_64 multiboot and arm64 slices that
+#        follow it are byte-identical to the build without the flag.
+# Base: the flag is unknown (`error: unknown option '--check-stack-align'`),
+# which is this row's red.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row check_stack_align_flag "needs python3 and an x86-capable objdump"
+else
+    U8_D=$(mktemp -d "$SUITE_TMP/u8.XXXXXX"); U8_WHY=""
+    U8_W="warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)"
+    U8_N="$DIR/fixtures/uefi_nv/u8n.kr"; U8_F="$DIR/fixtures/uefi_nv/u8f.kr"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$U8_N" -o "$U8_D/p.efi" > /dev/null 2> "$U8_D/pe"; then
+        U8_WHY="$U8_WHY [(i) build: $(head -1 "$U8_D/pe" | cut -c1-160)]"
+    elif ! $KRC --emit=uefi --arch=x86_64 --target=none --check-stack-align "$U8_N" -o "$U8_D/f.efi" > /dev/null 2> "$U8_D/fe"; then
+        U8_WHY="$U8_WHY [(ii) build with the flag: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fe" ] && U8_WHY="$U8_WHY [(ii) stderr: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+        U8_J=$(python3 -I "$DIR/helpers/uefi_u8_check.py" --objdump="$X86_OBJDUMP" "$U8_D/p.efi" "$U8_D/f.efi" 2>&1)
+        [ -z "$U8_J" ] || U8_WHY="$U8_WHY [$(printf '%s' "$U8_J" | cut -c1-1200)]"
+    fi
+    U8_K=0
+    while IFS='|' read -r U8_L U8_A; do
+        U8_K=$((U8_K + 1))
+        rm -f "$U8_D/a" "$U8_D/b"
+        $KRC $U8_A "$U8_F" -o "$U8_D/a" > /dev/null 2> "$U8_D/ae"; U8_RA=$?
+        $KRC $U8_A --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be"; U8_RB=$?
+        if [ $U8_RA != 0 ] || [ $U8_RB != 0 ]; then
+            U8_WHY="$U8_WHY [(iii) $U8_L: exit $U8_RA without the flag, $U8_RB with it: $(cat "$U8_D/ae" "$U8_D/be" | head -1 | cut -c1-160)]"
+        else
+            [ -s "$U8_D/ae" ] && U8_WHY="$U8_WHY [(iii) $U8_L: stderr without the flag: $(head -1 "$U8_D/ae" | cut -c1-120)]"
+            cmp -s "$U8_D/a" "$U8_D/b" || U8_WHY="$U8_WHY [(iii) $U8_L: the flag changed the output]"
+            [ "$(cat "$U8_D/be")" = "$U8_W" ] || U8_WHY="$U8_WHY [(iii) $U8_L: stderr with the flag is '$(head -2 "$U8_D/be" | paste -sd'|' | cut -c1-200)', want exactly the warning]"
+        fi
+    done <<'U8EOF'
+--emit=image|--emit=image --arch=x86_64 --target=none --load-addr=0x100000
+arm64 --emit=uefi|--emit=uefi --arch=arm64 --target=none
+linux|--target=linux --arch=x86_64
+fatimage --fat-uefi=arm64|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=arm64
+fatimage --fat-uefi=none|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=none
+U8EOF
+    # -w suppresses warnings, this one too: same no-op build, stderr empty.
+    rm -f "$U8_D/b"
+    if ! $KRC --emit=image --arch=x86_64 --target=none --load-addr=0x100000 -w --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be" || [ -s "$U8_D/be" ]; then
+        U8_WHY="$U8_WHY [(iii) -w: stderr '$(head -1 "$U8_D/be" | cut -c1-160)', want none]"
+    fi
+    if ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none "$U8_F" -o "$U8_D/fa" > "$U8_D/fao" 2> "$U8_D/fae" \
+       || ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none --check-stack-align "$U8_F" -o "$U8_D/fb" > "$U8_D/fbo" 2> "$U8_D/fbe"; then
+        U8_WHY="$U8_WHY [(iv) fatimage build: $(cat "$U8_D/fae" "$U8_D/fbe" 2>/dev/null | head -1 | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fbe" ] && U8_WHY="$U8_WHY [(iv) stderr with the flag: $(head -1 "$U8_D/fbe" | cut -c1-160)]"
+        U8_FC=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --expect=check "$U8_D/fb" 2>&1 | tail -1)
+        case $U8_FC in *" functions=3 naked=0 check=3 "*"verdict=ok") ;; *) U8_WHY="$U8_WHY [(iv) the UEFI slice: $(printf '%s' "$U8_FC" | cut -c1-300)]" ;; esac
+        U8_MA=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fao"); U8_MB=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fbo")
+        if [ -z "$U8_MA" ] || [ "$U8_MA" != "$U8_MB" ]; then
+            U8_WHY="$U8_WHY [(iv) multiboot slice at '${U8_MA:-?}' without the flag, '${U8_MB:-?}' with it]"
+        elif ! cmp -s <(tail -c +$((U8_MA + 1)) "$U8_D/fa") <(tail -c +$((U8_MB + 1)) "$U8_D/fb"); then
+            U8_WHY="$U8_WHY [(iv) the slices from file offset $U8_MA on differ]"
+        fi
+    fi
+    if [ -z "$U8_WHY" ] && [ $U8_K = 5 ]; then
+        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning, none under -w; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: check_stack_align_flag:$U8_WHY (no-op builds run: $U8_K of 5)"
+    fi
+    rm -rf "$U8_D"
+fi
 
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
@@ -27164,8 +27901,8 @@ XT_E_SRC="$SUITE_TMP/krc_xt_exit_$$.kr"
 printf 'fn main() { exit(42) }\n' > "$XT_E_SRC"
 # esp32 must REFUSE, with the new wording, and must exit non-zero: a
 # print-and-continue regression would still match the grep below while
-# happily emitting SIMCALL into an ESP32 image (xtensa_framecap_guard,
-# tests/run_tests.sh:16561, checks its rc the same way).
+# happily emitting SIMCALL into an ESP32 image (the row
+# xtensa_framecap_guard checks its rc the same way).
 XT_REFUSE_ERR=$($KRC --arch=xtensa --freestanding --target=esp32 "$XT_E_SRC" -o /dev/null 2>&1)
 XT_REFUSE_RC=$?
 if [ $XT_REFUSE_RC -ne 0 ] && echo "$XT_REFUSE_ERR" | grep -q "no OS to return an exit status to"; then
@@ -27224,7 +27961,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:511) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:513) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
@@ -29815,6 +30552,20 @@ ue_hex() { od -An -tx1 -j "$2" -N"$3" -v "$1" 2>/dev/null | tr -d ' \n'; }
 #        a leaf that returns a constant has no fixups to resolve, so it would
 #        pass this row with the static-fixup and call-fixup passes skipped
 #        entirely.
+#
+#        #160: ON x86_64 THE UEFI CODE IS 4 BYTES LONGER THAN THE IMAGE'S. The
+#        entry a UEFI firmware calls is a boundary function and keeps the
+#        Microsoft x64 ABI's rsi and rdi (push rsi, push rdi / pop rdi, pop
+#        rsi: 56 57 / 5F 5E); --emit=image is not a boundary context. This
+#        source's main has helper inlined, so it calls nothing and has no f64
+#        values: no xmm saves, exactly 4 bytes. So the code length the gap
+#        starts after is the image's + 4 on x86_64 (arm64: + 0). The image's
+#        code region ends in up to 7 zero bytes that align its statics; they
+#        are not code, so on x86_64 the UEFI code is the image's code up to
+#        its last non-zero byte (main's ret) + 4, and the UEFI byte right
+#        before that edge must be main's ret (C3): a delta too small leaves
+#        code bytes in the gap (text_pad_not_zero), one too large finds a zero
+#        there.
 for UA in x86_64 arm64; do
     ULOAD=0x400000
     if [ "$UA" = "arm64" ]; then ULOAD=0x40400000; fi
@@ -29839,6 +30590,11 @@ for UA in x86_64 arm64; do
         fi
         # the alignment gap inside .text, between the code and the page boundary
         up_code=$((ui_n - up_dvs))
+        if [ "$UA" = "x86_64" ]; then
+            up_ipad=$(ue_hex $SUITE_TMP/krc_ui_$$ $((up_code - 8)) 8 | sed 's/^.*[^0]\(\(00\)*\)$/\1/')
+            up_code=$((up_code - ${#up_ipad} / 2 + 4))
+            [ "$(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1)" = "c3" ] || up_bad="$up_bad code_end_not_ret(at $((up_code - 1)): $(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1))"
+        fi
         up_gapnz=$(dd if=$SUITE_TMP/krc_ue_$$ bs=1 skip=$((4096 + up_code)) count=$((up_tvs - up_code)) status=none 2>/dev/null | tr -d '\000' | wc -c)
         [ "$up_gapnz" = "0" ] || up_bad="$up_bad text_pad_not_zero($up_gapnz)"
         # the file-alignment tail after .data's content
@@ -29850,7 +30606,7 @@ for UA in x86_64 arm64; do
         up_bad=" one of the two builds produced no artifact"
     fi
     if [ -z "$up_bad" ]; then
-        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; statics byte-identical in .data; $((up_tvs - (ui_n - up_dvs))) B alignment gap and the tail both zero)"
+        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; UEFI code $up_code; statics byte-identical in .data; $((up_tvs - up_code)) B alignment gap and the tail both zero)"
     else
         echo "FAIL: uefi_payload_completeness_$UA:$up_bad"; FAIL=$((FAIL + 1))
     fi
@@ -32421,8 +33177,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5571 and arm64 through the one at
-# src/main.kr:5586 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5573 and arm64 through the one at
+# src/main.kr:5588 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.

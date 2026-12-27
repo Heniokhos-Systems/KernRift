@@ -1,0 +1,129 @@
+// uefi_seed_amdsetup.kr -- #160 gate step S1-3 (tests/gates/df_syncflood_ovmf.sh), never a suite row.
+//
+// OVMF has no AmdSetupRPL variable, so the "found" and "write" branches of examples/uefi/amd_df_syncflood.kr cannot
+// run under it on their own. This UEFI application writes one into the private VARS file of a scratch OVMF boot: the
+// fixer's own helpers (cline, chex, hold, fill_name, fill_guid -- copied unchanged from
+// examples/uefi/amd_df_syncflood.kr) and a main that makes ONE five-argument SetVariable call: "AmdSetupRPL", the
+// fixer's GUID, attributes 7 (NV|BS|RT), 64 bytes with [0x39] = 0 (sync flood ENABLED), [0x3A] = 255 (Auto) and
+// [0x3B] = 1 (Enabled) -- the values the fixer reports as "wrong way" -- then prints `SEED AmdSetupRPL ... Status:`
+// and the EFI status, and shuts the machine down (ResetSystem EfiResetShutdown), so the variable is on the VARS file
+// when the fixer boots next on it. Built --target=none --arch=x86_64 --emit=uefi by the compiler under test, with and
+// without --check-stack-align. #601's stage 1b must migrate it with the fixer (design note §12).
+
+// ---- EFI table field byte offsets (UEFI spec) ----
+static uint64 ST_CONOUT            = 64   // EFI_SYSTEM_TABLE.ConOut
+static uint64 ST_RUNTIME_SERVICES  = 88   // EFI_SYSTEM_TABLE.RuntimeServices
+static uint64 CONOUT_OUTPUTSTRING  = 8    // SIMPLE_TEXT_OUTPUT.OutputString
+static uint64 RS_GET_VARIABLE      = 72   // RUNTIME_SERVICES.GetVariable
+static uint64 RS_SET_VARIABLE      = 88   // RUNTIME_SERVICES.SetVariable
+
+// ---- the three AmdSetupRPL byte offsets (from the live IFR) ----
+static uint64 OFF_EXTIP   = 0x39
+static uint64 OFF_GENERAL = 0x3A
+static uint64 OFF_FREEZE  = 0x3B
+
+// ---- storage. `static uint8[N] name` — size on the TYPE; the name decays to
+//      its base address. No initializer needed (BSS zero). ----
+static uint8[32]   g_name
+static uint8[16]   g_guid
+static uint8[8]    g_size
+static uint8[4]    g_attr
+static uint8[4096] g_data
+static uint8[520]  c16buf    // ASCII->CHAR16 scratch for one line
+static uint8[48]   hbuf16    // "0x"+16 hex + CRLF, CHAR16
+
+static uint64 g_conout = 0
+static uint64 g_outstr = 0
+static uint64 g_bs     = 0    // EFI_BOOT_SERVICES (SystemTable+96)
+
+// Keep the output on screen: Stall (BootServices+248) forever. The dry run is
+// read-only, so halting here is safe — read the values, then reset the box.
+// After a real write it holds "reboot to apply" on screen so nothing is missed.
+fn hold() {
+    uint64 stall = load64(g_bs + 248)
+    while 0 == 0 {
+        call_ptr(stall, 2000000)   // 2 s
+    }
+}
+
+// Print an ASCII string to the screen as a CHAR16 line (widen each byte, add
+// CR LF). String literals are null-terminated, so we scan to the NUL.
+fn cline(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 {
+        store8(c16buf + (i * 2), load8(s + i))
+        store8(c16buf + (i * 2) + 1, 0)
+        i = i + 1
+    }
+    store8(c16buf + (i * 2), 13);      store8(c16buf + (i * 2) + 1, 0); i = i + 1  // CR
+    store8(c16buf + (i * 2), 10);      store8(c16buf + (i * 2) + 1, 0); i = i + 1  // LF
+    store8(c16buf + (i * 2), 0);       store8(c16buf + (i * 2) + 1, 0)             // NUL
+    call_ptr(g_outstr, g_conout, c16buf)
+}
+
+// Print "0x" + 16 hex digits of v as a CHAR16 line.
+fn chex(uint64 v) {
+    store8(hbuf16 + 0, 48);  store8(hbuf16 + 1, 0)   // '0'
+    store8(hbuf16 + 2, 120); store8(hbuf16 + 3, 0)   // 'x'
+    uint64 j = 0
+    while j < 16 {
+        uint64 sh = (15 - j) * 4
+        uint64 nyb = (v >> sh) & 0xF
+        uint64 ch = nyb + 48
+        if nyb >= 10 { ch = nyb + 87 }
+        store8(hbuf16 + 4 + (j * 2), ch)
+        store8(hbuf16 + 4 + (j * 2) + 1, 0)
+        j = j + 1
+    }
+    store8(hbuf16 + 36, 13); store8(hbuf16 + 37, 0)   // CR
+    store8(hbuf16 + 38, 10); store8(hbuf16 + 39, 0)   // LF
+    store8(hbuf16 + 40, 0);  store8(hbuf16 + 41, 0)   // NUL
+    call_ptr(g_outstr, g_conout, hbuf16)
+}
+
+// CHAR16 (UTF-16LE) variable name "AmdSetupRPL": even bytes = ASCII, odd = 0.
+fn fill_name() {
+    store8(g_name +  0, 65)    // 'A'
+    store8(g_name +  2, 109)   // 'm'
+    store8(g_name +  4, 100)   // 'd'
+    store8(g_name +  6, 83)    // 'S'
+    store8(g_name +  8, 101)   // 'e'
+    store8(g_name + 10, 116)   // 't'
+    store8(g_name + 12, 117)   // 'u'
+    store8(g_name + 14, 112)   // 'p'
+    store8(g_name + 16, 82)    // 'R'
+    store8(g_name + 18, 80)    // 'P'
+    store8(g_name + 20, 76)    // 'L'
+}
+
+// EFI_GUID {3A997502-647A-4C82-998E-52EF9486A247}: Data1 u32 LE, Data2/3 u16 LE, Data4[8].
+fn fill_guid() {
+    store8(g_guid +  0, 0x02); store8(g_guid +  1, 0x75)
+    store8(g_guid +  2, 0x99); store8(g_guid +  3, 0x3A)
+    store8(g_guid +  4, 0x7A); store8(g_guid +  5, 0x64)
+    store8(g_guid +  6, 0x82); store8(g_guid +  7, 0x4C)
+    store8(g_guid +  8, 0x99); store8(g_guid +  9, 0x8E)
+    store8(g_guid + 10, 0x52); store8(g_guid + 11, 0xEF)
+    store8(g_guid + 12, 0x94); store8(g_guid + 13, 0x86)
+    store8(g_guid + 14, 0xA2); store8(g_guid + 15, 0x47)
+}
+
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    g_conout = load64(system_table + ST_CONOUT)
+    g_outstr = load64(g_conout + CONOUT_OUTPUTSTRING)
+    g_bs     = load64(system_table + 96)
+    fill_name()
+    fill_guid()
+    uint64 rs     = load64(system_table + ST_RUNTIME_SERVICES)
+    uint64 setvar = load64(rs + RS_SET_VARIABLE)
+    store8(g_data + OFF_EXTIP,   0)     // "Sync flood ENABLED"
+    store8(g_data + OFF_GENERAL, 255)   // "Auto"
+    store8(g_data + OFF_FREEZE,  1)     // "Enabled"
+    uint64 st = call_ptr(setvar, g_name, g_guid, 7, 64, g_data)
+    cline("SEED AmdSetupRPL (64 bytes, NV|BS|RT). Status:")
+    chex(st)
+    uint64 reset = load64(rs + 104)     // RUNTIME_SERVICES.ResetSystem
+    call_ptr(reset, 2, 0, 0, 0)         // EfiResetShutdown
+    hold()
+    return 0
+}

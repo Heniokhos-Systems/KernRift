@@ -42,7 +42,9 @@ Rules (spec section 8.1):
       offsets; an x64 frame that calls keeps RSP 16-aligned at its calls
       (8 + 8 x pushes + ALLOC = 0 mod 16); the frame pointer is established (x64: SET_FPREG/RBP, with no
       SAVE_NONVOL before it and only SAVE_NONVOL stores -- [rsp+d] or [rbp+d],
-      d = the code's offset x 8 -- after it, ruling (b); arm64: set_fp/add_fp,
+      d = the code's offset x 8 -- after it, ruling (b; #160 stage 2 will add
+      the boundaries' SAVE_XMM128 movaps stores here; stage 1's xmm saves are
+      UEFI-only, with no unwind data); arm64: set_fp/add_fp,
       followed only by SP allocation); every arm64 SP adjustment is a
       multiple of 16.
   C4  after the prologue nothing writes rbp/x29 except the epilogue's restore;
