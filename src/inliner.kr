@@ -508,6 +508,7 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok, uint64 scal_req) -> 
     if kind == 1 {
         if p_is_type_param(type_tok) != 0 {
             if inline_value_scalar(expr) == 0 { return expr }
+            if inline_skip_ok(expr, 80, 0) != 0 { return expr }
             return inline_wrap(expr, 0, 0)
         }
         uint64 ak = type_alias_kind(type_tok)
@@ -517,6 +518,7 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok, uint64 scal_req) -> 
     if target_word_size() == 4 { return inline_wrap(expr, wide, signed) }
     if scal_req != 0 && inline_value_scalar(expr) == 0 { return expr }
     if inline_maybe_struct(expr) != 0 { return expr }
+    if inline_skip_ok(expr, kind, signed) != 0 { return expr }
     return inline_wrap(expr, 0, signed)
 }
 
@@ -534,6 +536,49 @@ fn inline_maybe_struct(uint64 expr) -> uint64 {
     inline_ident_class(wnt)
     if iic_struct != 0 || iic_unknown != 0 { return 1 }
     if static_struct_lookup(wnt) != 0xFFFFFFFF { return 1 }
+    return 0
+}
+
+// #670 (F4): on a 64-bit target a wrapper only changes the signedness, so
+// one around a value that already has the target's signedness is a no-op in
+// every back end. Leave it out where that is provable -- not for the IR,
+// which keeps the vreg of such a value anyway, but for the legacy back ends,
+// whose bytes then stay those of an unwrapped site (their constant and
+// Ident fast paths see the shapes they know). 1 = skip:
+//   (a) an integer literal (not a bool/char literal) into an unsigned target;
+//   (b) an Ident whose one binding in the caller (inline_ident_class) is a
+//       declared integer scalar, not bool/char, of the target's signedness --
+//       its value carries exactly that signedness in both back ends: a
+//       variable's signedness is fixed by its declaration (an assignment does
+//       not change it), except that an asm out() rebinds it unsigned in the IR,
+//       so a name an asm block writes is declined;
+//   (c) a Compare or a `!` into an unsigned target (their 0/1 is unsigned
+//       and carries no print hint). `&&`/`||` give an operand's value, so no.
+// Never for a bool/char target.
+fn inline_skip_ok(uint64 expr, uint64 kind, uint64 signed) -> uint64 {
+    if target_word_size() == 4 || expr == 0 { return 0 }
+    if kind == 98 || kind == 99 { return 0 }
+    uint64 k = ast_kind(expr)
+    if k == 30 {
+        if signed != 0 { return 0 }
+        uint32 lt = ast_data4(expr)
+        if lt == 98 || lt == 99 { return 0 }
+        return 1
+    }
+    if k == 38 && signed == 0 { return 1 }
+    if k == 34 && signed == 0 {
+        uint32 op = ast_data1(expr)
+        uint64 wop = op
+        if tok_kind_at(wop) == 27 { return 1 }
+        return 0
+    }
+    if k == 32 {
+        uint32 nt = ast_data1(expr)
+        uint64 c = inline_ident_class(nt)
+        if iic_asm_out != 0 { return 0 }
+        if c == 1 && signed == 0 { return 1 }
+        if c == 2 && signed != 0 { return 1 }
+    }
     return 0
 }
 
@@ -573,6 +618,7 @@ static uint64 iic_name = 0
 static uint64 iic_count = 0
 static uint64 iic_node = 0
 static uint64 iic_bad = 0
+static uint64 iic_asm_out = 0   // the name is an asm block's out() target (inline_skip_ok)
 static uint64 iic_struct = 0    // some binding of the name is struct-typed (inline_maybe_struct)
 static uint64 iic_unknown = 0   // the walk met a statement kind it does not know
 
@@ -616,7 +662,20 @@ fn iic_stmt(uint64 node) {
                 uint32 an = ast_next(arm)
                 arm = an
             }
-        } else if k == 11 || k == 12 || k == 16 || k == 17 || k == 18 || k == 42 || k == 43 {
+        } else if k == 43 {
+            // asm: binds nothing, but an out() rebinds its variable
+            uint32 cons = ast_data3(cur)
+            uint64 wc = cons
+            while wc != 0 {
+                if ast_kind(wc) == 45 && ast_data1(wc) == 1 {
+                    uint32 ov = ast_data3(wc)
+                    uint64 wov = ov
+                    if tok_text_eq(wov, iic_name) != 0 { iic_asm_out = 1 }
+                }
+                uint32 cnx = ast_next(wc)
+                wc = cnx
+            }
+        } else if k == 11 || k == 12 || k == 16 || k == 17 || k == 18 || k == 42 {
             // no binding
         } else {
             iic_bad = 1
@@ -637,6 +696,7 @@ fn iic_kind_class(uint64 k) -> uint64 {
 
 fn inline_ident_class(uint64 name_tok) -> uint64 {
     uint64 fnn = inline_current_fn_node
+    iic_asm_out = 0
     iic_struct = 0
     iic_unknown = 0
     if fnn == 0 || name_tok == 0 { iic_unknown = 1  return 0 }

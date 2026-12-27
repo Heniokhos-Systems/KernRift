@@ -24615,6 +24615,7 @@ IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
 # struct Ident is left as it is -- the build equals the hand-inlined program's.
 # struct_pass: such a struct passed on to a struct parameter still arrives as
 # the struct (a wrapper there made the legacy back ends pass a pointer).
+# asmout_<arch>: a signed variable an asm out() writes keeps its wrapper.
 # struct_int: a struct variable passed to an integer parameter is not wrapped.
 for IVC_A in x86_64 arm64 arm32 x86 riscv32 xtensa; do
     IVC_N=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --freestanding --emit=ir "$IVC_FX/gs2.kr" 2> /dev/null | sed -n '/^function main:/,$p' | grep -c '= call @')
@@ -24630,13 +24631,14 @@ for IVC_A in x86_64 arm64; do
             { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [$IVC_F.kr $IVC_A ${IVC_M:-IR}: differs from ${IVC_F}_manual.kr]"
         done
         ivc_want $IVC_A "$IVC_M" struct_pass.kr "$(printf '9\n9')"
+        ivc_want $IVC_A "$IVC_M" asmout_$IVC_A.kr "1 1"
         ivc_want $IVC_A "$IVC_M" struct_int.kr "10"
     done
 done
-# Guard against the loops doing nothing: 2 x (4 + 4 + 3 + 3 + 2 + 2) 64-bit
-# legs and 3 x 4 + 1 32-bit legs, less those with no runner (named in the PASS
-# text).
-IVC_WANT=$((36 + 13))
+# Guard against the loops doing nothing: 2 x (4 + 4 + 3 + 3 + 2 + 2 + 2)
+# 64-bit legs and 3 x 4 + 1 32-bit legs, less those with no runner (named in
+# the PASS text).
+IVC_WANT=$((40 + 13))
 IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
 [ $((IVC_RAN + IVC_SKIPPED)) = "$IVC_WANT" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $IVC_WANT]"
 [ "$IVC_RAN" -ge 14 ] || IVC_WHY="$IVC_WHY [only $IVC_RAN legs ran]"
@@ -24668,16 +24670,21 @@ else
 fi
 
 # R3. The print hint (#683): show(t) / show(c) / pb(t) / pc(66) / show('B')
-# print what the call prints, 1 / 65 / 1 / 66 / 66, on every back end.
+# print what the call prints, 1 / 65 / 1 / 66 / 66, on every back end; and a
+# Compare or `!` argument (cmp.kr), passed unwrapped, prints 1/0 as well.
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
 IVC_PH="$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
+IVC_CMP="$(printf '1\n1\n0\n0\n1\n1\n1')"
 for IVC_A in x86_64 arm64; do
-    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want $IVC_A "$IVC_M" hint.kr "$IVC_PH"; done
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" hint.kr "$IVC_PH"
+        ivc_want $IVC_A "$IVC_M" cmp.kr "$IVC_CMP"
+    done
 done
-for IVC_A in arm32 x86 riscv32; do ivc_want $IVC_A "" hint.kr "$IVC_PH"; done
+for IVC_A in arm32 x86 riscv32; do ivc_want $IVC_A "" hint.kr "$IVC_PH"; ivc_want $IVC_A "" cmp.kr "$IVC_CMP"; done
 IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
-[ $((IVC_RAN + IVC_SKIPPED)) = 11 ] && [ "$IVC_RAN" -ge 4 ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want 11]"
+[ $((IVC_RAN + IVC_SKIPPED)) = 22 ] && [ "$IVC_RAN" -ge 8 ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want 22]"
 if [ -z "$IVC_WHY" ]; then
     PASS=$((PASS + 1)); echo "  inliner_print_hint: PASS ($IVC_RAN legs ran${IVC_NORUN:+; no runner for:$IVC_NORUN})"
 else

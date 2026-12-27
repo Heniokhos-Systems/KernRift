@@ -1,0 +1,12 @@
+// #670 (F4): an asm out() rebinds its variable unsigned in the IR (a separate bug), so
+// an Ident an asm block writes keeps its wrapper even when its declared type matches
+// the parameter's. Want "1 1". arm64 twin: asmout_arm64.kr.
+fn neg(i64 x) -> u64 { return x < 0 }
+fn negr(i64 x, u64 d) -> u64 { if d > 0 { return negr(x, d - 1) } return x < 0 }
+fn main() {
+    i64 m = 0 - 1
+    i64 v = 0
+    asm { "mov rax, rbx" } in(m -> rbx) out(rax -> v)
+    print(neg(v)) print(" ") print(negr(v, 1)) println("")
+    exit(0)
+}
