@@ -7573,7 +7573,7 @@ fn ir_lower_function(uint64 fn_node) {
             if ptk == 96 { ir_vreg_fkind_set(pvreg, 1) }
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
-            if ptk == 84 || ptk == 85 || ptk == 86 || ptk == 87 { ir_vreg_signed_set(pvreg, 1) }
+            if type_tok_signed(wpt) != 0 { ir_vreg_signed_set(pvreg, 1) }
             // 32-bit target: 64-bit integer (and arm32 f64) param arrives in two consecutive arg slots (lo, hi).
             if p_is_64 != 0 {
                 ir_vreg_i64_set(pvreg, 1)

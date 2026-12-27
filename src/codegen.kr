@@ -4838,6 +4838,18 @@ fn fn_ret_float_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// #670: THE signedness rule for a declared type token, used by every site that
+// tags a value from its declared type: a parameter (ir.kr), a function's and an
+// extern's return (parser.kr) and the inliner's type wrapper (inliner.kr). A
+// value is signed iff its type token's raw kind is int8..int64 (84..87). An
+// alias token is kind 1, so an alias is unsigned here (#516): one helper, so the
+// call and the inlined copy cannot drift apart when that changes.
+fn type_tok_signed(uint64 type_tok) -> uint64 {
+    uint64 k = tok_kind_at_raw(type_tok)
+    if k >= 84 && k <= 87 { return 1 }
+    return 0
+}
+
 // Record that a function's declared return type is a signed integer.
 fn fn_ret_signed_register(uint64 name_tok) {
     if fn_ret_signed_count >= 512 {
