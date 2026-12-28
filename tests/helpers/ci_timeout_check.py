@@ -33,7 +33,9 @@ Rules, for every .yml/.yaml file in WORKFLOW_DIR:
   4. That step warns before it times out: its script's last command before the
      final `exit 0` is exactly one line
          if [ "$SECONDS" -ge N ]; then echo "::warning ...::..."; fi
-     with N <= (its timeout-minutes - WARN_ROOM) * 60. N2 times grew ~10 min in
+     with N <= (its timeout-minutes - WARN_ROOM) * 60, and nothing in the step
+     assigns, declares or unsets SECONDS (that would make the warning measure
+     something other than the step's age). N2 times grew ~10 min in
      the week measured, so the next bump should come from this warning, not
      from a timeout.
 
@@ -54,6 +56,9 @@ KEY = re.compile(r'^(\s*)(- )?timeout-minutes:\s*(.*?)\s*$')
 ANYKEY = re.compile(r'(?<![\w-])timeout-minutes\s*:')
 STEP = re.compile(r'^(\s*)- ')
 NAME = re.compile(r'^\s*(?:- )?name:\s*(.*?)\s*$')
+# anything that moves or drops bash's $SECONDS: `SECONDS=0`, `SECONDS+=9`, `(( SECONDS = 0 ))`, `let SECONDS=0`,
+# `unset SECONDS`, `declare/typeset/local/readonly ... SECONDS`
+RESET = re.compile(r'(?<![\w$])SECONDS\s*[-+*/%]?=(?!=)|\b(?:unset|declare|typeset|local|readonly)\b[^#]*(?<![\w$])SECONDS\b')
 WARN = re.compile(r'^if \[ "\$SECONDS" -ge ([0-9]+) \]; then echo "::warning[ :][^"]*::[^"]+"; fi$')
 
 
@@ -133,6 +138,9 @@ def warn_check(step, limit):
     exits = [k for k, l in enumerate(code) if l == 'exit 0']
     if not exits:
         return 'has no final `exit 0`'
+    resets = [l for l in code if RESET.search(l)]
+    if resets:
+        return 'changes $SECONDS, so the warning no longer measures the step (%s)' % resets[0][:60]
     hits = [k for k, l in enumerate(code) if WARN.match(l)]
     if len(hits) != 1:
         return 'has %d `if [ "$SECONDS" -ge N ]; then echo "::warning ..."; fi` lines, want 1' % len(hits)
