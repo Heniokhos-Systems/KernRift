@@ -1,0 +1,2 @@
+.rela.text 0x10 R_RISCV_CALL_PLT kr_used_a|Undefined (0x0)|0|Global (0x1) 0x0
+.rela.text 0x1C R_RISCV_CALL_PLT kr_used_b|Undefined (0x0)|0|Global (0x1) 0x0

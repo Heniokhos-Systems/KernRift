@@ -1,53 +1,80 @@
 #!/usr/bin/env python3
-"""macho_time_ns.py -- the macOS time_ns() sequence in an image's code (#618).
+"""macho_time_ns.py -- the macOS time_ns() sequence in an image's code (#618, #621).
 
-Darwin's gettimeofday (syscall 116, x86_64 0x2000074) is
-    int gettimeofday(struct timeval *tp, struct timezone *tzp, uint64_t *mach_absolute_time)
-and XNU writes the third pointer when it is non-NULL. time_ns() used to leave that argument (rdx / x2)
-holding whatever the previous call left there. The fixed sequence, in every backend:
-    tp-setup (rdi = rsp / x0 = sp+off) ; zero the 16-byte timeval ; tzp = 0 ; arg 3 = 0 ; nr ; trap
-    [#164 fixup] ; mask = (result == 0) ? -1 : 0 ; ... ; time &= mask      (a failed call returns 0)
-and tv_usec (an int32 followed by 4 padding bytes) is loaded with a 32-bit load.
+time_ns() on macOS is monotonic (#621): mach_absolute_time ticks scaled by the timebase. Every backend
+emits, around a 16-byte area A (A+0 = mabs, A+8 = struct mach_timebase_info {u32 numer; u32 denom}):
+    zero A ; gettimeofday(NULL, NULL, &mabs) [#164 fixup] ; mask: call failed -> mabs = 0
+    mach_timebase_info_trap(&tb) (Mach trap 89, NO fixup) ; mask: trap failed -> mabs = 0
+    load mabs, numer, denom ; mask: denom == 0 -> numer = 0, denom = 1
+    ns = (mabs / denom) * numer + ((mabs % denom) * numer) / denom      (unsigned; the "helper")
+A failed step gives 0. mabs == 0 needs no test: the formula maps it to 0 exactly. The helper is
+emitted by one function per arch (emit_x86/emit_a64_darwin_ticks_to_ns) with a register interface,
+x86 rax = mabs, ecx = numer, r8d = denom -> rax; arm64 x9, w10, w11 -> x0.
 
 Usage:
-    macho_time_ns.py FILE                  one line:
-        gtod=N gtod_raw=N arg3_zero=N arg3_unwritten=N tv_zeroed=N usec32=N masked=N sentinel_arg3=N
-    macho_time_ns.py --mutate KIND IN OUT  OUT = IN with KIND patched in place at every gtod site
+    macho_time_ns.py FILE                  one line, the FIELDS below as name=N
+    macho_time_ns.py --link FIXTURE FILE   "link=N/M": N of FILE's M time_ns sites hold, at the helper's
+                                           place, the exact bytes of the helper as FIXTURE emits it (the
+                                           build of tests/fixtures/darwin_ticks_to_ns.*, which calls the
+                                           hidden __kr_ / __mlr_darwin_ticks_to_ns builtin)
+    macho_time_ns.py --mutate KIND IN OUT  OUT = IN with KIND patched at every time_ns site
     macho_time_ns.py --selftest            synthesized-buffer cases; "selftest ok N"
 
 FILE is one linked image or object: Mach-O, ELF64 or PE, x86_64 or arm64. Its code is decoded with
 llvm-objdump (both arches, wrapped in a minimal ELF), never searched for bytes; a decode gap or a short
-decode is an error (exit 2). The code region also holds literal data (string constants): a word or
-byte run llvm-objdump cannot decode becomes a `.data` barrier, never an instruction: it counts as
-control flow (sentinel gap) AND as a write of every register (all other fields), so data inside a
-window can only turn a field red, never complete it.
+decode is an error (exit 2). A word or byte run llvm-objdump cannot decode (literal data in the code)
+becomes a `.data` barrier: it counts as control flow AND as a write of every register, so data inside
+a window can only turn a field red, never complete it.
 
-gtod trap       a trap (`syscall` / `svc`) with the number load in the 3 instructions before it
-                (x86 `mov eax|rax, 0x2000074`; arm64 `mov x16, #116`) AND a tp-setup within the 12 before it
-                (x86 `mov rdi, rsp`; arm64 `add x0, sp, ...` or `mov x0, sp`). The window runs from the last
-                tp-setup to the trap, both exclusive.
-gtod_raw        the number load without a tp-setup in range (e.g. a syscall_raw); in no other field.
-arg3_zero       the last write to rdx / x2 in the window is a zeroing one. No write -> 0.
-arg3_unwritten  no write to rdx / x2 in the window and no branch target in it (or at the trap): arg 3
-                reaches the trap as it was at the window start. 0 for the fixed sequence by design.
-tv_zeroed       x86 `mov qword ptr [rdi], 0` and `mov qword ptr [rdi + 8], 0`, arm64 `stp xzr, xzr, [x0]`,
-                in the window, with no write to rdi / x0 after them before the trap.
-usec32          within 16 instructions after the trap, the load from [rsp + 8] / [x11, #8] / [sp, #8] has a
-                32-bit destination.
-masked          right after the trap (and the #164 fixup, if there is one): x86 `neg rax; sbb rdx, rdx;
-                not rdx`, arm64 `cmp x0, #0; csetm x2, eq`; then within 16 instructions `and rax, rdx` /
-                `and x0, x0, x2` with no write to rdx / x2 in between.
-sentinel_arg3   the nearest trap before it is a Darwin write (x86 `mov eax|rax, 0x2000004`; arm64
-                `mov x16, #4`), and between the two (write trap .. tp-setup) nothing writes rdx / x2, there is
-                no control flow but the #164 fixup's own `jae +3`, and no branch target (that jae's excepted):
-                arg 3 at the gettimeofday trap is what the write was given, on every path.
+A gtod trap is a trap (`syscall` / `svc`) with `mov eax, 0x2000074` / `mov x16, #116` in the 3
+instructions before it. It is a time_ns SITE when a Mach trap 89 (`mov eax, 0x1000059` /
+`mov x16, #-89` in the 3 before a trap) follows within 24 instructions; else it counts in gtod_raw
+(e.g. a syscall_raw) and in no other field. The window of a site is the up to 16 instructions before
+its gtod trap, cut after any control flow, branch target or `.data`. The area A: x86 = rsp; arm64 =
+the sp offset of the `stp xzr, xzr` base in the window, else of x2 at the trap. A register's sp
+offset is followed back through `mov xN, sp`, `add xN, sp, #i`, `mov/movk xN, #i` + `add xN, sp, xN`,
+`mov xN, xM`, x86 `mov r, rsp` and `lea r, [rsp + i]` (writes() decides what writes a register).
 
-The register-write rule over-approximates (a wrong answer can only turn a field red): see writes().
-Mutant kinds (--mutate), each one in place, each turning exactly one field red:
-    arg3  x86 `xor edx, edx` -> 2-byte nop        arm64 `mov x2, #0` -> nop                 arg3_zero
-    tv    x86 first tv store -> 7-byte nop        arm64 `stp xzr, xzr, [x0]` -> nop         tv_zeroed
-    usec  x86: none (exit 2)                      arm64 `ldr w10, [..., #8]` -> `ldr x10`   usec32
-    mask  x86 `not rdx` -> 3-byte nop             arm64 `csetm x2, eq` -> `csetm x2, ne`    masked
+time_ns       sites.
+gtod_raw      gtod traps that are not sites.
+args          the last writes of rdi and rsi / x0 and x1 in the window are zeroing (tp = tzp = NULL).
+arg3_slot     the last write of rdx / x2 in the window leaves it = A + 0 (&mabs).
+slot_zeroed   in the window: x86 `mov qword ptr [rsp], 0` and `mov qword ptr [rsp + 8], 0`, arm64
+              `stp xzr, xzr, [xB]` with xB = A.
+mask_gtod     right after the gtod trap (and its #164 fixup): x86 `neg rax; sbb rax, rax; not rax;
+              and qword ptr [rsp], rax`; arm64 `cmp x0, #0; csetm x9, eq`, x10 = A,
+              `ldr x11, [x10]; and x11, x11, x9; str x11, [x10]`.
+tb_arg        rdi / x0 = A + 8 at the Mach trap.
+nofix89       no #164 fixup after the Mach trap (x86 `jae +3; neg rax`, arm64 `cneg x0, x0, hs`).
+mask_trap     the mask_gtod shape again, after the Mach trap (and a fixup, if there is one).
+tb_loads      x86 `mov rax, qword ptr [rsp]; mov ecx, dword ptr [rsp + 8]; mov r8d, dword ptr [rsp + 12]`;
+              arm64 `ldr x9, [xB]; ldr w11, [xB, #12]; ldr w10, [xB, #8]`, xB = A: mabs 64-bit,
+              numer (A+8) and denom (A+12) 32-bit. The first load is found by its mnemonic and
+              destination; the rest are positional from it.
+mask_denom    after the loads: x86 `cmp r8d, 1; sbb edx, edx; sub r8d, edx; not edx; and ecx, edx`;
+              arm64 `cmp w11, #0; csel w10, wzr, w10, eq; csinc w11, w11, wzr, ne`.
+unsigned      the helper (after mask_denom) divides with `div r8` twice / `udiv` twice, never idiv/sdiv.
+remainder     the helper's remainder term: x86 `mov rax, rdx; mul rcx; <div> r8` ... `add rax, r9`;
+              arm64 `msub x13, x12, x11, x9; mul x13, x13, x10; <div> x13, x13, x11` ... `add x0, x12, x13`.
+sentinel_arg3 the nearest trap before a site is a Darwin write (`mov eax, 0x2000004` / `mov x16, #4`),
+              and between it (and its #164 fixup) and the site's own arg-3 write nothing writes rdx / x2,
+              there is no control flow and no branch target: arg 3 reaches the time_ns sequence as the
+              write was given it (gtod.kr / gtod.mlr put a sentinel address there).
+
+Mutant kinds (--mutate), each in place, each turning exactly one field red (tail: only --link):
+    arg12  x86 `xor esi, esi` -> `xor esi, ebx`           arm64 `mov x1, #0` -> `mov x1, #1`     args
+    arg3   x86 `mov rdx, rsp` -> `mov rdx, rbx`           arm64 `mov x2, x0` -> `mov x2, x3`     arg3_slot
+    slot   x86 first slot store -> 8-byte nop             arm64 the stp -> nop                   slot_zeroed
+    maskg  the `and` of mask_gtod -> nop of its size                                             mask_gtod
+    tbarg  x86 `lea rdi, [rsp + 8]` -> `[rsp + 0]`        arm64 the tb offset's movz imm += 8    tb_arg
+    fix89  a #164 fixup inserted after the Mach trap; the code between it and the helper's end moves
+           down, over the instruction(s) right after the helper (nops fill the rest)             nofix89
+    maskt  the `and` of mask_trap -> nop                                                         mask_trap
+    offs   the numer and denom load offsets swapped (8 <-> 12)                                   tb_loads
+    maskd  x86 `and ecx, edx` -> 2-byte nop               arm64 the csel -> nop                  mask_denom
+    idiv   both divides -> idiv r8 / sdiv                                                        unsigned
+    rem    x86 `mov rax, rdx` -> `and eax, 0`             arm64 the msub -> `mov x13, #0`        remainder
+    tail   x86 `imul r9, rcx` -> `imul r9, rdx`           arm64 `mul x12, x12, x10` -> `, x9`    (--link)
 Exit 2 with a message when FILE cannot be read or decoded, or a mutant site is missing.
 """
 import os
@@ -194,10 +221,13 @@ def decode(arch, code):
 
 
 # ---------------------------------------------------------------------------- register writes
-X86_REGS = {'rdx': ('rdx', 'edx', 'dx', 'dl', 'dh'), 'rdi': ('rdi', 'edi', 'di', 'dil')}
+X86_REGS = {'rdx': ('rdx', 'edx', 'dx', 'dl', 'dh'), 'rdi': ('rdi', 'edi', 'di', 'dil'),
+            'rsi': ('rsi', 'esi', 'si', 'sil')}
 X86_NOT_DST = ('cmp', 'test', 'push', 'bt', 'jmp', 'call', 'ret', 'nop')
 X86_IMPLICIT_RDX = ('cdq', 'cqo', 'cwd', 'mul', 'div', 'idiv', 'cmpxchg8b', 'cmpxchg16b', 'rdtsc', 'rdtscp',
                     'rdpid', 'cpuid', 'xgetbv', 'rdmsr', 'syscall', 'call')
+X86_IMPLICIT_RDI_RSI = ('movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq', 'cmpsb', 'cmpsq',
+                        'scasb', 'scasq', 'lodsb', 'lodsq', 'syscall', 'call')
 A64_NOT_DST = ('cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'svc', 'nop', 'prfm', 'hint', 'dmb', 'dsb', 'isb',
                'br', 'blr', 'ret', 'b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'stp', 'stnp', 'udf', 'brk')
 A64_STORE_PFX = ('str', 'stur', 'stlr', 'stllr', 'st1', 'st2', 'st3', 'st4', 'stg')
@@ -211,13 +241,15 @@ def a64_names(r):
 
 
 def writes(arch, ins, reg):
-    """Does `ins` (maybe) write `reg` (x86 'rdx'/'rdi', arm64 'x2'/'x0')?"""
+    """Does `ins` (maybe) write `reg` (x86 'rdx'/'rdi'/'rsi', arm64 'xN')? Over-approximates."""
     mn, ops = ins.mn, ins.ops
     if mn == '.data':                                           # undecoded bytes: assume they write everything
         return True
     if arch == 'x86_64':
         names = X86_REGS[reg]
         if reg == 'rdx' and (mn in X86_IMPLICIT_RDX or (mn == 'imul' and len(ops) == 1)):
+            return True
+        if reg in ('rdi', 'rsi') and mn in X86_IMPLICIT_RDI_RSI:
             return True
         if mn in ('call',):
             return True
@@ -256,29 +288,28 @@ def writes(arch, ins, reg):
     return True
 
 
-def is_zeroing(arch, ins):
-    if arch == 'x86_64':
-        return ins.text in ('xor edx, edx', 'xor rdx, rdx', 'mov edx, 0', 'mov rdx, 0')
-    return ins.text in ('mov x2, #0', 'mov x2, xzr', 'movz x2, #0', 'mov w2, #0', 'mov w2, wzr')
+ZEROING = {
+    'x86_64': {'rdi': ('xor edi, edi', 'xor rdi, rdi', 'mov edi, 0', 'mov rdi, 0'),
+               'rsi': ('xor esi, esi', 'xor rsi, rsi', 'mov esi, 0', 'mov rsi, 0')},
+    'arm64': {r: ('mov %s, #0' % r, 'mov %s, xzr' % r, 'mov w%s, #0' % r[1:], 'mov w%s, wzr' % r[1:])
+              for r in ('x0', 'x1')},
+}
 
 
 def is_trap(arch, ins):
     return ins.mn == 'syscall' if arch == 'x86_64' else ins.mn == 'svc'
 
 
-def nr_load(arch, ins, darwin_nr):
+def nr_load(arch, ins, nr):
+    """x86 `mov eax|rax, nr`; arm64 `mov x16, #nr` (nr = the full x86 number / the signed arm64 one)"""
     if arch == 'x86_64':
-        full = 0x2000000 | darwin_nr
         return ins.mn == 'mov' and len(ins.ops) == 2 and ins.ops[0] in ('eax', 'rax') and \
-            ins.ops[1] in (str(full), hex(full))
-    return ins.mn in ('mov', 'movz') and ins.ops == ['x16', '#%d' % darwin_nr]
+            ins.ops[1] in (str(nr), hex(nr))
+    return ins.mn in ('mov', 'movz', 'movn') and ins.ops == ['x16', '#%d' % nr]
 
 
-def tp_setup(arch, ins):
-    if arch == 'x86_64':
-        return ins.text == 'mov rdi, rsp'
-    return (ins.mn == 'mov' and ins.ops == ['x0', 'sp']) or \
-        (ins.mn == 'add' and len(ins.ops) >= 3 and ins.ops[0] == 'x0' and ins.ops[1] == 'sp')
+NR = {'x86_64': {'gtod': 0x2000074, 'tb': 0x1000059, 'write': 0x2000004},
+      'arm64': {'gtod': 116, 'tb': -89, 'write': 4}}
 
 
 def control(arch, ins):
@@ -308,109 +339,353 @@ def fixup_len(arch, ins, i):
     return 1 if i + 1 < len(ins) and ins[i + 1].text == 'cneg x0, x0, hs' else 0
 
 
+M64 = (1 << 64) - 1
+
+
+def imm(s):
+    m = re.fullmatch(r'#(-?\d+)', s)
+    return int(m[1]) if m else None
+
+
+def sp_val(arch, ins, k, reg, lo, depth=0):
+    """What reg holds right before ins[k], from its last write in ins[lo:k]: ('sp', off) for sp + off,
+    ('c', v) for a constant, None for anything else (or no write in range)."""
+    if depth > 8:
+        return None
+    for j in range(k - 1, lo - 1, -1):
+        x = ins[j]
+        if not writes(arch, x, reg):
+            continue
+        o = x.ops
+        if arch == 'x86_64':
+            if x.mn == 'mov' and o == [reg, 'rsp']:
+                return ('sp', 0)
+            if x.mn == 'lea' and len(o) == 2 and o[0] == reg:
+                m = re.fullmatch(r'\[rsp(?: \+ (\d+))?\]', o[1])
+                if m:
+                    return ('sp', int(m[1] or 0))
+            return None
+        if x.mn == 'mov' and o == [reg, 'sp']:
+            return ('sp', 0)
+        if x.mn == 'add' and len(o) >= 3 and o[0] == reg and o[1] == 'sp':
+            if imm(o[2]) is not None and len(o) == 3:
+                return ('sp', imm(o[2]))
+            if re.fullmatch(r'x\d+', o[2]) and (len(o) == 3 or o[3] in ('uxtx', 'uxtx #0', 'lsl #0')):
+                v = sp_val(arch, ins, j, o[2], lo, depth + 1)
+                return ('sp', v[1]) if v and v[0] == 'c' else None
+            return None
+        if x.mn == 'mov' and len(o) == 2 and o[0] == reg:
+            if imm(o[1]) is not None:
+                return ('c', imm(o[1]) & M64)
+            if re.fullmatch(r'x\d+', o[1]):
+                return sp_val(arch, ins, j, o[1], lo, depth + 1)
+            return None
+        if x.mn == 'movk' and len(o) >= 2 and o[0] == reg and imm(o[1]) is not None:
+            sh = 0
+            if len(o) == 3:
+                m = re.fullmatch(r'lsl #(\d+)', o[2])
+                if not m:
+                    return None
+                sh = int(m[1])
+            v = sp_val(arch, ins, j, reg, lo, depth + 1)
+            if not v or v[0] != 'c':
+                return None
+            return ('c', (v[1] & ~(0xFFFF << sh) & M64) | (imm(o[1]) << sh))
+        return None
+    return None
+
+
+MASK_X86 = ['neg rax', 'sbb rax, rax', 'not rax', 'and qword ptr [rsp], rax']
+LOADS_X86 = ['mov rax, qword ptr [rsp]', 'mov ecx, dword ptr [rsp + 8]', 'mov r8d, dword ptr [rsp + 12]']
+DMASK = {'x86_64': ['cmp r8d, 1', 'sbb edx, edx', 'sub r8d, edx', 'not edx', 'and ecx, edx'],
+         'arm64': ['cmp w11, #0', 'csel w10, wzr, w10, eq', 'csinc w11, w11, wzr, ne']}
+HELPER = {'x86_64': ['xor edx, edx', 'div r8', 'mov r9, rax', 'mov rax, rdx', 'mul rcx', 'div r8',
+                     'imul r9, rcx', 'add rax, r9'],
+          'arm64': ['udiv x12, x9, x11', 'msub x13, x12, x11, x9', 'mul x13, x13, x10', 'udiv x13, x13, x11',
+                    'mul x12, x12, x10', 'add x0, x12, x13']}
+
+FIELDS = ('time_ns', 'gtod_raw', 'args', 'arg3_slot', 'slot_zeroed', 'mask_gtod', 'tb_arg', 'nofix89',
+          'mask_trap', 'tb_loads', 'mask_denom', 'unsigned', 'remainder', 'sentinel_arg3')
+
+
+class _None:
+    off, size, mn, ops, text = 0, 0, '', [], ''
+
+
 def analyse(arch, code):
     ins = decode(arch, code)
+    at = lambda k: ins[k] if 0 <= k < len(ins) else _None   # noqa: E731
     R = 'rdx' if arch == 'x86_64' else 'x2'
-    TV = 'rdi' if arch == 'x86_64' else 'x0'
+    A1, A2 = ('rdi', 'rsi') if arch == 'x86_64' else ('x0', 'x1')
     targets = {}
     for k, x in enumerate(ins):
         t = branch_target(arch, x)
         if t is not None:
             targets.setdefault(t, []).append(k)
-    off_idx = {x.off: k for k, x in enumerate(ins)}
-    # the #164 fixups' own jae targets are not joins
-    fix_jae = set()
+    fix_jae = set()                                             # the #164 fixups' own jae targets are not joins
     for k, x in enumerate(ins):
         if is_trap(arch, x) and fixup_len(arch, ins, k) == 2:
             fix_jae.add(k + 1)
 
+    def is_target(k):
+        return any(src not in fix_jae for src in targets.get(at(k).off, [])) if 0 <= k < len(ins) else False
+
     def targeted(lo, hi):                                       # a branch target in ins[lo..hi] (inclusive)
-        for k in range(lo, hi + 1):
-            if k < len(ins) and any(src not in fix_jae for src in targets.get(ins[k].off, [])):
-                return True
-        return False
+        return any(is_target(k) for k in range(lo, hi + 1))
+
+    def window(t):                                              # first index of t's window
+        for k in range(t - 1, max(-1, t - 17), -1):
+            if control(arch, ins[k]) and not (k in fix_jae):
+                return k + 1
+            if is_target(k):
+                return k
+        return max(0, t - 16)
+
+    def last_write(reg, lo, t):
+        for k in range(t - 1, lo - 1, -1):
+            if writes(arch, ins[k], reg):
+                return k
+        return None
+
+    def mask_at(f, K):
+        """(ok, index of the `and`) for the mask shape starting at f"""
+        if arch == 'x86_64':
+            texts = [at(f + i).text for i in range(4)]
+            if texts[:3] == MASK_X86[:3]:
+                return texts[3] == MASK_X86[3], f + 3
+            return False, None
+        if at(f).text != 'cmp x0, #0' or at(f + 1).text != 'csetm x9, eq':
+            return False, None
+        for j in range(f + 2, f + 8):
+            if at(j).text == 'ldr x11, [x10]':
+                ok = K is not None and sp_val(arch, ins, j, 'x10', f + 2) == ('sp', K) and \
+                    at(j + 1).text == 'and x11, x11, x9' and at(j + 2).text == 'str x11, [x10]'
+                return ok, j + 1
+        return False, None
 
     traps = [k for k, x in enumerate(ins) if is_trap(arch, x)]
-    r = dict(gtod=0, gtod_raw=0, arg3_zero=0, arg3_unwritten=0, tv_zeroed=0, usec32=0, masked=0, sentinel_arg3=0)
+    r = {f: 0 for f in FIELDS}
     sites = []
     for t in traps:
-        if not any(nr_load(arch, ins[k], 116) for k in range(max(0, t - 3), t)):
+        if not any(nr_load(arch, ins[k], NR[arch]['gtod']) for k in range(max(0, t - 3), t)):
             continue
-        tp = None
-        for k in range(t - 1, max(-1, t - 13), -1):
-            if tp_setup(arch, ins[k]):
-                tp = k
-                break
-        if tp is None:
+        u = None
+        for k in range(t + 1, min(len(ins), t + 25)):
+            if is_trap(arch, ins[k]):
+                if any(nr_load(arch, ins[j], NR[arch]['tb']) for j in range(max(0, k - 3), k)):
+                    u = k
+                break                                           # the next trap must be the Mach trap
+        if u is None:
             r['gtod_raw'] += 1
             continue
-        r['gtod'] += 1
-        W = list(range(tp + 1, t))
-        wr = [k for k in W if writes(arch, ins[k], R)]
-        site = dict(t=t, tp=tp, arg3=None, tv=None, usec=None, mask=None)
-        if wr and is_zeroing(arch, ins[wr[-1]]):
-            r['arg3_zero'] += 1
-            site['arg3'] = wr[-1]
-        if not wr and not targeted(tp + 1, t):
-            r['arg3_unwritten'] += 1
-        # tv
+        r['time_ns'] += 1
+        site = dict(t=t, u=u)
+        lo = window(t)
+        # args
+        ok = True
+        for reg in (A1, A2):
+            w = last_write(reg, lo, t)
+            site['w_' + reg] = w
+            if w is None or ins[w].text not in ZEROING[arch][reg]:
+                ok = False
+        r['args'] += ok
+        # the area and the slot
         if arch == 'x86_64':
-            a = [k for k in W if ins[k].text == 'mov qword ptr [rdi], 0']
-            b = [k for k in W if ins[k].text == 'mov qword ptr [rdi + 8], 0']
-            if a and b:
-                first = min(a[0], b[0])
-                if not any(writes(arch, ins[k], TV) for k in W if k > first):
-                    r['tv_zeroed'] += 1
-                site['tv'] = a[0]
+            K = 0
+            a = [k for k in range(lo, t) if ins[k].text == 'mov qword ptr [rsp], 0']
+            b = [k for k in range(lo, t) if ins[k].text == 'mov qword ptr [rsp + 8], 0']
+            r['slot_zeroed'] += bool(a and b)
+            site['slot'] = a[0] if a else None
         else:
-            a = [k for k in W if ins[k].text == 'stp xzr, xzr, [x0]']
-            if a:
-                if not any(writes(arch, ins[k], TV) for k in W if k > a[0]):
-                    r['tv_zeroed'] += 1
-                site['tv'] = a[0]
-        # usec
-        for k in range(t + 1, min(len(ins), t + 17)):
+            K = None
+            st = [k for k in range(lo, t) if ins[k].mn == 'stp' and ins[k].ops[:2] == ['xzr', 'xzr'] and
+                  re.fullmatch(r'\[x\d+\]', ins[k].ops[2])]
+            if st:
+                v = sp_val(arch, ins, st[-1], ins[st[-1]].ops[2][1:-1], lo)
+                if v and v[0] == 'sp':
+                    K = v[1]
+            if K is None:
+                v = sp_val(arch, ins, t, 'x2', lo)
+                K = v[1] if v and v[0] == 'sp' else None
+            r['slot_zeroed'] += bool(st) and K is not None and \
+                sp_val(arch, ins, st[-1], ins[st[-1]].ops[2][1:-1], lo) == ('sp', K)
+            site['slot'] = st[-1] if st else None
+        # arg 3
+        w3 = last_write(R, lo, t)
+        site['arg3'] = w3
+        r['arg3_slot'] += w3 is not None and K is not None and sp_val(arch, ins, t, R, lo) == ('sp', K)
+        # mask after gettimeofday
+        ok, site['maskg'] = mask_at(t + 1 + fixup_len(arch, ins, t), K)
+        r['mask_gtod'] += ok
+        # the Mach trap
+        ulo = window(u)
+        TA = 'rdi' if arch == 'x86_64' else 'x0'
+        r['tb_arg'] += K is not None and sp_val(arch, ins, u, TA, ulo) == ('sp', K + 8)
+        site['tbarg'] = last_write(TA, ulo, u)
+        fx = fixup_len(arch, ins, u)
+        r['nofix89'] += fx == 0
+        ok, site['maskt'] = mask_at(u + 1 + fx, K)
+        r['mask_trap'] += ok
+        # loads, denominator mask, helper
+        L = None
+        for k in range(u + 1, min(len(ins), u + 31)):
             x = ins[k]
-            src = [o for o in x.ops[1:] if re.fullmatch(r'(dword ptr |qword ptr )?\[(rsp \+ 8|x11, #8|sp, #8)\]', o)]
-            if x.mn in ('mov', 'ldr', 'movzx') and src:
-                if (arch == 'x86_64' and re.fullmatch(r'e[a-z]{2}|r\d+d', x.ops[0])) or \
-                        (arch == 'arm64' and x.ops[0].startswith('w')):
-                    r['usec32'] += 1
-                site['usec'] = k
+            if (arch == 'x86_64' and x.text == LOADS_X86[0]) or \
+                    (arch == 'arm64' and x.mn == 'ldr' and x.ops[:1] == ['x9'] and len(x.ops) == 2 and
+                     re.fullmatch(r'\[x\d+\]', x.ops[1])):
+                L = k
                 break
-        # mask
-        f = t + 1 + fixup_len(arch, ins, t)
-        want = ['neg rax', 'sbb rdx, rdx', 'not rdx'] if arch == 'x86_64' else ['cmp x0, #0', 'csetm x2, eq']
-        if [x.text for x in ins[f:f + len(want)]] == want:
-            site['mask'] = f + len(want) - 1
-            andt = 'and rax, rdx' if arch == 'x86_64' else 'and x0, x0, x2'
-            for k in range(f + len(want), min(len(ins), f + len(want) + 16)):
-                if ins[k].text == andt:
-                    r['masked'] += 1
-                    break
-                if writes(arch, ins[k], R):
-                    break
-        elif arch == 'arm64' and f + 1 < len(ins) and ins[f].text == 'cmp x0, #0' and ins[f + 1].mn == 'csetm':
-            site['mask'] = f + 1                                # a mutated condition: still the mutant's site
+        site['L'] = L
+        if L is not None:
+            if arch == 'x86_64':
+                r['tb_loads'] += [at(L + i).text for i in range(3)] == LOADS_X86
+            else:
+                B = ins[L].ops[1][1:-1]
+                r['tb_loads'] += K is not None and sp_val(arch, ins, L, B, u + 1) == ('sp', K) and \
+                    at(L + 1).text == 'ldr w11, [%s, #12]' % B and at(L + 2).text == 'ldr w10, [%s, #8]' % B
+            D = L + 3
+            r['mask_denom'] += [at(D + i).text for i in range(len(DMASK[arch]))] == DMASK[arch]
+            H = D + len(DMASK[arch])
+            site['H'] = H
+            h = [at(H + i) for i in range(len(HELPER[arch]))]
+            if arch == 'x86_64':
+                r['unsigned'] += h[1].text == 'div r8' and h[5].text == 'div r8'
+                r['remainder'] += h[3].text == 'mov rax, rdx' and h[4].text == 'mul rcx' and \
+                    h[5].mn in ('div', 'idiv') and h[5].ops == ['r8'] and h[7].text == 'add rax, r9'
+            else:
+                r['unsigned'] += h[0].text == 'udiv x12, x9, x11' and h[3].text == 'udiv x13, x13, x11'
+                r['remainder'] += h[1].text == 'msub x13, x12, x11, x9' and h[2].text == 'mul x13, x13, x10' and \
+                    h[3].mn in ('udiv', 'sdiv') and h[3].ops == ['x13', 'x13', 'x11'] and \
+                    h[5].text == 'add x0, x12, x13'
+        else:
+            site['H'] = None
         # sentinel
         prev = [p for p in traps if p < t]
         if prev:
             p = prev[-1]
-            if any(nr_load(arch, ins[k], 4) for k in range(max(0, p - 3), p)):
-                g0 = p + 1 + fixup_len(arch, ins, p)
-                gap = range(g0, tp)
+            if any(nr_load(arch, ins[k], NR[arch]['write']) for k in range(max(0, p - 3), p)):
+                s = w3 if w3 is not None else t
+                gap = range(p + 1 + fixup_len(arch, ins, p), s)
                 if not any(writes(arch, ins[k], R) or control(arch, ins[k]) for k in gap) and \
-                        not targeted(p + 1, tp):
+                        not targeted(p + 1, s):
                     r['sentinel_arg3'] += 1
         sites.append(site)
     return r, ins, sites
 
 
-FIELDS = ('gtod', 'gtod_raw', 'arg3_zero', 'arg3_unwritten', 'tv_zeroed', 'usec32', 'masked', 'sentinel_arg3')
-
-
 def fmt(r):
     return ' '.join('%s=%d' % (k, r[k]) for k in FIELDS)
+
+
+def helper_bytes(arch, code, ins, k):
+    n = len(HELPER[arch])
+    if k is None or k + n > len(ins):
+        return None
+    return code[ins[k].off:ins[k + n - 1].off + ins[k + n - 1].size]
+
+
+def link_code(arch, fcode, code):
+    """(N, M): N of code's M time_ns sites carry the helper bytes found in fcode"""
+    fins = decode(arch, fcode)
+    n = len(HELPER[arch])
+    spans = {helper_bytes(arch, fcode, fins, k) for k in range(len(fins) - n + 1)
+             if [fins[k + i].text for i in range(n)] == HELPER[arch]}
+    if len(spans) != 1:
+        raise Bad('the fixture holds %d distinct helper byte strings, want exactly 1' % len(spans))
+    ref = spans.pop()
+    _, ins, sites = analyse(arch, code)
+    return sum(helper_bytes(arch, code, ins, s['H']) == ref for s in sites), len(sites)
+
+
+# ---------------------------------------------------------------------------- mutants
+A64_NOP = struct.pack('<I', 0xD503201F)
+
+
+def mutate_code(kind, arch, code):
+    b = bytearray(code)
+    r, ins, sites = analyse(arch, code)
+    if not sites:
+        raise Bad('no time_ns site')
+
+    def word(k):
+        return struct.unpack_from('<I', code, ins[k].off)[0]
+
+    def need(k, what):
+        if k is None:
+            raise Bad('a time_ns site without %s' % what)
+        return k
+
+    patches = []                                                # (index, new bytes), same size
+    for s in sites:
+        L, H = s['L'], s['H']
+        X = arch == 'x86_64'
+        if kind == 'arg12':
+            k = need(s['w_' + ('rsi' if X else 'x1')], 'the arg-2 write')
+            patches.append((k, bytes.fromhex('31de') if X else struct.pack('<I', 0xD2800021)))
+        elif kind == 'arg3':
+            k = need(s['arg3'], 'the arg-3 write')
+            patches.append((k, bytes.fromhex('4889da') if X else struct.pack('<I', 0xAA0303E2)))
+        elif kind == 'slot':
+            k = need(s['slot'], 'the slot zeroing')
+            patches.append((k, bytes.fromhex('0f1f840000000000') if X else A64_NOP))
+        elif kind in ('maskg', 'maskt'):
+            k = need(s[kind], 'the mask')
+            patches.append((k, bytes.fromhex('0f1f4000') if X else A64_NOP))
+        elif kind == 'tbarg':
+            k = need(s['tbarg'], 'the tb address')
+            if X:
+                if ins[k].text != 'lea rdi, [rsp + 8]':
+                    raise Bad('tb address is not `lea rdi, [rsp + 8]`: %s' % ins[k].text)
+                patches.append((k, bytes.fromhex('488d7c2400')))
+            else:                                               # the movz that starts x0's offset
+                j = k - 1
+                while j >= 0 and not (ins[j].mn == 'mov' and ins[j].ops[:1] == ['x0'] and imm(ins[j].ops[1]) is not None):
+                    j -= 1
+                if j < 0 or word(j) & 0xFFE0001F != 0xD2800000:
+                    raise Bad('tb offset is not a movz x0')
+                w = word(j)
+                patches.append((j, struct.pack('<I', w + (8 << 5))))
+        elif kind == 'offs':
+            need(L, 'the timebase loads')
+            if X:
+                patches += [(L + 1, bytes.fromhex('8b4c240c')), (L + 2, bytes.fromhex('448b442408'))]
+            else:
+                for k, im in ((L + 1, 2), (L + 2, 3)):
+                    patches.append((k, struct.pack('<I', (word(k) & ~(0xFFF << 10)) | (im << 10))))
+        elif kind == 'maskd':
+            need(L, 'the timebase loads')
+            patches.append((L + 7, bytes.fromhex('6690')) if X else (L + 4, A64_NOP))
+        elif kind == 'idiv':
+            need(H, 'the helper')
+            for k in ((H + 1, H + 5) if X else (H, H + 3)):
+                patches.append((k, bytes.fromhex('49f7f8') if X else struct.pack('<I', word(k) | 0x400)))
+        elif kind == 'rem':
+            need(H, 'the helper')
+            patches.append((H + 3, bytes.fromhex('83e000')) if X else (H + 1, struct.pack('<I', 0xD280000D)))
+        elif kind == 'tail':
+            need(H, 'the helper')
+            patches.append((H + 6, bytes.fromhex('4c0fafca')) if X else (H + 4, struct.pack('<I', 0x9B097D8C)))
+        elif kind == 'fix89':
+            need(H, 'the helper')
+            u, n = s['u'], len(HELPER[arch])
+            fix = bytes.fromhex('7303' '48f7d8') if X else struct.pack('<I', 0xDA803400)
+            start = ins[u].off + ins[u].size
+            end = ins[H + n - 1].off + ins[H + n - 1].size
+            k, gone = H + n, 0
+            while gone < len(fix):
+                if k >= len(ins):
+                    raise Bad('fix89: no room after the helper')
+                gone += ins[k].size
+                k += 1
+            pad = gone - len(fix)
+            b[start:end + gone] = fix + code[start:end] + (b'\x90' * pad if X else A64_NOP * (pad // 4))
+        else:
+            raise Bad('unknown mutant kind %s' % kind)
+    for k, new in patches:
+        if len(new) != ins[k].size:
+            raise Bad('mutant %s does not fit in place' % kind)
+        b[ins[k].off:ins[k].off + len(new)] = new
+    return bytes(b)
 
 
 def mutate(kind, src, dst):
@@ -418,45 +693,8 @@ def mutate(kind, src, dst):
     arch, code, base = code_of(bytes(b))
     if arch is None:
         raise Bad('neither x86_64 nor arm64')
-    _, ins, sites = analyse(arch, code)
-    if not sites:
-        raise Bad('no gtod site')
-    for s in sites:
-        if kind == 'arg3':
-            k = s['arg3']
-            if k is None:
-                raise Bad('a gtod site without a zeroing arg-3 write')
-            new = bytes.fromhex('6690') if arch == 'x86_64' else struct.pack('<I', 0xD503201F)
-        elif kind == 'tv':
-            k = s['tv']
-            if k is None:
-                raise Bad('a gtod site without the timeval zeroing')
-            new = bytes.fromhex('0f1f8000000000') if arch == 'x86_64' else struct.pack('<I', 0xD503201F)
-        elif kind == 'usec':
-            if arch == 'x86_64':
-                raise Bad('x86_64 has no same-length 64-bit form of the tv_usec load')
-            k = s['usec']
-            if k is None:
-                raise Bad('a gtod site without the tv_usec load')
-            w = struct.unpack_from('<I', code, ins[k].off)[0]
-            if w & 0xFFC00000 != 0xB9400000:
-                raise Bad('tv_usec load is not a 32-bit LDR (unsigned offset): %#x' % w)
-            imm = (w >> 10) & 0xFFF
-            new = struct.pack('<I', 0xF9400000 | ((imm // 2) << 10) | (w & 0x3FF))
-        elif kind == 'mask':
-            k = s['mask']
-            if k is None:
-                raise Bad('a gtod site without the success mask')
-            if arch == 'x86_64':
-                new = bytes.fromhex('0f1f00')
-            else:
-                w = struct.unpack_from('<I', code, ins[k].off)[0]
-                new = struct.pack('<I', w & ~0xF000)            # csetm x2, eq -> csetm x2, ne
-        else:
-            raise Bad('unknown mutant kind %s' % kind)
-        if len(new) != ins[k].size:
-            raise Bad('mutant %s does not fit in place' % kind)
-        b[base + ins[k].off:base + ins[k].off + len(new)] = new
+    new = mutate_code(kind, arch, code)
+    b[base:base + len(code)] = new
     open(dst, 'wb').write(bytes(b))
 
 
@@ -483,7 +721,86 @@ def asm(arch, text):
 
 
 X86_FIX = 'jae 1f\nneg rax\n1:\n'
-X86_NEW = '''sub rsp, 16
+X86_SEQ = '''sub rsp, 16
+mov rdx, rsp
+mov qword ptr [rsp], 0
+mov qword ptr [rsp+8], 0
+xor edi, edi
+xor esi, esi
+mov eax, 0x2000074
+syscall
+{fix}neg rax
+sbb rax, rax
+not rax
+and qword ptr [rsp], rax
+lea rdi, [rsp+8]
+mov eax, 0x1000059
+syscall
+neg rax
+sbb rax, rax
+not rax
+and qword ptr [rsp], rax
+mov rax, qword ptr [rsp]
+mov ecx, dword ptr [rsp+8]
+mov r8d, dword ptr [rsp+12]
+cmp r8d, 1
+sbb edx, edx
+sub r8d, edx
+not edx
+and ecx, edx
+xor edx, edx
+div r8
+mov r9, rax
+mov rax, rdx
+mul rcx
+div r8
+imul r9, rcx
+add rax, r9
+add rsp, 16
+mov rbx, rax
+'''
+
+
+def a64_area(r, off):
+    s = 'movz x%d, #%d\n' % (r, off & 0xFFFF)
+    if off >> 16:
+        s += 'movk x%d, #%d, lsl #16\n' % (r, off >> 16)
+    return s + 'add x%d, sp, x%d\n' % (r, r)
+
+
+def a64_seq(off, fix='cneg x0, x0, hs\n', off10=None, pre=''):
+    o10 = off if off10 is None else off10
+    return pre + a64_area(0, off) + '''stp xzr, xzr, [x0]
+mov x2, x0
+mov x0, #0
+mov x1, #0
+mov x16, #116
+svc #0x80
+''' + fix + 'cmp x0, #0\ncsetm x9, eq\n' + a64_area(10, o10) + '''ldr x11, [x10]
+and x11, x11, x9
+str x11, [x10]
+''' + a64_area(0, off + 8) + 'mov x16, #-89\nsvc #0x80\ncmp x0, #0\ncsetm x9, eq\n' + a64_area(10, off) + '''ldr x11, [x10]
+and x11, x11, x9
+str x11, [x10]
+ldr x9, [x10]
+ldr w11, [x10, #12]
+ldr w10, [x10, #8]
+cmp w11, #0
+csel w10, wzr, w10, eq
+csinc w11, w11, wzr, ne
+udiv x12, x9, x11
+msub x13, x12, x11, x9
+mul x13, x13, x10
+udiv x13, x13, x11
+mul x12, x12, x10
+add x0, x12, x13
+mov x19, x0
+mov x20, x0
+'''
+
+
+# the #618 sequences (gettimeofday only) and the ones before them: no Mach trap -> gtod_raw
+X86_618 = '''sub rsp, 16
 mov rdi, rsp
 mov qword ptr [rdi], 0
 mov qword ptr [rdi+8], 0
@@ -491,12 +808,15 @@ xor esi, esi
 xor edx, edx
 mov eax, 0x2000074
 syscall
-{fix}neg rax
+jae 1f
+neg rax
+1:
+neg rax
 sbb rdx, rdx
 not rdx
 mov rax, qword ptr [rsp]
 imul rax, rax, 1000000000
-{usec}
+mov ecx, dword ptr [rsp+8]
 imul rcx, rcx, 1000
 add rax, rcx
 and rax, rdx
@@ -507,53 +827,23 @@ mov rdi, rsp
 xor esi, esi
 mov eax, 0x2000074
 syscall
-{fix}mov rax, qword ptr [rsp]
-imul rax, rax, 1000000000
-mov ecx, dword ptr [rsp+8]
-imul rcx, rcx, 1000
-add rax, rcx
+mov rax, qword ptr [rsp]
 add rsp, 16
 '''
-A64_NEW_IR = '''mov x0, #200
+A64_618 = '''mov x0, #200
 add x0, sp, x0
 stp xzr, xzr, [x0]
-{pre}mov x1, #0
+mov x1, #0
 mov x2, #0
-{ins}mov x16, #116
+mov x16, #116
 svc #0x80
 cneg x0, x0, hs
 cmp x0, #0
 csetm x2, eq
-mov x11, #200
-add x11, sp, x11
-ldr x9, [x11]
-ldr w10, [x11, #8]
-mov x11, #51712
-movk x11, #15258, lsl #16
-mul x9, x9, x11
-mov x11, #1000
-mul x10, x10, x11
-add x0, x9, x10
+ldr x9, [sp, #200]
 and x0, x0, x2
 '''
-A64_OLD_IR = '''mov x0, #200
-add x0, sp, x0
-mov x1, #0
-mov x16, #116
-svc #0x80
-cneg x0, x0, hs
-mov x11, #200
-add x11, sp, x11
-ldr x9, [x11]
-ldr x10, [x11, #8]
-mov x11, #51712
-movk x11, #15258, lsl #16
-mul x9, x9, x11
-mov x11, #1000
-mul x10, x10, x11
-add x0, x9, x10
-'''
-A64_OLD_LEG = '''sub sp, sp, #16
+A64_OLD = '''sub sp, sp, #16
 add x0, sp, #0
 mov x1, #0
 mov x16, #116
@@ -563,92 +853,118 @@ ldr x9, [sp]
 ldr x10, [sp, #8]
 add sp, sp, #16
 '''
+GOOD = dict((f, 1) for f in FIELDS if f not in ('gtod_raw', 'sentinel_arg3'))
+MUT_FIELD = dict(arg12='args', arg3='arg3_slot', slot='slot_zeroed', maskg='mask_gtod', tbarg='tb_arg',
+                 fix89='nofix89', maskt='mask_trap', offs='tb_loads', maskd='mask_denom', idiv='unsigned',
+                 rem='remainder', tail=None)
+X86_HELPER_FIXTURE = 'mov rax, rbx\nmov r8, r12\nmov ecx, r8d\nshr r8, 32\n' + '\n'.join(HELPER['x86_64']) + '\nmov rbx, rax\n'
+A64_HELPER_FIXTURE = 'mov x9, x19\nmov x11, x20\nmov w10, w11\nlsr x11, x11, #32\n' + '\n'.join(HELPER['arm64']) + '\nmov x19, x0\n'
 
 
 def selftest():
     n = 0
 
-    def check(name, arch, text, **want):
+    def check(name, arch, code, **want):
         nonlocal n
-        r, _, _ = analyse(arch, asm(arch, text))
+        if isinstance(code, str):
+            code = asm(arch, code)
+        r, _, _ = analyse(arch, code)
         for k, v in want.items():
             if r[k] != v:
                 raise Bad('selftest %s: %s=%d, want %d (%s)' % (name, k, r[k], v, fmt(r)))
         n += 1
+        return code
 
-    ok = dict(gtod=1, gtod_raw=0, arg3_zero=1, arg3_unwritten=0, tv_zeroed=1, usec32=1, masked=1)
-    U32, U64 = 'mov ecx, dword ptr [rsp+8]', 'mov rcx, qword ptr [rsp+8]'
-    # 1, 2: the fixed x86 sequence, with and without the #164 fixup; the x86 usec32 buffer mutant
-    for fx in ('', X86_FIX):
-        check('x86 fixed', 'x86_64', X86_NEW.format(fix=fx, usec=U32), **ok)
-        check('x86 usec mutant', 'x86_64', X86_NEW.format(fix=fx, usec=U64), usec32=0, arg3_zero=1, tv_zeroed=1, masked=1)
-        # 3: pre-fix x86
-        check('x86 old', 'x86_64', X86_OLD.format(fix=fx), gtod=1, arg3_zero=0, tv_zeroed=0, masked=0, usec32=1,
-              arg3_unwritten=1)
-    # 4: pre-fix arm64, IR and legacy shapes; fixed arm64
-    check('a64 old ir', 'arm64', A64_OLD_IR, gtod=1, arg3_zero=0, tv_zeroed=0, masked=0, usec32=0, arg3_unwritten=1)
-    check('a64 old legacy', 'arm64', A64_OLD_LEG, gtod=1, arg3_zero=0, tv_zeroed=0, masked=0, usec32=0, arg3_unwritten=1)
-    check('a64 fixed', 'arm64', A64_NEW_IR.format(pre='', ins=''), **ok)
-    # 5, 6: the window bound
-    x86_early = X86_OLD.format(fix='').replace('sub rsp, 16\n', 'xor edx, edx\nsub rsp, 16\n')
-    check('x86 window bound', 'x86_64', x86_early, arg3_zero=0, arg3_unwritten=1)
-    check('a64 window bound', 'arm64', 'mov x2, #0\n' + A64_OLD_IR, arg3_zero=0, arg3_unwritten=1)
-    # 7: no tp-setup, and one 13 instructions back
-    check('no tp-setup', 'x86_64', 'xor edx, edx\nmov eax, 0x2000074\nsyscall\n', gtod=0, gtod_raw=1, arg3_zero=0)
-    far = 'mov rdi, rsp\n' + 'nop\n' * 12 + 'mov eax, 0x2000074\nsyscall\n'
-    check('tp-setup 13 back', 'x86_64', far, gtod=0, gtod_raw=1)
-    # 8: arm64 write rule inside the window, after mov x2, #0
-    for w in ('ldr w2, [x3]', 'ldp x1, x2, [x3]', 'csetm x2, ne', 'orr x2, xzr, #1', 'ldr x3, [x2], #8',
-              'ldr x3, [x2, #8]!', 'bl 0', 'swp x9, x2, [x10]', 'ldadd x9, x2, [x10]', 'ldsmax x9, x2, [x10]',
-              'cas x2, x9, [x10]', 'casp x0, x1, x2, x3, [x10]', 'casp x2, x3, x4, x5, [x10]',
-              'stxr w2, x9, [x10]'):
-        check('a64 write ' + w, 'arm64', A64_NEW_IR.format(pre='', ins=w + '\n'), arg3_zero=0)
-    for w in ('str x2, [sp]', 'cmp x2, #0', 'swp x2, x9, [x10]', 'stp x1, x2, [sp]'):
-        check('a64 read ' + w, 'arm64', A64_NEW_IR.format(pre='', ins=w + '\n'), arg3_zero=1)
-    # 9, 11: x86 write rule after xor edx, edx
-    for w in ('mov edx, 1', 'cqo', 'mul rcx', 'pop rdx', 'xchg rax, rdx', 'xchg rdx, rax',
-              'xadd qword ptr [rsp], rdx', 'cmpxchg16b xmmword ptr [rsp]', 'lock xadd qword ptr [rsp], rdx',
-              'call qword ptr [rax]', 'rdtsc'):
-        t = X86_NEW.format(fix='', usec=U32).replace('xor edx, edx\n', 'xor edx, edx\n' + w + '\n')
-        check('x86 write ' + w, 'x86_64', t, arg3_zero=0)
-    for w in ('cmp rdx, 0', 'mov qword ptr [rsp], rdx', 'cmpxchg qword ptr [rsp], rcx', 'test rdx, rdx'):
-        t = X86_NEW.format(fix='', usec=U32).replace('xor edx, edx\n', 'xor edx, edx\n' + w + '\n')
-        check('x86 read ' + w, 'x86_64', t, arg3_zero=1)
-    # 10: arg3_unwritten
-    check('x86 old + mov rdx', 'x86_64', X86_OLD.format(fix='').replace('xor esi, esi\n', 'xor esi, esi\nmov rdx, rbx\n'),
-          arg3_unwritten=0, arg3_zero=0)
-    check('a64 old + mov x2', 'arm64', A64_OLD_IR.replace('mov x1, #0\n', 'mov x1, #0\nmov x2, x19\n'),
-          arg3_unwritten=0, arg3_zero=0)
-    check('x86 old + target', 'x86_64', 'jmp 2f\n' + X86_OLD.format(fix='').replace('xor esi, esi\n', '2:\nxor esi, esi\n'),
-          arg3_unwritten=0)
-    check('a64 old + target', 'arm64', 'b 2f\n' + A64_OLD_IR.replace('mov x1, #0\n', '2:\nmov x1, #0\n'),
-          arg3_unwritten=0)
-    # 13: undecodable bytes (`.data`) inside the window or before the `and`: red, never green
-    X86_BAD, A64_BAD = '.byte 0x06\n', '.inst 0xffffffff\n'      # push es (invalid in 64-bit) / udf-space word
-    t = X86_NEW.format(fix='', usec=U32).replace('xor edx, edx\n', 'xor edx, edx\n' + X86_BAD)
-    check('x86 .data in window', 'x86_64', t, gtod=1, arg3_zero=0, arg3_unwritten=0, tv_zeroed=0, masked=1)
-    t = X86_NEW.format(fix='', usec=U32).replace('not rdx\n', 'not rdx\n' + X86_BAD)
-    check('x86 .data before and', 'x86_64', t, gtod=1, arg3_zero=1, tv_zeroed=1, masked=0)
-    check('x86 old .data in window', 'x86_64', X86_OLD.format(fix='').replace('xor esi, esi\n', 'xor esi, esi\n' + X86_BAD),
-          gtod=1, arg3_zero=0, arg3_unwritten=0)
-    check('a64 .data in window', 'arm64', A64_NEW_IR.format(pre='', ins=A64_BAD), gtod=1, arg3_zero=0, arg3_unwritten=0,
-          tv_zeroed=0, masked=1)
-    t = A64_NEW_IR.format(pre='', ins='').replace('csetm x2, eq\n', 'csetm x2, eq\n' + A64_BAD)
-    check('a64 .data before and', 'arm64', t, gtod=1, arg3_zero=1, tv_zeroed=1, masked=0)
-    check('a64 old .data in window', 'arm64', A64_OLD_IR.replace('mov x1, #0\n', 'mov x1, #0\n' + A64_BAD),
-          gtod=1, arg3_zero=0, arg3_unwritten=0)
-    # 12: sentinel
+    goods = [('x86 kr', 'x86_64', X86_SEQ.format(fix=X86_FIX)), ('x86 no fixup', 'x86_64', X86_SEQ.format(fix='')),
+             ('a64 ir', 'arm64', a64_seq(200)), ('a64 legacy', 'arm64', 'sub sp, sp, #16\n' + a64_seq(0)),
+             ('a64 movk offset', 'arm64', a64_seq(0x12340)), ('a64 no fixup', 'arm64', a64_seq(200, fix=''))]
+    # 1-6: the sequence, KR (#164 fixup after gettimeofday) and ML (none yet, #622), both arches
+    built = {}
+    for name, arch, text in goods:
+        built[name] = (arch, check(name, arch, text, gtod_raw=0, sentinel_arg3=0, **GOOD))
+    # 7-10: the older sequences have no Mach trap: gtod_raw, no other field
+    zero = dict((f, 0) for f in FIELDS if f != 'gtod_raw')
+    check('x86 #618', 'x86_64', X86_618, gtod_raw=1, **zero)
+    check('x86 pre-#618', 'x86_64', X86_OLD, gtod_raw=1, **zero)
+    check('a64 #618', 'arm64', A64_618, gtod_raw=1, **zero)
+    check('a64 pre-#618', 'arm64', A64_OLD, gtod_raw=1, **zero)
+    # 11-34: every mutant on every good buffer of each arch's first two shapes turns exactly its field red
+    for name in ('x86 kr', 'x86 no fixup', 'a64 ir', 'a64 legacy'):
+        arch, code = built[name]
+        for kind, field in MUT_FIELD.items():
+            m = mutate_code(kind, arch, code)
+            want = dict(GOOD, gtod_raw=0)
+            if field:
+                want[field] = 0
+            check('%s mutant %s' % (name, kind), arch, m, **want)
+    # link: the fixture's helper bytes sit at every site; the tail mutant breaks only that
+    for name, fx in (('x86 kr', X86_HELPER_FIXTURE), ('a64 ir', A64_HELPER_FIXTURE)):
+        arch, code = built[name]
+        fcode = asm(arch, fx)
+        got = (link_code(arch, fcode, code), link_code(arch, fcode, mutate_code('tail', arch, code)),
+               link_code(arch, fcode, mutate_code('idiv', arch, code)))
+        if got != ((1, 1), (0, 1), (0, 1)):
+            raise Bad('selftest link %s: %s' % (name, got))
+        n += 1
+        try:
+            link_code(arch, asm(arch, 'nop\n' if arch == 'x86_64' else 'nop\n'), code)
+            raise Bad('selftest link %s: a fixture without the helper was accepted' % name)
+        except Bad as e:
+            if 'distinct helper' not in str(e):
+                raise
+        n += 1
+    # writes of rdx / x2 after the arg-3 write: arg3_slot red; reads: green
+    for w in ('mov edx, 1', 'cqo', 'pop rdx', 'xchg rax, rdx', 'xchg rdx, rax', 'xadd qword ptr [rsp+32], rdx',
+              'cmpxchg16b xmmword ptr [rsp+32]', 'rdtsc', 'lock xadd qword ptr [rsp+32], rdx'):
+        t = X86_SEQ.format(fix=X86_FIX).replace('mov rdx, rsp\n', 'mov rdx, rsp\n' + w + '\n')
+        check('x86 write ' + w, 'x86_64', t, arg3_slot=0, args=1, slot_zeroed=1)
+    for w in ('cmp rdx, 0', 'mov qword ptr [rsp+32], rdx', 'test rdx, rdx'):
+        t = X86_SEQ.format(fix=X86_FIX).replace('mov rdx, rsp\n', 'mov rdx, rsp\n' + w + '\n')
+        check('x86 read ' + w, 'x86_64', t, arg3_slot=1)
+    for w in ('ldr w2, [x3]', 'ldp x1, x2, [x3]', 'csetm x2, ne', 'ldr x3, [x2], #8', 'ldr x3, [x2, #8]!',
+              'swp x9, x2, [x10]', 'cas x2, x9, [x10]', 'stxr w2, x9, [x10]'):
+        check('a64 write ' + w, 'arm64', a64_seq(200).replace('mov x2, x0\n', 'mov x2, x0\n' + w + '\n'),
+              arg3_slot=0, slot_zeroed=1)
+    for w in ('str x2, [sp, #400]', 'cmp x2, #0', 'swp x2, x9, [x10]'):
+        check('a64 read ' + w, 'arm64', a64_seq(200).replace('mov x2, x0\n', 'mov x2, x0\n' + w + '\n'), arg3_slot=1)
+    # rdi / rsi / x0 / x1 rewritten after their zeroing: args red
+    for arch, text, a, w in (('x86_64', X86_SEQ.format(fix=''), 'xor esi, esi\n', 'mov rdi, rbx'),
+                             ('x86_64', X86_SEQ.format(fix=''), 'xor esi, esi\n', 'rep movsb'),
+                             ('arm64', a64_seq(200), 'mov x1, #0\n', 'mov x0, x19'),
+                             ('arm64', a64_seq(200), 'mov x1, #0\n', 'ldp x1, x3, [sp, #400]')):
+        check('args ' + w, arch, text.replace(a, a + w + '\n'), args=0, arg3_slot=1)
+    # `.data` (undecodable bytes) in the window: red, never green
+    check('x86 .data in window', 'x86_64', X86_SEQ.format(fix='').replace('xor edi, edi\n', 'xor edi, edi\n.byte 0x06\n'),
+          time_ns=1, args=0, arg3_slot=0, slot_zeroed=0, mask_gtod=1)
+    check('a64 .data in window', 'arm64', a64_seq(200).replace('mov x0, #0\n', 'mov x0, #0\n.inst 0xffffffff\n'),
+          time_ns=1, args=0, arg3_slot=0, slot_zeroed=0, mask_gtod=0)        # no area: everything on it is red
+    # a branch target inside the window cuts it
+    check('x86 target in window', 'x86_64', 'jmp 2f\n' + X86_SEQ.format(fix='').replace('mov eax, 0x2000074\n', '2:\nmov eax, 0x2000074\n'),
+          time_ns=1, args=0, arg3_slot=0, slot_zeroed=0)
+    check('a64 target in window', 'arm64', 'b 2f\n' + a64_seq(200).replace('mov x16, #116\n', '2:\nmov x16, #116\n'),
+          time_ns=1, args=0, arg3_slot=0, slot_zeroed=0)
+    # the Mach trap more than 24 instructions away, or another trap first: not a site
+    far = X86_SEQ.format(fix='').replace('lea rdi, [rsp+8]\n', 'nop\n' * 20 + 'lea rdi, [rsp+8]\n')
+    check('x86 trap 89 too far', 'x86_64', far, time_ns=0, gtod_raw=1)
+    mid = a64_seq(200).replace('mov x16, #-89\n', 'mov x16, #4\nsvc #0x80\nmov x16, #-89\n')
+    check('a64 other trap first', 'arm64', mid, time_ns=0, gtod_raw=1)
+    # arm64: a mask or a load through another offset than the area's
+    check('a64 mask elsewhere', 'arm64', a64_seq(200, off10=208), mask_gtod=0, mask_trap=1, tb_loads=1)
+    t = a64_seq(200).replace('ldr x9, [x10]\nldr w11, [x10, #12]\nldr w10, [x10, #8]\n',
+                             'add x12, x10, #8\nldr x9, [x12]\nldr w11, [x12, #12]\nldr w10, [x12, #8]\n')
+    check('a64 loads elsewhere', 'arm64', t, tb_loads=0, mask_trap=1)
+    # sentinel: a Darwin write right before, with nothing writing arg 3 in between
     wr_x86 = 'mov rdi, 9999\nmov rsi, rbx\nmov rdx, rbx\nmov eax, 0x2000004\nsyscall\n'
-    old_x = X86_OLD.format(fix=X86_FIX)
-    check('x86 sentinel', 'x86_64', wr_x86 + X86_FIX + 'mov r12, rax\n' + old_x, sentinel_arg3=1)
-    check('x86 sentinel mov rdx', 'x86_64', wr_x86 + X86_FIX + 'mov rdx, rbx\n' + old_x, sentinel_arg3=0)
-    check('x86 sentinel jmp in', 'x86_64', 'jmp 3f\n' + wr_x86 + X86_FIX + '3:\nmov r12, rax\n' + old_x, sentinel_arg3=0)
-    check('x86 sentinel call', 'x86_64', wr_x86 + X86_FIX + 'call qword ptr [rax]\n' + old_x, sentinel_arg3=0)
+    seq = X86_SEQ.format(fix=X86_FIX)
+    check('x86 sentinel', 'x86_64', wr_x86 + X86_FIX + 'mov r12, rax\n' + seq, sentinel_arg3=1, **GOOD)
+    check('x86 sentinel mov rdx', 'x86_64', wr_x86 + X86_FIX + 'mov rdx, rbx\n' + seq, sentinel_arg3=0)
+    check('x86 sentinel jmp in', 'x86_64', 'jmp 3f\n' + wr_x86 + X86_FIX + '3:\nmov r12, rax\n' + seq, sentinel_arg3=0)
+    check('x86 sentinel call', 'x86_64', wr_x86 + X86_FIX + 'call qword ptr [rax]\n' + seq, sentinel_arg3=0)
     wr_a64 = 'mov x0, #9999\nmov x1, x19\nmov x2, x19\nmov x16, #4\nsvc #0x80\ncneg x0, x0, hs\n'
-    check('a64 sentinel', 'arm64', wr_a64 + 'mov x20, x0\n' + A64_OLD_IR, sentinel_arg3=1)
-    check('a64 sentinel mov x2', 'arm64', wr_a64 + 'mov x2, x19\n' + A64_OLD_IR, sentinel_arg3=0)
-    check('a64 sentinel b in', 'arm64', 'b 3f\n' + wr_a64 + '3:\nmov x20, x0\n' + A64_OLD_IR, sentinel_arg3=0)
-    check('a64 sentinel bl', 'arm64', wr_a64 + 'bl 0\n' + A64_OLD_IR, sentinel_arg3=0)
+    check('a64 sentinel', 'arm64', wr_a64 + 'mov x20, x0\n' + a64_seq(200), sentinel_arg3=1, **GOOD)
+    check('a64 sentinel mov x2', 'arm64', wr_a64 + 'mov x2, x19\n' + a64_seq(200), sentinel_arg3=0)
+    check('a64 sentinel b in', 'arm64', 'b 3f\n' + wr_a64 + '3:\nmov x20, x0\n' + a64_seq(200), sentinel_arg3=0)
+    check('a64 sentinel bl', 'arm64', wr_a64 + 'bl 0\n' + a64_seq(200), sentinel_arg3=0)
     return n
 
 
@@ -660,6 +976,13 @@ def main():
             return
         if len(a) == 4 and a[0] == '--mutate':
             mutate(a[1], a[2], a[3])
+            return
+        if len(a) == 3 and a[0] == '--link':
+            fa, fcode, _ = code_of(open(a[1], 'rb').read())
+            arch, code, _ = code_of(open(a[2], 'rb').read())
+            if arch is None or fa != arch:
+                raise Bad('fixture arch %s, image arch %s' % (fa, arch))
+            print('link=%d/%d' % link_code(arch, fcode, code))
             return
         if len(a) != 1 or a[0].startswith('--'):
             sys.exit(__doc__)

@@ -1,0 +1,14 @@
+// R6 positive (x86 and riscv32): Form A over a u32 parameter with an
+// UNBOUNDED variable n. Those two take shift counts mod 32 exactly as ROR
+// does, so the count needs no proof there and this must become ROR; on
+// x86_64, arm64 and arm32 it must not. rotr32(0xE1E1E1EE, 7) = 3720594371.
+fn pv(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return pv(x, n, d - 1) }
+    u32 lo = (x >> n) & 0xFFFFFFFF
+    u32 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn main() {
+    println(pv(0xE1E1E1EE, 7, 1))
+    exit(0)
+}

@@ -39,7 +39,8 @@ The canonical example is
 @module_name("hello_kr")
 
 // Modern kernels (4.20+) export `_printk`; the unprefixed `printk` is a
-// C macro. Declaring `printk` gets you "Unknown symbol" at load time.
+// C macro. Calling `printk` gets you "Unknown symbol" at load time. (An
+// extern the module never calls is not written into the .ko at all, #649.)
 extern fn _printk(uint64 fmt) -> int32
 
 @module_init

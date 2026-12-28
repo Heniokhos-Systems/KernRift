@@ -130,7 +130,32 @@ base's. i386 Windows (id 15): behaviour and import table unchanged; the folded a
 carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 51712 (arm64),
 `stress_mutex.kr` +12800 / +12288, `w32_fiber.kr` +512 / +512.
 
+### Fixed — compiler
+
+**`--asm-strict` skips asm that a compile-time OS/arch test removes for the slice (#639).** It checked
+every asm string against every architecture of the build, including one inside `if get_arch_id() ==
+3 { ... }`, which the backend drops for every other target: `std/thread.kr`'s Windows TEB read (#615)
+failed every Linux `--asm-strict` build. A string is now checked for the first wanted slice, in fat
+order, whose `if` arms around it survive — the rule the IR prunes by (a literal `==` / `!=` on
+`get_target_os()` / `get_arch_id()`, `else` arms and `else if` chains included) — and an error names
+that slice. A test of a variable, a ternary, or a `@builtin_override`'d `get_arch_id` is not a guard:
+both arms are still checked. A string no wanted slice keeps is not checked.
+
+**Relocatable outputs list only the externs they call (#649).** Every declared `extern fn` was
+written as a global undefined symbol by every relocatable writer -- ELF `--emit=obj` (x86_64, arm64,
+Android), `--emit=lkm`, Mach-O, COFF, and the i686, arm32 and riscv32 objects -- called or not. `ld`
+and `lld` ignore such a symbol, but the kernel module loader resolves every undefined symbol of a
+`.ko`, so a module that declared an extern it never called failed to load ("Unknown symbol"). Only
+externs a relocation names are written now (for `--emit=lkm` that includes the ones its generated
+misc-device and PCI-driver bodies call), with compact symbol indices; every other symbol is
+unchanged, and so is every relocation's target.
+
 ### Fixed — standard library
+
+**`thr_self` on Windows leaves the last error alone (#615).** It read the thread's handle through
+`TlsGetValue`, which sets the calling thread's last error to 0, so `GetLastError` after `thr_self`
+read 0. It now reads the TLS slot straight from the TEB (`gs:[0x30]` on x64, `x18` on arm64;
+TlsSlots at +0x1480, TlsExpansionSlots at +0x1780), with no API call. The import table is unchanged.
 
 **`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
 or the CPU count did not build for `--arch=x86 --target=windows` (i386 PE32): the Windows arms
@@ -315,6 +340,18 @@ overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadli
 
 ### Added
 
+**`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.kr` under
+`tests/`, `std/`, `examples/` and `benchmarks/` with two compilers on each Linux target. Each pair whose bytes
+differ is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network,
+no `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
+`--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
+and a corpus run does that first. Each target's runner must run a one-line program
+BASE builds, inside the sandbox, or its target's pairs are reported
+unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch GPU or
+PCI hardware are compared but never run. Sources neither compiler builds are retried with `--freestanding`; the
+summary says how many were rescued and how many are not covered. It exits non-zero when a run differs or only one
+compiler builds a source. Used for #711; the suite does not run it.
+
 **Inline asm: CRC32C instructions, x86_64 `crc32` and arm64 `crc32cb` / `crc32cx`.** `crc32 r64, r8`
 (`F2 REX.W 0F 38 F0 /r`) and `crc32 r64, r64` (`F2 REX.W 0F 38 F1 /r`) take the 8-bit names `al`..`dil`,
 `r8b`..`r15b` for the byte form; `ah`..`bh` (unencodable beside REX), 32/16-bit registers and memory operands
@@ -339,6 +376,59 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 the six are kernel32 imports.
 
 ### Fixed
+
+**An inlined call keeps the parameter's and the result's declared type (#670, #683).** The inliner replaces
+a call of a small function (`fn hi(u64 x) -> u64 { return x >> 32 }`) with the function's expression, and
+the copy used to compute with the argument's type instead of the parameter's. On x86_64 and arm64 an `int32 n
+= -1` passed to `hi` shifted arithmetically (18446744073709551615 instead of the call's 4294967295), and the
+same went for `<`, `/`, `%` and every other signedness-directed operation, for a declared result type, for an
+alias parameter and for a type parameter; a float argument stayed a float (`2.500000` where the call gives its
+bits); a bool or char argument or result printed `true` / `A` where the call prints 1 / 65 (#683); and
+`sh(64, c)` with an `i64 c` warned about a shift `sh` does not make. Every 64-bit back end was affected, the
+IR path and `--legacy` -- and so are default `--emit=obj` / `-c` and `--emit=lkm` builds, which use the
+legacy code generators. On the 32-bit targets (#451 already converted widths there) a type parameter now
+takes one word, inlined or called, and the bool/char hint is gone too. The copy now converts where the call
+does: each substituted argument, body local and result gets an IntCoerce node on every target; on a 64-bit
+one it carries only the declared signedness, and it is left out where it provably changes nothing (an
+unsigned literal, a variable declared with the same signedness, a comparison into an unsigned parameter), so
+legacy builds stay byte-identical wherever nothing changes (the compiler's own source, and every
+`--emit=lkm` build we have, compile to the same bytes as before). A variable an `asm` block writes through
+`out()` keeps its wrapper, because the IR rebinds such a variable unsigned whatever its declaration (#699).
+Callers that store through an index or a field (`a[i] = v`, `a[i] += v`, `p.f = v`) are covered like any
+other, and so are `for` variables, destructured and `->`-bound names passed through a type parameter, and a
+result the inliner could not prove scalar (a `for` variable returned through `fst<T>` compared signed,
+unlike the call). The bool/char change also makes a program that passes a bool to an inlined function build on riscv32,
+where printing the bool failed with "IR op 124 not yet implemented" (#684 remains for a bool printed
+directly). Folded in: the IntCoerce clone case from Pantelis23's 9c052a11. Unchanged by this fix, as through
+a call: 64-bit targets do not narrow 8/16/32-bit parameters (#210), and an alias is unsigned on a 64-bit
+target (#516). Also unchanged, but NOT as through a call: a struct passed to an integer or type parameter, or
+returned through an integer result, stays as the inliner left it before -- `same(s, t)` with two structs
+compares their first eightbytes inlined, while the call compares their addresses (#690, #696). Open: #685
+(should `-> bool` print `true`?), #687 (a `for` variable is signed in the IR, unsigned under `--legacy`),
+#688 (a `--legacy` call of a float argument into an integer parameter) and #689 (an integer argument to an
+`f64` parameter is not refused). Seven new suite rows (5658 tests), with programs in
+`tests/fixtures/inline_types/`, and a type-parameter column in `tests/32bit_inline.sh` (without the `rot`
+shape, whose body declares a local of the type parameter, which the compiler refuses: #700).
+
+**The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
+xtensa build failure (#711, #714, #715).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) | ((x << (32 - n)) &
+0xFFFFFFFF)` into one 32-bit rotate. It never checked that x fits in 32 bits: x86_64 and arm64 rotate x's low
+half, while the source's `x >> n` also brings x's bits 32..31+n down, so `x = 0x1E1E1E1EE, n = 4` printed
+3994951198 instead of 4263386654 (`--legacy` and `--O0` were right) (#711). Nor did it bound n: for n > 32,
+`32 - n` is a negative count (undefined), and the rewrite made the result depend on the optimizer on x86_64,
+arm64 and arm32 (#714). Xtensa has no rotate lowering, so any program with the idiom failed to build with
+"IR op 137 not yet implemented" (#715). The rewrite now needs x proven 32-bit (on x86_64 and arm64 the
+optimizer's existing 32-bit-clean flag; on riscv32, arm32 and x86 every value is a 32-bit register) and, on
+x86_64, arm64 and arm32, n proven <= 32 (a constant, or `n & c` with c <= 32); x86 and riscv32 take shift
+counts mod 32 exactly as their rotate does. It also accepts the bare-SHR form `(x >> n) | ((x << (32 - n)) &
+0xFFFFFFFF)` when x is proven 32-bit, which is exact and is what code that masks x first looks like. It no
+longer runs on xtensa. Cost: a rotate over a value the optimizer cannot prove 32-bit (a loop-carried variable,
+a parameter) is no longer one instruction on x86_64/arm64, nor is a rotate by an unbounded count on
+x86_64, arm64 and arm32 (benchmarks/sha256.kr: about 20% slower on x86_64, same digest).
+`docs/UNDEFINED_BEHAVIOR.md` says the rewrite does not change results for n > 32. 66 new suite rows (5844 tests): fixtures in `tests/fixtures/rot711/`, each built with and
+without `--O0` on x86_64, arm64, arm32, x86 and riscv32 and required to print the same (and the correct value
+where the input is defined); `tests/helpers/ror_sites.py` counts rotate instructions to check the rewrite
+still fires where it is sound and not where it is not; xtensa builds the idiom with and without `--O0`.
 
 **`--emit=lkm`: two heap overflows in the .ko writer (#692).** The `.strtab` buffer was sized for
 `init_module`, `cleanup_module` and `__this_module` only, while a misc-device module also writes
@@ -452,7 +542,111 @@ x86, arm32 and riscv32 stopped with `undefined function`; the listing now shows 
 fingerprints and shape-checks the `src/` line citations of the other docs and of `tests/run_tests.sh` comments. The
 wrong ones it found or that were reported are fixed (two in IR_REFERENCE.md, two in LANGUAGE.md, eight run_tests.sh comments).
 
+**`read_line` and `scan_int` stop at end of input (#637, #644, #645, #655).** Both ignored what `file_read`
+returned: at end of input `read_line` stored the previous byte again until `max_len` (`"ab"` came back 16 bytes
+long), and `scan_int` after a line parsed stale bytes. They now stop on 0 or an errno. `read_line` returns 0 when
+`max_len + 1` wraps or `alloc` returns 0 (it stored the terminator through address 0); `scan_int`'s buffer is a
+stack `u8[65]`, so it no longer allocates (or leaks). `read_line` drops one CR when it is the last byte before LF
+or end of input; `scan_int` reads through LF, so a CRLF line leaves nothing for the next read. docs/STDLIB.md
+states the rules and `scan_int`'s 64-byte limit (#660). Rows `io_read_line_eof_cr_*` and
+`io_read_line_alloc0_returns_0_*` on x86_64 and arm64 (IR and `--legacy`), arm32, x86, riscv32 and Windows x86_64
+under Wine.
+
+**The B-tree tutorial's pager uses each OS's syscall numbers (#650).** `examples/tutorial-btree/pager.kr` used the
+arm64 Linux numbers when `get_arch_id() == 2` and the x86_64 ones otherwise, so the macOS slices made Linux calls and
+Android arm64 used x86_64 numbers (its open failed). It now has macOS, arm64 Linux/Android and x86_64 Linux/Android
+numbers, and on any other target `db_open` prints "pager: no syscall numbers for this target" and returns 0.
+docs/tutorial-btree.md shows the same code. Rows `tutorial_btree_runs_{linux_arm64,android_arm64,android_x86_64}`
+and `tutorial_btree_refuses_arm32`.
+
+**Syscall-number tables stop on a number they have no entry for (#620, #646).** The compiler's five tables
+(`ir_x86_syscall_nr`, `ir_a64_syscall_nr`, `ir_x86_32_syscall_nr`, `ir_arm32_syscall_nr`, `ir_rv32_syscall_nr`)
+passed an unknown number through unchanged -- on macOS with the class bit added, so Linux numbers became other Darwin
+syscalls; the macOS arms also mapped 228 to Darwin 228 (fgetattrlist) and 257 (openat) to open with the arguments
+shifted. Those entries, abstract 15 (the arm64 macOS chmod now asks for 90 like every other caller) and the 32-bit
+entries no caller passes are gone, the comments say 90 is chmod, and a missing number is "internal error: <table> has
+no <OS> number for Linux syscall <n>". No program's output changes: old and new krc give byte-identical files (or the
+same refusal) for the corpus, gtod.kr, std_together.kr and krc.kr on every target, IR and `--legacy`. Hidden test
+switch, not in `--help`: `--selftest-syscall-nr` (every caller number through every table and OS, compared with
+`tests/data/syscall_nr_selftest.txt`) and `--selftest-syscall-nr=<table>:<os>:<nr>` (one number; an unmapped one
+exits 1 with the internal error).
+
+**`--emit=ir` names both targets of a `br_cond` and the callee of a `call`.** A `br_cond` line showed only the
+block taken when the condition is non-zero; the other one (the block's `succ0`) was not printed, so a dump could not
+say where an `if` without an `else` went. It is now `br_cond vC, bbT, bbE`. A `call` printed only the callee's token
+index (`call @62`); it is now `call @62 nr_x`. Row `ir_dump_names_both_targets_and_callee`
+(tests/fixtures/ir_dump_cfg.kr). docs/IR_REFERENCE.md and docs/DEBUGGING.md show the new lines.
+
+**`time_ns()` on macOS is monotonic (#621).** It was `gettimeofday`, a wall clock that jumps when the clock is set.
+It is now `mach_absolute_time` scaled by the timebase, on all four backends (IR and `--legacy`, x86_64 and arm64), with
+two raw traps: `gettimeofday(NULL, NULL, &mabs)`, which writes `mach_absolute_time` through its third argument, and
+Mach trap 89 `mach_timebase_info_trap` (no errno fix-up after it: Mach traps have no carry convention). The result is
+`(mabs / denom) * numer + ((mabs % denom) * numer) / denom`, unsigned, so it cannot overflow before the true value
+does. It returns 0 when either trap fails or the denominator is 0, and on kernels before macOS 10.12, which do not
+report `mach_absolute_time`. One helper per arch emits the arithmetic (`emit_x86_darwin_ticks_to_ns`,
+`emit_a64_darwin_ticks_to_ns`). Hidden test switch, not in `--help`: `--test-darwin-ticks-to-ns` (refused without
+`KRC_TEST__DARWIN_TICKS=1`) makes `__kr_darwin_ticks_to_ns(ticks, numer, denom)` a builtin that runs exactly that helper,
+on x86_64 and arm64 only (elsewhere a located error). Rows: `macos_time_ns_*` (tests/helpers/macho_time_ns.py, rewritten,
+decodes every field of the sequence; 12 mutants, each red in its own field; selftest 105), `macos_ticks_to_ns_*`
+(tests/fixtures/darwin_ticks_to_ns.kr on Linux, natively and under qemu, against Python's exact integers, with a
+spilled-operand case; refusals; the env gate) and `macos_time_ns_helper_link_*` (the fixture's helper bytes are the bytes
+at every macOS site). tests/macos_errno/gtod.kr now checks on a real Mac that time_ns is non-zero, does not go back, and
+moves within 10% of the wall clock over a 200 ms `select()` sleep.
+
+**`std/time.kr` sleeps on macOS and on 32-bit Linux, and resumes after a signal (#619, #641, #642).** `time_now()`
+passed Linux's `clock_gettime` number, and the sleeps Linux's `nanosleep`, on every target. On macOS 228 is another
+call (arm64: `time_now()` was always 0; x86_64: the process died with SIGSYS) and 35 is not a sleep, so sleeps
+returned at once; on Linux arm32 and x86, and on Android arm32, 35 is not a sleep either. `time_now()` is now the
+`time_ns()` builtin on every target. A sleep makes one OS call per pass and then asks the clock what is left, so a
+sleep cut short by a signal sleeps the rest (#642; it used to return early). The call per target: `nanosleep` on
+Linux/Android x86_64 and arm64; `clock_nanosleep_time64` on Linux arm32 and x86, falling back to `nanosleep` on
+`ENOSYS` (kernels before 5.1) or `EPERM` (a seccomp filter that does not know it); `clock_nanosleep` on Android arm32
+(no fallback: a call outside Android's seccomp filter kills the app); `select` with a timeout in microseconds, rounded
+up, on macOS. A sleep that can't sleep returns early: when the call fails with anything but `EINTR`, the sleep returns
+at once instead of spinning, so on hosted riscv32, which has no sleep call yet (#462), every sleep returns at once. If
+the clock reads 0 or goes backwards, the sleep makes one full-length call and stops. `time_sleep_ms` of a count whose
+nanoseconds do not fit in 64 bits sleeps 2^64-1 ns instead of a wrapped count. docs/STDLIB.md describes the calls and
+both early-return cases. Rows: `time_monotonic_and_sleep_{arm32,x86}` (IR and `--legacy`), `time_sleep_5s_{x86,arm32}`,
+`time_sleep_next_*` (tests/fixtures/time_sleep_next.kr: the loop's two decisions on x86_64, arm64, arm32, x86 and
+riscv32, IR and `--legacy`), `time_sleep_clock_{zero,drop}_one_pass*` (a clock supplied with `@builtin_override`),
+`time_sleep_riscv32_returns_early`, and strace rows that inject `EINTR`, `ENOSYS`, `EPERM` and `EINVAL` into the sleep
+call (`time_sleep_eintr_resumes_{x86_64,x86}`, `time_sleep_{enosys,eperm}_falls_back_x86`,
+`time_sleep_both_enosys_returns_x86`, `time_sleep_einval_stops_x86`; on an x86_64 host they need `strace` and the
+kernel's ia32 support, and fail without them). `syscall_nums_time_kr_per_target` pins each target's sleep numbers;
+the allow-list entries for the old numbers are gone. On a real Mac, tests/macos_errno/run_macos.sh runs
+`mac_time_basic_*` and `mac_w_sleep_*` (a 200 ms sleep timed by the wall clock and by `time_ns`).
+
+**`call_ptr_f64` works on every backend (#672, #673, #674).** On arm32, x86 and riscv32 an `f64` comes back in the
+`r0:r1` / `edx:eax` / `a0:a1` pair, as from a direct call, but `call_ptr_f64` read only the low register and took the
+high half from a register nothing wrote: `call_ptr_f64(fn_addr("half"), 9.0)` was 0.0 on all three. It now reads the
+pair. Under `--legacy` on x86_64 and arm64 `call_ptr_f64` was `undefined function` (#672); it is the same call as
+`call_ptr`, with the result in `xmm0`/`d0` and flagged as a float, like a direct call to an `f64` function, and the
+Windows pre-scan lists it. On xtensa, which has no `f64`, it compiled and returned the low word; it is now refused at
+the call (#674). And under `--legacy` a plain `call_ptr` took its result's kind from its LAST argument (#673): with a
+float last argument the integer result was read as a float, so `call_ptr(fl, 9.5) + 1` was 4194761 on x86_64 and 1 on
+arm64 (10 on the IR backend), and `call_ptr(two, 3, 2.5) * 2` and `/ 5` were wrong the same way. The `call_ptr_f64`
+entry in LANGUAGE.md said the result comes back in the float return register; it is the bit pattern in the integer
+return register (the pair on 32-bit), `xmm0`/`d0` under `--legacy`, with the C-callee caveat (C matches only under
+`--legacy` on x86_64 and arm64, where the IR backend passes and returns `f64` in integer registers, and only
+soft-float C on 32-bit: not arm32 `gnueabihf`, riscv32 `ilp32d`, or x86's `st(0)` result). LANGUAGE.md now also
+states what plain `call_ptr` does on a 32-bit target today -- the result is the low 32 bits, and an argument takes
+its static type's width (a literal two slots only when it does not fit in 32 bits) -- pending #657/#671. Plain
+`call_ptr`'s bytes do not change except under `--legacy` after a float last argument. Seven new suite rows (5651
+tests): `call_ptr_f64_32bit` (arm32, x86, riscv32, IR and `--legacy`, which `cmp` equal), `call_ptr_f64_legacy` and
+`call_ptr_legacy_float_arg_int_result` (x86_64 and arm64, IR and `--legacy`, the bare result in arithmetic, compares
+and as an argument; win-arm64 `--legacy` builds), their Windows x86_64 IR and `--legacy` legs as
+`call_ptr_f64_legacy_windows_wine` and `call_ptr_legacy_float_arg_int_result_windows_wine` (in the native Windows
+corpus), `call_ptr_f64_xtensa_refused` and `builtin_shadow_call_ptr` (both names refused unannotated;
+`@builtin_override` wins on six legs). `tests/32bit_differential_parity.sh` gains `diff_08_call_ptr_f64` against the
+x86_64 oracle at -O1, --O0 and --no-coalesce.
+
 ### Tests / infrastructure
+
+**`no_grep_q_under_pipefail` ignores `set --` and `set -` argument lists (#669).** The scanner took any `set` line
+that mentions pipefail as turning it on, so `set -- bash -eo pipefail "$1"`, which only sets the positional
+parameters, made every later `| grep -q` a hit; and with pipefail on, `set -- +o pipefail` turned it off. From the
+first `--` or `-` word after the `set` that is a command, the words are now ignored. New fixture cases: five that
+must not be reported and three that must (one of them a `set` inside an `echo` argument, before the real one).
 
 **LKM rows for #692 / #698 and a stricter `lkm_check.py`.** `tests/helpers/lkm_check.py` now requires
 `.gnu.linkonce.this_module` to be zero except `name[56]`, that name to equal `.modinfo` `name=`, and every
@@ -474,7 +668,7 @@ guards the bound, which fires on it if the 18 bytes are dropped), `asm_listing_s
 `tests/helpers/obj_gen.py`, symbol names read by `tests/helpers/obj_check.py`. `fat_build_section_table_order`:
 a default fat build of 20 `@section` functions builds (red with both table resets removed);
 `fatimage_section_table_reset`: an x86_64+arm64 `--emit=fatimage` build of 3 `@section` functions builds (red
-without the `parser_init` reset). Nine new rows (5667 tests).
+without the `parser_init` reset). Nine new rows (5853 tests).
 
 **`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
 end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings
@@ -616,6 +810,35 @@ refusals, the wineserver helper and `kr_wine_prefix_stop`; `wine_runners_use_run
 runners' sources; `wine_prefix_state_unit`: a cur naming a removed clone, the template lock, the structural checks).
 New row `wine_box_probe_unit` checks the probe: on the host as it is, with a bwrap that always fails in a `/dev` with
 and without `/dev/dri`, and against stand-in helpers that refuse for another reason or with another status.
+
+**`device_narrow_width` no longer maps a fixed address on macOS (#636, #648).** The diff-corpus program
+used Linux's mmap number and flags on the macOS slices, and no map at 0x66666000 is possible there (`__PAGEZERO`
+covers the low 4 GiB). The macOS slices now print "device access not supported on macOS" and exit 0, and the IR
+leaves no raw syscall in them. The seven inline 0x66666000 rows lose their dead aid 4/6 lines and a false comment.
+Rows `device_narrow_width_macos_message_*` and `device_narrow_width_macos_no_raw_trap_{x86_64,arm64}`.
+
+**Syscall numbers are checked against tables (#620 L1/L2).** `tests/data/darwin_sysnums.txt` and
+`tests/data/linux_sysnums.txt` list every number the compiler, std, the runner, `--emit=apk`, the tutorial and the
+tests use, with who uses each. `tests/helpers/macho_trap_numbers.py` decodes the macOS images of a build set (the
+corpus, gtod.kr, time_basic.kr, std_together.kr, the tutorial, darwin_nums.kr, krc and kr) and checks that every trap
+the compiler emits takes a compiler entry's number; `tests/helpers/ir_syscall_raw_nums.py` runs a constant pass over
+`--emit=ir` (it needs the C5 dump lines) and checks the numbers that reach `syscall_raw`, for macOS and for seven
+Linux / Android targets. The compiler rows of the Linux table are compared with `--selftest-syscall-nr`. Known
+wrong numbers are on allow lines with their bug: #619 / #641 (std/time.kr) and #662 (`save_proposal_override` in src/living.kr
+passes Linux's mkdir, 83, on macOS). `tests/macos_errno/darwin_nums.kr` calls each Darwin number with `syscall_raw`
+on a real Mac (run_macos.sh, both arches and, new, x86_64 under Rosetta); run_macos.sh also has the #619 row
+`mac_time_basic_prefix_619_*` (until the fix: exit 2 on arm64, SIGSYS on x86_64, where 228 has no class bit). The C2 `device_narrow_width_macos_no_raw_trap_*` rows use the
+same decoder. The table's pins are the transcripts of the first passing run (CI run 51704561526: macos-26 arm64,
+Rosetta and Intel), checked in as tests/data/darwin_probe/macos-26-{arm64,arm64-rosetta,intel}.txt;
+tests/helpers/darwin_probe_check.py checks each `probe:L<n>@<run>` pin against them (rows `darwin_probe_*`).
+
+**Three more programs run on a real Mac.** run_macos.sh (cross-platform.yml's macOS jobs: arm64, x86_64 under
+Rosetta, Intel) now also runs `device_narrow_width` (#636: the skip line, exit 0), the tutorial pager (#650: a 64 KiB
+db that survives msync + reopen) and `io_read_line_eof.kr` with stdin a pipe (#637/#644/#645/#655: every case of the
+suite's `IO637_CASES`), IR and `--legacy` (rows `mac_device_narrow_width_message_*`, `mac_tutorial_pager_*`,
+`mac_read_line_pipe_*`; WANT 55 / 59 / 49). Until now the Linux suite only built them for macOS. The Windows ARM64
+job also runs `time_basic.kr` (std/time.kr's Sleep). Row `macos_probes_build_and_runner_parses` checks the 42 probes
+and that run_macos.sh's read_line cases equal `IO637_CASES`.
 
 ## v2.13.0 (2026-12-21)
 

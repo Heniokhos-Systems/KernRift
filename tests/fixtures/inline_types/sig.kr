@@ -1,0 +1,88 @@
+// #670: an inlined call computes with the parameter's and the result's declared
+// signedness, as the call does. Each line prints the inlined call, then the same
+// body through a recursive twin (never inlined). Expected: sig.64.expected /
+// sig.32.expected. They differ where the call does: an alias is unsigned on a 64-bit
+// target (#516) but a 64-bit alias on a 32-bit one takes its target's type; W (u32)
+// is cut to 32 bits there; a type parameter is one unsigned word (32 bits there).
+type S = i64
+type U = u64
+type W = u32
+struct P { u64 a  u64 b }
+static i64 g_m1 = 0 - 1
+fn shr_u(u64 x) -> u64 { return x >> 32 }
+fn shr_ur(u64 x, u64 d) -> u64 { if d > 0 { return shr_ur(x, d - 1) } return x >> 32 }
+fn lt_u(u64 x) -> u64 { return x < 5 }
+fn lt_ur(u64 x, u64 d) -> u64 { if d > 0 { return lt_ur(x, d - 1) } return x < 5 }
+fn div_u(u64 x) -> u64 { return x / 2 }
+fn div_ur(u64 x, u64 d) -> u64 { if d > 0 { return div_ur(x, d - 1) } return x / 2 }
+fn mod_u(u64 x) -> u64 { return x % 7 }
+fn mod_ur(u64 x, u64 d) -> u64 { if d > 0 { return mod_ur(x, d - 1) } return x % 7 }
+fn lt_s(i64 x) -> u64 { return x < 0 }
+fn lt_sr(i64 x, u64 d) -> u64 { if d > 0 { return lt_sr(x, d - 1) } return x < 0 }
+fn sar_s(i64 x) -> u64 { return x >> 60 }
+fn sar_sr(i64 x, u64 d) -> u64 { if d > 0 { return sar_sr(x, d - 1) } return x >> 60 }
+fn ret_r(i64 a) -> u64 { return a }
+fn ret_rr(i64 a, u64 d) -> u64 { if d > 0 { return ret_rr(a, d - 1) } return a }
+fn al_s(S x) -> u64 { return x < 0 }
+fn al_sr(S x, u64 d) -> u64 { if d > 0 { return al_sr(x, d - 1) } return x < 0 }
+fn al_u(U x) -> u64 { return x >> 60 }
+fn al_ur(U x, u64 d) -> u64 { if d > 0 { return al_ur(x, d - 1) } return x >> 60 }
+fn al_w(W x) -> u64 { return x >> 16 }
+fn al_wr(W x, u64 d) -> u64 { if d > 0 { return al_wr(x, d - 1) } return x >> 16 }
+fn shr_t<T>(T x) -> u64 { return x >> 28 }
+fn shr_tr<T>(T x, u64 d) -> u64 { if d > 0 { return shr_tr(x, d - 1) } return x >> 28 }
+fn inner(u64 x) -> u64 { return x >> 32 }
+fn outer1(i32 n) -> u64 { return inner(n) }
+fn outer1r(i32 n, u64 d) -> u64 { if d > 0 { return outer1r(n, d - 1) } return inner(n) }
+fn outer2(u64 n) -> u64 { return n + 1 }
+fn outer2r(u64 n, u64 d) -> u64 { if d > 0 { return outer2r(n, d - 1) } return n + 1 }
+fn lt2(i64 x, u64 y) -> u64 { return x < y }
+fn lt2r(i64 x, u64 y, u64 d) -> u64 { if d > 0 { return lt2r(x, y, d - 1) } return x < y }
+fn sh60(u64 x) -> u64 { return x >> 60 }
+fn sh60r(u64 x, u64 d) -> u64 { if d > 0 { return sh60r(x, d - 1) } return x >> 60 }
+fn top(u64 x) -> u64 { return x >> 63 }
+fn topr(u64 x, u64 d) -> u64 { if d > 0 { return topr(x, d - 1) } return x >> 63 }
+fn rot8(u64 x, u64 n) -> u64 {
+    u64 lo = (x >> n) & 0xFFFFFFFF
+    u64 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn rot8r(u64 x, u64 n, u64 d) -> u64 { if d > 0 { return rot8r(x, n, d - 1) } return ((x >> n) & 0xFFFFFFFF | (x << (32 - n)) & 0xFFFFFFFF) & 0xFFFFFFFF }
+fn fst<T>(T x) -> u64 { return x }
+fn fsr(P p) -> u64 { return p }
+fn mk() -> P { return P { 5, 9 } }
+fn line(u64 a, u64 b) { print(a) print(" ") print(b) println("") }
+fn main() {
+    i32 n = 0 - 1
+    i64 m1 = 0 - 1
+    u64 big = 0xFFFFFFFFFFFFFFFF
+    u64 a = 3
+    u64 r = 0
+    print("shr_u ") line(shr_u(n), shr_ur(n, 1))
+    print("lt_u ") line(lt_u(n), lt_ur(n, 1))
+    print("div_u ") line(div_u(m1), div_ur(m1, 1))
+    print("mod_u ") line(mod_u(m1), mod_ur(m1, 1))
+    print("lt_s ") line(lt_s(big), lt_sr(big, 1))
+    print("sar_s ") line(sar_s(big), sar_sr(big, 1))
+    print("ret ") line(ret_r(m1) >> 60, ret_rr(m1, 1) >> 60)
+    print("lt_s_lit ") line(lt_s(0xFFFFFFFFFFFFFFFF), lt_sr(0xFFFFFFFFFFFFFFFF, 1))
+    print("al_s ") line(al_s(m1), al_sr(m1, 1))
+    print("al_u ") line(al_u(m1), al_ur(m1, 1))
+    print("al_w ") line(al_w(n), al_wr(n, 1))
+    print("gen ") line(shr_t(n), shr_tr(n, 1))
+    print("nest1 ") line(outer1(n), outer1r(n, 1))
+    print("nest2 ") line(outer2(inner(m1)), outer2r(inner(m1), 1))
+    print("lt2 ") line(lt2(a == 3, big), lt2r(a == 3, big, 1))
+    print("and ") line(sh60(a && m1), sh60r(a && m1, 1))
+    print("static ") line(top(g_m1), topr(g_m1, 1))
+    if a == 3 {
+        i64 z = m1
+        print("shadow1 ") line(top(z), topr(z, 1))
+    }
+    if a == 3 {
+        u64 z = 5
+        print("shadow2 ") line(top(z), topr(z, 1))
+    }
+    print("rot ") line(rot8(m1, 4), rot8r(m1, 4, 1))
+    exit(0)
+}

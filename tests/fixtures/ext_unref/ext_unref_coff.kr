@@ -1,0 +1,22 @@
+// #649 (COFF): the symbol table after the extern block -- the statics, the
+// .bss symbol, .pdata/.xdata -- must follow the shorter block. Same extern
+// layout as ext_unref.kr, plus a referenced static, a .bss static (#401) and
+// a function with a frame (unwind data).
+extern fn kr_unused0() -> u64
+extern fn kr_used_a() -> u64
+extern fn kr_unused1() -> u64
+extern fn kr_used_b() -> u64
+extern fn kr_unused2() -> u64
+static u64 kr_counter = 7
+static u64 kr_zeroed = 0
+fn helper(u64 x) -> u64 {
+    u8[64] buf
+    buf[0] = 1
+    kr_zeroed = kr_zeroed + x
+    return x + buf[0] + kr_counter
+}
+fn main() -> u64 {
+    u64 a = kr_used_a()
+    u64 b = kr_used_b()
+    return helper(a + b)
+}

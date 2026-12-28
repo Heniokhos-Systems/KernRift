@@ -1,0 +1,17 @@
+// #670: inline_ident_class resets every per-name flag before each query. A caller
+// that passes an array to a type parameter (not a scalar: left as before #670)
+// and then a loop variable must still wrap the loop variable: a flag left over
+// from the array made the loop variable look like an array too, so `sh(i)`
+// shifted the signed -1. Each line prints the inlined call, then a recursive twin.
+// Want "0" then "1 1" (IR back ends; --legacy runs the loop zero times, #687).
+fn sh<T>(T x) -> u64 { return x >> 63 }
+fn sh_r<T>(T x, u64 d) -> u64 { if d > 0 { return sh_r(x, d - 1) } return x >> 63 }
+fn main() {
+    u64[2] arr
+    println(sh(arr))
+    int64 lo = 0 - 1
+    for i in lo..0 {
+        print(sh(i)) print(" ") println(sh_r(i, 1))
+    }
+    exit(0)
+}

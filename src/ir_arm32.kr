@@ -378,22 +378,17 @@ fn a32_patch_pcrel_triple(uint64 site, uint64 target) {
 // ARM32 Linux EABI5 syscall number mapping (from abstract x86_64 numbers)
 // ---------------------------------------------------------------------------
 
+// The only caller is IR_SYSCALL (ir_arm32.kr, imm 0, 1, 2, 3, 8, 231). The
+// entries for 60, 9, 11, 59, 228, 15, 90 and 257 had no caller and are gone
+// (#620); a number with no entry is an internal error.
 fn ir_arm32_syscall_nr(uint64 abstract_nr) -> uint64 {
     if abstract_nr == 231 { return A32_LINUX_EXIT_GROUP } // exit_group (248)
-    if abstract_nr == 60  { return 1 }                    // exit
     if abstract_nr == 0   { return 3 }                    // read
     if abstract_nr == 1   { return 4 }                    // write
     if abstract_nr == 2   { return 322 }                  // open -> openat
     if abstract_nr == 3   { return 6 }                    // close
     if abstract_nr == 8   { return 19 }                   // lseek
-    if abstract_nr == 9   { return 192 }                  // mmap -> mmap2
-    if abstract_nr == 11  { return 91 }                   // munmap
-    if abstract_nr == 59  { return 11 }                   // execve
-    if abstract_nr == 228 { return 263 }                  // clock_gettime
-    if abstract_nr == 15  { return 333 }                  // chmod -> fchmodat
-    if abstract_nr == 90  { return 333 }                  // fchmod -> fchmodat
-    if abstract_nr == 257 { return 322 }                  // openat
-    return abstract_nr
+    return ir_syscall_nr_missing("ir_arm32_syscall_nr", abstract_nr)
 }
 
 // ---------------------------------------------------------------------------

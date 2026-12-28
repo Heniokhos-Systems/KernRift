@@ -1,0 +1,5 @@
+// #670: a Windows legacy function whose body holds an inlined call (an IntCoerce
+// node) is still classified SP-fixed (cg_win_ps_node's allow-list knows kind 58).
+fn shr_u(u64 x) -> u64 { return x >> 32 }
+fn wrapped(i64 n) -> u64 { return shr_u(n) }
+fn main() { exit(wrapped(0 - 1)) }

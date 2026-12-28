@@ -1,0 +1,12 @@
+// #670 (F4): a Compare or a '!' passed to an integer parameter of an inlined call is not
+// wrapped (their 0/1 is already unsigned); it prints what the call prints.
+fn show(u64 x) -> u64 { return x }
+fn showr(u64 x, u64 d) -> u64 { if d > 0 { return showr(x, d - 1) } return x }
+fn main() {
+    u64 a = 3
+    print(show(a == 3)) println("") print(showr(a == 3, 1)) println("")
+    print(show(!a)) println("") print(showr(!a, 1)) println("")
+    print(show(a > 1 && a < 9)) println("") print(showr(a > 1 && a < 9, 1)) println("")
+    print(a == 3) println("")
+    exit(0)
+}

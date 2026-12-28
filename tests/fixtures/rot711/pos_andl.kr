@@ -1,0 +1,16 @@
+// R6 positive (E2): the bound written with the constant on the LEFT,
+// `31 & n`. P2 must accept it (ir_rot_n_le32 checks both AND operands), so
+// this must become ROR on every KR target (u32, so the 32-bit targets keep
+// plain 32-bit shifts). rotr32(0xE1E1E1EE, 7) = 3720594371.
+fn fl(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return fl(x, n, d - 1) }
+    u32 xm = x & 0xFFFFFFFF
+    u32 k = 31 & n
+    u32 lo = xm >> k
+    u32 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn main() {
+    println(fl(0xE1E1E1EE, 7, 1))
+    exit(0)
+}

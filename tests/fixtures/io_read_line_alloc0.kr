@@ -1,0 +1,16 @@
+// std/io.kr read_line when alloc fails (#645): the override makes every alloc
+// return 0; read_line must return 0 rather than store through it. Exit 0 when it
+// does, 3 if it returned a pointer. (Without the fix it faults storing the
+// terminator at address 0.)
+import "../../std/io.kr"
+
+@builtin_override
+fn alloc(u64 n) -> u64 {
+    return 0
+}
+
+fn main() -> uint32 {
+    u64 r = read_line(16)
+    if r != 0 { return 3 }
+    return 0
+}

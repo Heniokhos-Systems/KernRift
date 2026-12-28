@@ -1,0 +1,12 @@
+// #670/#690: a struct STATIC passed to an integer parameter of an inlined call is
+// left as it was (no wrapper): the bytes equal sstatic_manual.kr's, where the call
+// is written out by hand (64-bit targets). That is today's inlined behaviour, not
+// the call's (#690: a call passes the address).
+struct P { u64 a  u64 b }
+static P gp
+fn same(u64 a, u64 b) -> u64 { return a == b }
+fn main() {
+    gp.a = 1
+    println(same(gp, gp))
+    exit(0)
+}

@@ -2632,17 +2632,25 @@ fn parse_stmt() -> uint64 {
         uint32 c32 = cond
         ast_set_child(node, c32)
 
+        // --asm-strict records each asm string under the arms around it, so
+        // a string an OS/arch test removes for a slice is not checked there
+        // (#639, asm_guard_push in src/codegen.kr). An `else if` is the
+        // else arm's nested If, so its chain includes this arm too.
+        asm_guard_push(cond, 0)
         uint64 then_body = parse_block()
+        asm_guard_pop()
         uint32 tb = then_body
         ast_set_data1(node, tb)
 
         if eat(63) != 0 {
             uint64 else_body = 0
+            asm_guard_push(cond, 1)
             if cur_kind() == 62 {
                 else_body = parse_stmt()
             } else {
                 else_body = parse_block()
             }
+            asm_guard_pop()
             uint32 eb = else_body
             ast_set_data2(node, eb)
         }
@@ -3606,7 +3614,7 @@ fn parse_fn_decl() -> uint64 {
         // — registering during lowering would only catch callees that happen
         // to be defined earlier in the file.
         uint64 ret_kind_p = tok_kind_at_raw(ret_tok)
-        if ret_kind_p >= 84 && ret_kind_p <= 87 {
+        if type_tok_signed(ret_tok) != 0 {
             fn_ret_signed_register(nt)
         }
         // Same treatment for float returns (96 = f64, 95 = f32). The BinOp
@@ -4175,7 +4183,7 @@ fn parse_module() -> uint64 {
                 // registered as for a defined fn; 1b2312c6: so is a float
                 // one (96 = f64, 95 = f32).
                 uint64 ext_rk = tok_kind_at_raw(ret_tok)
-                if ext_rk >= 84 && ext_rk <= 87 { fn_ret_signed_register(ext_name_tok) }
+                if type_tok_signed(ret_tok) != 0 { fn_ret_signed_register(ext_name_tok) }
                 extern_ret_kind_set(ext_name_tok, ext_rk)
                 if ext_rk == 96 { fn_ret_float_register(ext_name_tok, 1) }
                 if ext_rk == 95 { fn_ret_float_register(ext_name_tok, 2) }

@@ -1,0 +1,10 @@
+// #639 asm_strict_guard: a std/thread.kr program. Its per-arch asm arms
+// (ctx.kr, relax.kr, thread.kr) are each guarded by a literal get_arch_id() /
+// get_target_os() test, so --asm-strict must check each string only in the
+// slices that keep it.
+import "../../../std/thread.kr"
+fn work(u64 a) -> u64 { return a + 1 }
+fn main() {
+    u64 h = thr_spawn(fn_addr("work"), 41, 0, 0)
+    println(thr_join(h))
+}

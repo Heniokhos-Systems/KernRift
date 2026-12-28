@@ -1,0 +1,87 @@
+// #714 R2/R3/R10: rotate counts above 32. `32 - n` is then negative, which
+// docs/UNDEFINED_BEHAVIOR.md makes undefined, so no value is pinned -- but
+// the result must not depend on the optimizer (default == --O0).
+fn r32u(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return r32u(x, n, d - 1) }
+    u32 lo = (x >> n) & 0xFFFFFFFF
+    u32 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn fb_var(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fb_var(x, n, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 lo = xm >> n
+    u64 hi = (xm << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_c33(u64 x, u64 d) -> u64 {
+    if d > 0 { return fb_c33(x, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 lo = xm >> 33
+    u64 hi = (xm << (32 - 33)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_c63(u64 x, u64 d) -> u64 {
+    if d > 0 { return fb_c63(x, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 lo = xm >> 63
+    u64 hi = (xm << (32 - 63)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_and63(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fb_and63(x, n, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 k = n & 63
+    u64 lo = xm >> k
+    u64 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_andvar(u64 x, u64 n, u64 m, u64 d) -> u64 {
+    if d > 0 { return fb_andvar(x, n, m, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 k = n & m
+    u64 lo = xm >> k
+    u64 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+// n is assigned twice; the later assignment (a constant <= 32) is not the
+// one that runs.
+fn fb_twodef(u64 x, u64 c, u64 d) -> u64 {
+    if d > 0 { return fb_twodef(x, c, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 n = 40
+    if c > 0 { n = 4 }
+    u64 lo = xm >> n
+    u64 hi = (xm << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+// `n & 33` can still exceed 32: only an AND with a constant <= 32 bounds n.
+fn fb_and33(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fb_and33(x, n, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 k = n & 33
+    u64 lo = xm >> k
+    u64 hi = (xm << (32 - k)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn r32u_and33(u32 x, u32 n, u64 d) -> u32 {
+    if d > 0 { return r32u_and33(x, n, d - 1) }
+    u32 k = n & 33
+    u32 lo = (x >> k) & 0xFFFFFFFF
+    u32 hi = (x << (32 - k)) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn main() {
+    println(r32u(0xE1E1E1EE, 40, 1))
+    println(r32u(0xE1E1E1EE, 33, 1))
+    println(fb_var(0xE1E1E1EE, 40, 1))
+    println(fb_var(0xE1E1E1EE, 33, 1))
+    println(fb_c33(0xE1E1E1EE, 1))
+    println(fb_c63(0xE1E1E1EE, 1))
+    println(fb_and63(0xE1E1E1EE, 40, 1))
+    println(fb_andvar(0xE1E1E1EE, 40, 63, 1))
+    println(fb_twodef(0xE1E1E1EE, 0, 1))
+    println(fb_and33(0xE1E1E1EE, 33, 1))
+    println(r32u_and33(0xE1E1E1EE, 33, 1))
+    exit(0)
+}

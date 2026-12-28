@@ -30,7 +30,7 @@ the running step too:
    compiles itself to a stable fixed point).
 2. **Test suite** — run it as `make test`, never as bare `bash
    tests/run_tests.sh` (which defaults `KRC` to `build/krc3` with no `--arch`
-   and reports mass failures on a healthy tree). 5667 tests on this tree.
+   and reports mass failures on a healthy tree). 5853 tests on this tree.
    Its scratch files live in one private directory under `KR_TEST_TMP`
    (else `TMPDIR`, else `/tmp`), which must be absolute, outside the
    checkout and exec-capable; the suite first checks the free space there
@@ -89,9 +89,9 @@ toolchain still gives a usable answer. **For merge and release gating run
 `make gate`** (`REQUIRE_FULL_RUN=1 make test`; no CI workflow sets it, so a
 release is gated by running it by hand on a host with every tool): in that
 mode every skip is a FAIL -- a missing tool (wine, qemu, objdump, the
-xtensa/riscv toolchains, python3), a precondition the suite cannot satisfy
-itself, or a sub-check that did not run -- and the failure names what is
-missing, so the gate passes only when every row ran and passed.
+xtensa/riscv toolchains, python3, strace), a precondition the suite
+cannot satisfy itself, or a sub-check that did not run -- and the failure
+names what is missing, so the gate passes only when every row ran and passed.
 
 ### Local merge gates: `make pe-gate` (and `make gate`)
 

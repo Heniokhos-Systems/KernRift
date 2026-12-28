@@ -1,0 +1,42 @@
+// R9: both shift operands fit in 32 bits but are DIFFERENT values, so this
+// is not a rotate of either. Correct value 2384338462 (0x8E1E1E1E) each.
+fn da(u64 p, u64 q, u64 n, u64 d) -> u64 {
+    if d > 0 { return da(p, q, n, d - 1) }
+    u64 a = p & 0xFFFFFFFF
+    u64 b = q & 0xFFFFFFFF
+    u64 lo = (a >> n) & 0xFFFFFFFF
+    u64 hi = (b << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn da_rev(u64 p, u64 q, u64 n, u64 d) -> u64 {
+    if d > 0 { return da_rev(p, q, n, d - 1) }
+    u64 a = p & 0xFFFFFFFF
+    u64 b = q & 0xFFFFFFFF
+    u64 lo = (a >> n) & 0xFFFFFFFF
+    u64 hi = (b << (32 - n)) & 0xFFFFFFFF
+    return hi | lo
+}
+fn db(u64 p, u64 q, u64 n, u64 d) -> u64 {
+    if d > 0 { return db(p, q, n, d - 1) }
+    u64 a = p & 0xFFFFFFFF
+    u64 b = q & 0xFFFFFFFF
+    u64 lo = a >> n
+    u64 hi = (b << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn db_rev_const(u64 p, u64 q, u64 d) -> u64 {
+    if d > 0 { return db_rev_const(p, q, d - 1) }
+    u64 a = p & 0xFFFFFFFF
+    u64 b = q & 0xFFFFFFFF
+    u64 lo = a >> 4
+    u64 hi = (b << 28) & 0xFFFFFFFF
+    return hi | lo
+}
+fn main() {
+    u64 n = 4 & 31
+    println(da(0xE1E1E1EE, 0x12345678, n, 1))
+    println(da_rev(0xE1E1E1EE, 0x12345678, n, 1))
+    println(db(0xE1E1E1EE, 0x12345678, n, 1))
+    println(db_rev_const(0xE1E1E1EE, 0x12345678, 1))
+    exit(0)
+}

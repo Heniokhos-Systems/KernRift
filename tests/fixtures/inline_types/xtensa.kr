@@ -1,0 +1,13 @@
+// #670 on xtensa (--emit=ir only): gt(n) shifts logically, fst(P{..}) keeps its call.
+struct P { u64 a  u64 b }
+fn hi(u32 x) -> u32 { return x >> 16 }
+fn gt<T>(T x) -> u32 { return x >> 4 }
+fn fst<T>(T x) -> u32 { return x }
+fn main() {
+    i32 n = 0 - 1
+    u32 a = hi(n)
+    u32 b = gt(n)
+    P p = P { 5, 9 }
+    u32 c = fst(P { 5, 9 })
+    exit(a + b + c)
+}

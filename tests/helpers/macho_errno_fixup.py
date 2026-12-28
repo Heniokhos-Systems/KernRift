@@ -8,10 +8,14 @@ Linux's -errno right after its own traps on macOS:
 FILE is one linked image or object: Mach-O, ELF64 or PE, x86_64 or arm64. Its code is decoded (x86_64 with
 llvm-objdump), never searched for bytes. One line on stdout:
 
-    traps=N fixed=F alloc=A alloc_ok=K exit1_x16=I exit1_x8=E exit1_jmp_bad=B
+    traps=N fixed=F mach=M mach_fixed=X alloc=A alloc_ok=K exit1_x16=I exit1_x8=E exit1_jmp_bad=B
 
-traps          trap instructions (`syscall`, `svc` with any immediate)
+traps          trap instructions (`syscall`, `svc` with any immediate) that are not Mach traps
 fixed          of those, how many the exact fixup follows
+mach           Mach traps (#621): x86_64 a `syscall` with `mov eax, 0x1000000 | n` in the 2 instructions
+               before it, arm64 an `svc` right after `movn x16, #n-1` (x16 = -n). A Mach trap returns a
+               kern_return_t with no carry convention, so it must stay raw; mach_fixed: of those, how many
+               the fixup follows anyway (want 0)
 alloc          macOS mmap traps (number 0x20000C5 / 197); alloc_ok: of those, how many are followed by the
                fixup and then the carry test (jb / b.cs), with at most a `pop` in between -- the fixup must
                not cost alloc its failure signal
@@ -121,29 +125,38 @@ def x86_insns(code):
 
 def x86(code):
     ins = x86_insns(code)
-    traps = fixed = al = ok = 0
+    traps = fixed = mach = mfix = al = ok = 0
     for i, (a, n, mn, _) in enumerate(ins):
         if mn != 'syscall':
             continue
-        traps += 1
         fx = code[a + n:a + n + 5] == FIX_X86
+        if any(re.fullmatch(r'(rax|eax), (1677[0-9]{4}|0x1000[0-9a-f]{3})', x[3]) and
+               0x1000000 <= int(x[3].split(', ')[1], 0) < 0x2000000 for x in ins[max(0, i - 2):i]):
+            mach += 1
+            mfix += fx
+            continue
+        traps += 1
         fixed += fx
         if any(re.fullmatch(r'(rax|eax), (33554629|0x20000c5)', x[3]) for x in ins[max(0, i - 2):i]):
             al += 1
             rest = [x[2] for x in ins[i + 3:i + 5]] if fx else []
             ok += rest[:1] == ['jb'] or rest == ['pop', 'jb']
-    return traps, fixed, al, ok, 0, 0, 0
+    return traps, fixed, mach, mfix, al, ok, 0, 0, 0
 
 
 def arm64(code):
     w = [x[0] for x in struct.iter_unpack('<I', code[:len(code) & ~3])] + [0] * 4
     svc = lambda x: x & 0xFFE0001F == 0xD4000001
-    traps = fixed = al = ok = x16 = x8 = jbad = 0
+    traps = fixed = mach = mfix = al = ok = x16 = x8 = jbad = 0
     for i, x in enumerate(w):
         if not svc(x):
             continue
-        traps += 1
         fx = w[i + 1] == CNEG
+        if i and w[i - 1] & 0xFFE0001F == 0x92800010:          # movn x16, #k: a Mach trap
+            mach += 1
+            mfix += fx
+            continue
+        traps += 1
         fixed += fx
         if i and w[i - 1] == 0xD28018B0:                        # mov x16, #197
             al += 1
@@ -156,7 +169,7 @@ def arm64(code):
             j = w[i - 3] if i >= 3 else 0
             if j & 0xFF00001F == 0x54000003 or j & 0xFF000000 == 0xB5000000:    # b.lo / cbnz x
                 jbad += (j >> 5 & 0x7FFFF) != 4 + fx
-    return traps, fixed, al, ok, x16, x8, jbad
+    return traps, fixed, mach, mfix, al, ok, x16, x8, jbad
 
 
 def main():
@@ -170,7 +183,7 @@ def main():
     except (Bad, OSError, struct.error) as e:
         print('macho_errno_fixup: %s: %s' % (sys.argv[1], e), file=sys.stderr)
         sys.exit(2)
-    print('traps=%d fixed=%d alloc=%d alloc_ok=%d exit1_x16=%d exit1_x8=%d exit1_jmp_bad=%d' % r)
+    print('traps=%d fixed=%d mach=%d mach_fixed=%d alloc=%d alloc_ok=%d exit1_x16=%d exit1_x8=%d exit1_jmp_bad=%d' % r)
 
 
 main()

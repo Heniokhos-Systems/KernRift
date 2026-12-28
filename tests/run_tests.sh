@@ -7168,6 +7168,9 @@ fn main() {
     # (variable `32 - n` and constant complementary shifts, like sha256).
     # Expected value precomputed with Python's matching semantics:
     #   acc = 0x592D7436, s = 0x3A9A6225.
+    # Since #711 this program no longer becomes IR_ROR (acc is not provably
+    # 32-bit and n is unbounded), so it now pins only the values; the
+    # rot711_ror_pos_formb_arm64 row is what checks arm64's IR_ROR lowering.
     run_test_a64 "a64_ror_recognize_rotate" 'fn rotr32(uint64 x, uint64 n) -> uint64 {
     uint64 lo = (x >> n) & 0xFFFFFFFF
     uint64 hi = (x << (32 - n)) & 0xFFFFFFFF
@@ -7202,8 +7205,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Other = 99
@@ -7220,8 +7221,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     store8(0x66666004, 7)
@@ -7235,8 +7234,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     vstore32(0x66666008, 99)
@@ -7397,14 +7394,13 @@ run_test "device_block_read_write" 'device Fake at 0x66666000 {
     Status at 0x04 : u8
 }
 fn main() {
-    // mmap a page at 0x66666000 (Linux x86_64 syscall 9, ARM64 222)
+    // mmap a page at 0x66666000: 64-bit Linux numbers (x86_64 9, arm64 222 --
+    // Linux arm64 is get_arch_id() 2, Android arm64 7) and Linux flags. A
+    // Linux-only build: macOS numbers differ and __PAGEZERO covers the address
+    // there (#636, #648).
     u64 nr = 9
-    // arm64 mmap syscall is 222 on every OS (Linux / Android / macOS).
-    // get_arch_id() returns 2=linux-arm64, 4=windows-arm64, 6=macos-arm64, 7=android-arm64.
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Data = 42
@@ -7428,8 +7424,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     Fake.Other = 99
@@ -7449,8 +7443,6 @@ fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     store8(0x66666004, 7)
@@ -7466,14 +7458,78 @@ run_test "vstore_narrow_no_clobber" 'fn main() {
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
     syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
     vstore32(0x66666008, 99)
     vstore8(0x66666004, 7)
     exit(vload32(0x66666008))
 }' 99
+
+# #636: tests/diff/corpus/device_narrow_width.kr on macOS. It used to map
+# 0x66666000 with Linux's mmap there (nr 222 for macos-arm64, 9 with no
+# 0x2000000 class bit for macos-x64, Linux's flags 0x32), and no mapping at
+# that address is possible on XNU anyway: KernRift's __PAGEZERO covers 0..4 GiB.
+# The macOS slices now print a message and exit 0 before the device.
+#   (a) every macOS slice -- of a fat build and of --emit=macho, x86_64 and
+#       arm64, IR and --legacy -- holds the message string. The IR fat build
+#       is the default 8-slice one; the --legacy one names the two macOS
+#       slices (--targets), since --legacy keeps the Windows slice's dead
+#       syscall_raw arm and is refused there, before and after this fix;
+#   (b) IR only: every trap in the macOS asm listing (--target=macos
+#       --emit=asm) takes an immediate number (x86_64 `mov eax, 0x02......`,
+#       arm64 `movz x16, #n`), i.e. no syscall_raw site is left. --legacy keeps
+#       dead arms (LANGUAGE.md), so (b) is IR only.
+# Red on 2.13.0: no message; the raw site loads its number from a register.
+# The real run is the macOS CI push (macos-26, Rosetta, macos-26-intel).
+DNW_D=$SUITE_TMP/krc_dnw_$$; mkdir -p "$DNW_D"
+DNW_SRC="$DIR/diff/corpus/device_narrow_width.kr"
+DNW_MSG='device access not supported on macOS (__PAGEZERO covers the fixed address)'
+for DNW_M in IR --legacy; do
+    DNW_FL=""; DNW_S=ir; DNW_TG=""
+    [ $DNW_M = --legacy ] && { DNW_FL=--legacy; DNW_S=legacy; DNW_TG=--targets=macos-x64,macos-arm64; }
+    TOTAL=$((TOTAL + 1)); DNW_W=""
+    rm -rf "$DNW_D/fat" "$DNW_D/p.krbo"; mkdir -p "$DNW_D/fat"
+    if ! command -v python3 > /dev/null 2>&1; then
+        skip_row device_narrow_width_macos_message_fat_$DNW_S "needs python3 (tests/helpers/krbo_slices.py)"
+    elif ! krc_raw $DNW_FL $DNW_TG "$DNW_SRC" -o "$DNW_D/p.krbo" > "$DNW_D/err" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"
+    elif ! python3 -B "$DIR/helpers/krbo_slices.py" "$DNW_D/p.krbo" "$DNW_D/fat" > /dev/null 2> "$DNW_D/err"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S (krbo_slices: $(head -1 "$DNW_D/err"))"
+    else
+        for DNW_N in mac-x64 mac-arm64; do
+            [ -s "$DNW_D/fat/$DNW_N" ] || { DNW_W="$DNW_W $DNW_N: no slice;"; continue; }
+            grep -aqF "$DNW_MSG" "$DNW_D/fat/$DNW_N" || DNW_W="$DNW_W $DNW_N: no message;"
+        done
+        if [ -z "$DNW_W" ]; then PASS=$((PASS + 1)); echo "  device_narrow_width_macos_message_fat_$DNW_S: PASS (mac-x64 and mac-arm64 slices)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: device_narrow_width_macos_message_fat_$DNW_S ($DNW_W)"; fi
+    fi
+    for DNW_A in x86_64 arm64; do
+        DNW_R=device_narrow_width_macos_message_macho_${DNW_A}_$DNW_S
+        TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.macho"
+        if ! krc_raw --arch=$DNW_A --emit=macho $DNW_FL "$DNW_SRC" -o "$DNW_D/p.macho" > "$DNW_D/err" 2>&1; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"
+        elif grep -aqF "$DNW_MSG" "$DNW_D/p.macho"; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (the message is not in the image)"; fi
+    done
+done
+# The macOS slices keep no syscall_raw: every trap takes an immediate number, and each is one of
+# the compiler's entries in tests/data/darwin_sysnums.txt (tests/helpers/macho_trap_numbers.py,
+# the shared decoder; a number taken from a register is a syscall_raw site).
+for DNW_A in x86_64 arm64; do
+    DNW_R=device_narrow_width_macos_no_raw_trap_$DNW_A
+    TOTAL=$((TOTAL + 1)); rm -f "$DNW_D/p.macho"
+    if ! command -v python3 > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+        skip_row $DNW_R "needs python3 and llvm-objdump (tests/helpers/macho_trap_numbers.py)"; continue
+    fi
+    if ! krc_raw --arch=$DNW_A --emit=macho "$DNW_SRC" -o "$DNW_D/p.macho" > "$DNW_D/err" 2>&1 || [ ! -s "$DNW_D/p.macho" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (build: $(grep -m1 error "$DNW_D/err" | cut -c1-140))"; continue
+    fi
+    DNW_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$DIR/helpers/macho_trap_numbers.py" --table "$DIR/data/darwin_sysnums.txt" --no-raw "$DNW_D/p.macho" 2>&1 ); DNW_RC=$?
+    DNW_T=$(printf '%s\n' "$DNW_O" | grep -oE '^files=1 traps=[0-9]+' | grep -oE '[0-9]+$')
+    if [ $DNW_RC = 0 ] && [ "${DNW_T:-0}" -ge 2 ]; then PASS=$((PASS + 1)); echo "  $DNW_R: PASS ($DNW_T traps, every one with an immediate compiler number)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $DNW_R (rc $DNW_RC: $(printf '%s\n' "$DNW_O" | grep -E 'BAD|traps=|macho_trap' | head -3 | tr '\n' ';'))"; fi
+done
+rm -rf "$DNW_D"
 
 # The runtime rows above catch the value corruption but not WHICH instruction
 # produced it: swapping the acquire/release forms for a plain load/store plus a
@@ -16354,7 +16410,9 @@ elif [ "$gk_doc" != "$gk_real" ]; then
 fi
 gb_doc=$(awk '/^## Reserved \/ built-in/{f=1} f&&/^```/{n++; if(n==2) exit; next} f&&n==1' "$DIR/../docs/GRAMMAR.md" \
          | tr ' ' '\n' | grep -vE '^$' | sort -u)
-gb_real=$(awk '/^fn is_builtin\(/{f=1} f{print} f&&/^}/{exit}' "$DIR/../src/analysis.kr" \
+# A line gated by a cg_test_* flag is a hidden test-only builtin (#621's
+# __kr_darwin_ticks_to_ns, --test-darwin-ticks-to-ns): not part of the language.
+gb_real=$(awk '/^fn is_builtin\(/{f=1} f{print} f&&/^}/{exit}' "$DIR/../src/analysis.kr" | grep -v 'cg_test_' \
           | grep -oE 'sema_tok_matches\(tok_idx, "[a-z0-9_]+"' | sed 's/.*"\(.*\)"/\1/' | sort -u)
 if [ -z "$gb_doc" ] || [ -z "$gb_real" ]; then
     gram_err="$gram_err could-not-extract-builtins"
@@ -24256,6 +24314,396 @@ else
 fi
 rm -f "$BEX_BIN" "$SUITE_TMP/kr_tutorial_btree.db" "$SUITE_TMP/krc_btree_argv_$$.db"
 
+# #650: pager.kr's syscall numbers per target. It used to pick
+# `get_arch_id() == 2 ? arm64 : x86_64`, so Android arm64 (aid 7) issued the
+# x86_64 numbers (openat as 257: the open fails, exit 1) and the macOS slices
+# Linux ones. Now: macOS Darwin numbers (the macOS run is the CI push), arm64
+# Linux/Android 56/46/222/227/57, x86_64 Linux/Android 257/77/9/26/3, and any
+# other target a refusal line. Rows: the example on arm64 Linux, on Android
+# arm64 and x86_64 (the Android binary with its PT_INTERP, /system/bin/linker64,
+# made PT_NULL in a scratch copy -- it needs no loader otherwise, as in
+# static_block_single_copy_runs), each writing a 64 KiB db that survives
+# msync + reopen; and a 32-bit (arm32) build, which prints the refusal and
+# exits 1 (db_open failed). Red on 2.13.0: Android arm64 exits 1.
+BTP_D=$SUITE_TMP/krc_btp_$$; mkdir -p "$BTP_D"
+BTP_OK='pager: pages 0 and 1 survived msync + reopen at 8 KiB stride'
+for BTP_V in "arm64 linux" "arm64 android" "x86_64 android"; do
+    set -- $BTP_V
+    BTP_A=$1; BTP_T=$2; BTP_R=tutorial_btree_runs_${BTP_T}_$BTP_A
+    TOTAL=$((TOTAL + 1))
+    if ! arch_runner $BTP_A; then skip_row $BTP_R "$ARCH_NORUN"; continue; fi
+    BTP_RUN="$ARCH_RUNNER"
+    rm -f "$BTP_D/p" "$BTP_D/p.run" "$BTP_D/t.db"
+    if ! $KRC --arch=$BTP_A --target=$BTP_T "$BEX_DIR/main.kr" -o "$BTP_D/p" > "$BTP_D/err" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $BTP_R (build: $(grep -m1 error "$BTP_D/err" | cut -c1-140))"; continue
+    fi
+    if [ $BTP_T = android ]; then
+        python3 -I - "$BTP_D/p" "$BTP_D/p.run" <<'PY'
+import struct, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+phoff = struct.unpack_from('<Q', d, 32)[0]
+es, n = struct.unpack_from('<HH', d, 54)
+for i in range(n):
+    if struct.unpack_from('<I', d, phoff + i * es)[0] == 3:      # PT_INTERP -> PT_NULL
+        struct.pack_into('<I', d, phoff + i * es, 0)
+open(sys.argv[2], 'wb').write(d)
+PY
+    else cp "$BTP_D/p" "$BTP_D/p.run"; fi
+    chmod +x "$BTP_D/p.run"
+    BTP_O=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $BTP_RUN "$BTP_D/p.run" "$BTP_D/t.db" 2>&1); BTP_RC=$?
+    if [ "$BTP_RC" = 0 ] && [ "$BTP_O" = "$BTP_OK" ] && [ "$(stat -c %s "$BTP_D/t.db" 2>/dev/null)" = 65536 ]; then
+        PASS=$((PASS + 1)); echo "  $BTP_R: PASS (64 KiB db, pages 0 and 1 survived)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: $BTP_R (exit $BTP_RC (1=open 2=msync 3=reopen 4=magic 5=value), output '$(printf '%s' "$BTP_O" | head -c 80)', db $(stat -c %s "$BTP_D/t.db" 2>/dev/null || echo absent))"
+    fi
+done
+TOTAL=$((TOTAL + 1))
+if ! BTP_Q=$(qemu_bin arm); then skip_row tutorial_btree_refuses_arm32 "no qemu-arm"
+elif ! $KRC --arch=arm32 "$BEX_DIR/main.kr" -o "$BTP_D/p32" > "$BTP_D/err" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: tutorial_btree_refuses_arm32 (build: $(grep -m1 error "$BTP_D/err" | cut -c1-140))"
+else
+    chmod +x "$BTP_D/p32"
+    BTP_O=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $BTP_Q "$BTP_D/p32" "$BTP_D/t32.db" 2>&1); BTP_RC=$?
+    if [ "$BTP_RC" = 1 ] && [ "$BTP_O" = "pager: no syscall numbers for this target" ] && [ ! -e "$BTP_D/t32.db" ]; then
+        PASS=$((PASS + 1)); echo "  tutorial_btree_refuses_arm32: PASS (refusal line, exit 1, no db)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: tutorial_btree_refuses_arm32 (exit $BTP_RC, output '$(printf '%s' "$BTP_O" | head -c 80)', want the refusal line and exit 1, no db)"
+    fi
+fi
+rm -rf "$BTP_D"
+
+# #620 / #646: the five syscall-number tables. They are fed only by the
+# compiler's own lowerings, so no program reaches one with a number it lacks;
+# the hidden --selftest-syscall-nr does. Before: every table passed an unknown
+# number through (macOS: with the class bit), and the macOS arms mapped 228 to
+# Darwin 228 (fgetattrlist) and 257 to open with shifted arguments. Red on
+# 2.13.0: the flag does not exist ("unknown flag"), and the source pin below.
+TOTAL=$((TOTAL + 1))
+SNR_O=$(krc_raw --selftest-syscall-nr 2>&1); SNR_RC=$?
+if [ "$SNR_RC" = 0 ] && [ "$SNR_O" = "$(cat "$DIR/data/syscall_nr_selftest.txt")" ]; then
+    PASS=$((PASS + 1)); echo "  syscall_nr_selftest_matches: PASS ($(printf '%s\n' "$SNR_O" | wc -l) table/OS/number lines)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_matches (rc=$SNR_RC; first difference: $(diff <(printf '%s\n' "$SNR_O") "$DIR/data/syscall_nr_selftest.txt" | sed -n 2p | cut -c1-120))"
+fi
+# One number with no entry, per table and OS: exit 1 and the named internal
+# error. The macOS arms also for 228, 257 and 15, the entries #620 removed.
+for SNR_T in "x86_64 ir_x86_syscall_nr linux:999:Linux android:999:Android macos:999:macOS macos:228:macOS macos:257:macOS macos:15:macOS" \
+             "arm64 ir_a64_syscall_nr linux:999:Linux android:999:Android macos:999:macOS macos:228:macOS macos:257:macOS macos:15:macOS" \
+             "x86 ir_x86_32_syscall_nr linux:59:Linux linux:228:Linux linux:999:Linux" \
+             "arm32 ir_arm32_syscall_nr linux:9:Linux android:228:Android linux:999:Linux" \
+             "riscv32 ir_rv32_syscall_nr linux:9:Linux linux:228:Linux linux:999:Linux"; do
+    set -- $SNR_T
+    SNR_A=$1; SNR_F=$2; shift 2
+    TOTAL=$((TOTAL + 1)); SNR_W=""; SNR_N=0
+    for SNR_C in "$@"; do
+        SNR_OS=${SNR_C%%:*}; SNR_R=${SNR_C#*:}; SNR_NR=${SNR_R%%:*}; SNR_ON=${SNR_R#*:}
+        SNR_O=$(krc_raw --selftest-syscall-nr=$SNR_A:$SNR_OS:$SNR_NR 2>&1); SNR_RC=$?
+        SNR_N=$((SNR_N + 1))
+        [ "$SNR_RC" = 1 ] && [ "$SNR_O" = "internal error: $SNR_F has no $SNR_ON number for Linux syscall $SNR_NR" ] \
+            || SNR_W="$SNR_W $SNR_OS:$SNR_NR: rc=$SNR_RC '$(printf '%s' "$SNR_O" | head -1 | cut -c1-80)';"
+    done
+    if [ -z "$SNR_W" ]; then PASS=$((PASS + 1)); echo "  syscall_nr_unmapped_is_internal_error_$SNR_A: PASS ($SNR_N numbers)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_unmapped_is_internal_error_$SNR_A ($SNR_W)"; fi
+done
+# Source pin: the two 64-bit tables' macOS arms hold no 228, 257 or 15 entry,
+# and no table ends in a pass-through return.
+TOTAL=$((TOTAL + 1)); SNR_W=""
+for SNR_P in "ir.kr:ir_x86_syscall_nr" "ir_aarch64.kr:ir_a64_syscall_nr" "ir_x86.kr:ir_x86_32_syscall_nr" "ir_arm32.kr:ir_arm32_syscall_nr" "ir_riscv.kr:ir_rv32_syscall_nr"; do
+    SNR_FILE=${SNR_P%%:*}; SNR_FN=${SNR_P#*:}
+    SNR_BODY=$(sed -n "/^fn $SNR_FN(/,/^}/p" "$DIR/../src/$SNR_FILE")
+    [ -n "$SNR_BODY" ] || { SNR_W="$SNR_W $SNR_FN: not found;"; continue; }
+    printf '%s\n' "$SNR_BODY" | grep -q 'return abstract_nr *$\|return 0x2000000 | abstract_nr' && SNR_W="$SNR_W $SNR_FN: pass-through return;"
+    case $SNR_FN in ir_x86_syscall_nr|ir_a64_syscall_nr)
+        printf '%s\n' "$SNR_BODY" | sed -n '/if target_os == 1 {/,/^    }/p' | grep -qE 'abstract_nr == (228|257|15) ' && SNR_W="$SNR_W $SNR_FN: macOS arm maps 228, 257 or 15;" ;;
+    esac
+done
+if [ -z "$SNR_W" ]; then PASS=$((PASS + 1)); echo "  syscall_nr_tables_source_pin: PASS (5 tables)"
+else FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_tables_source_pin ($SNR_W)"; fi
+# Hidden: --help and -h do not name it.
+TOTAL=$((TOTAL + 1))
+SNR_H=$( { krc_raw --help; krc_raw -h; } 2>&1)
+if printf '%s' "$SNR_H" | grep -q 'selftest-syscall-nr'; then FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_hidden (--help or -h names --selftest-syscall-nr)"
+elif [ -z "$SNR_H" ]; then FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_hidden (no --help output)"
+else PASS=$((PASS + 1)); echo "  syscall_nr_selftest_hidden: PASS"; fi
+
+# --emit=ir prints BOTH targets of a br_cond -- `br_cond vC, bbT, bbE`, the
+# else target being the block's succ0, which the dump used to leave out --
+# and the callee's name after a call's token index (`call @N name`). The
+# fixture has an if/else (taken bb1, else bb3), an if with no else (taken
+# bb4, else the join bb5) and a call to nr_x. The blocks the first br_cond
+# names must hold the arms' constants, so the targets are not just shaped
+# right but the right blocks.
+TOTAL=$((TOTAL + 1))
+IRD_IR=$($KRC --emit=ir --arch=x86_64 "$DIR/fixtures/ir_dump_cfg.kr" 2>/dev/null)
+IRD_MAIN=$(printf '%s\n' "$IRD_IR" | sed -n '/^function main:/,$p')
+IRD_WHY=""
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    br_cond v[0-9]+, bb1, bb3$' || IRD_WHY="$IRD_WHY [no 'br_cond vN, bb1, bb3']"
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    br_cond v[0-9]+, bb4, bb5$' || IRD_WHY="$IRD_WHY [no 'br_cond vN, bb4, bb5']"
+printf '%s\n' "$IRD_MAIN" | grep -qE '^    v[0-9]+ = call @[0-9]+ nr_x$' || IRD_WHY="$IRD_WHY [no 'call @N nr_x']"
+irdblk() { printf '%s\n' "$IRD_MAIN" | sed -n "/^  $1:\$/,/^  bb[0-9]*:\$/p"; }
+irdblk bb1 | grep -q 'const 2$' || IRD_WHY="$IRD_WHY [bb1 is not the then arm]"
+irdblk bb3 | grep -q 'const 3$' || IRD_WHY="$IRD_WHY [bb3 is not the else arm]"
+if [ -z "$IRD_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_dump_names_both_targets_and_callee: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_dump_names_both_targets_and_callee$IRD_WHY"
+fi
+
+# --- #620 L1/L2: the syscall numbers checked against tests/data/{darwin,linux}_sysnums.txt -----
+# (a) tests/helpers/macho_trap_numbers.py: every trap the compiler emits in a macOS image takes an
+#     immediate number that is one of the table's compiler entries, and every compiler entry is
+#     seen; (b) tests/helpers/ir_syscall_raw_nums.py: the numbers that reach syscall_raw, from
+#     `--emit=ir` (a constant pass over the dump), for macOS and for the Linux / Android targets.
+# The build set: the diff corpus, gtod.kr, time_basic.kr, std_together.kr, the B-tree tutorial,
+# darwin_nums.kr (the real-macOS probe), and krc and kr themselves. The 32-bit targets leave out
+# krc and kr (never built for one) and device_narrow_width.kr (64-bit only, says its header).
+SN_D=$SUITE_TMP/sysnums; rm -rf $SN_D; mkdir -p $SN_D
+SN_DT="$DIR/data/darwin_sysnums.txt"; SN_LT="$DIR/data/linux_sysnums.txt"
+SN_A="$DIR/helpers/macho_trap_numbers.py"; SN_B="$DIR/helpers/ir_syscall_raw_nums.py"
+SN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || SN_NA="needs python3, llvm-objdump and llvm-mc"
+sn_row() {     # sn_row NAME WHY WHAT -- WHY empty = pass
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$SN_NA" ]; then skip_row "$1" "$SN_NA"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+cat "$DIR/../src/bcj.kr" "$DIR/../src/runner.kr" > $SN_D/kr.kr
+SN_SET64="$(ls "$DIR"/diff/corpus/*.kr) $DIR/macos_errno/gtod.kr $DIR/fixtures/time_basic.kr $DIR/fixtures/std_together.kr $DIR/../examples/tutorial-btree/main.kr $DIR/macos_errno/darwin_nums.kr $SN_D/kr.kr $DIR/../build/krc.kr"
+SN_SET32="$(ls "$DIR"/diff/corpus/*.kr | grep -v /device_narrow_width.kr) $DIR/macos_errno/gtod.kr $DIR/fixtures/time_basic.kr $DIR/fixtures/std_together.kr $DIR/../examples/tutorial-btree/main.kr $DIR/macos_errno/darwin_nums.kr"
+SN_SRC=""
+for SN_F in "$DIR"/../std/*.kr "$DIR"/../src/*.kr "$DIR"/../examples/tutorial-btree/*.kr "$DIR"/macos_errno/*.kr \
+            "$DIR"/fixtures/std_together.kr "$DIR"/fixtures/time_basic.kr "$DIR"/diff/corpus/*.kr; do
+    SN_SRC="$SN_SRC --src $SN_F"
+done
+sn_build() {   # sn_build OUTDIR SET FLAGS...: one file per program in OUTDIR; SN_E lists what failed
+    local o=$1 set=$2 f n; shift 2
+    mkdir -p "$o"; SN_E=""
+    for f in $set; do
+        n=$(basename "$f" .kr)
+        ( cd "$(dirname "$f")" && ulimit -v 4000000 && timeout -k 5 120 $KRC_RAW_CC "$@" "$(basename "$f")" > "$o/$n.out" 2> "$o/$n.err" ) \
+            || SN_E="$SN_E $n"
+    done
+}
+sn_why() {     # the helper's verdict lines, short
+    printf '%s\n' "$1" | grep -E '^BAD|^sites=|^files=|^ir_syscall_raw_nums:|^macho_trap_numbers:' | head -4 | cut -c1-200 | tr '\n' ';'
+}
+
+# (a) the compiler's traps, both macOS arches
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_A" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_traps_selftest "$SN_W" "$SN_O"
+SN_W=""; SN_O=""; SN_BINS=""
+if [ -z "$SN_NA" ]; then
+    for SN_ARCH in x86_64 arm64; do
+        mkdir -p $SN_D/mac-$SN_ARCH
+        for SN_F in $SN_SET64; do
+            SN_N=$(basename "$SN_F" .kr)
+            ( cd "$(dirname "$SN_F")" && ulimit -v 4000000 && timeout -k 5 120 $KRC_RAW_CC --arch=$SN_ARCH --emit=macho \
+                "$(basename "$SN_F")" -o $SN_D/mac-$SN_ARCH/$SN_N > /dev/null 2>&1 ) || SN_W="$SN_W [$SN_N $SN_ARCH does not build]"
+            SN_BINS="$SN_BINS $SN_D/mac-$SN_ARCH/$SN_N"
+        done
+    done
+    if [ -z "$SN_W" ]; then
+        SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_A" --table "$SN_DT" --all $SN_BINS 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+    fi
+fi
+sn_row syscall_nums_compiler_traps_in_table "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+# mutant: write's number + 1000 in a copy of a corpus image -> red
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in x86_64:33554436 arm64:4; do
+        SN_ARCH=${SN_V%%:*}
+        if ! python3 -I "$SN_A" --mutate ${SN_V#*:} $SN_D/mac-$SN_ARCH/string_ops $SN_D/mut-$SN_ARCH > $SN_D/merr 2>&1; then
+            SN_W="$SN_W [$SN_ARCH: --mutate failed: $(head -c 120 $SN_D/merr)]"
+        else
+            SN_O=$( timeout -k 2 60 python3 -I "$SN_A" --table "$SN_DT" $SN_D/mut-$SN_ARCH 2>&1 ); SN_RC=$?
+            { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q "^BAD mut-$SN_ARCH: trap number $(( ${SN_V#*:} + 1000 ))"; } \
+                || SN_W="$SN_W [$SN_ARCH mutant: rc $SN_RC, $(sn_why "$SN_O")]"
+        fi
+    done
+fi
+sn_row syscall_nums_traps_mutant_red "$SN_W" "write's number + 1000 is refused on both arches"
+
+# (b) the numbers syscall_raw is handed
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_B" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_raw_selftest "$SN_W" "$SN_O"
+for SN_V in macos:x86_64:x86_64:darwin macos:arm64:arm64:darwin linux:x86_64:x86_64:linux android:x86_64:x86_64:linux \
+            linux:arm64:arm64:linux android:arm64:arm64:linux linux:arm32:arm32:linux android:arm32:arm32:linux linux:x86:x86:linux; do
+    IFS=: read -r SN_OS SN_ARCH SN_COL SN_TAB <<< "$SN_V"
+    SN_W=""; SN_O=""
+    if [ -z "$SN_NA" ]; then
+        SN_S=$SN_SET64; case $SN_ARCH in arm32|x86) SN_S=$SN_SET32 ;; esac
+        sn_build $SN_D/ir-$SN_OS-$SN_ARCH "$SN_S" --target=$SN_OS --arch=$SN_ARCH --emit=ir
+        if [ -n "$SN_E" ]; then SN_W="no IR dump for:$SN_E"
+        else
+            SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+            SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_B" --table "$SN_T" --os $SN_TAB --arch $SN_COL $SN_SRC \
+                $SN_D/ir-$SN_OS-$SN_ARCH/*.out 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+        fi
+    fi
+    sn_row syscall_nums_raw_in_table_${SN_OS}_$SN_ARCH "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+done
+# mutants: (1) a scratch std/time.kr whose macOS select is 94, not the allowed 93; (2) a number
+# the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    mkdir -p $SN_D/m1/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m1/std
+    cp "$DIR/fixtures/time_basic.kr" $SN_D/m1/tests/fixtures/
+    sed -i 's/u64 snr = 93$/u64 snr = 94/' $SN_D/m1/std/time.kr
+    grep -q 'u64 snr = 94$' $SN_D/m1/std/time.kr || SN_W="$SN_W [the time.kr mutant did not apply]"
+    ( cd $SN_D/m1/tests/fixtures && $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir time_basic.kr > $SN_D/m1.ir 2> /dev/null )
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 --src $SN_D/m1/std/time.kr $SN_D/m1.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*_kr_time_os_sleep.*94'; } || SN_W="$SN_W [time.kr 94: rc $SN_RC, $(sn_why "$SN_O")]"
+    printf 'fn sn_mut() {\n    uint64 p = alloc(8)\n    store64(p, 4)\n    syscall_raw(load64(p), 1, 0, 0, 0, 0, 0)\n}\nfn main() {\n    sn_mut()\n    exit(0)\n}\n' > $SN_D/m2.kr
+    $KRC_RAW_CC --target=macos --arch=arm64 --emit=ir $SN_D/m2.kr > $SN_D/m2.ir 2> /dev/null
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m2.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*sn_mut.*not resolved'; } || SN_W="$SN_W [unresolved: rc $SN_RC, $(sn_why "$SN_O")]"
+    sed -E 's/^(    br_cond v[0-9]+, bb[0-9]+), bb[0-9]+$/\1/' $SN_D/m1.ir > $SN_D/m3.ir
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m3.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 2 ] && printf '%s\n' "$SN_O" | grep -q 'dump format too old'; } || SN_W="$SN_W [old dump: rc $SN_RC, $(sn_why "$SN_O")]"
+fi
+sn_row syscall_nums_raw_mutants_red "$SN_W" "time.kr 94, an unresolved number and an old-format dump are refused"
+
+# #619 / #641: the sleep call std/time.kr makes on each target -- exactly these numbers reach its
+# syscall_raw sites (time_basic.kr's dumps above): macOS select (93; x86_64 0x200005D), Linux arm32
+# and x86 clock_nanosleep_time64 then nanosleep (407, 162), Android arm32 clock_nanosleep (265, never
+# 407: a seccomp'd app gets SIGSYS, not ENOSYS), and nanosleep (35 / 101) on the 64-bit Linux and
+# Android targets. Mutant: a scratch time.kr whose Android arm32 arm uses 407 -> red.
+sn_time_nums() {   # sn_time_nums DUMP TABLE OS ARCH [--src FILE] -> "function:number ..." for std/time.kr
+    python3 -I "$SN_B" --table "$2" --os "$3" --arch "$4" "${@:5}" "$1" 2>/dev/null \
+        | awk '$1 == "ok" { split($2, a, ":"); if (a[2] ~ /^(_kr_time|time_)/) print a[2] ":" $NF }' | sort -u | tr '\n' ' '
+}
+SN_W=""; SN_S=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in "macos:arm64:arm64:darwin:_kr_time_os_sleep:93 " "macos:x86_64:x86_64:darwin:_kr_time_os_sleep:33554525 " \
+                "linux:arm32:arm32:linux:_kr_time_sleep_407:162 _kr_time_sleep_407:407 " \
+                "linux:x86:x86:linux:_kr_time_sleep_407:162 _kr_time_sleep_407:407 " \
+                "android:arm32:arm32:linux:_kr_time_os_sleep:265 " \
+                "linux:x86_64:x86_64:linux:_kr_time_os_sleep:35 " "android:x86_64:x86_64:linux:_kr_time_os_sleep:35 " \
+                "linux:arm64:arm64:linux:_kr_time_os_sleep:101 " "android:arm64:arm64:linux:_kr_time_os_sleep:101 "; do
+        IFS=: read -r SN_OS SN_ARCH SN_COL SN_TAB SN_X <<< "$SN_V"
+        SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+        SN_G=$(sn_time_nums $SN_D/ir-$SN_OS-$SN_ARCH/time_basic.out $SN_T $SN_TAB $SN_COL)
+        [ "$SN_G" = "$SN_X" ] && SN_S="$SN_S $SN_OS-$SN_ARCH" || SN_W="$SN_W [$SN_OS $SN_ARCH: '$SN_G', want '$SN_X']"
+    done
+    mkdir -p $SN_D/m4/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m4/std; cp "$DIR/fixtures/time_basic.kr" $SN_D/m4/tests/fixtures/
+    sed -i 's/syscall_raw(265, /syscall_raw(407, /' $SN_D/m4/std/time.kr
+    grep -q '_kr_time_sleep_status(syscall_raw(407, 1, 0, ts, 0, 0, 0))' $SN_D/m4/std/time.kr || SN_W="$SN_W [the aid-14 mutant did not apply]"
+    ( cd $SN_D/m4/tests/fixtures && $KRC_RAW_CC --target=android --arch=arm32 --emit=ir time_basic.kr > $SN_D/m4.ir 2> /dev/null )
+    SN_G=$(sn_time_nums $SN_D/m4.ir $SN_LT linux arm32)
+    [ "$SN_G" = "_kr_time_os_sleep:407 " ] || SN_W="$SN_W [aid-14 mutant: '$SN_G', want the mutant's 407 to show]"
+fi
+sn_row syscall_nums_time_kr_per_target "$SN_W" "std/time.kr's sleep numbers, exactly, on:$SN_S; an Android arm32 407 shows"
+
+# linux_sysnums.txt's compiler rows agree with the compiler's own tables (--selftest-syscall-nr)
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    $KRC_RAW_CC --selftest-syscall-nr > $SN_D/snr.txt 2>&1 || SN_W="--selftest-syscall-nr failed"
+    SN_W="$SN_W$(python3 -I - "$SN_LT" $SN_D/snr.txt <<'PYEOF'
+import sys
+rows = [l.split() for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith('#') and not l.startswith(('allow', 'floor', 'trap'))]
+st = {}
+for l in open(sys.argv[2]):
+    f = l.split()
+    if len(f) == 5 and f[3] == '->':
+        st[(f[0], f[1], int(f[2]))] = int(f[4], 16)
+bad, n = [], 0
+for r in rows:
+    if 'compiler' not in r[5].split(','):
+        continue
+    src = int(r[1])
+    for col, v in zip(('x86_64', 'arm64', 'arm32', 'x86'), r[1:5]):
+        for os_ in ('linux', 'android'):
+            if col == 'x86' and os_ == 'android':
+                continue
+            got = st.get((col, os_, src))
+            want = None if v == '-' else int(v)
+            n += 1
+            if got != want:
+                bad.append('%s %s %s: table %s, compiler %s' % (r[0], col, os_, v, got))
+mine = {k for k in st if k[1] in ('linux', 'android') and k[0] in ('x86_64', 'arm64', 'arm32', 'x86')}
+listed = {(c, o, int(r[1])) for r in rows if 'compiler' in r[5].split(',')
+          for c in ('x86_64', 'arm64', 'arm32', 'x86') for o in ('linux', 'android')}
+for k in sorted(mine - listed):
+    bad.append('%s %s %d: the compiler maps it, the table has no compiler row' % k)
+print(' [' + '; '.join(bad[:4]) + ']' if bad else '', end='')
+if not bad and n < 40:
+    print(' [only %d comparisons]' % n, end='')
+PYEOF
+)"
+fi
+sn_row linux_sysnums_agree_with_compiler "$SN_W" "every compiler row, linux and android"
+
+# The real-macOS side: build.sh builds every probe, run_macos.sh parses, and its judge reports a
+# probe that exits 41 as FAIL (stub binaries: perl and the shell are all it needs here).
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    if ! ( ulimit -v 4000000; TMPDIR=$SN_D bash "$DIR/macos_errno/build.sh" "$KRC_RAW_CC" $SN_D/bins/macos-errno > $SN_D/build.log 2>&1 ); then
+        SN_W="build.sh: $(tail -2 $SN_D/build.log | tr '\n' ' ')"
+    else
+        for SN_ARCH in x86_64 arm64; do for SN_BE in ir legacy; do for SN_P in calls traps inbounds gtod darwin_nums time_basic w_sleep device_narrow_width pager io_read_line_eof; do
+            [ -s $SN_D/bins/macos-errno/$SN_P-$SN_ARCH-$SN_BE ] || SN_W="$SN_W [$SN_P-$SN_ARCH-$SN_BE missing]"
+        done; done; [ -s $SN_D/bins/macos-errno/lasterr-$SN_ARCH-ir ] || SN_W="$SN_W [lasterr-$SN_ARCH-ir missing]"; done
+    fi
+    bash -n "$DIR/macos_errno/run_macos.sh" 2> $SN_D/n.err || SN_W="$SN_W [bash -n: $(head -1 $SN_D/n.err)]"
+    # run_macos.sh's read_line cases are the IO637_CASES below (Linux input and want), case for case.
+    SN_RL1=$(awk '/^IO637_CASES=\(/{p=1; next} p && /^\)/{exit} p' "$DIR/run_tests.sh" | sed -E "s/^ *'([^|]*)\|[^|]*\|(.*)'$/\1|\2/")
+    SN_RL2=$(awk '/^MAC_RL_CASES=\(/{p=1; next} p && /^\)/{exit} p' "$DIR/macos_errno/run_macos.sh" | sed -E "s/^ *'(.*)'$/\1/")
+    [ -n "$SN_RL1" ] && [ "$SN_RL1" = "$SN_RL2" ] || SN_W="$SN_W [run_macos.sh MAC_RL_CASES differ from IO637_CASES]"
+fi
+sn_row macos_probes_build_and_runner_parses "$SN_W" "42 probes for both arches, IR and --legacy; run_macos.sh parses; its read_line cases are IO637_CASES"
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    if ! command -v perl > /dev/null 2>&1; then SN_W="no perl (run_macos.sh's go needs it)"
+    else
+        mkdir -p $SN_D/fake/macos-errno
+        printf '#!/bin/sh\necho "probe line ok"\nexit 42\n' > $SN_D/fake/macos-errno/darwin_nums-x86_64-legacy
+        printf '#!/bin/sh\necho "probe line FAIL"\nexit 41\n' > $SN_D/fake/macos-errno/darwin_nums-x86_64-ir
+        SN_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $SN_D/fake x86_64 darwin_nums 2>&1 ); SN_RC=$?
+        { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^FAIL: mac_darwin_nums_ir (rc=41' \
+            && printf '%s\n' "$SN_O" | grep -q '^PASS: mac_darwin_nums_legacy'; } \
+            || SN_W="$SN_W [exit 41: rc $SN_RC, $(printf '%s\n' "$SN_O" | grep -E 'PASS|FAIL|===' | tr '\n' ';' | cut -c1-200)]"
+        cp $SN_D/fake/macos-errno/darwin_nums-x86_64-legacy $SN_D/fake/macos-errno/darwin_nums-x86_64-ir
+        SN_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $SN_D/fake x86_64 darwin_nums 2>&1 ); SN_RC=$?
+        { [ $SN_RC = 0 ] && printf '%s\n' "$SN_O" | grep -q '2 rows (want 2), 0 failed'; } \
+            || SN_W="$SN_W [both 42: rc $SN_RC, $(printf '%s\n' "$SN_O" | tail -1)]"
+    fi
+fi
+sn_row run_macos_judge_reports_probe_fail "$SN_W" "a probe exiting 41 is FAIL, exit 1; both 42 pass"
+# C6b: the transcripts of a passing real-macOS run (tests/data/darwin_probe/, one file per
+# runner) back every darwin_sysnums.txt entry darwin_nums.kr uses: its pinned-by line must be an
+# ok line naming that call and number, in the ir and the legacy block (tests/helpers/darwin_probe_check.py).
+SN_C="$DIR/helpers/darwin_probe_check.py"; SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row darwin_probe_check_selftest "$SN_W" "$SN_O"
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --table "$SN_DT" --probe darwin_nums.kr "$DIR"/data/darwin_probe/macos-26-*.txt 2>&1 ) \
+        || SN_W="$(printf '%s\n' "$SN_O" | grep -E '^BAD|^entries|^darwin_probe_check:' | head -4 | cut -c1-200 | tr '\n' ';')"
+    [ "$(ls "$DIR"/data/darwin_probe/macos-26-*.txt 2> /dev/null | wc -l)" = 3 ] || SN_W="$SN_W [want the 3 transcripts]"
+fi
+sn_row darwin_probe_transcripts_back_the_pins "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+# mutant: one transcript line deleted (the select line, so every later pin moves) -> red
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    mkdir -p $SN_D/dp; cp "$DIR"/data/darwin_probe/macos-26-*.txt $SN_D/dp/
+    sed -i '/^    select_93 /{x;s/^/x/;/^x$/{x;d};x}' $SN_D/dp/macos-26-intel.txt
+    [ "$(grep -c '^    select_93 ' $SN_D/dp/macos-26-intel.txt)" = 1 ] || SN_W="[the mutant did not apply]"
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_C" --table "$SN_DT" --probe darwin_nums.kr $SN_D/dp/*.txt 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .* in macos-26-intel.txt'; } || SN_W="$SN_W [rc $SN_RC: $(printf '%s\n' "$SN_O" | tail -1)]"
+fi
+sn_row darwin_probe_transcript_mutant_red "$SN_W" "a deleted transcript line is refused"
+rm -rf $SN_D
+
 # `krc lc --ci` applies a DEFAULT fitness gate of 50, so it does not fail on
 # every pattern. docs/LIVING_COMPILER.md said it did, which is the dangerous
 # direction: anyone wiring the bare form into CI gets a gate that silently
@@ -25144,6 +25592,285 @@ else
     echo "FAIL: inline_obj_keeps_symbol (compile failed)"; FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_inl_obj_$$.kr $SUITE_TMP/krc_inl_obj_$$.o
+
+# --- inliner: an inlined call keeps the declared types (#670, #683) ----------
+#
+# Substitution drops the parameter's and the result's declared types: the
+# inlined copy computed with the ARGUMENT's type where the call computes with
+# the parameter's. On a 64-bit target an int32 -1 passed to `u64 x` made
+# `x >> 32` an arithmetic shift, `x < 5` a signed compare and `x / 2` a signed
+# divide; an alias or a type parameter got the argument's signedness; a float
+# argument stayed a float (printed 2.500000 where the call prints its bits); a
+# bool or char argument printed `true`/`A` where the call prints 1/65 (#683);
+# and `sh(64, c)` with an i64 `c` warned about a shift the callee does not make.
+# The inliner now wraps each substituted argument, body local and result in an
+# IntCoerce (kind 58) that carries the declared signedness, on every target and
+# back end (32-bit targets also convert the width, #451). Every program in
+# tests/fixtures/inline_types prints the inlined call next to a twin that is
+# never inlined (recursive), or an absolute value where the twin is broken for
+# another reason (#687 loop variable under --legacy, #688 a --legacy call with
+# a float argument).
+echo ""
+echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
+IVC_FX="$DIR/fixtures/inline_types"
+IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
+IVC_QARM="$(qemu_bin arm)"; IVC_QRV="$(qemu_bin riscv32)"; IVC_QX86=""
+# qemu-i386 runs the x86 legs only on a non-x86_64 host (an x86_64 one runs them
+# natively), and no such host is a full run, so the README gate must not require
+# it: a variable argument keeps it out of rc_tools' list (as QRS_Z does).
+IVC_I386=i386
+[ "$RUN_ARCH" = x86_64 ] || IVC_QX86="$(qemu_bin "$IVC_I386")"
+IVC_WHY=""; IVC_RAN=0
+ivc_runner() {   # <arch>: sets IVC_R (runner prefix) and returns 0, or 1 when nothing runs it
+    IVC_R=""
+    case $1 in
+        x86_64|arm64) arch_runner "$1" || return 1; IVC_R="$ARCH_RUNNER" ;;
+        arm32) [ -n "$IVC_QARM" ] || return 1; IVC_R="$IVC_QARM" ;;
+        riscv32) [ -n "$IVC_QRV" ] || return 1; IVC_R="$IVC_QRV" ;;
+        x86) [ "$RUN_ARCH" = x86_64 ] || { [ -n "$IVC_QX86" ] || return 1; IVC_R="$IVC_QX86"; } ;;
+    esac
+    return 0
+}
+ivc_out() {   # <arch> <flags> <fixture>: IVC_GOT = stdout (or BUILD FAILED / NORUN)
+    rm -f "$IVC_D/b"
+    if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 $2 "$IVC_FX/$3" -o "$IVC_D/b" > "$IVC_D/err" 2>&1; then
+        IVC_GOT="BUILD FAILED: $(grep -m1 error "$IVC_D/err" | cut -c1-100)"; return
+    fi
+    if ! ivc_runner "$1"; then IVC_GOT="NORUN"; return; fi
+    IVC_GOT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $IVC_R "$IVC_D/b" 2>&1 | tr -d '\r')
+}
+ivc_want() {   # <arch> <flags> <fixture> <expected text>: one leg against an expected transcript
+    ivc_out "$1" "$2" "$3"
+    [ "$IVC_GOT" = NORUN ] && { IVC_NORUN="$IVC_NORUN $1"; return; }
+    IVC_RAN=$((IVC_RAN + 1))
+    [ "$IVC_GOT" = "$4" ] || IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
+}
+
+# R1. Signedness (sig), a float argument (float, float_twin), a loop
+# variable argument (loopvar; through a type parameter and a u64 result: lv,
+# lv2 -- IR only, #687), names whose signedness is not provable through a
+# type parameter (lv3: a name declared twice, a `-> v` target; a `let`, an
+# alias, destructure targets and a static as guards; lv4, IR only: an array
+# query before a loop variable leaves no flag behind) and callers with `arr[i] = v`, `arr[i] += v` and
+# `p.a = v` statements (store), every back end. On a 32-bit target --legacy is
+# the IR back end: its build must be byte-identical.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_ST="$(printf '4294967295 4294967295\n4294967295 4294967295\n4294967295 4294967295')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" sig.kr "$(cat "$IVC_FX/sig.64.expected")"
+        ivc_want $IVC_A "$IVC_M" float.kr "$(cat "$IVC_FX/float.64.expected")"
+        ivc_want $IVC_A "$IVC_M" store.kr "$IVC_ST"
+        ivc_want $IVC_A "$IVC_M" lv3.kr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1')"
+        [ "$IVC_M" = "--legacy" ] && continue
+        ivc_want $IVC_A "$IVC_M" float_twin.kr "$(cat "$IVC_FX/float_twin.64.expected")"
+        ivc_want $IVC_A "$IVC_M" loopvar.kr "2 2"
+        ivc_want $IVC_A "$IVC_M" lv.kr "$(printf '1 1 0 0\n1 1 0 0\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv2.kr "1 1 1 1"
+        ivc_want $IVC_A "$IVC_M" lv4.kr "$(printf '0\n1 1')"
+    done
+done
+for IVC_A in arm32 x86 riscv32; do
+    ivc_want $IVC_A "" sig.kr "$(cat "$IVC_FX/sig.32.expected")"
+    ivc_want $IVC_A "" float.kr "$(cat "$IVC_FX/float.32.expected")"
+    ivc_want $IVC_A "" float_twin.kr "$(cat "$IVC_FX/float_twin.32.expected")"
+    ivc_want $IVC_A "" loopvar.kr "2 2"
+    ivc_want $IVC_A "" store.kr "$IVC_ST"
+    rm -f "$IVC_D/l1" "$IVC_D/l2"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A "$IVC_FX/sig.kr" -o "$IVC_D/l1" > /dev/null 2>&1
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --legacy "$IVC_FX/sig.kr" -o "$IVC_D/l2" > /dev/null 2>&1
+    { [ -s "$IVC_D/l1" ] && cmp -s "$IVC_D/l1" "$IVC_D/l2"; } || IVC_WHY="$IVC_WHY [sig.kr $IVC_A: --legacy build differs from IR]"
+done
+# Windows arm64 --legacy builds (it has no runner here; R6 runs Windows x86_64).
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=arm64 --target=windows --emit=pe --legacy "$IVC_FX/sig.kr" -o "$IVC_D/w.exe" > "$IVC_D/err" 2>&1 \
+    || IVC_WHY="$IVC_WHY [sig.kr win-arm64 --legacy: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"
+# The --legacy float moves at the inlined sites: movq rax, xmm0 / movd eax, xmm0
+# on x86_64, fmov x0, d0 / fmov w0, s0 on arm64 (main has no other).
+rm -f "$IVC_D/a.s"
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --legacy --emit=asm "$IVC_FX/float.kr" -o "$IVC_D/a.s" > /dev/null 2>&1
+IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
+[ "$(grep -c ': 66 48 0f 7e c0 ' <<< "$IVC_S")" = 2 ] || IVC_WHY="$IVC_WHY [float.kr x86_64 --legacy: want 2 movq rax, xmm0 in main]"
+[ "$(grep -c ': 66 0f 7e c0 ' <<< "$IVC_S")" = 1 ] || IVC_WHY="$IVC_WHY [float.kr x86_64 --legacy: want 1 movd eax, xmm0 in main]"
+rm -f "$IVC_D/a.s"
+timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=arm64 --legacy --emit=asm "$IVC_FX/float.kr" -o "$IVC_D/a.s" > /dev/null 2>&1
+IVC_S=$(sed -n '/^main:/,$p' "$IVC_D/a.s" 2> /dev/null)
+[ "$(grep -c ': 9e660000 ' <<< "$IVC_S")" = 2 ] || IVC_WHY="$IVC_WHY [float.kr arm64 --legacy: want 2 fmov x0, d0 in main]"
+[ "$(grep -c ': 1e260000 ' <<< "$IVC_S")" = 1 ] || IVC_WHY="$IVC_WHY [float.kr arm64 --legacy: want 1 fmov w0, s0 in main]"
+# A struct passed to a type parameter (#690). gs2: a struct literal or a call is
+# not an effect-free argument, so its four sites keep their calls (6 in main,
+# with the two mk() calls); arm32 prints the first field. gs3/rs: an inlined
+# struct Ident is left as it is -- the build equals the hand-inlined program's
+# (rs: a struct returned through an integer result, #696).
+# sparam/sstatic: the same for a caller's struct parameter and a struct static
+# (each against its _manual.kr). These pin today's inlined result, which is
+# not the call's (#690: the call passes the address).
+# nsc: an array, a slice parameter and a struct static given to a type
+# parameter are not scalars and are left as they are too.
+# struct_pass: such a struct passed on to a struct parameter still arrives as
+# the struct (a wrapper there made the legacy back ends pass a pointer).
+# asmout_<arch>: a signed variable an asm out() writes keeps its wrapper.
+# struct_int: a struct variable passed to an integer parameter is not wrapped.
+for IVC_A in x86_64 arm64 arm32 x86 riscv32 xtensa; do
+    IVC_N=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --freestanding --emit=ir "$IVC_FX/gs2.kr" 2> /dev/null | sed -n '/^function main:/,$p' | grep -c '= call @')
+    [ "$IVC_N" = 6 ] || IVC_WHY="$IVC_WHY [gs2.kr $IVC_A --emit=ir: $IVC_N calls in main, want 6]"
+done
+ivc_want arm32 "" gs2.kr "$(printf '5\n5\n5\n5')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy"; do
+        for IVC_F in gs3 rs sparam sstatic nsc; do
+            rm -f "$IVC_D/m1" "$IVC_D/m2"
+            timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/m1" > /dev/null 2>&1
+            timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.kr" -o "$IVC_D/m2" > /dev/null 2>&1
+            { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [$IVC_F.kr $IVC_A ${IVC_M:-IR}: differs from ${IVC_F}_manual.kr]"
+        done
+        ivc_want $IVC_A "$IVC_M" struct_pass.kr "$(printf '9\n9')"
+        ivc_want $IVC_A "$IVC_M" asmout_$IVC_A.kr "1 1"
+        ivc_want $IVC_A "$IVC_M" struct_int.kr "10"
+    done
+done
+# Guard against the loops doing nothing: 2 x (4 + 4 + 4 + 4 + 3 + 3 + 3 + 3 +
+# 3 + 2 + 2 + 2) 64-bit legs and 3 x 5 + 1 32-bit legs, less those with no runner
+# (named in the skip reason; a run with any of them is a skip, not a pass).
+IVC_WANT=$((74 + 16))
+IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+[ $((IVC_RAN + IVC_SKIPPED)) = "$IVC_WANT" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $IVC_WANT]"
+[ "$IVC_RAN" -ge 14 ] || IVC_WHY="$IVC_WHY [only $IVC_RAN legs ran]"
+if [ -n "$IVC_WHY" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    # the legs that ran agreed, but a leg with no runner is unchecked work:
+    # a skip naming the missing runners, never a pass (a full toolchain runs all)
+    skip_row inliner_param_signedness "$IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN"
+else
+    PASS=$((PASS + 1)); echo "  inliner_param_signedness: PASS (all $IVC_RAN legs ran)"
+fi
+
+# R1b. The same in an --emit=obj object (the legacy back end, the default for
+# -c), linked into a C caller.
+TOTAL=$((TOTAL + 1))
+if ! command -v clang > /dev/null 2>&1; then
+    skip_row inliner_param_signedness_obj "clang not installed (links the -c object into a C caller)"
+elif [ "$RUN_ARCH" != x86_64 ]; then
+    skip_row inliner_param_signedness_obj "RUN_ARCH=$RUN_ARCH, an x86_64 C caller"
+else
+    rm -f "$IVC_D/o.o" "$IVC_D/oc"
+    if $KRC --arch=x86_64 -c "$IVC_FX/obj.kr" -o "$IVC_D/o.o" > /dev/null 2>&1 && clang -O1 "$IVC_FX/obj_main.c" "$IVC_D/o.o" -o "$IVC_D/oc" > /dev/null 2>&1; then
+        IVC_GOT=$(timeout -k 5 "$RUN_TEST_TIMEOUT" "$IVC_D/oc" 2>&1)
+    else
+        IVC_GOT="build failed"
+    fi
+    if [ "$IVC_GOT" = "4294967295 1" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: PASS ($IVC_GOT)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (want 4294967295 1, got $IVC_GOT)"
+    fi
+fi
+
+# R3. The print hint (#683): show(t) / show(c) / pb(t) / pc(66) / show('B')
+# print what the call prints, 1 / 65 / 1 / 66 / 66, on every back end; and a
+# Compare or `!` argument (cmp.kr), passed unwrapped, prints 1/0 as well.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_PH="$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
+IVC_CMP="$(printf '1\n1\n0\n0\n1\n1\n1')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" hint.kr "$IVC_PH"
+        ivc_want $IVC_A "$IVC_M" cmp.kr "$IVC_CMP"
+    done
+done
+for IVC_A in arm32 x86 riscv32; do ivc_want $IVC_A "" hint.kr "$IVC_PH"; ivc_want $IVC_A "" cmp.kr "$IVC_CMP"; done
+IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+[ $((IVC_RAN + IVC_SKIPPED)) = 22 ] && [ "$IVC_RAN" -ge 8 ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want 22]"
+if [ -n "$IVC_WHY" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_print_hint$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    # the legs that ran agreed, but a leg with no runner is unchecked work:
+    # a skip naming the missing runners, never a pass (a full toolchain runs all)
+    skip_row inliner_print_hint "$IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN"
+else
+    PASS=$((PASS + 1)); echo "  inliner_print_hint: PASS (all $IVC_RAN legs ran)"
+fi
+
+# R4. One '>>' warning: shs's own (4:40). The inlined sh(64, c) has an
+# unsigned count whatever c is, and used to warn at the call (3:39).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy"; do
+        IVC_W=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A $IVC_M "$IVC_FX/warn.kr" -o "$IVC_D/b" 2>&1 > /dev/null | grep "warning: '>>'")
+        { [ "$(grep -c . <<< "$IVC_W")" = 1 ] && grep -q 'warn\.kr:4:40: warning' <<< "$IVC_W"; } \
+            || IVC_WHY="$IVC_WHY [$IVC_A ${IVC_M:-IR}: '$(tr '\n' '|' <<< "$IVC_W" | cut -c1-120)']"
+    done
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_shift_warning_once: PASS (x86_64/arm64, IR/--legacy: one warning at 4:40)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_shift_warning_once$IVC_WHY"
+fi
+
+# R5. xtensa has no runner here: its --emit=ir. gt(n) of an i32 n into a type
+# parameter shifts logically (no sar in main), hi(n) too, and fst(P{..}) keeps
+# its call.
+TOTAL=$((TOTAL + 1))
+IVC_S=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=xtensa --freestanding --emit=ir "$IVC_FX/xtensa.kr" 2> /dev/null | sed -n '/^function main:/,$p')
+if [ "$(grep -c ' = sar ' <<< "$IVC_S")" = 0 ] && [ "$(grep -c ' = shr ' <<< "$IVC_S")" = 2 ] && [ "$(grep -c ' = call @' <<< "$IVC_S")" = 1 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_xtensa_shape: PASS (2 shr, no sar, fst's call kept)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (main: $(grep -c ' = sar ' <<< "$IVC_S") sar, $(grep -c ' = shr ' <<< "$IVC_S") shr, $(grep -c ' = call @' <<< "$IVC_S") calls; want 0, 2, 1)"
+fi
+
+# R6. Windows x86_64: sig and hint as PEs, IR and --legacy, under Wine (or the
+# native harness).
+IVC_WINE="$(wine_path)"
+[ -z "$IVC_WINE" ] || wine_prefix_new IVC > /dev/null
+TOTAL=$((TOTAL + 1))
+if [ -z "$IVC_WINE" ]; then
+    wine_na inliner_param_signedness_windows_wine
+else
+    IVC_WHY=""
+    for IVC_M in "" "--legacy"; do
+        for IVC_F in sig hint; do
+            if [ "$IVC_F" = sig ]; then IVC_E="$(cat "$IVC_FX/sig.64.expected")"; else IVC_E="$IVC_PH"; fi
+            rm -f "$IVC_D/a.exe"
+            if ! timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=x86_64 --target=windows --emit=pe $IVC_M "$IVC_FX/$IVC_F.kr" -o "$IVC_D/a.exe" > "$IVC_D/err" 2>&1; then
+                IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: build: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"; continue
+            fi
+            for IVC_T in 1 2; do
+                (cd "$IVC_D" && WINEPREFIX="$(wine_prefix_cur IVC)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$IVC_WINE" a.exe > "$IVC_D/out" 2>/dev/null); IVC_RC=$?
+                # status 53 with no output = Wine's fresh-prefix kernel32 load race (see t10_wine)
+                if [ "$IVC_RC" = "53" ] && [ ! -s "$IVC_D/out" ] && [ "$IVC_T" = "1" ]; then wine_prefix_rebuild IVC; continue; fi
+                break
+            done
+            IVC_GOT=$(tr -d '\r' < "$IVC_D/out")
+            { [ "$IVC_RC" = 0 ] && [ "$IVC_GOT" = "$IVC_E" ]; } || IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: rc=$IVC_RC '$(tr '\n' '|' <<< "$IVC_GOT" | cut -c1-160)']"
+        done
+    done
+    if [ -z "$IVC_WHY" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: PASS (sig + hint, IR and --legacy)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine:$IVC_WHY"
+    fi
+fi
+wine_prefix_done IVC
+
+# R6b. A Windows legacy function holding an inlined call stays SP-fixed
+# (#143 option C's pre-scan walks an allow-list of node kinds; kind 58 is on it).
+# This is the GUARD for mutant M20 (58 left off the allow-list): base has no
+# wrappers, so the row cannot be red on base, only on a compiler that wraps.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+for IVC_A in x86_64 arm64; do
+    IVC_W=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$IVC_A --target=windows --emit=pe --legacy --test-out-audit "$IVC_FX/winframe.kr" -o "$IVC_D/w.exe" 2>&1 | grep "'wrapped'")
+    grep -q "'wrapped' SP-fixed" <<< "$IVC_W" || IVC_WHY="$IVC_WHY [$IVC_A: '$IVC_W']"
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_frame_sp_fixed_win_legacy: PASS (x86_64 and arm64; M20 guard)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_frame_sp_fixed_win_legacy:$IVC_WHY"
+fi
+rm -rf "$IVC_D"
 
 # --- inliner: an argument's side effects survive parameter substitution ------
 #
@@ -26647,8 +27374,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5101 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5110, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5166 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5175, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -33374,8 +34101,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5572 and arm64 through the one at
-# src/main.kr:5587 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5573 and arm64 through the one at
+# src/main.kr:5588 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -33413,7 +34140,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9491) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9720) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -35846,6 +36573,33 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_shadow_$$.kr $SUITE_TMP/krc_shadow_$$
+# 3. call_ptr and call_ptr_f64 (no row had either): an unannotated definition
+#    of either name is refused, and with @builtin_override the user body wins
+#    (exit 42) on x86_64 and arm64 x IR and --legacy and on arm32. Guards the
+#    legacy call_ptr_f64 dispatch (#672), which must keep the override gate.
+TOTAL=$((TOTAL + 1)); BSC_WHY=""; BSC_D=$(mktemp -d "$SUITE_TMP/bsc.XXXXXX"); bsc_q=arm; BSC_ARM="$(qemu_bin $bsc_q || true)"
+for bsc_n in call_ptr call_ptr_f64; do
+    printf 'fn %s(u64 p, u64 a) -> u64 { return 0 }\nfn main() { exit(0) }\n' $bsc_n > "$BSC_D/s.kr"
+    if krc_raw --arch=x86_64 "$BSC_D/s.kr" -o "$BSC_D/s" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n: an unannotated definition compiled]"
+    elif ! grep -q "shadows a built-in" "$BSC_D/err"; then BSC_WHY="$BSC_WHY [$bsc_n: wrong error: $(head -1 "$BSC_D/err" | cut -c1-100)]"; fi
+    printf '@builtin_override\nfn %s(u64 p, u64 a) -> u64 {\n    u64 acc = 0\n    u64 i = 0\n    while i < 3 { acc = acc + 1 i = i + 1 }\n    return acc + 39\n}\nfn tgt(u64 a) -> u64 { return 1 }\nfn main() {\n    u64 r = %s(fn_addr("tgt"), 5)\n    if r == 42 { exit(42) }\n    exit(1)\n}\n' $bsc_n $bsc_n > "$BSC_D/o.kr"
+    for bsc_l in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy" "arm32:" "arm32:--legacy"; do
+        bsc_a=${bsc_l%%:*}; bsc_f=${bsc_l#*:}
+        case $bsc_a in
+            arm32) [ -n "$BSC_ARM" ] || { BSC_NR="$BSC_NR arm32"; continue; }; bsc_r=$BSC_ARM ;;
+            *) arch_runner $bsc_a || { BSC_NR="$BSC_NR $bsc_a"; continue; }; bsc_r=$ARCH_RUNNER ;;
+        esac
+        rm -f "$BSC_D/o"
+        # shellcheck disable=SC2086
+        if ! krc_raw --arch=$bsc_a $bsc_f "$BSC_D/o.kr" -o "$BSC_D/o" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n $bsc_a $bsc_f: build failed]"; continue; fi
+        chmod +x "$BSC_D/o"; timeout -k 5 "$RUN_TEST_TIMEOUT" $bsc_r "$BSC_D/o" > /dev/null 2>&1; bsc_rc=$?
+        [ "$bsc_rc" = 42 ] || BSC_WHY="$BSC_WHY [$bsc_n $bsc_a ${bsc_f:-IR}: exit $bsc_rc, the built-in won]"
+    done
+done
+if [ -z "$BSC_WHY" ] && [ -n "${BSC_NR:-}" ]; then skip_row builtin_shadow_call_ptr "no runner for:$BSC_NR"
+elif [ -z "$BSC_WHY" ]; then PASS=$((PASS + 1)); echo "  builtin_shadow_call_ptr: PASS (both names refused; @builtin_override wins on 6 legs each)"
+else FAIL=$((FAIL + 1)); echo "FAIL: builtin_shadow_call_ptr$BSC_WHY"; fi
+BSC_NR=""; rm -rf "$BSC_D"
 
 # 3. Same, legacy backend (separate dispatch chain in codegen.kr).
 TOTAL=$((TOTAL + 1))
@@ -36322,6 +37076,131 @@ else
     PASS=$((PASS + 1))
     echo "  lkm_checker_discriminates: PASS (plain .o correctly rejected)"
 fi
+
+# --- #649: relocatable outputs list only the externs they call ---
+# Every DECLARED extern used to be written as a GLOBAL UND symbol in every
+# relocatable writer (ELF obj x86_64/arm64/Android, --emit=lkm, Mach-O, COFF,
+# i686, arm32, riscv32), called or not. ld and lld ignore such a symbol; the
+# kernel module loader does not -- it resolves every undefined symbol of a .ko,
+# so an unused extern fails insmod with "Unknown symbol" -- and ld64 is not
+# expected to either. Fixtures and goldens: tests/fixtures/ext_unref/ (legs.txt
+# lists every leg; scripts/gen-ext-unref-goldens.sh KRC writes NAME.relocs, the
+# relocation list of the base compiler's object). tests/helpers/reloc_tuples.py
+# resolves each relocation through its symbol INDEX to (name, section, value,
+# binding): a writer that drops an unused UND but keeps the old index points the
+# relocation at another symbol, and for statics (`$krs`, ELF section symbols) the
+# name alone does not show it. Each relocation list is compared with the golden
+# AND with the current compiler's build of the same program without the unused
+# externs: a difference from the second is the bug; a difference only from the
+# golden says the golden is stale.
+EU_D=$(mktemp -d "$SUITE_TMP/krc_extunref_XXXXXX"); EU_F="$DIR/fixtures/ext_unref"
+EU_RT() { python3 -B -I "$DIR/helpers/reloc_tuples.py" "$@"; }
+eu_src() { case "$1" in examples/*) echo "$DIR/../$1" ;; *) echo "$EU_F/$1" ;; esac; }
+eu_build() {   # OUT SRC FLAGS...: krc_raw FLAGS SRC -o OUT, its first error line in EU_ERR
+    local out="$1" src="$2"; shift 2
+    rm -f "$out"
+    if krc_raw "$@" "$src" -o "$out" > "$EU_D/err" 2>&1 && [ -s "$out" ]; then return 0; fi
+    EU_ERR=$(grep -m1 -i error "$EU_D/err" | cut -c1-100); [ -n "$EU_ERR" ] || EU_ERR=$(head -1 "$EU_D/err" | cut -c1-100)
+    return 1
+}
+eu_strip() {   # SRC OUT: SRC without its `extern fn kr_unused...` lines
+    grep -v '^extern fn kr_unused' "$1" > "$2"
+}
+eu_cmp() {   # LEG OBJ REFOBJ: OBJ's relocation list against REFOBJ's (the bug) and the golden (stale); sets EU_WHY
+    local leg="$1" obj="$2" ref="$3"
+    EU_RT relocs "$obj" > "$EU_D/$leg.r" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples: $(head -1 "$EU_D/$leg.r")]"; return; }
+    EU_RT relocs "$ref" > "$EU_D/$leg.rr" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples (reference): $(head -1 "$EU_D/$leg.rr")]"; return; }
+    if ! cmp -s "$EU_D/$leg.r" "$EU_D/$leg.rr"; then
+        EU_WHY="$EU_WHY [$leg: relocations differ from the same program without the unused externs: $(diff "$EU_D/$leg.rr" "$EU_D/$leg.r" | grep -m1 '^[<>]' | cut -c1-110)]"
+    elif ! cmp -s "$EU_D/$leg.r" "$EU_F/$leg.relocs"; then
+        EU_WHY="$EU_WHY [$leg: golden stale (today's output agrees with itself but not with $leg.relocs): rerun scripts/gen-ext-unref-goldens.sh <base krc>]"
+    fi
+}
+eu_leg() { awk -v n="$1" '$1 == n { $1 = ""; print substr($0, 2) }' "$EU_F/legs.txt"; }
+
+# ext_unref_symbols: every relocatable writer, on ext_unref.kr (externs
+# kr_unused0, kr_used_a, kr_unused1, kr_used_b, kr_unused2; main calls the two
+# used ones) and ext_unref_lkm.kr. The undefined symbols are exactly the two
+# called (Mach-O spells them with `_`); exactly two relocations name an extern,
+# one each, at the offsets in the golden.
+TOTAL=$((TOTAL + 1)); EU_WHY=""; EU_N=0
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row ext_unref_symbols "needs llvm-readobj"
+else
+    for leg in elf_x64 elf_a64 android_x64 android_a64 lkm_x64 macho_x64 macho_a64 coff_x64 coff_a64 i686 arm32 rv32 rv32_free; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        pre=""; case "$leg" in macho_*) pre="_" ;; esac
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "${pre}kr_used_a ${pre}kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want ${pre}kr_used_a ${pre}kr_used_b]"
+        n=$(EU_RT relocs "$EU_D/$leg.o" | grep -cE " ${pre}kr_(used|unused)")
+        [ "$n" = 2 ] || EU_WHY="$EU_WHY [$leg: $n relocations name an extern, want 2]"
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        EU_N=$((EU_N + 1))
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  ext_unref_symbols: PASS ($EU_N writers/targets: only the two called externs are undefined, each named by exactly its own call's relocation)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: ext_unref_symbols ($EU_WHY )"; fi
+fi
+
+# coff_unref_symbol_shift: in a COFF object the symbols after the extern block
+# -- the section symbols with their aux records, the statics (`$krs`, so only
+# the tuple tells them apart), the .bss symbol (#401) and the .pdata/.xdata
+# targets -- must follow the shorter block. ext_unref_coff.kr, x86_64 and
+# arm64: every relocation's tuple as in the golden and in the copy without the
+# unused externs, only the two called externs undefined, section symbols for
+# exactly .text/.pdata/.xdata/.bss (.data has none), each with exactly one aux
+# record that describes its section -- a check shown to reject a copy whose
+# .text symbol lost its aux record.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row coff_unref_symbol_shift "needs llvm-readobj"
+else
+    for leg in coffstat_x64 coffstat_a64; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "kr_used_a kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want kr_used_a kr_used_b]"
+        aux=$(EU_RT coffaux "$EU_D/$leg.o" 2>&1) || EU_WHY="$EU_WHY [$leg: $(printf '%s' "$aux" | head -1)]"
+        ss=$(EU_RT coffsecsyms "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$ss" = ".bss .pdata .text .xdata " ] || EU_WHY="$EU_WHY [$leg: section symbols for '${ss% }', want .bss .pdata .text .xdata]"
+        # The aux check's own mutant: the same object with .text's aux record removed must fail it.
+        if EU_RT coffdropaux "$EU_D/$leg.o" "$EU_D/${leg}_na.o" > "$EU_D/na" 2>&1; then
+            EU_RT coffaux "$EU_D/${leg}_na.o" > /dev/null 2>&1 \
+                && EU_WHY="$EU_WHY [$leg: the aux check passed a copy whose .text section symbol lost its aux record]"
+        else EU_WHY="$EU_WHY [$leg: coffdropaux: $(head -1 "$EU_D/na")]"; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  coff_unref_symbol_shift: PASS (x86_64 + arm64: statics, .bss, .pdata/.xdata and section aux records follow the shorter extern block)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: coff_unref_symbol_shift ($EU_WHY )"; fi
+fi
+
+# lkm_generated_relocs: --emit=lkm writes relocations the program never spells
+# -- misc_register/misc_deregister (misc-device mode), __pci_register_driver /
+# pci_unregister_driver (PCI-driver mode), __kmalloc_noprof/kfree for
+# alloc()/dealloc() -- and they must survive the change. Each example is built
+# as it is and with `extern fn kr_unused_lkm() -> u64` prepended: the second's
+# relocations must equal the first's (the bug) and the golden (stale), and its
+# undefined symbols must be exactly the names its relocations target (the
+# loader would fail on any other). lkm_misc_device_abi above stays as it is.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row lkm_generated_relocs "needs llvm-readobj"
+else
+    for leg in lkm_misc lkm_pci lkm_kmalloc; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/${leg}_s.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        { echo 'extern fn kr_unused_lkm() -> u64'; cat "$(eu_src "$fix")"; } > "$EU_D/$leg.kr"
+        if ! eu_build "$EU_D/$leg.o" "$EU_D/$leg.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the copy with an unused extern is refused: $EU_ERR]"; continue; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        und=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        tgt=$(EU_RT relocs "$EU_D/$leg.o" | awk '{ split($4, t, "|"); if (t[2] ~ /^Undefined/) print t[1] }' | LC_ALL=C sort -u | tr '\n' ' ')
+        [ "$und" = "$tgt" ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${und% }', but the relocations target '${tgt% }']"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_generated_relocs: PASS (misc, PCI and kmalloc modules: generated relocations unchanged by an unused extern; undefined symbols = relocation targets)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: lkm_generated_relocs ($EU_WHY )"; fi
+fi
+rm -rf "$EU_D"
 
 # Real-world LKM drivers. These are work-in-progress PCI substrate modules for
 # MLRift (BAR mmap, IOMMU map at a caller-chosen IOVA, MSI-X/eventfd, PCI
@@ -38119,6 +38998,160 @@ else
     echo "FAIL: call_ptr_f64_oracle_can_fail (control should compile)"; FAIL=$((FAIL + 1))
 fi
 rm -f "$CPF_SRC" "$CPFN_SRC" "$CPF_BIN"
+
+# --- call_ptr_f64 on every backend; call_ptr's result kind under --legacy ----
+#
+# call_ptr_f64_32bit: on arm32, x86 and riscv32 an f64 is 64 bits wide and
+# comes back in the r0:r1 / edx:eax / a0:a1 pair, exactly as from a direct
+# call (ret2). The call_ptr_f64 lowering read only the low register and took
+# the high half from a vreg nothing wrote, so every result was garbage (0.0
+# for half(9.0)). --legacy is the same compile on these three (IR-only
+# backends), checked by cmp. call_ptr_f64_legacy (#672): the builtin was
+# "undefined function" under --legacy on x86_64 and arm64; legacy keeps a
+# float result in xmm0/d0 and flags it, so the bare call is used in `*`, `>`
+# and as an argument, not only through an f64 variable; win-arm64 --legacy
+# builds. The Windows x86_64 IR and --legacy legs of this row and the next are
+# rows of their own (*_windows_wine), run under Wine or natively.
+# call_ptr_legacy_float_arg_int_result (#673): legacy left the float flag of
+# call_ptr's LAST argument standing, so an integer result read as a float
+# (`call_ptr(fl, 9.5) + 1` was 4194761 on x86_64 and 1 on arm64).
+# call_ptr_f64_xtensa_refused (#674): xtensa has no f64, and call_ptr_f64
+# compiled there silently. Every program's exit code is a bitmask of the
+# checks that failed; 0 is a pass (bit 8: the bare result as an argument of a
+# direct call and of call_ptr_f64, and returned from an f64 function). The integer parameters are u32: through
+# call_ptr a small literal takes one argument slot on a 32-bit target, so a
+# u64 parameter would read the next argument's slot (#671, open).
+CPW_D=$(mktemp -d "$SUITE_TMP/cpw.XXXXXX")
+cat > "$CPW_D/f64.kr" <<'KREOF'
+fn c0() -> f64 { return 7.5 }
+fn half(f64 x) -> f64 { return x * 0.5 }
+fn mixf(u32 n, f64 a) -> f64 { return int_to_f64(n) + a }
+fn many(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h, u32 i, f64 x) -> f64 {
+    return int_to_f64(a + b + c + d + e + f + g + h + i) + x
+}
+fn twice(f64 x) -> f64 { return x + x }
+fn via(u64 p) -> f64 { return call_ptr_f64(p, 9.0) }
+fn main() {
+    u64 bad = 0
+    u64 ph = fn_addr("half")
+    f64 v = call_ptr_f64(ph, 9.0)
+    if v != half(9.0) { bad = bad | 1 }
+    if call_ptr_f64(ph, 9.0) * 2.0 != 9.0 { bad = bad | 2 }
+    u64 gt = 0
+    if call_ptr_f64(ph, 9.0) > 4.25 { gt = 1 }
+    if gt == 0 { bad = bad | 4 }
+    if twice(call_ptr_f64(ph, 9.0)) != 9.0 { bad = bad | 8 }
+    if call_ptr_f64(ph, call_ptr_f64(ph, 18.0)) != 4.5 { bad = bad | 8 }
+    if via(ph) != 4.5 { bad = bad | 8 }
+    if call_ptr_f64(fn_addr("mixf"), 10, 1.5) != 11.5 { bad = bad | 16 }
+    if call_ptr_f64(fn_addr("c0")) != c0() { bad = bad | 32 }
+    if call_ptr_f64(fn_addr("many"), 1, 2, 3, 4, 5, 6, 7, 8, 9, 0.5) != 45.5 { bad = bad | 64 }
+    f64 acc = 0.0
+    u64 i = 0
+    while i < 20 {
+        acc = acc + call_ptr_f64(ph, 3.0)
+        i = i + 1
+    }
+    if acc != 30.0 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+cat > "$CPW_D/k673.kr" <<'KREOF'
+fn fl(f64 x) -> u64 { return f64_to_int(x) }
+fn two(u64 a, f64 x) -> u64 { return a + f64_to_int(x) }
+fn idu(u64 x) -> u64 { return x }
+fn main() {
+    u64 bad = 0
+    u64 pf = fn_addr("fl")
+    u64 pt = fn_addr("two")
+    if call_ptr(pf, 9.5) + 1 != 10 { bad = bad | 1 }
+    if call_ptr(pt, 3, 2.5) * 2 != 10 { bad = bad | 2 }
+    if call_ptr(pt, 3, 2.5) / 5 != 1 { bad = bad | 4 }
+    if call_ptr(pf, 9.5) < 8 { bad = bad | 8 }
+    if idu(call_ptr(pf, 9.5)) != 9 { bad = bad | 16 }
+    u64 b = call_ptr(pt, 3, 2.5) * 2
+    if b != 10 { bad = bad | 32 }
+    u64 c = call_ptr(pt, 3, 2.5) / 5
+    if c != 1 { bad = bad | 64 }
+    u64 d = call_ptr(pf, 9.5) + 1
+    if d != 10 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+printf 'fn main() {\n    u32 p = 0\n    u32 r = call_ptr_f64(p)\n    store32(0x3FFB0000, r)\n}\n' > "$CPW_D/xt.kr"
+cpw_q=arm; CPW_ARM="$(qemu_bin $cpw_q || true)"; cpw_q=i386; CPW_I386="$(qemu_bin $cpw_q || true)"   # a variable argument: not a tool the README gate waits for (rc_tools)
+# cpw_leg NAME ARCH RUNNER SRC FLAGS...: build, run, append " [NAME: why]" to CPW_WHY unless it exits 0.
+cpw_leg() {
+    local n=$1 a=$2 r=$3 s=$4 rc t0; shift 4
+    rm -f "$CPW_D/b"
+    if ! krc_raw --arch=$a "$@" "$CPW_D/$s.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1 || [ ! -s "$CPW_D/b" ]; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    chmod +x "$CPW_D/b"; t0=$SECONDS; timeout -k 5 "$RUN_TEST_TIMEOUT" $r "$CPW_D/b" > /dev/null 2>&1; rc=$?
+    if rb_timed_out "$rc" "$t0"; then CPW_WHY="$CPW_WHY [$n: TIMEOUT]"
+    elif [ "$rc" != 0 ]; then CPW_WHY="$CPW_WHY [$n: bitmask $rc]"; fi
+}
+cpw_row() {   # ROW TEXT: PASS or FAIL on CPW_WHY
+    if [ -z "$CPW_WHY" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($2)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$CPW_WHY"; fi
+}
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+if [ -z "$CPW_ARM" ] || [ -z "$ARCH_QEMU_RV32" ] || { [ -z "$CPW_I386" ] && [ "$(uname -m)" != x86_64 ]; }; then
+    skip_row call_ptr_f64_32bit "needs qemu-arm, qemu-riscv32 and qemu-i386 (or an x86_64 host)"
+else
+    for cpw_a in arm32 x86 riscv32; do
+        case $cpw_a in arm32) cpw_r=$CPW_ARM ;; x86) cpw_r=$CPW_I386 ;; riscv32) cpw_r="$ARCH_QEMU_RV32 -R 0x20000000" ;; esac
+        cpw_leg "$cpw_a IR" $cpw_a "$cpw_r" f64; cp "$CPW_D/b" "$CPW_D/b.ir" 2> /dev/null
+        cpw_leg "$cpw_a --legacy" $cpw_a "$cpw_r" f64 --legacy
+        cmp -s "$CPW_D/b" "$CPW_D/b.ir" || CPW_WHY="$CPW_WHY [$cpw_a: --legacy is not the IR compile]"
+    done
+    cpw_row call_ptr_f64_32bit "arm32, x86, riscv32 x IR and --legacy: bare result in * > and as an argument, mixed and 10 args, a loop"
+fi
+CPW_W=$(wine_path)
+[ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ] || wine_prefix_new CPW > /dev/null   # the group's Wine prefix (#535), outside any row timeout
+# cpw_pe NAME SRC FLAGS...: the x86_64 PE under Wine (or the native harness KR_WINE names)
+cpw_pe() {
+    local n=$1 s=$2 rc; shift 2
+    rm -f "$CPW_D/b.exe"
+    if ! krc_raw --arch=x86_64 --target=windows "$@" "$CPW_D/$s.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    WINEPREFIX="$(wine_prefix_cur CPW)" WINEDEBUG=-all timeout 60 "$CPW_W" "$CPW_D/b.exe" > /dev/null 2>&1; rc=$?
+    [ "$rc" = 0 ] || CPW_WHY="$CPW_WHY [$n: bitmask $rc]"
+}
+# SRC:LINUX_ROW:WINDOWS_ROW -- the Windows legs are their own row, so the
+# native Windows run (tests/windows/native_corpus.lst) carries them.
+for cpw_s in f64:call_ptr_f64_legacy:call_ptr_f64_legacy_windows_wine k673:call_ptr_legacy_float_arg_int_result:call_ptr_legacy_float_arg_int_result_windows_wine; do
+    cpw_src=${cpw_s%%:*}; cpw_n=${cpw_s#*:}; cpw_wn=${cpw_n#*:}; cpw_n=${cpw_n%%:*}
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if ! arch_runner x86_64 || ! arch_runner arm64; then skip_row "$cpw_n" "$ARCH_NORUN"
+    else
+        for cpw_a in x86_64 arm64; do
+            arch_runner $cpw_a
+            cpw_leg "$cpw_a IR" $cpw_a "$ARCH_RUNNER" $cpw_src
+            cpw_leg "$cpw_a --legacy" $cpw_a "$ARCH_RUNNER" $cpw_src --legacy
+        done
+        krc_raw --arch=arm64 --target=windows --legacy "$CPW_D/$cpw_src.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1 || CPW_WHY="$CPW_WHY [win-arm64 --legacy: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"
+        cpw_row "$cpw_n" "x86_64 and arm64 x IR and --legacy; win-arm64 --legacy builds"
+    fi
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if [ -z "$CPW_W" ]; then wine_na "$cpw_wn"; continue; fi
+    if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip "$cpw_wn"; continue; fi
+    cpw_pe "windows x86_64 IR" $cpw_src
+    cpw_pe "windows x86_64 --legacy" $cpw_src --legacy
+    cpw_row "$cpw_wn" "Windows x86_64 IR and --legacy"
+done
+wine_prefix_done CPW
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+for cpw_f in --freestanding "--freestanding --target=esp32" "--freestanding --legacy"; do
+    rm -f "$CPW_D/b"
+    # shellcheck disable=SC2086
+    if krc_raw --arch=xtensa $cpw_f "$CPW_D/xt.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1; then CPW_WHY="$CPW_WHY [$cpw_f: compiled]"
+    elif ! grep -q "xt.kr:3:.*call_ptr_f64.*xtensa" "$CPW_D/err"; then CPW_WHY="$CPW_WHY [$cpw_f: wrong refusal: $(head -1 "$CPW_D/err" | cut -c1-120)]"
+    elif [ -e "$CPW_D/b" ]; then CPW_WHY="$CPW_WHY [$cpw_f: refused but left an output file]"; fi
+done
+cpw_row call_ptr_f64_xtensa_refused "--freestanding, --target=esp32 and --freestanding --legacy refuse it at xt.kr:3"
+rm -rf "$CPW_D"
 
 echo ""
 echo "--- float literal return kinds ---"
@@ -41467,6 +42500,54 @@ else
 fi
 rm -rf "$A64A_D"
 
+# asm_strict_guard (#639): --asm-strict checks an asm string only in the slices that keep it. A string inside
+# the arm of a literal get_arch_id() / get_target_os() test (`==` / `!=`, else arms, else-if chains, nested
+# tests: const_os_cond's rule, the one the IR backend prunes by) is checked in the first wanted slice, in fat
+# order, where that arm is live, and the slice note names that slice; a string dead in every wanted slice is
+# not checked. Not guards, so still checked everywhere: a value through a variable, a test of a
+# @builtin_override'd get_arch_id, unguarded asm. Fixtures in tests/fixtures/asm_strict_guard/. IR only
+# (--legacy / --emit=obj legs: S2e part B). Built with krc_raw: $KRC carries --arch=x86_64, which turns the
+# default fat build into a single x86_64 one and is refused beside --targets=.
+TOTAL=$((TOTAL + 1))
+ASG_D="$SUITE_TMP/krc_asg_$$"; mkdir -p "$ASG_D"; ASG_F="$DIR/fixtures/asm_strict_guard"; ASG_WHY=""
+asg_builds() {   # FIXTURE ARGS...: --asm-strict ARGS FIXTURE must build
+    local f="$1"; shift
+    rm -f "$ASG_D/o"
+    krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1 \
+        || ASG_WHY="$ASG_WHY [$f $*: refused: $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+}
+asg_refused() {   # FIXTURE TEXT SLICE ARGS...: refused, the error naming TEXT and (SLICE non-empty) the slice note SLICE
+    local f="$1" text="$2" sl="$3"; shift 3
+    rm -f "$ASG_D/o"
+    if krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1; then
+        ASG_WHY="$ASG_WHY [$f $*: built; want '$text' refused]"; return
+    fi
+    grep -qF "$text" "$ASG_D/err" || ASG_WHY="$ASG_WHY [$f $*: no '$text': $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+    if [ -n "$sl" ]; then
+        grep -qF "note: the error above is in the $sl slice" "$ASG_D/err" \
+            || ASG_WHY="$ASG_WHY [$f $*: not labelled $sl: $(grep -m1 '^note' "$ASG_D/err" | cut -c1-80)]"
+    fi
+}
+asg_builds thr                                                                   # std's per-arch arms, every slice
+asg_builds d
+asg_refused id3 "unrecognized asm instruction 'bogus_op rax'" win-x64 --targets=linux-x64,win-x64
+asg_builds id3 --targets=linux-x64
+asg_refused os2 "unrecognized asm instruction 'push rbp'" win-arm64 --targets=linux-arm64,win-arm64
+asg_builds os2 --targets=linux-arm64,mac-arm64
+asg_refused var "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_refused unguarded "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_builds else
+asg_builds nested
+asg_builds nested --targets=win-x64
+asg_refused nested_bad "unrecognized asm instruction 'bogus_op x0'" win-arm64
+asg_builds ne --targets=linux-x64,linux-arm64
+asg_refused ne "unrecognized asm instruction 'push rbp'" android-arm64 --targets=linux-arm64,android-arm64
+asg_refused override "unrecognized asm instruction 'mrs x0, tpidr_el0'" "" --arch=x86_64
+asg_builds override_none --arch=x86_64
+if [ -z "$ASG_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_strict_guard: PASS (16 legs: guarded strings checked only where live, labelled by that slice; non-guards checked everywhere)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_strict_guard ($ASG_WHY )"; fi
+rm -rf "$ASG_D"
+
 # --- arm64 inline-asm I/O constraints ----------------------------------------
 #
 # ANCHOR A64CON. arch 1 resolved constraint register names through x86_reg_code,
@@ -44125,12 +45206,15 @@ peu_missing() { local t m=""; for t in "$@"; do command -v "$t" > /dev/null 2>&1
 # an image WITHOUT tables still does not exit with the fault status under it
 # (0 or 1 depending on the host's Wine; never 5), row
 # wine_crash_override_does_not_mask pins both.
+# T10_IN=<file>, when set, is the program's stdin, opened afresh on every try
+# (a retry must not see the bytes a failed try already read); unset, stdin is
+# the suite's own, as before.
 T10_RETRY53=0
 t10_wine() {
     local o="$1" e="$2" t rc r53=0; shift 2
     T10_RETRY53=0
     for t in 1 2 3; do
-        (cd "$T10_D" && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
+        (cd "$T10_D" && { [ -z "${T10_IN:-}" ] || exec < "$T10_IN"; } && WINEPREFIX="$(wine_prefix_cur T10)" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$T10_WINE" "$@" > "$o" 2> "$e"); rc=$?
         [ "$rc" = "1" ] && grep -aq 'ShellExecuteEx failed' "$o" "$e" && continue
         if [ "$rc" = "53" ] && [ ! -s "$o" ] && [ "$r53" = "0" ]; then
             r53=1; T10_RETRY53=1; cp "$e" "$e.53" 2>/dev/null
@@ -44449,6 +45533,294 @@ t10_row net_loopback_x86_64 x86_64 net_loopback "OK" 0
 t10_row net_loopback_arm64 arm64 net_loopback "OK" 0
 t10_row time_monotonic_and_sleep_x86_64 x86_64 time_basic "OK" 0
 t10_row time_monotonic_and_sleep_arm64 arm64 time_basic "OK" 0
+
+# --- #619 #641 #642: std/time.kr's sleep on every Linux target -------------
+# The sleep loop: each pass sleeps what is left by the clock and stops when
+# the time has passed, when the clock reads 0 or goes backwards, or when the
+# OS has no sleep call that works (std/time.kr's header). Before the fix
+# arm32, x86 and Android arm32 passed x86_64's nanosleep number, 35, which is
+# another call there: the sleep returned at once (time_basic.kr exits 2), and
+# an interrupted sleep was not resumed.
+TSL_D=$SUITE_TMP/time_sleep_$$; rm -rf $TSL_D; mkdir -p $TSL_D
+TSL_KRC="$DIR/../build/krc2"
+# TSL_IA32=1 when this kernel runs an --arch=x86 binary itself (the strace
+# rows need that: strace of qemu-i386 sees qemu's calls, not the program's).
+TSL_IA32=""
+if [ "$(uname -m)" = x86_64 ]; then
+    printf 'fn main() {\n    exit(42)\n}\n' > $TSL_D/ia32.kr
+    if $TSL_KRC --arch=x86 $TSL_D/ia32.kr -o $TSL_D/ia32 > /dev/null 2>&1 && chmod +x $TSL_D/ia32; then
+        timeout 10 $TSL_D/ia32 > /dev/null 2>&1; [ $? = 42 ] && TSL_IA32=1
+    fi
+fi
+# tsl_runner A: TSL_R = the prefix that runs an --arch=A Linux binary here
+# (empty: natively); returns 1 with TSL_NO naming what is missing.
+tsl_runner() {
+    TSL_R=""; TSL_NO=""
+    case $1 in
+        x86_64|arm64) arch_runner $1 || { TSL_NO="$ARCH_NORUN"; return 1; }; TSL_R="$ARCH_RUNNER" ;;
+        arm32) TSL_R=$(qemu_bin arm) || { TSL_NO="no qemu-arm"; return 1; } ;;
+        riscv32) [ -n "$ARCH_QEMU_RV32" ] || { TSL_NO="no qemu-riscv32"; return 1; }; TSL_R="$ARCH_QEMU_RV32 -R 0x20000000" ;;
+        x86) [ -n "$TSL_IA32" ] && return 0
+             TSL_R=$(qemu_bin i386) || { TSL_NO="no ia32 exec and no qemu-i386"; return 1; } ;;
+    esac
+    return 0
+}
+# tsl_build A FIXTURE [--legacy]: $TSL_D/FIXTURE-A[--legacy]
+tsl_build() {
+    local o="$TSL_D/$2-$1$3"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $TSL_KRC --arch=$1 $3 "$T10_FX/$2.kr" -o "$o" > "$o.log" 2>&1 && chmod +x "$o"
+}
+tsl_berr() { grep -m1 -i error "$TSL_D/$2-$1$3.log" | cut -c1-140; }
+# tsl_ms CMD...: runs CMD (stdout to $TSL_D/out, stderr dropped); TSL_RC its
+# status, TSL_MS the wall-clock milliseconds it took.
+tsl_ms() {
+    local t0 t1; t0=$(date +%s%N)
+    "$@" > $TSL_D/out 2> /dev/null; TSL_RC=$?
+    t1=$(date +%s%N); TSL_MS=$(( (t1 - t0) / 1000000 ))
+}
+
+# The 5 s rows run in the background while the rest of this block runs.
+# time_sleep_5s.kr sleeps 5000 ms: at least 5 s by the wall clock and by
+# time_ns, under 30 s; red on the old time.kr (35 is no sleep on arm32/x86).
+TSL_PIDS=""
+for TSL_A in x86 arm32; do
+    TSL_ROW=time_sleep_5s_$TSL_A
+    if ! tsl_runner $TSL_A; then echo "skip|$TSL_NO" > $TSL_D/5s-$TSL_A.st; continue; fi   # tripwire: not a skip (a status file; the collect loop below reports it through skip_row)
+    if [ $TSL_A = x86 ] && [ -z "$TSL_IA32" ]; then echo "skip|no ia32 exec (the row needs the x86 binary run natively)" > $TSL_D/5s-$TSL_A.st; continue; fi   # tripwire: not a skip (status file, reported through skip_row below)
+    if ! tsl_build $TSL_A time_sleep_5s; then echo "bad|build: $(tsl_berr $TSL_A time_sleep_5s)" > $TSL_D/5s-$TSL_A.st; continue; fi
+    ( t0=$(date +%s%N); timeout -k 5 40 $TSL_R $TSL_D/time_sleep_5s-$TSL_A > $TSL_D/5s-$TSL_A.out 2> /dev/null; rc=$?
+      t1=$(date +%s%N); echo "run|$rc|$(( (t1 - t0) / 1000000 ))|$(head -1 $TSL_D/5s-$TSL_A.out)" > $TSL_D/5s-$TSL_A.st ) &
+    TSL_PIDS="$TSL_PIDS $!"
+done
+
+# time_basic.kr (monotonic time_now; a 20 ms sleep lasts 20 ms) on the 32-bit
+# targets; red on the old time.kr (rc 2: the sleep returned at once).
+for TSL_A in arm32 x86; do for TSL_BE in "" --legacy; do
+    TSL_ROW=time_monotonic_and_sleep_$TSL_A${TSL_BE:+_legacy}; TOTAL=$((TOTAL + 1))
+    tsl_runner $TSL_A || { skip_row $TSL_ROW "$TSL_NO"; continue; }
+    tsl_build $TSL_A time_basic $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr $TSL_A time_basic $TSL_BE))"; continue; }
+    tsl_ms timeout -k 5 60 $TSL_R $TSL_D/time_basic-$TSL_A$TSL_BE
+    if [ "$TSL_RC" = 0 ] && [ "$(cat $TSL_D/out)" = OK ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (OK, rc 0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (got '$(head -c 60 $TSL_D/out)' rc=$TSL_RC, want OK rc=0)"; fi
+done; done
+
+# time_sleep_next.kr: the loop's two decisions, called directly (9 + 10 cases,
+# one line each); red on the old time.kr (the helpers do not exist).
+TSL_NEXT="0 0 0 0 0 0 7 9223372036854775808 60 0 0 0 1 1 1 1 1 1 1 "
+for TSL_A in x86_64 arm64 arm32 x86 riscv32; do for TSL_BE in "" --legacy; do
+    TSL_ROW=time_sleep_next_$TSL_A${TSL_BE:+_legacy}; TOTAL=$((TOTAL + 1))
+    tsl_runner $TSL_A || { skip_row $TSL_ROW "$TSL_NO"; continue; }
+    tsl_build $TSL_A time_sleep_next $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr $TSL_A time_sleep_next $TSL_BE))"; continue; }
+    tsl_ms timeout -k 5 60 $TSL_R $TSL_D/time_sleep_next-$TSL_A$TSL_BE
+    TSL_GOT=$(tr '\n' ' ' < $TSL_D/out)
+    if [ "$TSL_RC" = 0 ] && [ "$TSL_GOT" = "$TSL_NEXT" ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (19 cases, rc 0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (got '$TSL_GOT' rc=$TSL_RC, want '$TSL_NEXT' rc=0)"; fi
+done; done
+
+# riscv32 (hosted) has no sleep call yet (#462: it passes x86_64's numbers,
+# and 35 is unlinkat there). A 200 ms sleep must make exactly one call, fail,
+# and return at once (< 1 s) rather than spin. When #462 lands this row flips.
+TSL_ROW=time_sleep_riscv32_returns_early; TOTAL=$((TOTAL + 1))
+if ! tsl_runner riscv32; then skip_row $TSL_ROW "$TSL_NO"
+elif ! tsl_build riscv32 time_sleep_200; then FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr riscv32 time_sleep_200))"
+else
+    TSL_T0=$(date +%s%N)
+    timeout -k 5 20 $TSL_R -strace $TSL_D/time_sleep_200-riscv32 > /dev/null 2> $TSL_D/rv.strace; TSL_RC=$?
+    TSL_MS=$(( ($(date +%s%N) - TSL_T0) / 1000000 ))
+    TSL_N=$(grep -c ' unlinkat(' $TSL_D/rv.strace)
+    if [ "$TSL_RC" = 0 ] && [ "$TSL_N" = 1 ] && [ $TSL_MS -lt 1000 ]; then PASS=$((PASS + 1)); echo "  $TSL_ROW: PASS (one unlinkat, rc 0, ${TSL_MS} ms)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (rc=$TSL_RC unlinkat calls=$TSL_N ${TSL_MS} ms; want rc 0, 1 call, < 1000 ms)"; fi
+fi
+
+# The strace rows: x86_64 host only (the x86 ones run the ia32 binary natively).
+# On an x86_64 host a missing strace or ia32 exec is a FAIL, not a skip.
+TSL_ST=""
+if [ "$(uname -m)" != x86_64 ]; then TSL_ST="skip|not an x86_64 host"
+elif ! command -v strace > /dev/null 2>&1; then TSL_ST="bad|no strace (the CI Linux job installs it)"
+fi
+# tsl_strace ROW ARCH FIXTURE STRACE-ARGS...: runs the fixture under strace
+# -f -o $TSL_D/st.log with the given arguments; TSL_RC, TSL_MS, $TSL_D/out.
+# Returns 1 (row reported) when it cannot run.
+tsl_strace() {
+    local row=$1 a=$2 f=$3; shift 3
+    TOTAL=$((TOTAL + 1))
+    case $TSL_ST in skip*) skip_row $row "${TSL_ST#skip|}"; return 1 ;; bad*) FAIL=$((FAIL + 1)); echo "FAIL: $row (${TSL_ST#bad|})"; return 1 ;; esac
+    if [ $a = x86 ] && [ -z "$TSL_IA32" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $row (this x86_64 kernel does not run --arch=x86 binaries: no ia32 exec)"; return 1; fi
+    if [ ! -x $TSL_D/$f-$a ] && ! tsl_build $a $f; then FAIL=$((FAIL + 1)); echo "FAIL: $row (build: $(tsl_berr $a $f))"; return 1; fi
+    rm -f $TSL_D/st.log
+    tsl_ms timeout -k 5 20 strace -f -o $TSL_D/st.log "$@" $TSL_D/$f-$a
+    return 0
+}
+tsl_n() { grep -cE "^([0-9]+ +)?$1\(" $TSL_D/st.log; }
+tsl_inj() { grep -c 'INJECTED' $TSL_D/st.log; }
+tsl_judge() { # ROW STATUS WHAT: callers pass the status saved right after the test
+    if [ "$2" = 0 ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($3)"; fi
+}
+
+# A clock that reads 0 (always, or from its second read on; @builtin_override
+# time_ns): the loop sleeps once and stops. Red evidence: with the start/now
+# == 0 checks removed the clock_zero rows spin (timeout 10); the clock_drop
+# rows stay green under every guard mutant (see the fixture's header).
+for TSL_F in time_sleep_clock_zero time_sleep_clock_drop; do for TSL_BE in "" --legacy; do
+    TSL_ROW=${TSL_F}_one_pass${TSL_BE:+_legacy}
+    TOTAL=$((TOTAL + 1))
+    case $TSL_ST in skip*) skip_row $TSL_ROW "${TSL_ST#skip|}"; continue ;; bad*) FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (${TSL_ST#bad|})"; continue ;; esac
+    tsl_build x86_64 $TSL_F $TSL_BE || { FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW (build: $(tsl_berr x86_64 $TSL_F $TSL_BE))"; continue; }
+    rm -f $TSL_D/st.log
+    tsl_ms timeout -k 2 10 strace -f -o $TSL_D/st.log -e trace=nanosleep,clock_nanosleep $TSL_D/$TSL_F-x86_64$TSL_BE
+    TSL_N=$(tsl_n nanosleep)
+    [ "$TSL_RC" = 0 ] && [ "$(cat $TSL_D/out)" = DONE ] && [ "$TSL_N" = 1 ]; TSL_OK=$?
+    tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC out='$(head -c 20 $TSL_D/out)' nanosleep calls=$TSL_N ${TSL_MS} ms; want rc 0, DONE, 1 call"
+done; done
+
+# #642: an interrupted sleep resumes for what is left; a sleep call that does
+# not exist (ENOSYS, or EPERM from a seccomp filter) falls back from
+# clock_nanosleep_time64 (407) to nanosleep (162) on x86/arm32; when neither
+# works, and on any other error, the sleep returns at once (one call each).
+# Each row needs strace's "(INJECTED)" in the log.
+if tsl_strace time_sleep_eintr_resumes_x86_64 x86_64 time_sleep_200 -e trace=nanosleep -e inject=nanosleep:error=EINTR:when=1; then
+    TSL_N=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 2 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+    tsl_judge time_sleep_eintr_resumes_x86_64 $TSL_OK "rc=$TSL_RC injected=$TSL_I nanosleep calls=$TSL_N slept=${TSL_O} ms; want 1 injected EINTR, 2 calls, >= 200 ms"
+fi
+if tsl_strace time_sleep_eintr_resumes_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=EINTR:when=1; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 2 ] && [ "$TSL_M" = 0 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+    tsl_judge time_sleep_eintr_resumes_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M slept=${TSL_O} ms; want 1 injected EINTR, 2 + 0 calls, >= 200 ms"
+fi
+for TSL_E in ENOSYS EPERM; do
+    TSL_ROW=time_sleep_$(tr 'A-Z' 'a-z' <<< $TSL_E)_falls_back_x86
+    if tsl_strace $TSL_ROW x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=$TSL_E; then
+        TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj); TSL_O=$(head -1 $TSL_D/out)
+        [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" -ge 1 ] && [ "${TSL_O:-0}" -ge 200 ] 2> /dev/null; TSL_OK=$?
+        tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M slept=${TSL_O} ms; want 1 injected $TSL_E, then nanosleep, >= 200 ms"
+    fi
+done
+if tsl_strace time_sleep_both_enosys_returns_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=nanosleep,clock_nanosleep_time64:error=ENOSYS; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 2 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" = 1 ] && [ $TSL_MS -lt 1000 ]; TSL_OK=$?
+    tsl_judge time_sleep_both_enosys_returns_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M ${TSL_MS} ms; want 2 injected, 1 + 1 calls, < 1000 ms"
+fi
+if tsl_strace time_sleep_einval_stops_x86 x86 time_sleep_200 -e trace=nanosleep,clock_nanosleep_time64 -e inject=clock_nanosleep_time64:error=EINVAL; then
+    TSL_N=$(tsl_n clock_nanosleep_time64); TSL_M=$(tsl_n nanosleep); TSL_I=$(tsl_inj)
+    [ "$TSL_RC" = 0 ] && [ "$TSL_I" = 1 ] && [ "$TSL_N" = 1 ] && [ "$TSL_M" = 0 ] && [ $TSL_MS -lt 1000 ]; TSL_OK=$?
+    tsl_judge time_sleep_einval_stops_x86 $TSL_OK "rc=$TSL_RC injected=$TSL_I clock_nanosleep_time64 calls=$TSL_N nanosleep calls=$TSL_M ${TSL_MS} ms; want 1 injected EINVAL, no nanosleep, < 1000 ms"
+fi
+
+# Collect the 5 s rows (their own jobs only: other blocks may have jobs running).
+for TSL_P in $TSL_PIDS; do wait $TSL_P; done
+for TSL_A in x86 arm32; do
+    TSL_ROW=time_sleep_5s_$TSL_A; TOTAL=$((TOTAL + 1))
+    IFS='|' read -r TSL_K TSL_RC TSL_MS TSL_O < $TSL_D/5s-$TSL_A.st
+    case $TSL_K in
+        skip) skip_row $TSL_ROW "$TSL_RC" ;;
+        bad) FAIL=$((FAIL + 1)); echo "FAIL: $TSL_ROW ($TSL_RC)" ;;
+        *) [ "$TSL_RC" = 0 ] && [ "$TSL_MS" -ge 5000 ] && [ "$TSL_MS" -lt 30000 ] && [ "${TSL_O:-0}" -ge 5000 ] 2> /dev/null; TSL_OK=$?
+           tsl_judge $TSL_ROW $TSL_OK "rc=$TSL_RC wall ${TSL_MS} ms, time_ns ${TSL_O} ms; want rc 0, both >= 5000, wall < 30000" ;;
+    esac
+done
+rm -rf $TSL_D
+
+# --- #637 #644 #645 #655: std/io.kr read_line / scan_int at end of input and on CR
+# io_read_line_eof.kr: the first stdin byte picks the calls (see the fixture),
+# the rest is the input. Red on 2.13.0: at end of input read_line filled the
+# buffer with the last byte (len 16, "ab" -> 6162626262...), scan_int after a
+# line read past it (x\n7 -> 2049638230412172401), a CR before LF was kept,
+# scan_int stopped at CR so the next call saw "\n" (7\r\n8\n -> 7, 0),
+# read_line(0xFFFFFFFFFFFFFFFF) asked alloc for 0 bytes (len 0, not 0). The
+# rule now (docs/STDLIB.md): read_line stops at LF or end of input and drops
+# ONE CR when it is the last byte stored before either; a line cut at max_len
+# keeps its CR (the cut is not an end); a bare CR is an ordinary byte.
+# IO637_CASES: "<input>|<Windows input>|<want, ';' per line>"; the Windows
+# input feeds CRLF where the Linux one has a bare LF.
+IO637_CASES=(
+    'Aab|Aab|len=2 hex=6162;'
+    'A|A|len=0 hex=;'
+    'Bx\n7|Bx\r\n7|len=1 hex=78;int=7;'
+    'C12\r\nab\r\n|C12\r\nab\r\n|int=12;len=2 hex=6162;'
+    'Aa\rb\n|Aa\rb\r\n|len=3 hex=610d62;'
+    'Aab\r|Aab\r|len=2 hex=6162;'
+    'D7\r\n8\n|D7\r\n8\r\n|int=7;int=8;'
+    'Eabcd\r\n|Eabcd\r\n|len=2 hex=6162;len=2 hex=6364;'
+    'Fab\r\n|Fab\r\n|len=3 hex=61620d;len=0 hex=;'
+    'G|G|null;'
+)
+# io637_check <row> <field 1|2> <cmd...>: runs every case through <cmd>, the
+# case's input (field 1 Linux, 2 Windows) on stdin as a file; one row for all.
+io637_check() {
+    local row="$1" fld="$2" c inp want got rc bad="" n=0; shift 2
+    for c in "${IO637_CASES[@]}"; do
+        IFS='|' read -r -a IO637_F <<< "$c"
+        inp="${IO637_F[$((fld - 1))]}"; want="${IO637_F[2]}"
+        printf "$inp" > "$T10_D/io637.in"
+        ("$@" < "$T10_D/io637.in" > "$T10_D/io637.out") 2> /dev/null; rc=$?   # (the shell's own fault notice too)
+        got=$(tr -d '\r' < "$T10_D/io637.out" | tr '\n' ';')
+        n=$((n + 1))
+        [ "$rc" = 0 ] && [ "$got" = "$want" ] || bad="$bad [$inp] got '$(printf '%s' "$got" | head -c 60)' rc=$rc, want '$want';"
+    done
+    if [ -z "$bad" ]; then t10_ok "$row" "$n cases"; else t10_bad "$row" "$bad"; fi
+}
+# io637_run32 <arch> <bin>: a 32-bit Linux binary, natively or under qemu-user
+io637_run32() {
+    case $1 in
+        arm32) timeout 60 $IO637_QA "$2" ;;
+        x86) timeout 60 $IO637_QI "$2" ;;
+        riscv32) timeout 60 $QEMU_RV32 -R 0x20000000 "$2" ;;
+    esac
+}
+IO637_QA=$(qemu_bin arm)
+IO637_QI=""; IO637_X86=1
+if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then IO637_QI=$(qemu_bin i386) || IO637_X86=0; fi
+for IO637_V in "x86_64 IR" "x86_64 --legacy" "arm64 IR" "arm64 --legacy" "arm32 IR" "x86 IR" "riscv32 IR"; do
+    set -- $IO637_V
+    IO637_A=$1; IO637_M=$2; IO637_FL=""; [ "$IO637_M" = IR ] || IO637_FL="$IO637_M"
+    [ "$IO637_A" = x86 ] && IO637_FL="--target=linux"
+    IO637_S=$IO637_A; [ "$IO637_M" = --legacy ] && IO637_S=${IO637_A}_legacy
+    IO637_NORUN=""
+    case $IO637_A in
+        x86_64|arm64) arch_runner $IO637_A || IO637_NORUN="$ARCH_NORUN" ;;
+        arm32) [ -n "$IO637_QA" ] || IO637_NORUN="no qemu-arm" ;;
+        x86) [ "$IO637_X86" = 1 ] || IO637_NORUN="no qemu-i386 on a non-x86_64 host" ;;
+        riscv32) [ -n "$QEMU_RV32" ] || IO637_NORUN="no qemu-riscv32" ;;
+    esac
+    for IO637_P in "io_read_line_eof_cr_$IO637_S io_read_line_eof" "io_read_line_alloc0_returns_0_$IO637_S io_read_line_alloc0"; do
+        set -- $IO637_P
+        TOTAL=$((TOTAL + 1))
+        if [ -n "$IO637_NORUN" ]; then t10_skip "$1" "$IO637_NORUN"; continue; fi
+        if ! $T10_KRC --arch=$IO637_A $IO637_FL "$T10_FX/$2.kr" -o "$T10_D/$2-$IO637_S" > "$T10_D/io637.log" 2>&1; then
+            t10_bad "$1" "build failed: $(grep -m1 'error' "$T10_D/io637.log" | cut -c1-140)"; continue
+        fi
+        chmod +x "$T10_D/$2-$IO637_S"
+        case $IO637_A in x86_64|arm64) IO637_C="timeout 60 $(t10_pfx $IO637_A)" ;; *) IO637_C="io637_run32 $IO637_A" ;; esac
+        if [ "$2" = io_read_line_eof ]; then
+            io637_check "$1" 1 $IO637_C "$T10_D/$2-$IO637_S"
+        else
+            # alloc returns 0 (@builtin_override): read_line returns 0, no fault (2.13.0: SIGSEGV)
+            printf 'ab\n' > "$T10_D/io637.in"
+            ($IO637_C "$T10_D/$2-$IO637_S" < "$T10_D/io637.in" > /dev/null) 2> /dev/null; IO637_RC=$?
+            if [ "$IO637_RC" = 0 ]; then t10_ok "$1" "rc=0"; else t10_bad "$1" "rc=$IO637_RC, want 0 (3: read_line returned non-0)"; fi
+        fi
+    done
+done
+# The same program as a Windows x86_64 executable under Wine, the line ends
+# fed as CRLF.
+if [ -z "$T10_WINE" ]; then
+    for T10_R in io_read_line_eof_cr_windows_wine io_read_line_alloc0_returns_0_windows_wine; do TOTAL=$((TOTAL + 1)); wine_na "$T10_R"; done
+else
+    # io637_wine <exe>: runs it on io637.in, its stdout on stdout (io637_check's shape)
+    io637_wine() { T10_IN="$T10_D/io637.in" t10_wine "$T10_D/win.out" "$T10_D/win.err" "$1"; local rc=$?; cat "$T10_D/win.out"; return $rc; }
+    TOTAL=$((TOTAL + 1))
+    if $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/io_read_line_eof.kr" -o "$T10_D/io637.exe" > "$T10_D/io637.log" 2>&1; then
+        io637_check io_read_line_eof_cr_windows_wine 2 io637_wine io637.exe
+    else t10_bad io_read_line_eof_cr_windows_wine "build: $(grep -m1 error "$T10_D/io637.log" | cut -c1-120)"; fi
+    TOTAL=$((TOTAL + 1))
+    if $T10_KRC --arch=x86_64 --target=windows --emit=pe "$T10_FX/io_read_line_alloc0.kr" -o "$T10_D/io637z.exe" > "$T10_D/io637.log" 2>&1; then
+        printf 'ab\r\n' > "$T10_D/io637.in"
+        T10_IN="$T10_D/io637.in" t10_wine "$T10_D/win.out" "$T10_D/win.err" io637z.exe; T10_RC=$?
+        if [ "$T10_RC" = 0 ]; then t10_ok io_read_line_alloc0_returns_0_windows_wine "rc=0$(t10_note)"; else t10_bad io_read_line_alloc0_returns_0_windows_wine "rc=$T10_RC, want 0 (2.13.0: 5, the fault); wine output tail: $(t10_errtail)"; fi
+    else t10_bad io_read_line_alloc0_returns_0_windows_wine "build: $(grep -m1 error "$T10_D/io637.log" | cut -c1-120)"; fi
+fi
 
 # --- Task 12, Windows and namespace rows (spec C5 per file) -----------------
 # Written FAILING before the rewrite (net.kr/time.kr/alloc.kr had no Windows
@@ -48468,6 +49840,69 @@ if pl_mut threads_win_self_no_tlsset_mutant_red_wine notls std/thread.kr '    if
     if [ "$PL_RC" = 4 ]; then t10_ok threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: status 4 (a worker's thr_self is not its handle)"
     else t10_bad threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: $(pl_why), want status 4"; fi
 fi
+# #615 rows: thr_self reads the TLS slot from the TEB (_kr_thr_win_tls_get), not through TlsGetValue, which sets the
+# last error to 0. lasterr: CloseHandle(0) fails with ERROR_INVALID_HANDLE (6; probed on Wine, and checked natively),
+# thr_self, GetLastError still 6. Its mutant puts the TlsGetValue call back (status 5). expansion: 64 TLS indices
+# taken first, so KR's index is >= 64 and thr_self reads TlsExpansionSlots (TEB +0x1780); the program exits 6 when
+# the index is < 64, so the row cannot pass on the TlsSlots path. Its mutants are the likely mistakes: no split at
+# 64 (TlsSlots read for every index), no `- 64`, and the expansion path answering the main TCB.
+pl_run threads_win_self_lasterr_wine w32_self_lasterr 42 'lasterr=6' 20 \
+    "CloseHandle(0) set the last error to 6; thr_self left it at 6"
+if pl_mut threads_win_self_lasterr_tlsget_mutant_red_wine tlsget std/thread.kr 'r = _kr_thr_win_tls_get(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' 'r = _kr_w32_TlsGetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' w32_self_lasterr 20; then
+    if [ "$PL_RC" = 5 ]; then t10_ok threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: status 5 (the last error became 0), which threads_win_self_lasterr_wine rejects"
+    else t10_bad threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: $(pl_why), want status 5"; fi
+fi
+# Status 42 is reached only after `expansion=ok`; the line required here is the index, so a run whose index is
+# below 64 (exit 6) or missing fails twice over.
+pl_run threads_win_self_expansion_wine w32_self_expansion 42 'idx=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})' 20 \
+    "64 TLS indices taken first: KR's index >= 64; thr_self = the main TCB in main and each worker's handle"
+# pl_exp_mut ROW NAME OLD NEW TEXT: an expansion mutant; any status but 42 is the red it must give.
+pl_exp_mut() {
+    if pl_mut "$1" "$2" std/thread.kr "$3" "$4" w32_self_expansion 20; then
+        if [ "$PL_RC" != 42 ]; then t10_ok "$1" "$5: $(pl_why), which threads_win_self_expansion_wine rejects"
+        else t10_bad "$1" "$5: still status 42 ($(pl_why))"; fi
+    fi
+}
+pl_exp_mut threads_win_self_expansion_nosplit_mutant_red_wine nosplit 'if idx < 64 { return load64(teb + 0x1480 + idx * 8) }' 'if idx < 2000 { return load64(teb + 0x1480 + idx * 8) }' "no split at 64: TlsSlots read for every index"
+pl_exp_mut threads_win_self_expansion_nominus64_mutant_red_wine nominus64 'return load64(e + (idx - 64) * 8)' 'return load64(e + idx * 8)' "the expansion slot read without - 64"
+pl_exp_mut threads_win_self_expansion_tcb_mutant_red_wine tcb 'return load64(e + (idx - 64) * 8)' 'return (_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0' "the expansion path answering the main TCB"
+# The TEB read's shape on both arches (#615; arm64 has no Windows runner, so this is its only coverage -- the
+# arm64 path is never executed). A PE image has no function symbols, so the whole .text is read: x64
+# `mov rax, gs:[0x30]` (65 48 8b 04 25 30 00 00 00) and the 0x1480 / 0x1780 offsets; arm64 `mov x0, x18`
+# (aa1203e0) and #0x1480 / #0x1780; and on both, no call through TlsGetValue's IAT slot (thr_self was its only
+# caller), decoded by tests/helpers/win_iat_call_count.py.
+TOTAL=$((TOTAL + 1))
+TEB_WHY=""; TEB_NOTE=""
+if ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row threads_teb_read_disasm_615 "llvm-objdump not installed (the row disassembles both arches' .text)"
+else
+for _ta in x86_64 arm64; do
+    rm -f "$PL_D/teb_$_ta.exe"
+    if ! krc_raw --arch=$_ta --target=windows --emit=pe "$DIR/threads/w32_self.kr" -o "$PL_D/teb_$_ta.exe" > "$PL_D/err" 2>&1; then
+        TEB_WHY="$TEB_WHY $_ta: build failed ($(pl_berr));"; continue
+    fi
+    _td="$(llvm-objdump -d "$PL_D/teb_$_ta.exe" 2>/dev/null)"
+    if [ $_ta = x86_64 ]; then
+        printf '%s\n' "$_td" | grep -q '65 48 8b 04 25 30 00 00 00' || TEB_WHY="$TEB_WHY x86_64: no mov rax, gs:[0x30];"
+        # an immediate or a displacement only: `<.text+0x1480>` jump labels must not count
+        printf '%s\n' "$_td" | grep -qE '\$0x1480\b|[[:space:],]0x1480\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1480 operand;"
+        printf '%s\n' "$_td" | grep -qE '\$0x1780\b|[[:space:],]0x1780\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1780 operand;"
+    else
+        printf '%s\n' "$_td" | grep -q 'aa1203e0' || TEB_WHY="$TEB_WHY arm64: no mov x0, x18 (aa1203e0);"
+        printf '%s\n' "$_td" | grep -q '#0x1480' || TEB_WHY="$TEB_WHY arm64: no #0x1480;"
+        printf '%s\n' "$_td" | grep -q '#0x1780' || TEB_WHY="$TEB_WHY arm64: no #0x1780;"
+    fi
+    _tc="$(python3 -B -I "$DIR/helpers/win_iat_call_count.py" --arch $_ta "$PL_D/teb_$_ta.exe" TlsGetValue 2>&1)"
+    case "$_tc" in
+        "imported=0 calls=0") TEB_NOTE="$TEB_NOTE $_ta: TlsGetValue not imported;" ;;
+        "imported=1 calls=0") ;;
+        *) TEB_WHY="$TEB_WHY $_ta: TlsGetValue still called ($_tc);" ;;
+    esac
+    rm -f "$PL_D/teb_$_ta.exe"
+done
+if [ -z "$TEB_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_teb_read_disasm_615: PASS (x64 gs:[0x30], arm64 x18, +0x1480/+0x1780, no TlsGetValue call;${TEB_NOTE:- TlsGetValue imported but uncalled})"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_teb_read_disasm_615 ($TEB_WHY )"; fi
+fi
 # Rows 17-18: no TLS index (all taken first) -> provider W stays off, every answer is today's no-provider one, and
 # the encoded index reads 0 (a declared guard: green before provider W too). Its proof: thr_init storing the raw
 # TlsAlloc result (0xFFFFFFFF, not 0) turns the provider on, and thr_spawn starts a thread.
@@ -48752,7 +50187,7 @@ done
 PL_ALLOW="thr_init thr_spawn thr_join thr_exit thr_yield thr_self thr_cpu_count thr_park thr_wake _kr_thr_alloc _kr_thr_dealloc _kr_thr_now
 thr_set_affinity thr_get_affinity thr_current_cpu thr_spawn_on thr_affinity_status thread_pool_init _kr_thr_win_lasterr _kr_thr_win_glpi
 _kr_thr_win_alloc _kr_thr_win_free _kr_thr_topo_init _kr_thr_win_set_affinity _kr_thr_win_get_affinity _kr_thr_win_current_cpu
-_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target
+_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target _kr_thr_win_tls_get
 _kr_fib_start fib_create _kr_fib_go fib_free _kr_fib_win_start _kr_thr_cpuid thr_core_count thr_core_mask thr_core_type thr_hybrid"
 pl_shape_row() {   # STD-DIR -> PL_AW (a), PL_BW (b): empty when they hold
     python3 -I - "$1" "$PL_ALLOW" <<'PLPY'
@@ -49012,15 +50447,18 @@ for ME_V in "x86_64 ir" "x86_64 legacy" "arm64 ir" "arm64 legacy" "x86_64 obj" "
     read -r ME_A ME_B <<< "$ME_V"; ME_W=""; ME_S=""
     ME_F=--emit=macho; [ $ME_B = legacy ] && ME_F="--legacy --emit=macho"; [ $ME_B = obj ] && ME_F="--target=macos -c"
     if [ -z "$ME_NA" ]; then
-        for ME_P in "calls 31" "traps 5 --debug"; do
-            read -r ME_P ME_N ME_D2 <<< "$ME_P"
+        # calls.kr's time_ns also makes a Mach trap (#621: trap 89), which must
+        # stay raw: mach >= 1 there, mach_fixed = 0 everywhere.
+        for ME_P in "calls 31 1" "traps 5 0 --debug"; do
+            read -r ME_P ME_N ME_M ME_D2 <<< "$ME_P"
             me_scan $ME_P --arch=$ME_A $ME_F $ME_D2
-            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" -ge $ME_N ]; then
-                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}"
-            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N;"; fi
+            if [[ "$ME_O" =~ ^traps=([0-9]+)\ fixed=([0-9]+)\ mach=([0-9]+)\ mach_fixed=0\  ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] \
+                && [ "${BASH_REMATCH[1]}" -ge $ME_N ] && [ "${BASH_REMATCH[3]}" -ge $ME_M ]; then
+                ME_S="$ME_S $ME_P ${BASH_REMATCH[2]}+${BASH_REMATCH[3]} raw Mach"
+            else ME_W="$ME_W $ME_P: $ME_O, want fixed = traps >= $ME_N, mach >= $ME_M, mach_fixed=0;"; fi
         done
     fi
-    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every trap is followed by its fixup:$ME_S"
+    me_row macos_errno_fixup_${ME_A}_$ME_B "$ME_W" "every BSD trap is followed by its fixup, no Mach trap is:$ME_S"
 done
 
 # alloc tests the carry itself. The fixup comes first and must leave it alone:
@@ -49099,16 +50537,18 @@ for ME_V in "arm64 ir" "arm64 legacy" "x86_64 ir" "x86_64 legacy"; do
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
 
-# --- #618: macOS time_ns passes gettimeofday's THIRD argument -----------------
-# Darwin's gettimeofday is (tp, tzp, uint64_t *mach_absolute_time) and XNU writes
-# the third pointer when it is non-NULL; time_ns left rdx / x2 holding whatever
-# the previous call put there (iDroid faulted at 0xb; real XNU wrote 8 bytes into
-# it). tests/helpers/macho_time_ns.py decodes the emitted sequence (its header
-# defines every field). gtod.kr has exactly 3 time_ns() calls and one write right
-# before the first, in the same basic block. Real macOS: run_macos.sh (mac_time_ns_*).
+# --- #618 / #621: macOS time_ns -------------------------------------------------
+# time_ns on macOS is monotonic (#621): gettimeofday(NULL, NULL, &mabs) -- XNU
+# writes mach_absolute_time through the third pointer (#618: it used to get
+# whatever the previous call left in rdx / x2) -- then the timebase from Mach trap
+# 89, scaled by a shared helper. tests/helpers/macho_time_ns.py decodes the
+# emitted sequence (its header defines every field and mutant). gtod.kr has
+# exactly 5 time_ns() calls (3 in every build, 2 more in its macOS-only arm) and
+# one write right before the first, in the same basic block. Real macOS:
+# run_macos.sh (mac_time_ns_*).
 TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
 TN_H="$DIR/helpers/macho_time_ns.py"
-TN_GOOD="gtod=3 gtod_raw=0 arg3_zero=3 arg3_unwritten=0 tv_zeroed=3 usec32=3 masked=3 sentinel_arg3=1"
+TN_GOOD="time_ns=5 gtod_raw=0 args=5 arg3_slot=5 slot_zeroed=5 mask_gtod=5 tb_arg=5 nofix89=5 mask_trap=5 tb_loads=5 mask_denom=5 unsigned=5 remainder=5 sentinel_arg3=1"
 tn_build() {   # tn_build OUT FLAGS... -> TN_E: why it did not build ("" when it did)
     local o=$1 e; shift
     rm -f "$o"
@@ -49131,8 +50571,8 @@ for TN_A in x86_64 arm64; do for TN_B in ir legacy obj; do
     TN_W=""; TN_O=""
     if [ -z "$TN_NA" ]; then
         TN_F=--emit=macho; [ $TN_B = legacy ] && TN_F="--legacy --emit=macho"; [ $TN_B = obj ] && TN_F="--target=macos -c"
-        tn_build $TN_D/i --arch=$TN_A $TN_F
-        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
+        tn_build $TN_D/i_${TN_A}_$TN_B --arch=$TN_A $TN_F
+        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i_${TN_A}_$TN_B); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
     fi
     tn_row macos_time_ns_${TN_A}_$TN_B "$TN_W" "$TN_O"
 done; done
@@ -49149,7 +50589,7 @@ if [ -z "$TN_NA" ]; then
             TN_O=$(tn_scan $TN_D/sl/$TN_P)
             case "$TN_P $TN_O" in "mac-x64 $TN_GOOD"|"mac-arm64 $TN_GOOD") TN_S="$TN_S $TN_P" ;;
                 mac-*) TN_W="$TN_W $TN_P: $TN_O;" ;;
-                *" gtod=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
+                *" time_ns=0 gtod_raw=0 "*) TN_S="$TN_S $TN_P" ;;
                 *) TN_W="$TN_W $TN_P: $TN_O;" ;; esac
         done
     fi
@@ -49163,48 +50603,150 @@ if [ -z "$TN_NA" ]; then
         tn_build $TN_D/c --arch=$TN_A --target=$TN_T $TN_B
         if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_E;"; continue; fi
         TN_O=$(tn_scan $TN_D/c)
-        case "$TN_O" in "gtod=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
+        case "$TN_O" in "time_ns=0 gtod_raw=0 "*) TN_C=$((TN_C + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
     done; done; done
 fi
 tn_row linux_no_time_ns_gtod "$TN_W" "$TN_C Linux and Android images: no gettimeofday trap"
 
-# Mutants: each in-place patch must turn exactly its own field red. arg3 also
-# leaves arg 3 unwritten in the window (arg3_unwritten = 3): that IS the old
-# behaviour. x86_64 has no same-length 64-bit tv_usec load: --mutate usec must
-# refuse (exit 2); the helper's --selftest carries that mutant as a buffer.
+# The hidden builtin __kr_darwin_ticks_to_ns (--test-darwin-ticks-to-ns, refused
+# without KRC_TEST__DARWIN_TICKS=1) emits the same helper every macOS time_ns
+# site ends in. tests/fixtures/darwin_ticks_to_ns.kr runs it on Linux, natively
+# or under qemu, on the IR and the legacy backend, and every printed line must
+# equal floor(ticks * numer / denom) mod 2^64 by Python's exact integers (35
+# table cases, then the spilled case + 1 + ... + 13).
+TK_F="$DIR/fixtures/darwin_ticks_to_ns.kr"
+tk_build() {   # tk_build OUT FLAGS... -> TN_E
+    local o=$1 e; shift
+    rm -f "$o"
+    e=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns "$@" "$TK_F" -o "$o" 2>&1)
+    if [ -s "$o" ]; then TN_E=""; else TN_E="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; fi
+}
+TK_WANT=""
+command -v python3 > /dev/null 2>&1 && TK_WANT=$(python3 -I -c '
+M = [0, 1, 2, 3, 2**40, 2**63 - 1, 2**64 - 1]
+ND = [(1, 1), (125, 3), (3, 125), (0xFFFFFFFF, 1), (1, 0xFFFFFFFF)]
+for m in M:
+    for n, d in ND:
+        print((m * n // d) % 2**64)
+print(((2**64 - 1) * 125 // 3 + sum(range(1, 14))) % 2**64)')
+for TN_A in x86_64 arm64; do for TN_B in ir legacy; do
+    TK_R=macos_ticks_to_ns_${TN_A}_$TN_B; TOTAL=$((TOTAL + 1))
+    [ -n "$TK_WANT" ] || { skip_row $TK_R "needs python3"; continue; }
+    or_runner $TN_A $TK_R || continue
+    TK_L=""; [ $TN_B = legacy ] && TK_L=--legacy
+    tk_build $TN_D/tk_${TN_A}_$TN_B --arch=$TN_A $TK_L
+    if [ -n "$TN_E" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $TK_R ($TN_E)"; continue; fi
+    TK_O=$(timeout -k 2 20 $OR_R $TN_D/tk_${TN_A}_$TN_B < /dev/null 2> /dev/null); TK_RC=$?
+    TK_N=$(diff <(printf '%s\n' "$TK_WANT") <(printf '%s\n' "$TK_O") | grep -c '^>')
+    if [ $TK_RC = 0 ] && [ "$TK_O" = "$TK_WANT" ]; then PASS=$((PASS + 1)); echo "  $TK_R: PASS (36 lines equal to the 128-bit reference)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TK_R (status $TK_RC, $TK_N of 36 lines differ; first: $(diff <(printf '%s\n' "$TK_WANT") <(printf '%s\n' "$TK_O") | grep -m2 '^[<>]' | tr '\n' ' '))"; fi
+done; done
+
+# R3: in spilled() the ticks and the packed numer/denom reach the builtin from
+# spill slots, each reloaded straight into its input register (x86 rax, r8;
+# arm64 x9, x11) right before the split into ecx/r8d (w10/w11). --emit=asm of
+# the IR build shows it; the run above proves the value.
+for TN_A in x86_64 arm64; do
+    TK_R=macos_ticks_to_ns_spilled_$TN_A; TK_W=""
+    rm -f $TN_D/tk.s
+    KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns --arch=$TN_A --emit=asm "$TK_F" -o $TN_D/tk.s > /dev/null 2>&1
+    if [ ! -s $TN_D/tk.s ]; then TK_W="--emit=asm wrote nothing"
+    else
+        if [ $TN_A = x86_64 ]; then TK_P='44 89 c1 *$'; TK_1='mov rax, \[rsp+'; TK_2='mov r8, \[rsp+'
+        else TK_P='2a0b03ea'; TK_1='ldr x9, \[sp, #'; TK_2='ldr x11, \[sp, #'; fi
+        TK_X=$(awk '/^spilled:/{p=1} /^main:/{p=0} p' $TN_D/tk.s | grep -B2 -m1 "$TK_P" | head -2)
+        { grep -q "$TK_1" <<< "$(head -1 <<< "$TK_X")" && grep -q "$TK_2" <<< "$(sed -n 2p <<< "$TK_X")"; } \
+            || TK_W="the two instructions before the split are not the two reloads: $(tr '\n' '|' <<< "$TK_X" | tr -s ' ')"
+    fi
+    tn_row $TK_R "$TK_W" "both operands reloaded from spill slots into their input registers"
+done
+
+# The helper exists for x86_64 and arm64 only: elsewhere the builtin is a
+# located refusal (never a silent 0), exit 1 and no output. The env gate and
+# the flag: without KRC_TEST__DARWIN_TICKS=1 the flag is refused; without the
+# flag the name is an ordinary, undefined function; --help does not list it.
+TK_W=""; TK_X=""
+printf 'fn main() {\n    uint64 r = __kr_darwin_ticks_to_ns(1, 2, 3)\n    store64(0x1000, r)\n}\n' > $TN_D/tk_min.kr
+for TK_V in "arm32|$TK_F" "x86|$TK_F" "riscv32|$TK_F" "xtensa --freestanding|$TN_D/tk_min.kr"; do
+    IFS='|' read -r TK_A TK_S <<< "$TK_V"
+    rm -f $TN_D/tk.bin
+    TK_O=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns --arch=$TK_A "$TK_S" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+    TK_N=${TK_A%% *}
+    if [ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && grep -q "^[^ ]*:[0-9]*:[0-9]*: error: \`__kr_darwin_ticks_to_ns\` is not available on $TK_N " <<< "$TK_O"; then TK_X="$TK_X $TK_N"
+    else TK_W="$TK_W $TK_N: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-120);"; fi
+done
+tn_row macos_ticks_to_ns_refused_32bit "$TK_W" "located refusal, exit 1, no output on:$TK_X"
+TK_W=""
+for TK_E in "env -u KRC_TEST__DARWIN_TICKS" "env KRC_TEST__DARWIN_TICKS=2"; do
+    rm -f $TN_D/tk.bin
+    TK_O=$($TK_E timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --test-darwin-ticks-to-ns "$TK_F" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+    [ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && [ "$TK_O" = "krc: --test-darwin-ticks-to-ns is a test flag and needs KRC_TEST__DARWIN_TICKS=1" ] \
+        || TK_W="$TK_W [$TK_E]: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-100);"
+done
+rm -f $TN_D/tk.bin
+TK_O=$(KRC_TEST__DARWIN_TICKS=1 timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC "$TK_F" -o $TN_D/tk.bin 2>&1); TK_RC=$?
+[ $TK_RC = 1 ] && [ ! -e $TN_D/tk.bin ] && grep -q "error: undefined function '__kr_darwin_ticks_to_ns'" <<< "$TK_O" \
+    || TK_W="$TK_W [no flag]: status $TK_RC, $(head -1 <<< "$TK_O" | cut -c1-100);"
+$KRC_RAW_CC --help 2>&1 | grep -qi 'darwin-ticks\|ticks_to_ns' && TK_W="$TK_W --help names it;"
+tn_row macos_ticks_to_ns_env_gate "$TK_W" "the flag needs KRC_TEST__DARWIN_TICKS=1; without it the name is undefined; not in --help"
+
+# The byte link: the helper bytes the fixture runs are the bytes at every
+# macOS time_ns site (fixture IR and --legacy builds x the IR, --legacy and -c
+# images above).
 for TN_A in x86_64 arm64; do
     TN_W=""; TN_N=0
     if [ -z "$TN_NA" ]; then
-        for TN_B in "" --legacy; do
-            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
-            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
-            for TN_K in arg3 tv usec mask; do
-                rm -f $TN_D/m1
-                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
-                if [ $TN_A = x86_64 ] && [ $TN_K = usec ]; then
-                    [ $TN_RC = 2 ] && [ ! -e $TN_D/m1 ] || TN_W="$TN_W $TN_B usec: rc $TN_RC, want 2 and no output;"
-                    TN_N=$((TN_N + 1)); continue
-                fi
-                case $TN_K in
-                    arg3) TN_X2="${TN_GOOD/arg3_zero=3 arg3_unwritten=0/arg3_zero=0 arg3_unwritten=3}" ;;
-                    tv)   TN_X2="${TN_GOOD/tv_zeroed=3/tv_zeroed=0}" ;;
-                    usec) TN_X2="${TN_GOOD/usec32=3/usec32=0}" ;;
-                    mask) TN_X2="${TN_GOOD/masked=3/masked=0}" ;;
-                esac
-                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
-                TN_O=$(tn_scan $TN_D/m1)
-                [ "$TN_O" = "$TN_X2" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"
+        for TN_B in ir legacy; do
+            TK_L=""; [ $TN_B = legacy ] && TK_L=--legacy
+            tk_build $TN_D/tkl --arch=$TN_A $TK_L
+            if [ -n "$TN_E" ]; then TN_W="$TN_W fixture $TN_B: $TN_E;"; continue; fi
+            for TN_I in ir legacy obj; do
+                TN_O=$(python3 -I "$TN_H" --link $TN_D/tkl $TN_D/i_${TN_A}_$TN_I 2>&1)
+                [ "$TN_O" = "link=5/5" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W fixture $TN_B x $TN_I: $TN_O;"
             done
         done
     fi
-    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only"
+    tn_row macos_time_ns_helper_link_$TN_A "$TN_W" "$TN_N pairs: link=5/5"
+done
+
+# Mutants: each in-place patch must turn exactly its own field red; tail
+# changes one helper byte, which no field reads and the byte link catches.
+for TN_A in x86_64 arm64; do
+    TN_W=""; TN_N=0
+    if [ -z "$TN_NA" ]; then
+        tk_build $TN_D/tkm --arch=$TN_A
+        [ -n "$TN_E" ] && TN_W="fixture: $TN_E;"
+        for TN_B in "" --legacy; do
+            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
+            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
+            for TN_K in arg12 arg3 slot maskg tbarg fix89 maskt offs maskd idiv rem tail; do
+                rm -f $TN_D/m1
+                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
+                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
+                case $TN_K in
+                    arg12) TN_F=args ;; arg3) TN_F=arg3_slot ;; slot) TN_F=slot_zeroed ;; maskg) TN_F=mask_gtod ;;
+                    tbarg) TN_F=tb_arg ;; fix89) TN_F=nofix89 ;; maskt) TN_F=mask_trap ;; offs) TN_F=tb_loads ;;
+                    maskd) TN_F=mask_denom ;; idiv) TN_F=unsigned ;; rem) TN_F=remainder ;; tail) TN_F="" ;;
+                esac
+                TN_X2="$TN_GOOD"; [ -n "$TN_F" ] && TN_X2="${TN_GOOD/ $TN_F=5 / $TN_F=0 }"
+                TN_O=$(tn_scan $TN_D/m1)
+                if [ "$TN_O" != "$TN_X2" ]; then TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"; continue; fi
+                if [ $TN_K = tail ]; then
+                    TN_O=$(python3 -I "$TN_H" --link $TN_D/tkm $TN_D/m1 2>&1)
+                    [ "$TN_O" = "link=0/5" ] || { TN_W="$TN_W $TN_B tail: $TN_O, want link=0/5;"; continue; }
+                fi
+                TN_N=$((TN_N + 1))
+            done
+        done
+    fi
+    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only (tail: the link only)"
 done
 
 TN_W=""; TN_O=""
 if [ -z "$TN_NA" ]; then
-    TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
+    TN_O=$( ulimit -v 2000000; timeout -k 2 120 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
     # The exact count: a dropped or short-circuited case must turn this red.
-    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 64" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 64'"
+    [ $TN_RC = 0 ] && [ "$TN_O" = "selftest ok 105" ] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O"), want 'selftest ok 105'"
 fi
 tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
 
@@ -49248,6 +50790,114 @@ for ME_V in "x86_64|" "x86|i386" "arm32|arm"; do
     else FAIL=$((FAIL + 1)); echo "FAIL: $ME_R ($ME_W)"; fi
 done
 rm -rf $ME_D
+
+# --- #711 / #714 / #715: the 32-bit rotate peephole -------------------------
+# ir_opt_recognize_rotate (src/ir.kr) turns `(x >> n) | (x << (32 - n))`, each
+# side masked to 32 bits, into one IR_ROR. That is only a rotate when
+#   P1 x fits in 32 bits (#711: x86_64/arm64 rotated the low half of a wider
+#      x, dropping the bits `x >> n` brings down), and
+#   P2 n <= 32 where the target's shifts do not wrap their count mod 32 the
+#      way ROR does (#714: x86_64, arm64, arm32 -- `32 - n` < 0 is undefined
+#      behaviour, so those rows pin only that the optimizer does not change
+#      the answer),
+# and xtensa has no IR_ROR at all (#715: the build failed with "IR op 137 not
+# yet implemented"). Each fixture prints its values; every row builds it
+# with the default pipeline and with --O0 (which never runs the peephole) and
+# wants identical output, plus the fixture's correct value where the input is
+# defined. The rot711_ror_* rows check the peephole still FIRES where it is
+# sound (and not where it is not): tests/helpers/ror_sites.py counts the
+# IR_ROR lowerings in the default build against its --O0 build.
+R711_F="$DIR/fixtures/rot711"
+R711_T="$SUITE_TMP/rot711"
+mkdir -p "$R711_T"
+# r711_runner ARCH ROW -> R711_R (runner prefix); skips ROW (already in
+# TOTAL) and returns 1 when the needed qemu is missing. qemu-arm and
+# qemu-i386 are named literally, so rc_tools lists them among the tools a full
+# run requires (readme_count_gate_sees_qemu_bin), as the #670 rows do.
+r711_runner() {
+    R711_R=""
+    case $1 in
+        x86_64|arm64) arch_runner $1 || { skip_row "$2" "$ARCH_NORUN"; return 1; }; R711_R="$ARCH_RUNNER" ;;
+        arm32) R711_R=$(qemu_bin arm) || { skip_row "$2" "no qemu-arm"; return 1; } ;;
+        x86) R711_R=$(qemu_bin i386) || { skip_row "$2" "no qemu-i386"; return 1; } ;;
+        riscv32) [ -n "$ARCH_QEMU_RV32" ] || { skip_row "$2" "no qemu-riscv32"; return 1; }; R711_R="$ARCH_QEMU_RV32 -R 0x20000000" ;;
+    esac
+    return 0
+}
+# r711_build ARCH FLAGS SRC OUT: 0 when OUT was built.
+r711_build() {
+    rm -f "$4"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=$1 $2 "$3" -o "$4" > "$4.err" 2>&1 && [ -s "$4" ] && chmod +x "$4"
+}
+# r711_out ARCH FLAGS SRC: the program's stdout joined with ',' and its exit
+# status, or "CE(<first error line>)".
+r711_out() {
+    local b="$R711_T/b$$"
+    if ! r711_build $1 "$2" "$3" "$b"; then printf 'CE(%s)' "$(grep -m1 -i error "$b.err" | cut -c1-120)"; return; fi
+    ( ulimit -c 0; timeout -k 5 "$RUN_TEST_TIMEOUT" $R711_R "$b" < /dev/null 2> /dev/null | tr '\n' ','; echo "rc${PIPESTATUS[0]}" ) 2> /dev/null
+    rm -f "$b" "$b.err"
+}
+# r711_val_row FIXTURE WANT: one row per KR Linux target; WANT is the
+# expected output ("" = undefined input, only default == --O0 is checked).
+r711_val_row() {
+    local fx=$1 want=$2 a row d o
+    for a in x86_64 arm64 arm32 x86 riscv32; do
+        row="rot711_${fx}_$a"
+        TOTAL=$((TOTAL + 1))
+        r711_runner $a $row || continue
+        d=$(r711_out $a "" "$R711_F/$fx.kr")
+        o=$(r711_out $a --O0 "$R711_F/$fx.kr")
+        if [ "$d" != "$o" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
+        elif [ -n "$want" ] && [ "$d" != "$want" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
+        else
+            PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
+        fi
+    done
+}
+R711_W=4263386654
+r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0"
+r711_val_row nbig ""
+r711_val_row formb_wide "$R711_W,$R711_W,rc0"
+r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0"
+r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0"
+r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0"
+r711_val_row pos_param "3720594371,rc0"
+r711_val_row pos_varn "3720594371,rc0"
+r711_val_row pos_andl "3720594371,rc0"
+# rot711_ror_<fixture>_<arch>: "yes" = the default build has more IR_ROR
+# lowerings than its --O0 build, "no" = the same number. Compile-only.
+r711_ror_row() {
+    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
+    TOTAL=$((TOTAL + 1))
+    if ! command -v python3 > /dev/null 2>&1; then skip_row $row "no python3"; return; fi
+    if ! r711_build $a "" "$R711_F/$fx.kr" "$R711_T/d" || ! r711_build $a --O0 "$R711_F/$fx.kr" "$R711_T/o"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (does not build: $(cat "$R711_T/d.err" "$R711_T/o.err" 2> /dev/null | grep -m1 -i error | cut -c1-120))"; return
+    fi
+    nd=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/d" 2>&1)
+    no=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/o" 2>&1)
+    case "$nd:$no" in *[!0-9:]*|:*|*:) FAIL=$((FAIL + 1)); echo "FAIL: $row (ror_sites.py: $nd / $no)"; return ;; esac
+    got=no; [ "$nd" -gt "$no" ] && got=yes
+    if [ $got = $want ]; then PASS=$((PASS + 1)); echo "  $row: PASS (ROR: $want; $nd sites vs $no at --O0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (want ROR: $want; $nd sites vs $no at --O0)"; fi
+    rm -f "$R711_T/d" "$R711_T/o" "$R711_T/d.err" "$R711_T/o.err"
+}
+for R711_A in x86_64 arm64 arm32 x86 riscv32; do r711_ror_row pos_formb $R711_A yes; done
+for R711_V in x86_64:no arm64:no arm32:yes x86:yes riscv32:no; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
+for R711_V in x86_64:no arm64:no arm32:no x86:yes riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+for R711_A in x86_64 arm64 arm32 x86 riscv32; do r711_ror_row pos_andl $R711_A yes; done
+# rot711_xtensa_builds: #715, default and --O0.
+TOTAL=$((TOTAL + 1))
+R711_X=""
+for R711_C in "" --O0; do
+    rm -f "$R711_T/x.elf"
+    timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC --arch=xtensa --freestanding $R711_C "$R711_F/xtensa.kr" -o "$R711_T/x.elf" > "$R711_T/x.err" 2>&1
+    [ -s "$R711_T/x.elf" ] || R711_X="$R711_X ${R711_C:-default}: $(grep -m1 -i error "$R711_T/x.err" | cut -c1-100);"
+done
+if [ -z "$R711_X" ]; then PASS=$((PASS + 1)); echo "  rot711_xtensa_builds: PASS (the rotate idiom builds for xtensa, default and --O0)"
+else FAIL=$((FAIL + 1)); echo "FAIL: rot711_xtensa_builds ($R711_X)"; fi
+rm -rf "$R711_T"
 
 # --- #143 A6b-1: x86_64 IR unwind tables ----------------------------------
 # --test-listing=PATH (hidden, review ruling (a)): the listing comes from the
@@ -52709,8 +54359,11 @@ rc_tools() {
 # the suite uses ($(...) and `&& return 0`), a variable-argument call and a
 # comment naming the helper must list the probed tool and both qemu-<name>s,
 # and nothing for the variable or the comment; over this file it must list
-# exactly the three qemu-user binaries the suite resolves (so prose here is
-# never mistaken for a tool, which would make every run a partial one).
+# exactly the five qemu-user binaries the suite resolves by literal name (the
+# #670 inliner rows run their arm32 legs under qemu-arm; their x86 legs need
+# qemu-i386 only on a non-x86_64 host, so that call takes a variable -- other
+# rows name qemu-i386 literally), so prose here is never mistaken for a tool,
+# which would make every run a partial one.
 TOTAL=$((TOTAL + 1))
 RCQ_F=$(mktemp "$SUITE_TMP/rcq.XXXXXX")
 # qemu_%s, so these fixture calls are not themselves calls rc_tools finds here
@@ -52722,10 +54375,10 @@ RCQ_SELF=$(rc_tools "$DIR/run_tests.sh" | grep '^qemu-[a-z0-9_]*$' | grep -v '^q
 # qemu-...`), not a tool; the gate would wait for it forever (a "-" prefix is
 # the one shape the gate itself skips)
 RCQ_ODD=$(rc_tools "$DIR/run_tests.sh" | grep -v -- '-$' | grep -v '[A-Za-z0-9]$' | tr '\n' ' ')
-if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
+if [ "$RCQ_GOT" = "clang qemu-aarch64 qemu-riscv32 " ] && [ "$RCQ_SELF" = "qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 " ] && [ -z "$RCQ_ODD" ]; then
     PASS=$((PASS + 1)); echo "  readme_count_gate_sees_qemu_bin: PASS (fixture -> $RCQ_GOT; run_tests.sh qemu-user -> $RCQ_SELF)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
+    FAIL=$((FAIL + 1)); echo "FAIL: readme_count_gate_sees_qemu_bin (fixture -> '$RCQ_GOT', want 'clang qemu-aarch64 qemu-riscv32 '; run_tests.sh qemu-user -> '$RCQ_SELF', want 'qemu-aarch64 qemu-arm qemu-i386 qemu-riscv32 qemu-x86_64 '; not tool names: '$RCQ_ODD')"
 fi
 
 # --- Wine prefixes at the summary (#535) ---------------------------------------

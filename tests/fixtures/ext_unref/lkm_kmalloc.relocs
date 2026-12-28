@@ -1,0 +1,15 @@
+.rela.text 0x53 R_X86_64_PLT32 __kmalloc_noprof|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0xE8 R_X86_64_PLT32 kfree|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0xFC R_X86_64_PLT32 _printk|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x130 R_X86_64_PLT32 _printk|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x1B3 R_X86_64_PC32 _lkm_miscdev|.data (0x2)|8|Local (0x0) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x1B8 R_X86_64_PLT32 misc_register|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x1CC R_X86_64_PC32 _lkm_miscdev|.data (0x2)|8|Local (0x0) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x1D1 R_X86_64_PLT32 misc_deregister|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x29 R_X86_64_PC32 .data|.data (0x2)|0|Local (0x0) 0xFFFFFFFFFFFFFFFC
+.rela.gnu.linkonce.this_module 0x138 R_X86_64_64 init_module|.text (0x1)|424|Global (0x1) 0x0
+.rela.gnu.linkonce.this_module 0x4A8 R_X86_64_64 cleanup_module|.text (0x1)|449|Global (0x1) 0x0
+.rela.data 0x10 R_X86_64_64 _lkm_name_str|.data (0x2)|360|Local (0x0) 0x0
+.rela.data 0x18 R_X86_64_64 _lkm_fops|.data (0x2)|88|Local (0x0) 0x0
+.rela.data 0x58 R_X86_64_64 __this_module|.gnu.linkonce.this_module (0x4)|0|Global (0x1) 0x0
+.rela.data 0xA8 R_X86_64_64 driver_ioctl|.text (0x1)|0|Local (0x0) 0x0

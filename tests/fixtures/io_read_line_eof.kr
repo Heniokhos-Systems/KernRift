@@ -1,0 +1,62 @@
+// std/io.kr read_line / scan_int at end of input and on CR/LF (#637, #644, #645, #655).
+//
+// The first byte of stdin picks the case; the rest is the input under test. That
+// byte is taken with one raw file_read, so the case works the same on every OS
+// (no argv: Windows argv is a raw command line, #624). Each read_line result is
+// printed as "len=<n> hex=<bytes>", a 0 return as "null", each scan_int as
+// "int=<v>"; one line per call.
+//   A  read_line(16)
+//   B  read_line(16), scan_int()
+//   C  scan_int(), read_line(16)
+//   D  scan_int(), scan_int()
+//   E  read_line(2), read_line(16)
+//   F  read_line(3), read_line(16)
+//   G  read_line(0xFFFFFFFFFFFFFFFF)     -- max_len + 1 wraps: must return 0
+// Exit 0; exit 9 on an unknown case byte.
+import "../../std/io.kr"
+
+fn hexd(u64 v) -> u64 {
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+fn show(u64 s) {
+    if s == 0 {
+        print_str("null\n")
+        return
+    }
+    u64 n = str_len(s)
+    print_str("len=")
+    print(n)
+    print_str(" hex=")
+    u8[2] h
+    u64 i = 0
+    while i < n {
+        h[0] = hexd(load8(s + i) / 16)
+        h[1] = hexd(load8(s + i) % 16)
+        file_write(1, h, 2)
+        i = i + 1
+    }
+    print_str("\n")
+}
+
+fn showi(u64 v) {
+    print_str("int=")
+    print(v)
+    print_str("\n")
+}
+
+fn main() -> uint32 {
+    u8[1] m
+    file_read(0, m, 1)
+    u64 c = m[0]
+    if c == 65 { show(read_line(16)) }
+    else if c == 66 { show(read_line(16)); showi(scan_int()) }
+    else if c == 67 { showi(scan_int()); show(read_line(16)) }
+    else if c == 68 { showi(scan_int()); showi(scan_int()) }
+    else if c == 69 { show(read_line(2)); show(read_line(16)) }
+    else if c == 70 { show(read_line(3)); show(read_line(16)) }
+    else if c == 71 { show(read_line(0xFFFFFFFFFFFFFFFF)) }
+    else { return 9 }
+    return 0
+}

@@ -1,0 +1,10 @@
+// #670: one '>>' warning, at shs's body (4:40), whose count is declared signed. sh's
+// count is unsigned, so none for it, though its argument c is signed (the inlined copy warned at 3:39).
+fn sh(u64 x, u64 n) -> u64 { return x >> n }
+fn shs(u64 x, i64 n) -> u64 { return x >> n }
+fn main() {
+    i64 c = 3
+    u64 a = sh(64, c) + sh(128, c)
+    u64 b = shs(64, c) + shs(128, c)
+    exit(a + b)
+}

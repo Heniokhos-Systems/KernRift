@@ -1,0 +1,9 @@
+// #670/#696: a struct returned through an integer result is inlined unchanged: the
+// bytes equal rs_manual.kr's (64-bit targets).
+struct P { u64 a  u64 b }
+fn f(P p) -> u64 { return p }
+fn main() {
+    P q = P { 5, 9 }
+    println(f(q))
+    exit(0)
+}
