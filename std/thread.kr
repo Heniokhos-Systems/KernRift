@@ -14,8 +14,8 @@
 //   thr_exit(rc)              // end the calling thread; never returns
 //   thr_yield()
 //   thr_self() -> u64         // the calling thread's TCB (its handle; main has a static one).
-//                             // On Windows it calls TlsGetValue, which sets the last error
-//                             // to 0: read GetLastError before calling thr_self
+//                             // On Windows it reads the TLS slot from the TEB: no API call,
+//                             // the last error is left as it was (#615)
 //   thr_cpu_count() -> u64    // >= 1
 //   thr_park(addr, expected)  // sleep while the low 32 bits of *addr equal expected's;
 //                             // spurious wakeups allowed -- callers loop on their condition
@@ -85,7 +85,8 @@
 //   W  -- Windows x64 (3) and arm64 (4): CreateThread threads, entered through
 //         _kr_thr_win_start on x64 (it moves the parameter from rcx to rdi,
 //         the IR's first argument) and the entry itself on arm64; thr_self
-//         through one TLS index (TlsAlloc at thr_init); thr_park / thr_wake
+//         through one TLS index (TlsAlloc at thr_init), read from the TEB
+//         (_kr_thr_win_tls_get, #615); thr_park / thr_wake
 //         through WaitOnAddress / WakeByAddress* (4 bytes); the pool as on L.
 //         A thread ends in ExitThread. Parking needs Windows 8 or later
 //         (api-ms-win-core-synch-l1-2-0.dll, see std/win32_threads.kr).
@@ -799,7 +800,7 @@ fn thr_self() -> u64 {
         asm { "mrs x0, tpidr_el1" } out(x0 -> blk)
         r = load64(blk)
     }
-    if get_target_os() == 2 { if get_arch_id() != 15 { if _kr_thr_win_idx() != 0 { r = _kr_w32_TlsGetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx())) } } }   // provider W; #556: not id 15
+    if get_target_os() == 2 { if get_arch_id() != 15 { if _kr_thr_win_idx() != 0 { r = _kr_thr_win_tls_get(_kr_thr_win_idx_dec(_kr_thr_win_idx())) } } }   // provider W (#615: the TEB, no API call); #556: not id 15
     return r
 }
 
@@ -1834,6 +1835,29 @@ fn _kr_thr_win_idx_dec(u64 v) -> u64 { return v - 1 }
 
 // The encoded TLS index (0: none). thr_init has run.
 fn _kr_thr_win_idx() -> u64 { return load64(_kr_thr_main_tcb + 96) }
+
+// The calling thread's value in TLS slot idx, read straight from its TEB, as
+// TlsGetValue reads it but without its SetLastError(0) (#615): no API call, so
+// the last error is untouched. The TEB is gs:[0x30] (NT_TIB.Self) on x64 and
+// x18 on arm64 (read only: a constraint naming x18 is refused on Windows).
+// 64-bit TEB layout, both arches: TlsSlots[64] at +0x1480; above them the
+// slots live in TlsExpansionSlots (+0x1780), 1024 more, allocated the first
+// time this thread sets one -- 0 until then, which is TlsGetValue's answer for
+// a slot never set in this thread (e.g. a thread KR did not create). TlsAlloc
+// never returns an index >= 1088; such an index reads 0, so no read leaves the
+// two arrays.
+fn _kr_thr_win_tls_get(u64 idx) -> u64 {
+    u64 teb = 0
+    if get_arch_id() == 3 { asm { "mov rax, gs:[0x30]" } out(rax -> teb) }
+    if get_arch_id() == 4 { asm { "mov x0, x18" } out(x0 -> teb) }
+    if idx < 64 { return load64(teb + 0x1480 + idx * 8) }
+    if idx < 1088 {
+        u64 e = load64(teb + 0x1780)
+        if e == 0 { return 0 }
+        return load64(e + (idx - 64) * 8)
+    }
+    return 0
+}
 
 // The x64 start routine: Windows passes the parameter (the handle's +96 cell)
 // in rcx; the KR entry takes its first argument in rdi. The cell holds the

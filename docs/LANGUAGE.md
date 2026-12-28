@@ -450,6 +450,11 @@ signed when its **declared** type is `int8`..`int64`, wherever it comes from:
 - the target of a compound assignment (`g >>= 4`, `a[i] /= 7` and `s.f %= 3`
   read their target with its declared type).
 
+A parameter has its declared type whatever the argument: in `fn hi(u64 x) ->
+u64 { return x >> 32 }`, `hi(n)` with an `int32 n = -1` shifts an unsigned
+`x` and gives 4294967295, and so does the copy the compiler inlines in place
+of a small function's call (#670). A type parameter is one unsigned word.
+
 An `int8`, `int16` or `int32` field, array element or static is
 sign-extended when it is read, so `-100` stored in an `int8` reads back as
 `-100`. These stay unsigned: a `call_ptr(...)` result, the result of a
@@ -734,8 +739,9 @@ time. There is no monomorphization and no type checking across
 instantiations — `max_t(3, 42)` and `max_t(struct_ptr_a, struct_ptr_b)`
 compile to the same machine code. Use the syntax when it makes the
 caller clearer; don't rely on it for type safety. In its function, a type
-parameter hides a `type` alias of the same name. On a 32-bit target a generic
-that is called takes and returns one 32-bit word per `T`.
+parameter hides a `type` alias of the same name. A `T` is unsigned, and on a
+32-bit target a generic, called or inlined, takes and returns one 32-bit word
+per `T`.
 
 ### Tuple return and destructure (2 or 3 elements)
 
@@ -2160,7 +2166,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `exec_process(path)` | Spawn and wait for a process (argv = `{path, NULL}`). Returns exit code. If the program declares `static u64 exec_errno`, a failed `execve` (Linux, Android, macOS) returns with −errno in it. Not on the 32-bit targets: there the call is a compile error. |
 | `exec_process_argv(path, argv)` | Like `exec_process` but with an explicit NULL-terminated `argv` pointer array. On Windows the arguments are quoted into one command line that the child's parse (UCRT rules, see *Command-line arguments on Windows* below) returns unchanged, except that every `"` in `argv[0]` is dropped (UCRT's `argv[0]` rule has no escape for one; `argv[1..]` always arrive intact; an `argv[0]` of nothing but `"` arrives as an empty string, quoted as `""` so the command line is never empty -- Windows would substitute the program path). The quoting honours the ANSI code page's lead bytes the same way, so a trail byte `0x5C` is never doubled as a backslash before a quote; a lead byte that ends an argument (not a whole character) is dropped and the argument quoted, since passed through it would swallow the separator or closing quote after it. A line over 32767 bytes exits 122, and a child that cannot be started (`CreateProcessA` fails) exits 124 where Linux would return with `exec_errno` set ([RUNTIME_EXIT_CODES.md](RUNTIME_EXIT_CODES.md)). |
 | `set_executable(path)` | `chmod +x` equivalent. |
-| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). On macOS it is the wall clock (`gettimeofday`, microsecond resolution), not monotonic (#621), and it returns 0 if that call fails. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC`). On macOS: `mach_absolute_time` scaled by the timebase (#621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. `std/time.kr`'s `time_now()` is this same clock. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. Returns the length, or `0` if no path is available — which is the answer on Linux, macOS, Android and `--target=none`; only Windows resolves a real path. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. The number is passed as it is; a failure is −errno on every Unix target, macOS included. On a 32-bit target 0xFFFFF001 to 0xFFFFFFFF is sign-extended to the 64-bit −errno and any other value zero-extended, as for the I/O builtins. |
@@ -2174,8 +2180,8 @@ signed_le(a, b)    signed_ge(a, b)
 | Function | Description |
 |---|---|
 | `fn_addr("name")` | Get the address of a named function. **The name is a string literal**, resolved at link time — `fn_addr(name)` with a bare identifier is refused, because the resolver strips the quotes it expects and would otherwise look up a name two characters shorter than the one you wrote. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. |
-| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`. The result comes back in the float return register, which `call_ptr` does not read. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. **Current 32-bit behaviour (arm32, x86, riscv32, xtensa; see #657/#671, which will replace this):** the result is the low 32 bits of what the target returns, so a target returning `uint64`/`int64` loses its high half (0x100000005 comes back as 5; on a 64-bit target the whole value comes back). An argument takes the width of its static type, not of the target's parameter: a `uint64`/`int64` variable or expression takes two slots, a `uint32`/`int32` one, and an integer literal takes two slots only when its value does not fit in 32 bits. So `call_ptr(p, 7)` to a `uint64` parameter fills one slot, the target reads garbage in the high half, and every later argument is read from the wrong slot; pass a `uint64` variable instead. On arm32 a two-slot argument starts at an even slot. |
+| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`: the result is an `f64`, so arithmetic and comparisons on it are float operations. KernRift returns an `f64` as its bit pattern in the integer return register (`rax`, `x0`), or the register pair on a 32-bit target (`r0:r1` on arm32, `edx:eax` on x86, `a0:a1` on riscv32), and that is what `call_ptr_f64` reads; under `--legacy` (x86_64, arm64), where a function returns an `f64` in `xmm0`/`d0`, it reads that. Calling C code: on x86_64 and arm64 the IR backend passes `f64` arguments in integer registers too (`rdi`.., `x0`..), while C passes and returns `double` in `xmm0`../`d0`..; only `--legacy`, which uses the float registers as C does, matches C there, for the arguments and the result. On the 32-bit targets KernRift matches soft-float C only: arm32 `gnueabi` (`r0:r1` pairs) and riscv32 `ilp32` (`a0:a1`). Hard-float C -- arm32 `gnueabihf` (`d0`..) and riscv32 `ilp32d` (`fa0`..) -- does not match, and on x86 a C function returns `double` in `st(0)` (its stack arguments do match). Refused on xtensa, which has no `f64`. |
 
 Example — passing a comparator to a generic sort-ish loop:
 
@@ -2257,7 +2263,9 @@ Places the function in a named section for kernel / bare-metal
 layouts. Under `--emit=asm` the listing emits a gas-style directive
 (`.section .text.init,"ax",@progbits`) before the function's label,
 so the output round-trips through GNU as + ld with a user-supplied
-linker script.
+linker script. The name is a string literal, escapes decoded
+(`".text.a\x62c"` is `.text.abc`); a NUL, line feed or carriage
+return in it is refused, since it is written on one line of the listing.
 
 ```kr
 @section(".text.init")
@@ -2468,7 +2476,8 @@ matters, and a combination that would silently drop one of them is an error
   an `--emit=` or `-c` (or `-g`). A `--targets=` build compiles only the
   slices it lists — a program whose inline asm is arm64-only builds with an
   arm64-only list — and when a slice fails, a `note:` line after the error
-  names it; `--asm-strict` checks each listed architecture.
+  names it; `--asm-strict` checks each listed architecture, each asm string
+  for the first listed slice whose compile-time OS/arch tests keep it.
 * **`-g` writes DWARF only into an x86_64 or arm64 ELF executable** — hosted
   Linux, `--freestanding`, the ELF carrier, `--target=none`. It is refused for
   PE, Mach-O and Android PIE (by `--emit=` or by `--target=`), objects (`-c`,
@@ -3175,9 +3184,9 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5552`–`5559`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5553`–`5560`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3740`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+`uint64[64]` (`src/ir.kr:3788`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** in x86_64 hosted and image
 builds, on arm64 and on the legacy backend — every argument arrives (measured
 on this tree). **Not under `--emit=uefi` x86_64 (#601):** there every
@@ -3490,7 +3499,7 @@ krc --coalesce <file.kr>             # ...and its explicit positive form (the de
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
 krc -w <file.kr>                     # suppress warnings (errors are unaffected)
-krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
+krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones (not arms an OS/arch test removes)
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
 krc --arch=x86_64 -g <file.kr> -o out   # DWARF (x86_64/arm64 ELF executables only)
@@ -3559,6 +3568,25 @@ the target architecture. It answers "does this program contain assembly for a
 machine it is not being built for" before that first call rather than after, and
 it is meant for CI rather than for the default path — turning it on will reject
 the `std/vga_text.kr` pattern above, which is legitimate.
+
+The one exception is code the compiler itself removes for the target: an `if`
+arm whose condition is a literal `==` / `!=` test of `get_target_os()` or
+`get_arch_id()` that is false for the target (or, for an `else` arm, true) is
+not that target's code, and the backend drops it — so `--asm-strict` does not
+check it either. Nested tests and `else if` chains count; a test of a variable,
+a ternary, or a `@builtin_override`'d `get_arch_id` does not, and both of its
+arms are checked. A fat build checks each string for the first wanted slice, in
+fat order (Linux, Windows, macOS, Android), that keeps it, and an error carries
+that slice's `note:`; a string no wanted slice keeps is not checked.
+
+```kr
+fn teb() -> u64 {
+    u64 t = 0
+    if get_arch_id() == 3 { asm { "mov rax, gs:[0x30]" } out(rax -> t) }  // win-x64 only
+    if get_arch_id() == 4 { asm { "mov x0, x18" } out(x0 -> t) }          // win-arm64 only
+    return t
+}
+```
 
 When the text looks like the other architecture's assembly, the error says so
 outright instead of reporting an unknown mnemonic.
@@ -3939,6 +3967,17 @@ The compiler emits relocations in the native format of each target:
 | macOS ARM64   | Mach-O  | `ARM64_RELOC_BRANCH26`    |
 | Windows x64   | COFF    | `IMAGE_REL_AMD64_REL32`   |
 | Windows ARM64 | COFF    | `IMAGE_REL_ARM64_BRANCH26`|
+
+**Only the externs the object calls are in it.** Every relocatable output
+(`-c` / `--emit=obj` for ELF, Mach-O and COFF, the i686, arm32 and riscv32
+objects, and `--emit=lkm`) lists an `extern fn` as an undefined symbol only
+when a relocation names it -- a call in the program, or for `--emit=lkm` a call
+in a generated module body (`misc_register`/`misc_deregister`,
+`__pci_register_driver`/`pci_unregister_driver`). An extern that is declared
+but never called is left out (#649): `ld` and `lld` ignore one, but the kernel
+module loader resolves every undefined symbol of a `.ko` and refuses to load
+it over a name the kernel does not export, and `ld64` is not expected to
+accept one either.
 
 **Windows executables need no linker for the built-in import table.** On a
 Windows build that produces an executable (`--target=windows --emit=pe`, and
@@ -4425,7 +4464,11 @@ in `rax`; arguments go in `rdi rsi rdx rcx r8 r9` like Linux.
 | `write`    | `0x2000004` | `write`  |
 | `read`     | `0x2000003` | `read`   |
 | `alloc`    | `0x20000C5` | `mmap`   |
-| `time_ns`  | `0x2000074` | `gettimeofday` |
+| `time_ns`  | `0x2000074`, then `0x1000059` | `gettimeofday(NULL, NULL, &mach_absolute_time)`, then Mach trap 89 `mach_timebase_info_trap` |
+
+A Mach trap is class 1 (`0x1000000 | n`) and reports failure as a non-zero
+`kern_return_t` in `rax`, without the carry flag, so the compiler adds no
+errno fix-up after it.
 
 ### macOS arm64
 
@@ -4438,7 +4481,9 @@ Linux). Numbers are the plain Darwin numbers, not the class-tagged form.
 | `write`    | 4   |
 | `read`     | 3   |
 | `alloc`    | 197 |
-| `time_ns`  | 116 |
+| `time_ns`  | 116 (`gettimeofday`), then -89 (Mach trap 89, `mach_timebase_info_trap`) |
+
+A Mach trap's number is negative in `x16` (`movn x16, #88` is -89).
 
 Darwin syscall table (both arches): xnu
 [`bsd/kern/syscalls.master`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master).

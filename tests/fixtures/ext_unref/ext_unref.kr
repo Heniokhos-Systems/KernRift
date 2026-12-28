@@ -1,0 +1,13 @@
+// #649: a relocatable output lists only the externs it calls. The unused
+// externs sit before, between and after the used ones, so a writer that drops
+// an unused UND but keeps a raw extern index in a relocation is caught.
+extern fn kr_unused0() -> u64
+extern fn kr_used_a() -> u64
+extern fn kr_unused1() -> u64
+extern fn kr_used_b() -> u64
+extern fn kr_unused2() -> u64
+fn main() -> u64 {
+    u64 a = kr_used_a()
+    u64 b = kr_used_b()
+    return a + b
+}

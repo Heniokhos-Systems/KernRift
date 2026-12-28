@@ -1,0 +1,40 @@
+// R5: a bare SHL side is never a 32-bit rotate: x << (32 - n) keeps bits
+// above 31. Correct value 1017283684025114142 (0x0E1E1E1EEE1E1E1E).
+fn bare_shl(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return bare_shl(x, n, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    u64 lo = (xm >> n) & 0xFFFFFFFF
+    u64 hi = xm << (32 - n)
+    return lo | hi
+}
+fn bare_both(u64 x, u64 d) -> u64 {
+    if d > 0 { return bare_both(x, d - 1) }
+    u64 xm = x & 0xFFFFFFFF
+    return (xm << 28) | (xm >> 4)
+}
+// The mask is a variable set in an earlier block, so const-fold cannot drop
+// the SHR side's `& mk` even though xm is clean: a masked SHR side next to
+// a bare SHL side, in both OR orders (constant n, so P2 holds).
+fn bare_shl_mk(u64 x, u64 d) -> u64 {
+    u64 mk = 0xFFFFFFFF
+    if d > 0 { return bare_shl_mk(x, d - 1) }
+    u64 xm = x & mk
+    u64 lo = (xm >> 4) & mk
+    u64 hi = xm << 28
+    return lo | hi
+}
+fn bare_shl_mk_rev(u64 x, u64 d) -> u64 {
+    u64 mk = 0xFFFFFFFF
+    if d > 0 { return bare_shl_mk_rev(x, d - 1) }
+    u64 xm = x & mk
+    u64 lo = (xm >> 4) & mk
+    u64 hi = xm << 28
+    return hi | lo
+}
+fn main() {
+    println(bare_shl(0xE1E1E1EE, 4, 1))
+    println(bare_both(0xE1E1E1EE, 1))
+    println(bare_shl_mk(0xE1E1E1EE, 1))
+    println(bare_shl_mk_rev(0xE1E1E1EE, 1))
+    exit(0)
+}

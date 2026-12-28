@@ -1,0 +1,28 @@
+// #711 R1/R8: Form A (both sides masked) with an x that has bits above 31.
+// The rotate peephole used to turn these into a 32-bit ROR, which drops
+// x's bits 32..35 that `x >> 4` shifts down. Correct value 4263386654 each.
+fn fa_var(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fa_var(x, n, d - 1) }
+    u64 lo = (x >> n) & 0xFFFFFFFF
+    u64 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fa_var_rev(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fa_var_rev(x, n, d - 1) }
+    u64 lo = (x >> n) & 0xFFFFFFFF
+    u64 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return hi | lo
+}
+fn fa_const(u64 x, u64 d) -> u64 {
+    if d > 0 { return fa_const(x, d - 1) }
+    u64 lo = (x >> 4) & 0xFFFFFFFF
+    u64 hi = (x << 28) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn main() {
+    u64 x = 0x1E1E1E1EE
+    println(fa_var(x, 4, 1))
+    println(fa_var_rev(x, 4, 1))
+    println(fa_const(x, 1))
+    exit(0)
+}

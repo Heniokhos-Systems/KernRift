@@ -1,0 +1,6 @@
+// #639 asm_strict_guard: override.kr without the override: a guard again,
+// so the x86_64 build skips the arm64 string.
+fn main() {
+    if get_arch_id() == 2 { asm { "mrs x0, tpidr_el0" } }
+    println(1)
+}

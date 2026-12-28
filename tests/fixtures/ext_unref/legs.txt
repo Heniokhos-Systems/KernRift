@@ -1,0 +1,22 @@
+# #649 legs: NAME FIXTURE FLAGS... -- read by tests/run_tests.sh (ext_unref_symbols,
+# coff_unref_symbol_shift, lkm_generated_relocs) and scripts/gen-ext-unref-goldens.sh,
+# which writes NAME.relocs here. FIXTURE is relative to this directory, or to the
+# repository when it starts with examples/.
+elf_x64 ext_unref.kr --arch=x86_64 --emit=obj
+elf_a64 ext_unref.kr --arch=arm64 --emit=obj
+android_x64 ext_unref.kr --arch=x86_64 --target=android --emit=obj
+android_a64 ext_unref.kr --arch=arm64 --target=android --emit=obj
+lkm_x64 ext_unref_lkm.kr --arch=x86_64 --emit=lkm
+macho_x64 ext_unref.kr --arch=x86_64 --target=macos --emit=obj
+macho_a64 ext_unref.kr --arch=arm64 --target=macos --emit=obj
+coff_x64 ext_unref.kr --arch=x86_64 --target=windows --emit=obj
+coff_a64 ext_unref.kr --arch=arm64 --target=windows --emit=obj
+i686 ext_unref.kr --arch=i686 --emit=obj
+arm32 ext_unref.kr --arch=arm32 --emit=obj
+rv32 ext_unref.kr --arch=riscv32 --emit=obj
+rv32_free ext_unref.kr --arch=riscv32 --freestanding --emit=obj
+coffstat_x64 ext_unref_coff.kr --arch=x86_64 --target=windows --emit=obj
+coffstat_a64 ext_unref_coff.kr --arch=arm64 --target=windows --emit=obj
+lkm_misc examples/lkm_mmap_test.kr --arch=x86_64 --emit=lkm
+lkm_pci examples/pci_driver_smoke.kr --arch=x86_64 --emit=lkm
+lkm_kmalloc examples/lkm_kmalloc_test.kr --arch=x86_64 --emit=lkm

@@ -39,7 +39,8 @@ The canonical example is
 @module_name("hello_kr")
 
 // Modern kernels (4.20+) export `_printk`; the unprefixed `printk` is a
-// C macro. Declaring `printk` gets you "Unknown symbol" at load time.
+// C macro. Calling `printk` gets you "Unknown symbol" at load time. (An
+// extern the module never calls is not written into the .ko at all, #649.)
 extern fn _printk(uint64 fmt) -> int32
 
 @module_init
@@ -101,6 +102,12 @@ Module-wide annotations take a string argument and may appear anywhere at
 the top level (conventionally at the top of the file); per-function
 annotations take no arguments and tag the `fn` that follows.
 
+The strings are string literals: their escapes are decoded before they are
+written -- `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\a`, `\b`, `\f`, `\v`, `\e`
+and `\xHH` -- and length limits count the decoded bytes. `\0` decodes too,
+but a NUL (`\0` or `\x00`) is refused at the string, because `.modinfo`
+entries and the struct module and device name strings end at the first NUL.
+
 ### Module metadata
 
 | Annotation | What it does | Arguments | Example |
@@ -108,7 +115,7 @@ annotations take no arguments and tag the `fn` that follows.
 | `@module_license("...")` | Sets `license=` in `.modinfo`. Use `"GPL"` to resolve GPL-only exports (`_printk`, `misc_register`, the `iommu_*` family are all GPL-only). | string | `@module_license("GPL")` |
 | `@module_author("...")` | Sets `author=` in `.modinfo`; shows up in `modinfo`. Optional. | string | `@module_author("Jane Doe")` |
 | `@module_description("...")` | Sets `description=` in `.modinfo`. Optional. | string | `@module_description("My driver")` |
-| `@module_name("...")` | The module's name: written into `struct module.name`, `.modinfo`'s `name=`, and what you pass to `rmmod`. Defaults to `kernrift_module` if omitted. | string | `@module_name("hello_kr")` |
+| `@module_name("...")` | The module's name: written into `struct module.name`, `.modinfo`'s `name=`, and what you pass to `rmmod`. Defaults to `kernrift_module` if omitted. At most 55 bytes (the kernel's `MODULE_NAME_LEN` is 56 with the NUL); a longer name is refused at the string. | string | `@module_name("hello_kr")` |
 
 ### Lifecycle (classic mode)
 

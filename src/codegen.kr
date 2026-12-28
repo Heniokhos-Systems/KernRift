@@ -88,9 +88,13 @@ static uint64 export_fn_count = 0
 
 // Extern function table — functions declared with `extern fn name(params)`
 // that are resolved at link time by the system linker. Each entry is
-// 8 bytes: [name_tok(4), pad(4)]. Max 256 externs.
+// 8 bytes: [name_tok(4), pad(4)]. Max EXTERN_FN_CAP externs.
 static uint64 extern_fn_table = 0
 static uint64 extern_fn_count = 0
+// The extern cap, in ONE place: it sizes extern_fn_table, bounds
+// extern_fn_register, and sizes ext_slot (#649), which is indexed by extern
+// index -- a raise that missed one of the three would overrun the heap.
+static uint64 EXTERN_FN_CAP = 256
 
 // @builtin_override fns — user definitions that deliberately shadow a
 // built-in of the same name. Call sites must resolve to the user body,
@@ -681,7 +685,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     slice_len_table = cg_alloc_or_die(32 * 8, "a compiler table")
     device_table = cg_alloc_or_die(64 * 16, "a compiler table")
     device_field_table = cg_alloc_or_die(256 * 16, "a compiler table")
-    extern_fn_table = cg_alloc_or_die(256 * 8, "a compiler table")
+    extern_fn_table = cg_alloc_or_die(EXTERN_FN_CAP * 8, "a compiler table")
     extern_fn_count = 0
     builtin_override_table = cg_alloc_or_die(64 * 8, "a compiler table")
     builtin_override_count = 0
@@ -902,29 +906,81 @@ fn emit_x86_darwin_errno_fixup() {
     emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax
 }
 
-// #618: the argument set-up of macOS time_ns, shared by BOTH x86_64 backends.
-// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
-// uint64_t *mach_absolute_time), and XNU copies mach_absolute_time out to the
-// third pointer when it is non-NULL. With rdi = &tv already set, this zeroes
-// the 16-byte timeval with its own immediates (so a failed call leaves zeros,
-// and the 4 padding bytes after the int32 tv_usec are defined), then sets
-// rsi = rdx = 0. The tv zeros deliberately do not come from rdx: the suite's
-// mutants patch each of the three steps on its own (tests/helpers/macho_time_ns.py).
-fn emit_x86_darwin_gtod_args() {
-    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)               // mov qword [rdi], 0
-    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8); emit_u32_le(0) // mov qword [rdi+8], 0
-    emit_byte(0x31); emit_byte(0xF6)                                                // xor esi, esi (tzp)
-    emit_byte(0x31); emit_byte(0xD2)                                                // xor edx, edx (mach time)
+// #621: macOS time_ns, shared by BOTH x86_64 backends. Monotonic: the
+// mach_absolute_time ticks scaled by the timebase, through two raw traps (the
+// x86_64 Mach-O is static, nothing to call). rsp points at a 16-byte area the
+// caller reserved: [rsp] = mabs, [rsp+8] = struct mach_timebase_info
+// { u32 numer; u32 denom }. Result in rax; clobbers rcx, rdx, rsi, rdi, r8,
+// r9, r11 (no register is relied on across either trap, only rsp).
+//   1. gettimeofday(NULL, NULL, &mabs) (0x2000074): XNU writes the third
+//      pointer when it is non-NULL (the #618 sentinel row saw it). Kernels
+//      before 10.12 return the time in rax:rdx and do not write it: rax != 0
+//      or mabs == 0, both give 0.
+//   2. mach_timebase_info_trap(&tb), Mach trap 89 (0x1000059): a Mach trap
+//      has no carry convention, so no #164 fixup (emit_x86_mach_trap).
+//   3. ns = (mabs / denom) * numer + ((mabs % denom) * numer) / denom.
+// Every failure gives 0: a failed trap (rax != 0, whatever its sign
+// convention, so ML before #622 too) zeroes mabs; denom == 0 makes numer 0
+// and denom 1 (no #DE); mabs == 0 needs no test, the formula maps it to 0.
+// tests/helpers/macho_time_ns.py decodes this sequence (each field, mutants).
+fn emit_x86_darwin_time_ns() {
+    emit_byte(0x48); emit_byte(0x89); emit_byte(0xE2)                                           // mov rdx, rsp (&mabs)
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x04); emit_byte(0x24); emit_u32_le(0)          // mov qword [rsp], 0
+    emit_byte(0x48); emit_byte(0xC7); emit_byte(0x44); emit_byte(0x24); emit_byte(8); emit_u32_le(0) // mov qword [rsp+8], 0
+    emit_byte(0x31); emit_byte(0xFF)                                                            // xor edi, edi (tp)
+    emit_byte(0x31); emit_byte(0xF6)                                                            // xor esi, esi (tzp)
+    emit_byte(0xB8); emit_u32_le(0x2000074)                                                     // mov eax, gettimeofday
+    emit_x86_syscall_insn("time_ns")                                                            // syscall (+ #164 fixup)
+    emit_x86_darwin_fail_clears_mabs()
+    emit_byte(0x48); emit_byte(0x8D); emit_byte(0x7C); emit_byte(0x24); emit_byte(8)            // lea rdi, [rsp+8] (&tb)
+    emit_x86_mach_trap(89)                                                                      // mach_timebase_info_trap
+    emit_x86_darwin_fail_clears_mabs()
+    emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)                          // mov rax, [rsp] (mabs)
+    emit_byte(0x8B); emit_byte(0x4C); emit_byte(0x24); emit_byte(8)                             // mov ecx, [rsp+8] (numer)
+    emit_byte(0x44); emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(12)           // mov r8d, [rsp+12] (denom)
+    emit_byte(0x41); emit_byte(0x83); emit_byte(0xF8); emit_byte(1)                             // cmp r8d, 1 (CF = denom == 0)
+    emit_byte(0x19); emit_byte(0xD2)                                                            // sbb edx, edx (-1 when 0)
+    emit_byte(0x41); emit_byte(0x29); emit_byte(0xD0)                                           // sub r8d, edx (0 -> 1)
+    emit_byte(0xF7); emit_byte(0xD2)                                                            // not edx
+    emit_byte(0x21); emit_byte(0xD1)                                                            // and ecx, edx (0 -> numer 0)
+    emit_x86_darwin_ticks_to_ns()
 }
 
-// #618: right after the gettimeofday trap (and its #164 fixup): rdx = -1 when
-// the call succeeded (rax == 0), else 0. time_ns ANDs its result with rdx, so a
-// failed call returns 0 rather than whatever the timeval holds. Works with
-// either errno convention: success is rax == 0, failure is non-zero.
-fn emit_x86_darwin_gtod_mask() {
-    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)       // neg rax       (CF = rax != 0)
-    emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)       // sbb rdx, rdx  (-1 on failure)
-    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)       // not rdx       (-1 on success)
+// #621: right after a trap of emit_x86_darwin_time_ns: when it failed
+// (rax != 0) zero mabs, so the result is 0.
+fn emit_x86_darwin_fail_clears_mabs() {
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)                   // neg rax       (CF = rax != 0)
+    emit_byte(0x48); emit_byte(0x19); emit_byte(0xC0)                   // sbb rax, rax  (-1 on failure)
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD0)                   // not rax       (-1 on success)
+    emit_byte(0x48); emit_byte(0x21); emit_byte(0x04); emit_byte(0x24)  // and [rsp], rax
+}
+
+// #621: a Mach trap (macOS x86_64, class 1). Mach traps return a
+// kern_return_t in rax and do not use the BSD carry convention, so unlike
+// emit_x86_syscall_insn this never appends the #164 fixup.
+fn emit_x86_mach_trap(uint64 nr) {
+    emit_byte(0xB8); emit_u32_le(0x1000000 | nr)            // mov eax, 0x1000000 | nr
+    emit_x86_syscall_insn(0)                                // syscall (raw)
+}
+
+// #621: ticks -> ns, the arithmetic of macOS time_ns, with a register
+// interface and no memory access so its bytes are the same at every site:
+// in rax = ticks, ecx = numer, r8d = denom (both zero-extended, denom != 0);
+// out rax = floor(ticks * numer / denom) mod 2^64 as
+// (ticks / denom) * numer + ((ticks % denom) * numer) / denom, all unsigned
+// (the remainder product is < 2^64, so the second div cannot fault).
+// Clobbers rdx, r9. The hidden __kr_darwin_ticks_to_ns builtin
+// (--test-darwin-ticks-to-ns) runs exactly these bytes against a 128-bit
+// reference (tests/fixtures/darwin_ticks_to_ns.kr).
+fn emit_x86_darwin_ticks_to_ns() {
+    emit_byte(0x31); emit_byte(0xD2)                        // xor edx, edx
+    emit_byte(0x49); emit_byte(0xF7); emit_byte(0xF0)       // div r8        rax = q, rdx = r
+    emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1)       // mov r9, rax
+    emit_byte(0x48); emit_byte(0x89); emit_byte(0xD0)       // mov rax, rdx
+    emit_byte(0x48); emit_byte(0xF7); emit_byte(0xE1)       // mul rcx       rdx:rax = r * numer (rdx = 0)
+    emit_byte(0x49); emit_byte(0xF7); emit_byte(0xF0)       // div r8
+    emit_byte(0x4C); emit_byte(0x0F); emit_byte(0xAF); emit_byte(0xC9) // imul r9, rcx
+    emit_byte(0x4C); emit_byte(0x01); emit_byte(0xC8)       // add rax, r9
 }
 
 // ---------------------------------------------------------------------------
@@ -2058,6 +2114,9 @@ fn legacy_node_is_signed(uint64 ast_node) -> uint64 {
     if ast_node == 0 { return 0 }
     uint32 nk = ast_kind(ast_node)
     uint64 wnk = nk
+    // IntCoerce (58, #670): the inliner's wrapper carries the declared type's
+    // signedness in data2.
+    if wnk == 58 { return ast_data2(ast_node) }
     // Ident: look up declared type — int8/16/32/64 (lexer kinds 84..87) signed.
     if wnk == 32 {
         uint32 ntok = ast_data1(ast_node)
@@ -2259,8 +2318,9 @@ fn expr_may_clobber_temps(uint64 node) -> uint64 {
         return expr_may_clobber_temps(rhs)
     }
     // Single-operand transparent kinds: UnaryOp, FieldAccess, Index,
-    // PtrLoadExpr, ForEndHoist all carry their only sub-expression in `child`.
-    if k == 34 || k == 36 || k == 37 || k == 56 || k == 57 {
+    // PtrLoadExpr, ForEndHoist and IntCoerce all carry their only
+    // sub-expression in `child` (IntCoerce adds at most a register move).
+    if k == 34 || k == 36 || k == 37 || k == 56 || k == 57 || k == 58 {
         uint32 c32 = ast_child(node)
         uint64 c = c32
         return expr_may_clobber_temps(c)
@@ -4040,74 +4100,132 @@ fn export_fn_is_exported(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// An annotation's string argument, decoded (#701): the source span
+// [start, start+len) is a string literal's text without its quotes, so its
+// escapes follow string literals' rules -- escape_char_to_byte plus \xHH;
+// the lexer has already refused any other. The result is NUL-terminated in
+// a buffer of len + 1 bytes (decoding never lengthens), its length stored in
+// ann_str_len. On the trimmed span a \x has its two digits when si + 2 < len
+// (a literal token's own loop says si + 2 < tlen because its tlen counts the
+// closing quote).
+static uint64 ann_str_len = 0
+
+@export
+fn ann_str_decode(uint64 start, uint64 len) -> uint64 {
+    uint64 out = cg_alloc(len + 1)
+    uint64 n = 0
+    uint64 si = 0
+    while si < len {
+        uint64 ch = load8(cg_source + start + si)
+        if ch == 92 && si + 1 < len {
+            si = si + 1
+            uint64 esc = load8(cg_source + start + si)
+            if esc == 120 && si + 2 < len {
+                ch = hex_digit_pair_to_byte(load8(cg_source + start + si + 1),
+                                            load8(cg_source + start + si + 2))
+                si = si + 2
+            } else {
+                uint64 mapped = escape_char_to_byte(esc)
+                if mapped != 0xFFFFFFFFFFFFFFFF { ch = mapped } else { ch = esc }
+            }
+        }
+        store8(out + n, ch)
+        n = n + 1
+        si = si + 1
+    }
+    store8(out + n, 0)
+    ann_str_len = n
+    return out
+}
+
+@export
+fn ann_str_decoded_len() -> uint64 { return ann_str_len }
+
+// 1 when the decoded string at p (n bytes) holds byte b.
+@export
+fn ann_str_has_byte(uint64 p, uint64 n, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        if load8(p + i) == b { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
 // Per-function `@section("name")` annotation storage. Each entry is 16
-// bytes: u32 fn_name_tok, u32 section_text_start, u32 section_text_len,
-// u32 reserved. Keyed by the function's name token (not its index in
-// fn_table because this may be populated before fn_register runs).
+// bytes: u32 fn_name_tok, u32 decoded name length, u64 pointer to the
+// decoded name (#701: the name is decoded at capture, so it no longer fits
+// the u32 source offset the entry used to hold). Keyed by the function's
+// name token (not its index in fn_table because this may be populated
+// before fn_register runs). The table grows (#710): it used to stop at 1024
+// entries and drop every later @section without a word.
 static uint64 fn_section_table = 0
 static uint64 fn_section_count = 0
+static uint64 fn_section_cap = 0
 
 fn fn_section_init() {
     if fn_section_table == 0 {
-        fn_section_table = cg_alloc(1024 * 16)
+        fn_section_cap = 1024
+        fn_section_table = cg_alloc(fn_section_cap * 16)
     }
 }
 
 @export
-fn fn_section_set(uint64 name_tok, uint64 str_start, uint64 str_len) {
+fn fn_section_set(uint64 name_tok, uint64 name_ptr, uint64 name_len) {
     fn_section_init()
-    if fn_section_count >= 1024 { return }
+    // One parse adds entries in source order, so each name token is past the
+    // last one's; one that is not means a parse ran without parser_init's
+    // reset and the table would hold every @section once per parse.
+    if fn_section_count > 0 && name_tok <= load32(fn_section_table + (fn_section_count - 1) * 16) {
+        c1_w("internal error: @section table: a function's entry was added twice (fn_section_count not reset before a re-parse)\n")
+        fatal_exit()
+    }
+    if fn_section_count >= fn_section_cap {
+        fn_section_table = grow_buf(fn_section_table, fn_section_cap * 16, fn_section_cap * 32)
+        fn_section_cap = fn_section_cap * 2
+    }
     uint64 entry = fn_section_table + fn_section_count * 16
-    uint32 nt = name_tok
-    unsafe { *(entry as uint32) = nt }
-    uint64 e4 = entry + 4
-    uint32 ss = str_start
-    unsafe { *(e4 as uint32) = ss }
-    uint64 e8 = entry + 8
-    uint32 sl = str_len
-    unsafe { *(e8 as uint32) = sl }
+    store32(entry, name_tok)
+    store32(entry + 4, name_len)
+    store64(entry + 8, name_ptr)
     fn_section_count = fn_section_count + 1
 }
 
-// Returns the section string's byte range as (start << 32) | len, or
-// 0 if the function has no @section annotation.
+// The function's @section entry as index + 1, or 0 if it has none; read it
+// with fn_section_ptr / fn_section_len.
 @export
 fn fn_section_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
     while i < fn_section_count {
         uint64 entry = fn_section_table + i * 16
-        uint32 stored = 0
-        unsafe { *(entry as uint32) -> stored }
-        uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 e4 = entry + 4
-            uint32 ss = 0
-            unsafe { *(e4 as uint32) -> ss }
-            uint64 e8 = entry + 8
-            uint32 sl = 0
-            unsafe { *(e8 as uint32) -> sl }
-            uint64 wss = ss
-            uint64 wsl = sl
-            return (wss << 32) | wsl
-        }
+        if tok_text_eq(load32(entry), name_tok) != 0 { return i + 1 }
         i = i + 1
     }
     return 0
 }
+
+@export
+fn fn_section_ptr(uint64 ref) -> uint64 { return load64(fn_section_table + (ref - 1) * 16 + 8) }
+
+@export
+fn fn_section_len(uint64 ref) -> uint64 { return load32(fn_section_table + (ref - 1) * 16 + 4) }
 
 // =====================================================================
 // LKM (Linux Kernel Module) metadata. Populated by the parser when
 // it encounters @module_license/@module_author/@module_description/
 // @module_name annotations (module-wide singletons) and @module_init/
 // @module_exit (per-function markers). Consumed by emit_elf_lkm.
+// The strings (license, author, description, name, misc device, PCI
+// driver) are stored decoded (#701): a pointer to ann_str_decode's buffer
+// and its decoded length, not an offset into cg_source.
 // =====================================================================
-static uint64 module_info_license_start_v = 0
+static uint64 module_info_license_ptr_v = 0
 static uint64 module_info_license_len_v = 0
-static uint64 module_info_author_start_v = 0
+static uint64 module_info_author_ptr_v = 0
 static uint64 module_info_author_len_v = 0
-static uint64 module_info_description_start_v = 0
+static uint64 module_info_description_ptr_v = 0
 static uint64 module_info_description_len_v = 0
-static uint64 module_info_name_start_v = 0
+static uint64 module_info_name_ptr_v = 0
 static uint64 module_info_name_len_v = 0
 // Init / exit function name tokens. 0 = none registered yet. Stored
 // as uint64 (the 32-bit token index extended) so the API matches the
@@ -4117,22 +4235,22 @@ static uint64 module_info_exit_fn_tok_v = 0
 
 @export
 fn module_info_set_license(uint64 start, uint64 len) {
-    module_info_license_start_v = start
+    module_info_license_ptr_v = start
     module_info_license_len_v = len
 }
 @export
 fn module_info_set_author(uint64 start, uint64 len) {
-    module_info_author_start_v = start
+    module_info_author_ptr_v = start
     module_info_author_len_v = len
 }
 @export
 fn module_info_set_description(uint64 start, uint64 len) {
-    module_info_description_start_v = start
+    module_info_description_ptr_v = start
     module_info_description_len_v = len
 }
 @export
 fn module_info_set_name(uint64 start, uint64 len) {
-    module_info_name_start_v = start
+    module_info_name_ptr_v = start
     module_info_name_len_v = len
 }
 @export
@@ -4141,13 +4259,13 @@ fn module_info_set_init_fn(uint64 tok) { module_info_init_fn_tok_v = tok }
 fn module_info_set_exit_fn(uint64 tok) { module_info_exit_fn_tok_v = tok }
 
 // Getters — consumed by emit_elf_lkm in this same file.
-@export fn module_info_license_start() -> uint64 { return module_info_license_start_v }
+@export fn module_info_license_ptr() -> uint64 { return module_info_license_ptr_v }
 @export fn module_info_license_len() -> uint64   { return module_info_license_len_v }
-@export fn module_info_author_start() -> uint64  { return module_info_author_start_v }
+@export fn module_info_author_ptr() -> uint64  { return module_info_author_ptr_v }
 @export fn module_info_author_len() -> uint64    { return module_info_author_len_v }
-@export fn module_info_description_start() -> uint64 { return module_info_description_start_v }
+@export fn module_info_description_ptr() -> uint64 { return module_info_description_ptr_v }
 @export fn module_info_description_len() -> uint64   { return module_info_description_len_v }
-@export fn module_info_name_start() -> uint64    { return module_info_name_start_v }
+@export fn module_info_name_ptr() -> uint64    { return module_info_name_ptr_v }
 @export fn module_info_name_len() -> uint64      { return module_info_name_len_v }
 @export fn module_info_init_fn_tok() -> uint64   { return module_info_init_fn_tok_v }
 @export fn module_info_exit_fn_tok() -> uint64   { return module_info_exit_fn_tok_v }
@@ -4158,16 +4276,16 @@ fn module_info_set_exit_fn(uint64 tok) { module_info_exit_fn_tok_v = tok }
 // misc_deregister on an auto-emitted struct miscdevice. The handler
 // function tagged with @lkm_ioctl_handler is referenced from the
 // auto-emitted struct file_operations.
-static uint64 module_info_misc_device_start_v = 0
+static uint64 module_info_misc_device_ptr_v = 0
 static uint64 module_info_misc_device_len_v = 0
 static uint64 module_info_ioctl_handler_fn_tok_v = 0
 
 @export
 fn module_info_set_misc_device(uint64 start, uint64 len) {
-    module_info_misc_device_start_v = start
+    module_info_misc_device_ptr_v = start
     module_info_misc_device_len_v = len
 }
-@export fn module_info_misc_device_start() -> uint64 { return module_info_misc_device_start_v }
+@export fn module_info_misc_device_ptr() -> uint64 { return module_info_misc_device_ptr_v }
 @export fn module_info_misc_device_len() -> uint64   { return module_info_misc_device_len_v }
 
 @export
@@ -4189,20 +4307,20 @@ fn module_info_set_mmap_handler_fn(uint64 tok) { module_info_mmap_handler_fn_tok
 // __pci_register_driver / pci_unregister_driver. The functions tagged
 // with @pci_probe_handler / @pci_remove_handler are referenced from the
 // auto-emitted struct pci_driver's .probe / .remove fields.
-static uint64 module_info_pci_driver_start_v = 0
+static uint64 module_info_pci_driver_ptr_v = 0
 static uint64 module_info_pci_driver_len_v   = 0
 static uint64 module_info_pci_probe_fn_v      = 0
 static uint64 module_info_pci_remove_fn_v     = 0
 @export
 fn module_info_set_pci_driver(uint64 start, uint64 len) {
-    module_info_pci_driver_start_v = start
+    module_info_pci_driver_ptr_v = start
     module_info_pci_driver_len_v = len
 }
 @export
 fn module_info_set_pci_probe_fn(uint64 tok)  { module_info_pci_probe_fn_v = tok }
 @export
 fn module_info_set_pci_remove_fn(uint64 tok) { module_info_pci_remove_fn_v = tok }
-@export fn module_info_pci_driver_start() -> uint64 { return module_info_pci_driver_start_v }
+@export fn module_info_pci_driver_ptr() -> uint64 { return module_info_pci_driver_ptr_v }
 @export fn module_info_pci_driver_len()   -> uint64 { return module_info_pci_driver_len_v }
 @export fn module_info_pci_probe_fn()  -> uint64 { return module_info_pci_probe_fn_v }
 @export fn module_info_pci_remove_fn() -> uint64 { return module_info_pci_remove_fn_v }
@@ -4228,8 +4346,8 @@ fn fn_lookup(uint64 name_tok) -> uint64 {
 // Register an extern function. Returns its extern index for later use.
 @export
 fn extern_fn_register(uint64 name_tok) -> uint64 {
-    if extern_fn_count >= 256 {
-        cap_overflow("too many extern functions", 256, 0)
+    if extern_fn_count >= EXTERN_FN_CAP {
+        cap_overflow("too many extern functions", EXTERN_FN_CAP, 0)
         fatal_exit()
     }
     uint64 idx = extern_fn_count
@@ -4508,6 +4626,132 @@ fn extern_call_record(uint64 code_off, uint64 extern_idx) {
     uint32 xi = extern_idx
     unsafe { *(e4 as uint32) = xi }
     extern_call_count = extern_call_count + 1
+}
+
+// REFERENCED EXTERNS ONLY (#649). Every relocatable writer used to write every
+// DECLARED extern as a GLOBAL UND symbol, called or not. ld and lld ignore such
+// a symbol; the kernel module loader does not -- it resolves every undefined
+// symbol of a .ko, so an extern the module never calls failed insmod with
+// "Unknown symbol" -- and ld64 is not expected to either. Each writer now
+// calls ext_sym_map first and writes only the externs a relocation names, in
+// table order, so their symbol indices are COMPACT: a relocation must name
+// extern idx through ext_sym_slot(idx), never `base + idx`.
+//
+// What a relocation can name, and so what is marked:
+//   - every extern_call_sites entry -- except the two --emit=lkm sentinels
+//     (kmalloc/kfree, not in extern_fn_table; emit_elf_lkm gives them their
+//     own symbols), and only those two: any other index past the table is an
+//     internal error, not something to skip;
+//   - with lkm != 0 (emit_elf_lkm only), the externs the GENERATED module
+//     bodies call: misc_register/misc_deregister in misc-device mode,
+//     __pci_register_driver/pci_unregister_driver in PCI-driver mode. The user
+//     declares them but never calls them.
+// Nothing else names an extern: fn_addr of an extern is refused everywhere.
+static uint64 ext_slot = 0        // per extern: compact slot + 1, 0 = not referenced
+static uint64 ext_ref_count = 0   // how many are referenced
+
+// The index of the extern named NAME (LEN bytes) in extern_fn_table -- the
+// last one, as emit_elf_lkm's lookups always took -- or 0xFFFFFFFFFFFFFFFF.
+// emit_elf_lkm's misc/PCI lookups and ext_sym_map share it, so the extern a
+// generated relocation names is the one marked.
+fn extern_lookup_name(uint64 name, uint64 len) -> uint64 {
+    uint64 found = 0xFFFFFFFFFFFFFFFF
+    uint64 i = 0
+    while i < extern_fn_count {
+        uint32 xtok = 0
+        unsafe { *((extern_fn_table + i * 8) as uint32) -> xtok }
+        uint64 wxt = xtok
+        if tok_matches(wxt, name, len) != 0 { found = i }
+        i = i + 1
+    }
+    return found
+}
+
+fn ext_sym_mark(uint64 idx) {
+    if idx < extern_fn_count { unsafe { *((ext_slot + idx * 8) as uint64) = 1 } }
+}
+
+fn ext_sym_map(uint64 lkm) {
+    if ext_slot == 0 { ext_slot = cg_alloc(EXTERN_FN_CAP * 8) }
+    uint64 i = 0
+    while i < extern_fn_count {
+        unsafe { *((ext_slot + i * 8) as uint64) = 0 }
+        i = i + 1
+    }
+    i = 0
+    while i < extern_call_count {
+        uint32 xi = 0
+        unsafe { *((extern_call_sites + i * 16 + 4) as uint32) -> xi }
+        uint64 idx = xi
+        if idx != LKM_KMALLOC_SENTINEL && idx != LKM_KFREE_SENTINEL {
+            if idx >= extern_fn_count {
+                uint64 m1 = "krc: internal error: extern call site with index "
+                write(2, m1, str_len(m1))
+                uint8[24] nb
+                uint64 nl = fmt_uint(nb, idx)
+                write(2, nb, nl)
+                uint64 m2 = " >= extern_fn_count\n"
+                write(2, m2, str_len(m2))
+                fatal_exit()
+            }
+            ext_sym_mark(idx)
+        }
+        i = i + 1
+    }
+    if lkm != 0 {
+        if module_info_misc_device_len() > 0 {
+            ext_sym_mark(extern_lookup_name("misc_register", 13))
+            ext_sym_mark(extern_lookup_name("misc_deregister", 15))
+        }
+        if module_info_pci_driver_len() > 0 {
+            ext_sym_mark(extern_lookup_name("__pci_register_driver", 21))
+            ext_sym_mark(extern_lookup_name("pci_unregister_driver", 21))
+        }
+    }
+    uint64 n = 0
+    i = 0
+    while i < extern_fn_count {
+        uint64 sp = ext_slot + i * 8
+        uint64 v = 0
+        unsafe { *(sp as uint64) -> v }
+        if v != 0 {
+            n = n + 1
+            unsafe { *(sp as uint64) = n }
+        }
+        i = i + 1
+    }
+    ext_ref_count = n
+}
+
+// 1 if extern idx is referenced (gets a symbol), after ext_sym_map.
+fn ext_sym_used(uint64 idx) -> uint64 {
+    if idx >= extern_fn_count { return 0 }
+    uint64 v = 0
+    unsafe { *((ext_slot + idx * 8) as uint64) -> v }
+    if v != 0 { return 1 }
+    return 0
+}
+
+// The compact position of extern idx among the referenced externs. A
+// relocation against an extern ext_sym_map did not mark is an internal error:
+// it would name whatever symbol now sits at that index.
+fn ext_sym_slot(uint64 idx) -> uint64 {
+    uint64 v = 0
+    if idx < extern_fn_count { unsafe { *((ext_slot + idx * 8) as uint64) -> v } }
+    if v == 0 {
+        uint64 m1 = "krc: internal error: relocation against unreferenced extern '"
+        write(2, m1, str_len(m1))
+        if idx < extern_fn_count {
+            uint32 xtok = 0
+            unsafe { *((extern_fn_table + idx * 8) as uint32) -> xtok }
+            uint64 wxt = xtok
+            write(2, cg_source + tok_text_start(wxt), tok_text_len(wxt))
+        }
+        uint64 m2 = "'\n"
+        write(2, m2, str_len(m2))
+        fatal_exit()
+    }
+    return v - 1
 }
 
 // ---------------------------------------------------------------------------
@@ -4835,6 +5079,18 @@ fn fn_ret_float_lookup(uint64 name_tok) -> uint64 {
         }
         i = i + 1
     }
+    return 0
+}
+
+// #670: THE signedness rule for a declared type token, used by every site that
+// tags a value from its declared type: a parameter (ir.kr), a function's and an
+// extern's return (parser.kr) and the inliner's type wrapper (inliner.kr). A
+// value is signed iff its type token's raw kind is int8..int64 (84..87). An
+// alias token is kind 1, so an alias is unsigned here (#516): one helper, so the
+// call and the inlined copy cannot drift apart when that changes.
+fn type_tok_signed(uint64 type_tok) -> uint64 {
+    uint64 k = tok_kind_at_raw(type_tok)
+    if k >= 84 && k <= 87 { return 1 }
     return 0
 }
 
@@ -5630,6 +5886,7 @@ static uint64 cg_win_ps_arm = 0        // the walk sizes for: 0 = x86_64, 1 = ar
 static uint64 cg_win_out_bias = 0      // added to every frame-slot offset (0 until a fold, A19d(ii)/(iii))
 static uint64 cg_win_folded = 0        // the current function is folded (A19d(ii)/(iii))
 static uint64 cg_test_out_audit = 0    // --test-out-audit (hidden, test-only)
+static uint64 cg_test_darwin_ticks = 0 // --test-darwin-ticks-to-ns (hidden, test-only, #621)
 static uint64 cg_win_ps_name = 0       // the current function's name token (audit messages)
 
 // x86_64 named call / call_ptr: 32 bytes of shadow plus 8 per argument after
@@ -5680,7 +5937,7 @@ fn cg_win_builtin_area(uint64 t, uint64 argc) -> uint64 {
     if tok_matches(t, "exec_process_argv", 17) != 0 { return 0x4D0 }
     if tok_matches(t, "exec_process", 12) != 0 { return 0xD0 }
     if tok_matches(t, "time_ns", 7) != 0 { return 0x30 }
-    if tok_matches(t, "call_ptr", 8) != 0 {
+    if tok_matches(t, "call_ptr", 8) != 0 || tok_matches(t, "call_ptr_f64", 12) != 0 {
         uint64 n = 0
         if argc > 0 { n = argc - 1 }
         return cg_win_call_area(n)
@@ -5695,7 +5952,7 @@ fn cg_a64_builtin_area(uint64 t, uint64 argc) -> uint64 {
     if tok_matches(t, "exec_process_argv", 17) != 0 { return 0x4E0 }
     if tok_matches(t, "exec_process", 12) != 0 { return 0xE0 }
     if tok_matches(t, "time_ns", 7) != 0 { return 16 }
-    if tok_matches(t, "call_ptr", 8) != 0 {
+    if tok_matches(t, "call_ptr", 8) != 0 || tok_matches(t, "call_ptr_f64", 12) != 0 {
         uint64 n = 0
         if argc > 0 { n = argc - 1 }
         return cg_a64_call_area(n)
@@ -5703,12 +5960,16 @@ fn cg_a64_builtin_area(uint64 t, uint64 argc) -> uint64 {
     return 0
 }
 
-// The 77 names gen_expr / gen_expr_a64 treat as builtins (unless an extern
+// The 78 names gen_expr / gen_expr_a64 treat as builtins (unless an extern
 // fn or @builtin_override shadows them); anything else is a named call.
 fn cg_win_is_builtin(uint64 t) -> uint64 {
+    // The hidden #621 test builtin is one only under --test-darwin-ticks-to-ns;
+    // otherwise the name is an ordinary call (tests/helpers/win_builtin_set_check.py
+    // reads this gated form as a list entry).
+    if cg_test_darwin_ticks != 0 && tok_matches(t, "__kr_darwin_ticks_to_ns", 23) != 0 { return 1 }
     uint64 s = cg_source + tok_text_start(t)
     uint64 l = tok_text_len(t)
-    uint64 names = "|alloc|atomic_add|atomic_and|atomic_cas|atomic_load|atomic_or|atomic_store|atomic_sub|atomic_xor|bit_clear|bit_get|bit_insert|bit_range|bit_set|call_ptr|dcache_flush|dealloc|dmb|dsb|exec_process|exec_process_argv|exit|f16_to_f32|f32_to_f16|f32_to_f64|f32_to_int|f64_to_f32|f64_to_int|file_close|file_open|file_read|file_size|file_write|fma_f64|fn_addr|get_arch_id|get_module_path|get_target_os|icache_invalidate|int_to_f32|int_to_f64|isb|load16|load32|load64|load8|memcpy|memset|print|println|println_str|print_str|set_executable|signed_ge|signed_gt|signed_le|signed_lt|sqrt|sqrt_f32|sqrt_f64|store16|store32|store64|store8|str_eq|str_len|syscall_raw|time_ns|vload16|vload32|vload64|vload8|vstore16|vstore32|vstore64|vstore8|write|"
+    uint64 names = "|alloc|atomic_add|atomic_and|atomic_cas|atomic_load|atomic_or|atomic_store|atomic_sub|atomic_xor|bit_clear|bit_get|bit_insert|bit_range|bit_set|call_ptr|call_ptr_f64|dcache_flush|dealloc|dmb|dsb|exec_process|exec_process_argv|exit|f16_to_f32|f32_to_f16|f32_to_f64|f32_to_int|f64_to_f32|f64_to_int|file_close|file_open|file_read|file_size|file_write|fma_f64|fn_addr|get_arch_id|get_module_path|get_target_os|icache_invalidate|int_to_f32|int_to_f64|isb|load16|load32|load64|load8|memcpy|memset|print|println|println_str|print_str|set_executable|signed_ge|signed_gt|signed_le|signed_lt|sqrt|sqrt_f32|sqrt_f64|store16|store32|store64|store8|str_eq|str_len|syscall_raw|time_ns|vload16|vload32|vload64|vload8|vstore16|vstore32|vstore64|vstore8|write|"
     uint64 nl = str_len(names)
     uint64 i = 0
     while i + l + 1 < nl {
@@ -5771,7 +6032,7 @@ fn cg_win_ps_node(uint64 node) {
     if kind >= 10 && kind <= 20 { known = 1 }
     if kind >= 30 && kind <= 42 { known = 1 }
     if kind == 44 || kind == 46 || kind == 47 || kind == 48 || kind == 49 { known = 1 }
-    if kind >= 51 && kind <= 57 { known = 1 }
+    if kind >= 51 && kind <= 58 { known = 1 }      // 58 IntCoerce: child only (#670)
     if known == 0 { cg_win_ps_moving = 1  return }     // asm (43), f-string (50), anything new
     if kind == 35 { cg_win_ps_call(node) }
     // children, then the node-index fields (the dce_scan_node layout)
@@ -6457,6 +6718,32 @@ fn gen_expr_node(uint64 node) {
         uint32 feh_c = ast_child(node)
         uint64 wfeh_c = feh_c
         gen_expr(wfeh_c)
+        return
+    }
+
+    // IntCoerce (58): the inliner's wrapper where a call would have converted
+    // (#670). On this 64-bit target nothing narrows; the signedness lives in
+    // data2 and is read by legacy_node_is_signed. A float child becomes its
+    // bits in rax, as a float passed to an integer parameter of an @export
+    // function does: expr_is_float 1 = f64 in xmm0, 2 = f32 in xmm0.
+    if kind == 58 {
+        uint32 ic_c = ast_child(node)
+        uint64 wic_c = ic_c
+        gen_expr(wic_c)
+        if expr_is_float == 1 {
+            // movq rax, xmm0: 66 48 0F 7E C0
+            emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F)
+            emit_byte(0x7E); emit_byte(0xC0)
+            rax_invalidate()
+        }
+        if expr_is_float == 2 {
+            // movd eax, xmm0: 66 0F 7E C0 (zero-extends into rax)
+            emit_byte(0x66); emit_byte(0x0F)
+            emit_byte(0x7E); emit_byte(0xC0)
+            rax_invalidate()
+        }
+        expr_is_float = 0
+        expr_is_struct = 0xFFFFFFFF
         return
     }
 
@@ -9922,7 +10209,12 @@ fn gen_expr_node(uint64 node) {
         }
 
         // call_ptr(fn_ptr, args...) — indirect call through function pointer
-        if is_extern_call == 0 && tok_matches(wct, "call_ptr", 8) != 0 {
+        // call_ptr_f64(fn_ptr, args...) — the same call; the callee returns
+        // f64, which a legacy function leaves in xmm0 (a direct call reads it
+        // there too: expr_is_float from fn_ret_float_lookup). It used to be
+        // "undefined function" here (#672).
+        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || tok_matches(wct, "call_ptr_f64", 12) != 0) {
+            uint64 cp_is_f64 = tok_matches(wct, "call_ptr_f64", 12)
             rax_invalidate()
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
@@ -10348,6 +10640,10 @@ fn gen_expr_node(uint64 node) {
                 // add rsp, cp_stack_bytes
                 uw_sp_site_set("L2"); emit_x64_rsp_adj(0xC4, cp_stack_bytes)
             }
+            // The result's kind is the call's, not the last argument's:
+            // evaluating the arguments left expr_is_float set by the last
+            // one, so `call_ptr(fl, 9.5) + 1` added in xmm0 (#673).
+            expr_is_float = cp_is_f64
             return
         }
 
@@ -11445,6 +11741,32 @@ fn gen_expr_node(uint64 node) {
             return
         }
 
+        // __kr_darwin_ticks_to_ns(ticks, numer, denom): the hidden #621 test
+        // builtin (--test-darwin-ticks-to-ns; see ir.kr's lowering). The
+        // macOS time_ns helper on rax = ticks, ecx = numer, r8d = denom.
+        if is_extern_call == 0 && cg_test_darwin_ticks != 0 && tok_matches(wct, "__kr_darwin_ticks_to_ns", 23) != 0 {
+            uint64 pk0_dt = arg_park_slot(node, temp_slot_0)
+            uint64 pk1_dt = arg_park_slot(node, temp_slot_1)
+            uint32 dta1 = ast_child(node)
+            uint64 wdt1 = dta1
+            gen_expr(wdt1)
+            emit_store_rax_to_stack(pk0_dt)
+            uint32 dta2 = ast_next(wdt1)
+            uint64 wdt2 = dta2
+            gen_expr(wdt2)
+            emit_store_rax_to_stack(pk1_dt)
+            uint32 dta3 = ast_next(wdt2)
+            uint64 wdt3 = dta3
+            gen_expr(wdt3)
+            emit_byte(0x41); emit_byte(0x89); emit_byte(0xC0)       // mov r8d, eax (denom)
+            emit_load_rax_from_stack(pk1_dt)
+            emit_byte(0x89); emit_byte(0xC1)                        // mov ecx, eax (numer)
+            emit_load_rax_from_stack(pk0_dt)                        // rax = ticks
+            emit_x86_darwin_ticks_to_ns()
+            rax_invalidate()
+            return
+        }
+
         // Built-in: time_ns() → monotonic nanosecond counter.
         // Linux x86_64: clock_gettime(CLOCK_MONOTONIC, &ts) via syscall 228.
         //   result = sec * 1_000_000_000 + nsec
@@ -11464,26 +11786,11 @@ fn gen_expr_node(uint64 node) {
                 emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 1 {
-                // macOS x86_64: gettimeofday(rdi=&tv, rsi=0) via syscall 0x2000074
-                // timeval: tv_sec(8) + tv_usec(4 on macOS x86_64 = int32)
-                // #618: gettimeofday's third argument (mach_absolute_time,
-                // written when non-NULL) is zeroed; see emit_x86_darwin_gtod_args.
+                // macOS x86_64 (#621): monotonic, mach_absolute_time scaled by
+                // the timebase (emit_x86_darwin_time_ns). 16 bytes of stack,
+                // as before: [rsp] = mabs, [rsp+8] = the timebase.
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xEC, 16) // sub rsp, 16
-                emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)  // mov rdi, rsp (&tv)
-                emit_x86_darwin_gtod_args()                        // zero tv; NULL tz; NULL mach time
-                emit_mov_rax_imm(0x2000074)                        // mov eax, gettimeofday
-                emit_x86_syscall_insn("time_ns")                   // syscall
-                emit_x86_darwin_gtod_mask()                        // rdx = success ? -1 : 0
-                emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24) // mov rax, [rsp] (sec)
-                emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)  // imul rax, rax, 1e9
-                emit_u32_le(1000000000)
-                // macOS timeval.tv_usec is i32: load as 32-bit, zero-extend
-                emit_byte(0x8B); emit_byte(0x4C); emit_byte(0x24); emit_byte(8) // mov ecx, [rsp+8]
-                // imul rcx, rcx, 1000 (usec→nsec)
-                emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)
-                emit_u32_le(1000)
-                emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)  // add rax, rcx
-                emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)  // and rax, rdx (#618: failure -> 0)
+                emit_x86_darwin_time_ns()
                 uw_sp_site_set("L11"); emit_x64_rsp_adj(0xC4, 16) // add rsp, 16
             } else if target_os == 2 {
                 // Windows x86_64: QueryPerformanceCounter(&counter),
@@ -12698,7 +13005,9 @@ fn asm_x86_hexerr(uint64 sptr, uint64 slen) {
 // to the target's emitter with the output length restored afterwards, so the
 // emitter's own recogniser does the judging and there is no second table to
 // drift out of step with the first. An instruction the target cannot assemble
-// is an error whether or not anything calls it.
+// is an error whether or not anything calls it -- except one inside an `if`
+// arm a compile-time OS/arch test removes for the slice (#639; see
+// COMPILE-TIME OS/ARCH GUARDS below).
 //
 // WHY NOT A SEPARATE VALIDATOR: because a validator that accepted a superset or
 // a subset of what the emitter accepts would be worse than none. Running the
@@ -12726,6 +13035,84 @@ fn asm_check_one(uint64 str_tok) {
 static uint64 asm_seen_toks = 0
 static uint64 asm_seen_count = 0
 static uint64 asm_seen_cap = 0
+// The guard frame each string was recorded under (#639), parallel to
+// asm_seen_toks; 0 = none.
+static uint64 asm_seen_frame = 0
+
+// COMPILE-TIME OS/ARCH GUARDS (#639). --asm-strict checked every asm string
+// against every architecture a build targets, including a string inside
+// `if get_arch_id() == 3 { ... }` that the IR and DCE remove for every other
+// target: std/thread.kr's TEB read failed every Linux --asm-strict build. The
+// parser therefore records, for each string, the chain of `if` arms around it.
+// A frame is (condition node, arm: 0 then / 1 else, parent frame); frame
+// numbers start at 1 so 0 can mean "no enclosing if". asm_guard_live answers,
+// for the current target_os/target_arch, whether every arm on the chain
+// survives const_os_cond -- the same predicate the IR and DCE prune by, so
+// the check skips exactly the arms the backend drops and nothing else.
+static uint64 asm_guard_cond = 0
+static uint64 asm_guard_arm = 0
+static uint64 asm_guard_parent = 0
+static uint64 asm_guard_count = 0
+static uint64 asm_guard_cap = 0
+static uint64 asm_guard_cur = 0
+
+fn asm_grow_copy(uint64 old, uint64 n, uint64 ncap) -> uint64 {
+    uint64 nbuf = cg_alloc(ncap * 8)
+    uint64 i = 0
+    while i < n {
+        uint64 v = 0
+        unsafe { *((old + i * 8) as uint64) -> v }
+        unsafe { *((nbuf + i * 8) as uint64) = v }
+        i = i + 1
+    }
+    return nbuf
+}
+
+fn asm_guard_get(uint64 tab, uint64 frame) -> uint64 {
+    uint64 v = 0
+    unsafe { *((tab + (frame - 1) * 8) as uint64) -> v }
+    return v
+}
+
+// Entering an arm of `if cond`: arm 0 = then, 1 = else.
+@export
+fn asm_guard_push(uint64 cond, uint64 arm) {
+    if asm_guard_count >= asm_guard_cap {
+        uint64 ncap = 64
+        if asm_guard_cap != 0 { ncap = asm_guard_cap * 2 }
+        asm_guard_cond = asm_grow_copy(asm_guard_cond, asm_guard_count, ncap)
+        asm_guard_arm = asm_grow_copy(asm_guard_arm, asm_guard_count, ncap)
+        asm_guard_parent = asm_grow_copy(asm_guard_parent, asm_guard_count, ncap)
+        asm_guard_cap = ncap
+    }
+    uint64 o = asm_guard_count * 8
+    unsafe { *((asm_guard_cond + o) as uint64) = cond }
+    unsafe { *((asm_guard_arm + o) as uint64) = arm }
+    unsafe { *((asm_guard_parent + o) as uint64) = asm_guard_cur }
+    asm_guard_count = asm_guard_count + 1
+    asm_guard_cur = asm_guard_count
+}
+
+@export
+fn asm_guard_pop() {
+    if asm_guard_cur != 0 { asm_guard_cur = asm_guard_get(asm_guard_parent, asm_guard_cur) }
+}
+
+// 1 if the backend keeps the code at this frame for the current target_os /
+// target_arch, 0 if a compile-time OS/arch test on the chain removes it.
+fn asm_guard_live(uint64 frame) -> uint64 {
+    uint64 f = frame
+    while f != 0 {
+        uint64 c = const_os_cond(asm_guard_get(asm_guard_cond, f))
+        if asm_guard_get(asm_guard_arm, f) == 0 {
+            if c == 2 { return 0 }
+        } else {
+            if c == 1 { return 0 }
+        }
+        f = asm_guard_get(asm_guard_parent, f)
+    }
+    return 1
+}
 
 @export
 fn asm_seen_record(uint64 str_tok) {
@@ -12743,32 +13130,91 @@ fn asm_seen_record(uint64 str_tok) {
             i = i + 1
         }
         asm_seen_toks = nbuf
+        asm_seen_frame = asm_grow_copy(asm_seen_frame, asm_seen_count, ncap)
         asm_seen_cap = ncap
     }
     uint64 e = asm_seen_toks + asm_seen_count * 8
     unsafe { *(e as uint64) = str_tok }
+    uint64 ef = asm_seen_frame + asm_seen_count * 8
+    unsafe { *(ef as uint64) = asm_guard_cur }
     asm_seen_count = asm_seen_count + 1
 }
 
 // Cleared between parses. compile_fat re-parses the same source once per
 // architecture, and without this every asm string would be checked again
 // against the next arch with the previous arch's entries still in the list.
+// The guard frames are per parse too: a frame holds AST node numbers.
 @export
-fn asm_seen_reset() { asm_seen_count = 0 }
+fn asm_seen_reset() {
+    asm_seen_count = 0
+    asm_guard_count = 0
+    asm_guard_cur = 0
+}
 
+// The fat-binary slice label for an architecture (0 x86_64, 1 arm64) and an
+// OS (0 linux, 1 mac, 2 win, 3 android); the note fatal_exit prints.
 @export
-fn asm_check_module() {
+fn asm_slice_label(uint64 arch, uint64 os) -> uint64 {
+    if arch == 0 {
+        if os == 2 { return "win-x64" }
+        if os == 1 { return "mac-x64" }
+        if os == 3 { return "android-x64" }
+        return "linux-x64"
+    }
+    if os == 2 { return "win-arm64" }
+    if os == 1 { return "mac-arm64" }
+    if os == 3 { return "android-arm64" }
+    return "linux-arm64"
+}
+
+// os_mask 0: a single build -- check against the current target_os, skipping
+// a string an OS/arch guard removes for it. Otherwise bit N set = the OS N
+// slice of the current architecture ships (a fat build): a string is checked
+// once, for the first slice in fat order (linux, win, mac, android) that keeps
+// it, with that slice's label on any error; a string no shipped slice keeps
+// is not checked at all, exactly as no backend would assemble it.
+@export
+fn asm_check_module(uint64 os_mask) {
     // riscv32 and xtensa have their own emitters and are not covered here;
     // running the x86 or arm64 one against them would report nonsense.
     if target_arch != 0 { if target_arch != 1 { return } }
+    uint64 save_os = target_os
+    uint64 save_lab = fat_slice_label
     uint64 i = 0
     while i < asm_seen_count {
         uint64 e = asm_seen_toks + i * 8
         uint64 t = 0
         unsafe { *(e as uint64) -> t }
-        asm_check_one(t)
+        uint64 fr = 0
+        unsafe { *((asm_seen_frame + i * 8) as uint64) -> fr }
+        if os_mask == 0 {
+            if asm_guard_live(fr) != 0 { asm_check_one(t) }
+        } else {
+            uint64 k = 0
+            uint64 done = 0
+            while k < 4 && done == 0 {
+                // fat order: linux 0, win 2, mac 1, android 3
+                uint64 os = 0
+                if k == 1 { os = 2 }
+                if k == 2 { os = 1 }
+                if k == 3 { os = 3 }
+                if ((os_mask >> os) & 1) != 0 {
+                    target_os = os
+                    if asm_guard_live(fr) != 0 {
+                        fat_slice_label = asm_slice_label(target_arch, os)
+                        asm_check_one(t)
+                        fat_slice_label = save_lab
+                        done = 1
+                    }
+                    target_os = save_os
+                }
+                k = k + 1
+            }
+        }
         i = i + 1
     }
+    target_os = save_os
+    fat_slice_label = save_lab
 }
 
 
@@ -18785,9 +19231,16 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     while zi < 24 { emit_byte(0); zi = zi + 1 }
 
     // Build strtab: collect all function names into a temp buffer to know offsets
-    uint64 name_buf = cg_alloc(fn_count * 64 + 64)
+    // #709: both used to be fixed guesses -- name_buf fn_count * 64 + 64
+    // (a unit whose names average 64 bytes or more ran past it) and
+    // name_offsets a 512-entry STACK array (a unit with more than 512
+    // functions wrote past the frame: SIGSEGV with 1500). name_buf is sized
+    // from the names (reloc_strtab_bytes() covers every fn name with slack),
+    // name_offsets from the count.
+    uint64 name_buf_cap = reloc_strtab_bytes()
+    uint64 name_buf = cg_alloc(name_buf_cap)
     uint64 name_buf_pos = 1  // offset 0 is \0
-    uint64[512] name_offsets  // strtab offset per function
+    uint64 name_offsets = cg_alloc(fn_count * 8 + 8)  // strtab offset per function
 
     uint64 fi = 0
     while fi < fn_count {
@@ -18818,6 +19271,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         name_buf_pos = name_buf_pos + 1
         fi = fi + 1
     }
+    if name_buf_pos > name_buf_cap { writer_buf_overrun("-g", "the debug .strtab", name_buf_pos, name_buf_cap) }
 
     // Emit Elf64_Sym entries (24 bytes each)
     fi = 0
@@ -19056,11 +19510,44 @@ fn reloc_strtab_bytes() -> uint64 {
     return total
 }
 
-// emit_elf_lkm's .strtab additionally appends three fixed symbol names
-// (init_module, cleanup_module, __this_module) after the fn/extern names
-// already covered by reloc_strtab_bytes().
+// emit_elf_lkm's .strtab appends up to ten fixed symbol names after the
+// fn/extern names already covered by reloc_strtab_bytes(), and every one of
+// them needs a term here (#692): the buffer used to cover only the first
+// three, so a misc-device, PCI or kmalloc/kfree module wrote past it. All
+// ten are reserved whether or not the module's mode emits them:
+//   init_module\0 (12) + cleanup_module\0 (15) + __this_module\0 (14)
+//   misc device: _lkm_miscdev\0 (13) + _lkm_fops\0 (10) + _lkm_name_str\0 (14)
+//   PCI driver:  _lkm_pci_drv\0 (13) + _lkm_pci_name\0 (14)
+//   kernel alloc()/dealloc(): __kmalloc_noprof\0 (17) + kfree\0 (6)
+// A name added to the emitter without a term here stops the build at the
+// bound check after the last append (emit_elf_lkm) instead of overflowing.
 fn lkm_strtab_bytes() -> uint64 {
-    return reloc_strtab_bytes() + 11 + 1 + 14 + 1 + 13 + 1
+    return reloc_strtab_bytes() + 12 + 15 + 14 + 13 + 10 + 14 + 13 + 14 + 17 + 6
+}
+
+// The internal error for a writer buffer that its size computation did not
+// cover (#692, #697): who wrote how many bytes of what into how many
+// reserved. Every caller checks right after its last append and before the
+// buffer is copied into the output, so a corrupt object is never written;
+// the sizing is what prevents the overrun, this is the backstop.
+fn writer_buf_overrun(uint64 who, uint64 what, uint64 used, uint64 cap) {
+    uint8[24] nb
+    c1_w("internal error: ")
+    c1_w(who)
+    c1_w(" wrote ")
+    uint64 nl = fmt_uint(nb, used)
+    write(2, nb, nl)
+    c1_w(" bytes of ")
+    c1_w(what)
+    c1_w(" into a ")
+    nl = fmt_uint(nb, cap)
+    write(2, nb, nl)
+    c1_w("-byte buffer (its size computation misses a part)\n")
+    fatal_exit()
+}
+
+fn lkm_buf_overrun(uint64 what, uint64 used, uint64 cap) {
+    writer_buf_overrun("--emit=lkm", what, used, cap)
 }
 
 // Emit a Linux loadable kernel module (.ko). Phase A.1.3 — currently a
@@ -19105,8 +19592,9 @@ fn _lkm_read_osrelease(uint64 out_buf, uint64 cap) -> uint64 {
 }
 
 // Build a key=value\0 string in `buf` at offset `off`. Pulls bytes for
-// `key` from a NUL-terminated literal and for `value` from cg_source
-// at [val_start, val_start+val_len). Writes a trailing 0 byte. Returns
+// `key` from a NUL-terminated literal and for `value` from the decoded
+// annotation string at [val_start, val_start+val_len) (#701: an absolute
+// pointer, no longer an offset into cg_source). Writes a trailing 0 byte. Returns
 // the new offset past the trailing NUL.
 fn _lkm_modinfo_kv(uint64 buf, uint64 off, uint64 key_lit, uint64 key_len,
                    uint64 val_start, uint64 val_len) -> uint64 {
@@ -19127,7 +19615,7 @@ fn _lkm_modinfo_kv(uint64 buf, uint64 off, uint64 key_lit, uint64 key_len,
     off = off + key_len + 1
     uint64 vi = 0
     while vi < val_len {
-        uint64 vsp = cg_source + val_start + vi
+        uint64 vsp = val_start + vi
         uint64 vc = 0
         unsafe { *(vsp as uint8) -> vc }
         uint8 vb = vc
@@ -19226,7 +19714,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // statically-emitted struct miscdevice. The user supplies only an
     // @lkm_ioctl_handler — @module_init/@module_exit are forbidden in
     // this mode (would conflict with our auto-generation).
-    uint64 misc_dev_name_start = module_info_misc_device_start()
+    uint64 misc_dev_name_ptr = module_info_misc_device_ptr()
     uint64 misc_dev_name_len = module_info_misc_device_len()
     uint64 misc_dev_mode = 0
     if misc_dev_name_len > 0 { misc_dev_mode = 1 }
@@ -19319,7 +19807,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // its name/probe/remove fields wired via .rela.data. The struct is
     // not yet registered (that is Task 3 / init_module wiring); this task
     // only lands the struct + relocations in the .ko.
-    uint64 pci_drv_name_start = module_info_pci_driver_start()
+    uint64 pci_drv_name_ptr = module_info_pci_driver_ptr()
     uint64 pci_drv_name_len = module_info_pci_driver_len()
     uint64 pci_drv_mode = 0
     if pci_drv_name_len > 0 { pci_drv_mode = 1 }
@@ -19357,30 +19845,14 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 misc_register_extern_idx = 0
     uint64 misc_deregister_extern_idx = 0
     if misc_dev_mode != 0 {
-        uint64 found_reg = 0
-        uint64 found_dereg = 0
-        uint64 ei = 0
-        while ei < extern_fn_count {
-            uint64 xe = extern_fn_table + ei * 8
-            uint32 xtok = 0
-            unsafe { *(xe as uint32) -> xtok }
-            uint64 wxt = xtok
-            if tok_matches(wxt, "misc_register", 13) != 0 {
-                misc_register_extern_idx = ei
-                found_reg = 1
-            }
-            if tok_matches(wxt, "misc_deregister", 15) != 0 {
-                misc_deregister_extern_idx = ei
-                found_dereg = 1
-            }
-            ei = ei + 1
-        }
-        if found_reg == 0 {
+        misc_register_extern_idx = extern_lookup_name("misc_register", 13)
+        misc_deregister_extern_idx = extern_lookup_name("misc_deregister", 15)
+        if misc_register_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13006 = "krc: misc-device mode requires `extern fn misc_register(uint64 dev) -> int32`\n"
             write(2, wmsg_13006, str_len(wmsg_13006))
             fatal_exit()
         }
-        if found_dereg == 0 {
+        if misc_deregister_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13010 = "krc: misc-device mode requires `extern fn misc_deregister(uint64 dev) -> int32`\n"
             write(2, wmsg_13010, str_len(wmsg_13010))
             fatal_exit()
@@ -19393,34 +19865,22 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 pci_register_extern_idx = 0
     uint64 pci_unregister_extern_idx = 0
     if pci_drv_mode != 0 {
-        uint64 found_preg = 0
-        uint64 found_punreg = 0
-        uint64 pei = 0
-        while pei < extern_fn_count {
-            uint64 pxe = extern_fn_table + pei * 8
-            uint32 pxtok = 0
-            unsafe { *(pxe as uint32) -> pxtok }
-            uint64 wpxt = pxtok
-            if tok_matches(wpxt, "__pci_register_driver", 21) != 0 {
-                pci_register_extern_idx = pei
-                found_preg = 1
-            }
-            if tok_matches(wpxt, "pci_unregister_driver", 21) != 0 {
-                pci_unregister_extern_idx = pei
-                found_punreg = 1
-            }
-            pei = pei + 1
-        }
-        if found_preg == 0 {
+        pci_register_extern_idx = extern_lookup_name("__pci_register_driver", 21)
+        pci_unregister_extern_idx = extern_lookup_name("pci_unregister_driver", 21)
+        if pci_register_extern_idx == 0xFFFFFFFFFFFFFFFF {
             uint64 wmsg_13040 = "krc: pci-driver mode requires `extern fn __pci_register_driver(uint64 drv, uint64 owner, uint64 name) -> int32`\n"
             write(2, wmsg_13040, str_len(wmsg_13040))
             fatal_exit()
         }
-        if found_punreg == 0 {
+        if pci_unregister_extern_idx == 0xFFFFFFFFFFFFFFFF {
             write(2, "krc: pci-driver mode requires `extern fn pci_unregister_driver(uint64 drv)`\n", 76)
             fatal_exit()
         }
     }
+
+    // Only the externs a relocation names get a symbol (#649), including the
+    // misc/PCI externs the generated bodies call (looked up above).
+    ext_sym_map(1)
 
     // Compute size extensions from misc-device mode.
     // - text: two auto-generated functions, 25 bytes each = 50 bytes
@@ -19500,44 +19960,60 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // Resolve user-supplied module name once, up front — both .modinfo
     // (name= field) and .gnu.linkonce.this_module (struct module.name)
     // need it.
-    uint64 user_name_start = module_info_name_start()
+    uint64 user_name_ptr = module_info_name_ptr()
     uint64 user_name_len = module_info_name_len()
 
     // ---- Build .modinfo content ----
     // Order: license, author, description, srcversion. We always emit a
     // srcversion (some kernel builds reject modules without one). license
     // is required by the kernel; default to "GPL" if user omitted.
-    uint64 modinfo_buf = cg_alloc(1024)
+    //
+    // #692: the buffer is sized from the key=value\0 strings written below
+    // (key + '=' + value + NUL each). It was a fixed 1024 bytes, and a long
+    // @module_description / @module_author / @module_license ran past it
+    // into the saved .text (blob) with the build still exiting 0.
+    //   license=<value or GPL>  author=<value>  description=<value>
+    //   srcversion=KERNRIFT_PHASE_A1 (29)  depends= (9)
+    //   name=<value or kernrift_module>  retpoline=Y (12)
+    //   vermagic=<release, at most 127 bytes read> + 36-byte suffix
+    uint64 mi_lic = module_info_license_len()
+    if mi_lic == 0 { mi_lic = 3 }
+    uint64 mi_name = module_info_name_len()
+    if mi_name == 0 { mi_name = 15 }
+    uint64 modinfo_cap = 8 + mi_lic + 1 + 29 + 9 + 5 + mi_name + 1 + 12 + 9 + 127 + 36 + 1
+    if module_info_author_len() != 0 { modinfo_cap = modinfo_cap + 7 + module_info_author_len() + 1 }
+    if module_info_description_len() != 0 { modinfo_cap = modinfo_cap + 12 + module_info_description_len() + 1 }
+    uint64 modinfo_buf = cg_alloc(modinfo_cap)
     uint64 mb_zi = 0
-    while mb_zi < 1024 {
+    while mb_zi < modinfo_cap {
         uint8 zb = 0
         unsafe { *((modinfo_buf + mb_zi) as uint8) = zb }
         mb_zi = mb_zi + 1
     }
     uint64 modinfo_len = 0
 
-    uint64 lic_start = module_info_license_start()
+    uint64 lic_ptr = module_info_license_ptr()
     uint64 lic_len = module_info_license_len()
     if lic_len == 0 {
         modinfo_len = _lkm_modinfo_kv_lit(modinfo_buf, modinfo_len,
                                            "license", 7, "GPL", 3)
     } else {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
-                                       "license", 7, lic_start, lic_len)
+                                       "license", 7, lic_ptr, lic_len)
     }
 
     uint64 aut_len = module_info_author_len()
     if aut_len != 0 {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "author", 6,
-                                       module_info_author_start(), aut_len)
+                                       module_info_author_ptr(), aut_len)
     }
 
     uint64 desc_len = module_info_description_len()
     if desc_len != 0 {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "description", 11,
-                                       module_info_description_start(),
+                                       module_info_description_ptr(),
                                        desc_len)
     }
 
@@ -19566,7 +20042,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     } else {
         modinfo_len = _lkm_modinfo_kv(modinfo_buf, modinfo_len,
                                        "name", 4,
-                                       user_name_start, user_name_len)
+                                       user_name_ptr, user_name_len)
     }
 
     // retpoline=Y: declares that this module was built with retpoline
@@ -19602,7 +20078,9 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // __version_ext_names sections (even empty), iterates zero entries,
     // hits pr_warn_once("no extended symbol version for module_layout"),
     // and returns success. See kernel/module/version.c::check_version.
-    uint64 release_buf = cg_alloc(128)
+    // 127 bytes of release + the 36-byte suffix appended below (#692: it
+    // was 128, which the suffix overran for a release longer than 92 bytes).
+    uint64 release_buf = cg_alloc(128 + 36)
     uint64 release_len = _lkm_read_osrelease(release_buf, 127)
     if release_len == 0 {
         // Fallback: hardcoded value for the bootstrap host kernel.
@@ -19636,6 +20114,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
                                        "vermagic", 8,
                                        release_buf, vermagic_total_len)
     dealloc(release_buf)
+    if modinfo_len > modinfo_cap { lkm_buf_overrun(".modinfo", modinfo_len, modinfo_cap) }
 
     // ---- Build .gnu.linkonce.this_module content (1280 bytes) ----
     uint64 sm_size = 1280
@@ -19647,7 +20126,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         sm_zi = sm_zi + 1
     }
     // name @ offset 24, up to 56 bytes. Truncate or use a default if
-    // the user didn't supply @module_name. (user_name_start/len were
+    // the user didn't supply @module_name. (user_name_ptr/len were
     // resolved at the top of this function.)
     uint64 name_off_in_sm = 24
     uint64 name_max = 55  // MODULE_NAME_LEN-1, reserve a byte for NUL
@@ -19669,7 +20148,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         if nc_len > name_max { nc_len = name_max }
         uint64 nci = 0
         while nci < nc_len {
-            uint64 nsp = cg_source + user_name_start + nci
+            uint64 nsp = user_name_ptr + nci
             uint64 nc = 0
             unsafe { *(nsp as uint8) -> nc }
             uint8 nb = nc
@@ -19720,7 +20199,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // ---- Build .strtab content ----
     // Same loop as emit_elf_relocatable for fn names + extern names,
     // then add init_module, cleanup_module, __this_module.
-    uint64 strtab_buf = cg_alloc(lkm_strtab_bytes())
+    uint64 strtab_cap = lkm_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -19764,6 +20244,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         extern_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -19990,12 +20471,13 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         unsafe { *(kftp as uint8) = nul }
         strtab_len = strtab_len + 1
     }
+    if strtab_len > strtab_cap { lkm_buf_overrun(".strtab", strtab_len, strtab_cap) }
 
     // ---- Symtab count ----
     // null + fn_count locals (or fn_count-1 if main exists) + main + 3
-    // LKM globals + extern_fn_count, plus 3 extra LOCAL OBJECTs in
+    // LKM globals + the referenced externs (#649), plus 3 extra LOCAL OBJECTs in
     // misc-device mode (_lkm_miscdev / _lkm_fops / _lkm_name_str).
-    uint64 sym_count = 1 + fn_count + 3 + extern_fn_count
+    uint64 sym_count = 1 + fn_count + 3 + ext_ref_count
     if misc_dev_mode != 0 { sym_count = sym_count + 3 }
     // +2 LOCAL OBJECT symbols in pci-driver mode (_lkm_pci_drv / _lkm_pci_name).
     if pci_drv_mode != 0 { sym_count = sym_count + 2 }
@@ -20220,7 +20702,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // Device name string at offset misc_name_data_off.
         uint64 nsi = 0
         while nsi < misc_dev_name_len {
-            uint64 sp = cg_source + misc_dev_name_start + nsi
+            uint64 sp = misc_dev_name_ptr + nsi
             uint64 sc = 0
             unsafe { *(sp as uint8) -> sc }
             uint8 sb = sc
@@ -20253,7 +20735,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         // PCI driver name string at offset pci_name_data_off.
         uint64 pnsi = 0
         while pnsi < pci_drv_name_len {
-            uint64 sp = cg_source + pci_drv_name_start + pnsi
+            uint64 sp = pci_drv_name_ptr + pnsi
             uint64 sc = 0
             unsafe { *(sp as uint8) -> sc }
             uint8 sb = sc
@@ -20514,9 +20996,11 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Global UND: extern functions resolved by the kernel module loader
     // against kernel-exported symbols (printk, etc).
+    // Only the referenced ones (#649): the loader resolves every UND.
     uint64 extern_sym_base = cur_sym_idx
     uint64 ei2 = 0
     while ei2 < extern_fn_count {
+        if ext_sym_used(ei2) == 0 { ei2 = ei2 + 1  continue }
         uint64 xno_ptr2 = extern_name_offsets + ei2 * 8
         uint64 xname_off = 0
         unsafe { *(xno_ptr2 as uint64) -> xname_off }
@@ -20528,10 +21012,10 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
         emit_u64_le(0)
         ei2 = ei2 + 1
     }
-    // The extern loop above emits extern_fn_count symbols; advance the
+    // The extern loop above emits ext_ref_count symbols; advance the
     // running symbol index past them so the auto-injected slab-allocator
     // symbols below land at the correct indices.
-    cur_sym_idx = cur_sym_idx + extern_fn_count
+    cur_sym_idx = cur_sym_idx + ext_ref_count
 
     // Global UND: auto-injected slab-allocator symbols for kernel-mode
     // alloc()/dealloc(). Appended right after the user externs so their
@@ -20618,10 +21102,15 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
             uint64 wxi = xidx
             // Map the auto-injected slab-allocator sentinels to their
             // dedicated UND symbol indices; everything else is a normal
-            // user extern at extern_sym_base + idx.
-            uint64 sym_idx = extern_sym_base + wxi
-            if wxi == LKM_KMALLOC_SENTINEL { sym_idx = kmalloc_sym_idx }
-            if wxi == LKM_KFREE_SENTINEL { sym_idx = kfree_sym_idx }
+            // user extern at extern_sym_base + its compact slot (#649).
+            uint64 sym_idx = 0
+            if wxi == LKM_KMALLOC_SENTINEL {
+                sym_idx = kmalloc_sym_idx
+            } else if wxi == LKM_KFREE_SENTINEL {
+                sym_idx = kfree_sym_idx
+            } else {
+                sym_idx = extern_sym_base + ext_sym_slot(wxi)
+            }
             emit_u64_le(rco)
             uint64 rtype = 4   // R_X86_64_PLT32
             uint64 r_info = (sym_idx << 32) | rtype
@@ -20643,8 +21132,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     //                   (R_X86_64_PLT32, -4)
     //   offset 16..21: add rsp, 8 + ret
     if misc_dev_mode != 0 {
-        uint64 mr_sym_idx = extern_sym_base + misc_register_extern_idx
-        uint64 md_sym_idx = extern_sym_base + misc_deregister_extern_idx
+        uint64 mr_sym_idx = extern_sym_base + ext_sym_slot(misc_register_extern_idx)
+        uint64 md_sym_idx = extern_sym_base + ext_sym_slot(misc_deregister_extern_idx)
         // In PCI-driver mode the init body prepends 26 bytes (3 leas + a
         // call) before the misc_register lea/call, shifting those two from
         // +7/+12 to +33/+38. Compute the misc displacement-field offsets
@@ -20691,8 +21180,8 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     //     +19 lea rdi → _lkm_pci_drv      (PC32)
     //     +24 call    → pci_unregister_driver (PLT32)
     if pci_drv_mode != 0 {
-        uint64 preg_sym_idx = extern_sym_base + pci_register_extern_idx
-        uint64 punreg_sym_idx = extern_sym_base + pci_unregister_extern_idx
+        uint64 preg_sym_idx = extern_sym_base + ext_sym_slot(pci_register_extern_idx)
+        uint64 punreg_sym_idx = extern_sym_base + ext_sym_slot(pci_unregister_extern_idx)
         // __this_module is the global emitted immediately after
         // cleanup_module, so its symbol index is cleanup_module_sym_idx + 1.
         uint64 pci_this_module_sym_idx = cleanup_module_sym_idx + 1
@@ -21206,6 +21695,7 @@ fn obj_emit_data_part(uint64 data, uint64 data_len) {
 // ELF .o file with: ELF header, .text, .data, .symtab, .strtab, .shstrtab, section headers.
 @export
 fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     // Save the generated code+data blob
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
@@ -21264,16 +21754,17 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // idx 1: function names from fn_table, each null-terminated
     // We'll also compute symtab entries count.
     // Allocate temp buffer for strtab content
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1  // start at 1 (index 0 = null byte)
     uint64 sb0 = strtab_buf
     uint8 nul = 0
     unsafe { *(sb0 as uint8) = nul }
 
     // Symtab: first entry is null (STN_UNDEF), then one per function,
-    // then one per extern function.
+    // then one per referenced extern function (#649).
     // Elf64_Sym = 24 bytes each
-    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 sym_count = 1 + fn_count + ext_ref_count
     if static_rel_n > 0 { sym_count = sym_count + 1 }   // .data section symbol
     if static_rel_n > 0 && obp_on != 0 { sym_count = sym_count + 1 }   // .bss section symbol (#401)
     if pc_rel_n > 0 { sym_count = sym_count + 1 }       // .text section symbol
@@ -21324,6 +21815,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         extern_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -21349,6 +21841,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             ei = ei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (ELF64 object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout:
     // 0x00: ELF header (64 bytes)
@@ -21595,6 +22088,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     extern_sym_base = extern_sym_base + export_global_count
     uint64 ei2 = 0
     while ei2 < extern_fn_count {
+        if ext_sym_used(ei2) == 0 { ei2 = ei2 + 1  continue }   // #649
         uint64 xno_ptr2 = extern_name_offsets + ei2 * 8
         uint64 xname_off = 0
         unsafe { *(xno_ptr2 as uint64) -> xname_off }
@@ -21669,7 +22163,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             uint32 xidx = 0
             unsafe { *(re4 as uint32) -> xidx }
             uint64 wxi = xidx
-            uint64 sym_idx = extern_sym_base + wxi
+            uint64 sym_idx = extern_sym_base + ext_sym_slot(wxi)
             // r_offset: code offset inside .text
             emit_u64_le(rco)
             // r_info: (sym_idx << 32) | type
@@ -21954,6 +22448,7 @@ fn mo_extra_add(uint64 sect, uint64 off) {
 // Relocations: X86_64_RELOC_BRANCH(2) on x86_64, ARM64_RELOC_BRANCH26(2) on arm64.
 @export
 fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     // Save the generated code blob (text + data are already in out_buf).
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
@@ -22077,7 +22572,11 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     //   idx 0: \0 (null)
     //   idx 1: _<fn_name>\0 for each local/main
     //   idx N: _<extern_name>\0 for each extern
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes() + mo_extra_count * 16)
+    // #712: + 18 for ltmp0\0 ltmp1\0 ltmp2\0 (n_ltstr <= 3): "_" + name + NUL
+    // uses up reloc_strtab_bytes()'s +2 per name, so its slack is 15 bytes,
+    // and the three ltmp strings ran 3 bytes past the buffer.
+    uint64 strtab_cap = reloc_strtab_bytes() + 18 + mo_extra_count * 16
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -22125,6 +22624,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         ext_str_offs = cg_alloc(extern_fn_count * 8)
         uint64 mei = 0
         while mei < extern_fn_count {
+            if ext_sym_used(mei) == 0 { mei = mei + 1  continue }   // #649
             uint64 xe = extern_fn_table + mei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -22222,6 +22722,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         strtab_len = strtab_len + 13
         mxn = mxn + 1
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (Mach-O object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout offsets
     uint64 hdr_size = 288  // mach_header + LC_SEGMENT_64 + LC_SYMTAB + LC_DYSYMTAB
@@ -22238,9 +22739,9 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     uint64 reloc_end = reloc_off + nreloc * 8
     uint64 sym_count = 0
     if main_fn_idx != 0xFFFFFFFF { sym_count = 1 }
-    sym_count = sym_count + extern_fn_count
+    sym_count = sym_count + ext_ref_count
     // Add local (non-main) functions as N_SECT (not strictly needed but keeps parity)
-    uint64 local_sym_count = fn_count - sym_count + extern_fn_count
+    uint64 local_sym_count = fn_count - sym_count + ext_ref_count
     // Actually, we emit: locals first (non-main fns), then extdef (main), then undef (externs).
     // #296 (Mach-O side): main and every @export function are external.
     uint64 nextdef = 0
@@ -22255,7 +22756,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     }
     uint64 nlocal = fn_count - nextdef + n_ltmp + mo_extra_count
     uint64 ltmp_base = fn_count - nextdef
-    uint64 nundef = extern_fn_count
+    uint64 nundef = ext_ref_count   // the referenced externs only (#649)
     uint64 total_syms = nlocal + nextdef + nundef
     uint64 symtab_off = reloc_end
     uint64 symtab_size = total_syms * 16
@@ -22397,7 +22898,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint32 xidx = 0
         unsafe { *(re4 as uint32) -> xidx }
         uint64 wxi = xidx
-        uint64 sym_idx = undef_base + wxi
+        uint64 sym_idx = undef_base + ext_sym_slot(wxi)
         // r_address
         emit_u32_le(rco)
         // r_symbolnum(24) | r_pcrel(1) | r_length(2) | r_extern(1) | r_type(4)
@@ -22558,6 +23059,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // 3) Undef: externs
     uint64 ei3 = 0
     while ei3 < extern_fn_count {
+        if ext_sym_used(ei3) == 0 { ei3 = ei3 + 1  continue }   // #649
         uint64 xop3 = ext_str_offs + ei3 * 8
         uint64 so3 = 0
         unsafe { *(xop3 as uint64) -> so3 }
@@ -22628,6 +23130,7 @@ fn coff_section_symbol(uint64 name_lo, uint64 name_hi, uint64 secno, uint64 leng
 
 @export
 fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
     uint64 ci = 0
@@ -22700,7 +23203,10 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         ci_mf = ci_mf + 1
     }
 
-    uint64 total_syms = fn_count + extern_fn_count
+    // The referenced externs only (#649). Every symbol after them -- the
+    // section symbols, the statics at extra_base, the .bss symbol, the
+    // .pdata/.xdata targets -- is counted from total_syms, so it follows.
+    uint64 total_syms = fn_count + ext_ref_count
     uint64 sym_size = total_syms * 18
     // #143 A13: .pdata/.xdata + three section symbols (each with an aux record)
     uint64 uw_tabs = uw_coff_wanted()
@@ -22713,7 +23219,8 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Build string table up front so we know its size.
     // String table starts with a 4-byte length field (inclusive of itself).
-    uint64 strtab_buf = cg_alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 4  // reserve first 4 bytes for length
     // Store 4 bytes of zeros initially (we'll fill at the end)
     uint64 sb0 = strtab_buf
@@ -22786,13 +23293,14 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // Extern symbols
     uint64 esi = 0
     while esi < extern_fn_count {
+        if ext_sym_used(esi) == 0 { esi = esi + 1  continue }   // #649
         uint64 xe = extern_fn_table + esi * 8
         uint32 xtok = 0
         unsafe { *(xe as uint32) -> xtok }
         uint64 wxt = xtok
         uint64 xnstart = tok_text_start(wxt)
         uint64 xnlen = tok_text_len(wxt)
-        uint64 emp = sym_meta + (fn_count + esi) * 16
+        uint64 emp = sym_meta + (fn_count + ext_sym_slot(esi)) * 16
         if xnlen <= 8 {
             uint8 one = 1
             unsafe { *(emp as uint8) = one }
@@ -22835,6 +23343,8 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         esi = esi + 1
     }
+
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (COFF object)", ".strtab", strtab_len, strtab_cap) }
 
     // Now write the 4-byte length into strtab_buf[0..4]
     uint64 sbp0 = strtab_buf
@@ -22934,7 +23444,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         uint32 xidx = 0
         unsafe { *(re4 as uint32) -> xidx }
         uint64 wxi = xidx
-        uint64 sym_idx = undef_base + wxi
+        uint64 sym_idx = undef_base + ext_sym_slot(wxi)
         emit_u32_le(rco)             // VirtualAddress
         emit_u32_le(sym_idx)         // SymbolTableIndex
         if arch == 0 {
@@ -23055,6 +23565,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         wi = wi + 1
     }
+    // No .data section symbol, by design: every .data relocation names its own $krs static symbol, and COFF does not require section symbols.
     if uw_tabs != 0 {
         coff_section_symbol(0x7865742E, 0x74, 1, section_size, nreloc)                 // ".text"
         coff_section_symbol(0x6164702E, 0x6174, 2, uw_pdata_dir_size, uw_coff_nrelocs(arch))  // ".pdata"
@@ -23124,7 +23635,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1951 (asm listing) and
-// main.kr:6212 (esp32 image) call this directly and bypass
+// main.kr:6213 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

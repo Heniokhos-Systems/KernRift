@@ -1,0 +1,15 @@
+// #670: an inlined call inside a for loop; the loop variable is signed in the IR
+// back ends. IR only: --legacy types the loop variable unsigned (#687).
+fn top(u64 x) -> u64 { return x >> 63 }
+fn topr(u64 x, u64 d) -> u64 { if d > 0 { return topr(x, d - 1) } return x >> 63 }
+fn main() {
+    i64 lo = 0 - 2
+    u64 acc = 0
+    u64 accr = 0
+    for i in lo..0 {
+        acc = acc + top(i)
+        accr = accr + topr(i, 1)
+    }
+    print(acc) print(" ") print(accr) println("")
+    exit(0)
+}

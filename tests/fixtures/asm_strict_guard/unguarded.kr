@@ -1,0 +1,5 @@
+// #639 asm_strict_guard: unguarded x86_64 asm.
+fn main() {
+    asm { "push rbp"; "pop rbp" }
+    println(1)
+}

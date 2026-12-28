@@ -1,0 +1,5 @@
+.text 0x30 IMAGE_REL_AMD64_REL32 kr_used_a|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.text 0x42 IMAGE_REL_AMD64_REL32 kr_used_b|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.pdata 0x0 IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x4 IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x8 IMAGE_REL_AMD64_ADDR32NB .xdata|.xdata (3)|0|Static (0x3) -

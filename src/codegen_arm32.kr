@@ -45,6 +45,7 @@ fn emit_program_header_arm32(uint64 text_size) {
 // .note.GNU-stack, and (when extern_call_count > 0) .rel.text (SHT_REL,
 // R_ARM_CALL = 28).
 fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
     memcpy(blob, out_buf, blob_len)
@@ -66,7 +67,12 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
     if has_relocs != 0 { shstrtab_size = 65 }
 
     // Build .strtab
-    uint64 strtab_buf = cg_alloc(16384)
+    // #697: sized from the names written (16 + each fn/extern name's len + 2,
+    // reloc_strtab_bytes() in codegen.kr); it was a fixed 16384 bytes, and a
+    // unit with more symbol-name bytes than that wrote past it -- into the
+    // saved .text, exit 0.
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = cg_alloc(strtab_cap)
     uint64 strtab_len = 1
     store8(strtab_buf, 0)
 
@@ -92,6 +98,7 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
         ext_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -106,8 +113,9 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
             ei = ei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (arm32 ELF object)", ".strtab", strtab_len, strtab_cap) }
 
-    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 sym_count = 1 + fn_count + ext_ref_count
     uint64 symtab_size = sym_count * 16
     uint64 rel_size = extern_call_count * 8
     uint64 shnum = 7
@@ -180,6 +188,7 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
     }
     uint64 xi = 0
     while xi < extern_fn_count {
+        if ext_sym_used(xi) == 0 { xi = xi + 1  continue }   // #649
         emit_u32_le(load64(ext_name_offsets + xi * 8))
         emit_u32_le(0)
         emit_u32_le(0)
@@ -219,7 +228,7 @@ fn emit_elf_relocatable_arm32(uint64 text_len, uint64 data_len) {
             uint32 eidx = 0
             unsafe { *(re as uint32) -> roff }
             unsafe { *((re + 4) as uint32) -> eidx }
-            uint64 sym_idx = 1 + fn_count + eidx
+            uint64 sym_idx = 1 + fn_count + ext_sym_slot(eidx)
             emit_u32_le(roff)
             emit_u32_le((sym_idx << 8) | 28) // R_ARM_CALL = 28
             ri = ri + 1

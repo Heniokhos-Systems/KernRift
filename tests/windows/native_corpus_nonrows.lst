@@ -69,6 +69,7 @@ win_import_fnaddr
 win_import_prefix
 win_import_unguarded
 win_legacy_out
+win_rbp_code_end
 win_rbp_colour
 win_sp_sites
 win_syscall_raw
@@ -216,3 +217,27 @@ _kr_thr_win_start
 _kr_thr_win_target
 strip_win_arms
 win_entry_shape
+
+# kmacos (#619-#621, #637): "darwin_" holds "win_", but these are macOS names,
+# not Windows ones -- tests/data/darwin_probe and darwin_sysnums.txt, the helper
+# tests/helpers/darwin_probe_check.py, the probe tests/macos_errno/darwin_nums.kr
+# and its real-macOS rows (mac_darwin_nums_*, run_macos.sh), and the three
+# Linux-host darwin_probe_* rows; plus io637's Wine runner function; and
+# #621's hidden builtin __kr_darwin_ticks_to_ns and its fixture
+# tests/fixtures/darwin_ticks_to_ns.kr (rows macos_ticks_to_ns_*)
+__kr_darwin_ticks_to_ns
+darwin_nums
+darwin_probe
+darwin_probe_check
+darwin_probe_check_selftest
+darwin_probe_transcript_mutant_red
+darwin_probe_transcripts_back_the_pins
+darwin_sysnums
+darwin_ticks_to_ns
+io637_wine
+mac_darwin_nums_ir
+mac_darwin_nums_legacy
+
+# #615: the TEB-read helper named in a comment, and its IAT call counter (tests/helpers/win_iat_call_count.py)
+_kr_thr_win_tls_get
+win_iat_call_count

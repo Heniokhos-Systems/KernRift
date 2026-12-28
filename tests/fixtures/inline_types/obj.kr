@@ -1,0 +1,6 @@
+// #670 in an --emit=obj object (the legacy back end): obj_main.c calls the two
+// @export functions, whose bodies are inlined calls. Want "4294967295 1".
+fn shr_u(u64 x) -> u64 { return x >> 32 }
+fn lt_s(i64 x) -> u64 { return x < 0 }
+@export fn t_shr(i64 n) -> u64 { return shr_u(n) }
+@export fn t_lts(u64 b) -> u64 { return lt_s(b) }

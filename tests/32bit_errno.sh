@@ -284,9 +284,9 @@ if ! grep -q "unexpected ')'" "$TMP/err"; then fail "E22t_alias_time (no parse e
 elif [ "$MS_A" -le $((MS_P * 2 + 500)) ]; then ok "E22t_alias_time"
 else fail "E22t_alias_time ($MS_A ms, plain type $MS_P ms)"; fi
 
-# E22g. A type parameter with the name of an alias is not the alias. `100`: an inlined 64-bit
-# argument is passed on whole, a called generic takes one word.
-row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 4294967280 4294967280 111 100 1155 55 " "$ALL"
+# E22g. A type parameter with the name of an alias is not the alias. `00` and `50`: a generic takes
+# one word, called or inlined (#670; the inlined copy used to pass a 64-bit argument on whole).
+row "E22g_type_parameter_hides_alias" "$FX/alias_generic.kr" 42 "11 42 4294967280 4294967280 111 00 1155 50 " "$ALL"
 
 # E23. `n - 1` with n = 0 is the number `0 - 1` is, however it gets to 64 bits.
 row "E23_subtraction_below_zero" "$FX/sub_wide.kr" 42 "42 0 " "$ALL"

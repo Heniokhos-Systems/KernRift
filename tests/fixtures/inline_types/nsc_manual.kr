@@ -1,0 +1,20 @@
+// #670: an array (local or static), a slice parameter and a struct static passed
+// to a type parameter are not scalars: the inliner leaves them as before #670
+// (#690), so nsc.kr and this program (nsc.kr inlined by hand) build to
+// the same bytes. Prints "1 0 0 0".
+struct P { u64 a  u64 b }
+static P gq
+static P gr
+static u64[2] ga
+static u64[2] gb
+fn sl(u64 n, [u64] s, [u64] t) -> u64 { return s == t }
+fn main() {
+    gq.a = 5
+    gr.a = 5
+    u64[2] la
+    u64[2] lb
+    la[0] = 3
+    lb[0] = 3
+    print(gq == gr) print(" ") print(ga == gb) print(" ") print(la == lb) print(" ") println(sl(0, la, 2, lb, 2))
+    exit(0)
+}

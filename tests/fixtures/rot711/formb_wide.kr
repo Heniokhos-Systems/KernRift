@@ -1,0 +1,20 @@
+// R4: Form B (bare SHR side) is a rotate only when x fits in 32 bits. Here
+// it does not: x >> 4 brings x's bits 32..35 down into the result. Correct
+// value 4263386654.
+fn fb_var(u64 x, u64 n, u64 d) -> u64 {
+    if d > 0 { return fb_var(x, n, d - 1) }
+    u64 lo = x >> n
+    u64 hi = (x << (32 - n)) & 0xFFFFFFFF
+    return lo | hi
+}
+fn fb_const(u64 x, u64 d) -> u64 {
+    if d > 0 { return fb_const(x, d - 1) }
+    u64 lo = x >> 4
+    u64 hi = (x << 28) & 0xFFFFFFFF
+    return hi | lo
+}
+fn main() {
+    println(fb_var(0x1E1E1E1EE, 4, 1))
+    println(fb_const(0x1E1E1E1EE, 1))
+    exit(0)
+}

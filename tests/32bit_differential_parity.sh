@@ -334,6 +334,40 @@ fn main() -> u32 {
 }
 EOF
 
+# 8. call_ptr_f64: an f64 comes back in the r0:r1 / edx:eax / a0:a1 pair; the
+#    lowering read only the low register (0.0 for half(9.0) on all three). The
+#    bare result in arithmetic, a compare, as an argument (direct and through
+#    call_ptr_f64), returned, in a 20-call loop. u32 integer parameters: a
+#    small literal takes one call_ptr slot on 32-bit (#671).
+cat > "$TMP/diff_08_call_ptr_f64.kr" << 'EOF'
+fn c0() -> f64 { return 7.5 }
+fn half(f64 x) -> f64 { return x * 0.5 }
+fn mixf(u32 n, f64 a) -> f64 { return int_to_f64(n) + a }
+fn twice(f64 x) -> f64 { return x + x }
+fn via(u32 p) -> f64 { return call_ptr_f64(p, 9.0) }
+fn main() -> u32 {
+    u32 ph = fn_addr("half")
+    f64 v = call_ptr_f64(ph, 9.0)
+    println(f64_to_int(v * 10.0))
+    println(f64_to_int(call_ptr_f64(ph, 9.0) * 100.0))
+    if call_ptr_f64(ph, 9.0) > 4.25 { println(1) } else { println(0) }
+    println(f64_to_int(twice(call_ptr_f64(ph, 9.0))))
+    println(f64_to_int(call_ptr_f64(ph, call_ptr_f64(ph, 18.0)) * 10.0))
+    println(f64_to_int(via(ph) * 10.0))
+    println(f64_to_int(call_ptr_f64(fn_addr("mixf"), 10, 1.5) * 10.0))
+    println(f64_to_int(call_ptr_f64(fn_addr("c0")) * 10.0))
+    f64 acc = 0.0
+    u32 i = 0
+    while i < 20 {
+        acc = acc + call_ptr_f64(ph, 3.0)
+        i = i + 1
+    }
+    println(f64_to_int(acc))
+    if v != half(9.0) || acc != 30.0 { return 1 }
+    return 42
+}
+EOF
+
 echo "=== KernRift 32-bit Differential & Opt-Matrix Suite (krc=$KRC) ==="
 
 # Probe native x86_64 and IA-32 execution; fall back to qemu on non-x86 hosts.
@@ -350,7 +384,7 @@ if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "i686" ] || [ "$(uname -m)"
     fi
 fi
 
-for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges diff_07_int64; do
+for TEST in diff_01_multiret diff_02_fileio diff_03_slices_bss_fntab diff_04_algo_crc_sort_vec diff_05_defer_fstr_sret diff_06_mega_edges diff_07_int64 diff_08_call_ptr_f64; do
     SRC="$TMP/$TEST.kr"
     # Build x86_64 reference oracle
     if ! "$KRC" --arch=x86_64 --target=linux "$SRC" -o "$TMP/${TEST}_oracle" >/dev/null 2>"$TMP/${TEST}_oracle.err"; then

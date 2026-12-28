@@ -1,0 +1,2 @@
+.rela.text 0x19 R_X86_64_PLT32 kr_used_a|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x23 R_X86_64_PLT32 kr_used_b|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC

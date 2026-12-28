@@ -1,0 +1,14 @@
+// R6 positive (32-bit targets): Form A over a u32 PARAMETER x, which no
+// analysis marks 32-bit clean, with a constant n. On arm32 and x86 every
+// value is a 32-bit register, so this must become ROR there; on x86_64 and
+// arm64 x is not proven to fit, so it must not. rotr32(0xE1E1E1EE, 7) = 3720594371.
+fn p32(u32 x, u64 d) -> u32 {
+    if d > 0 { return p32(x, d - 1) }
+    u32 lo = (x >> 7) & 0xFFFFFFFF
+    u32 hi = (x << 25) & 0xFFFFFFFF
+    return (lo | hi) & 0xFFFFFFFF
+}
+fn main() {
+    println(p32(0xE1E1E1EE, 1))
+    exit(0)
+}

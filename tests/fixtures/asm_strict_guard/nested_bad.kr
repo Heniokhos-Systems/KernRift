@@ -1,0 +1,5 @@
+// #639 asm_strict_guard: as nested.kr, with a malformed arm64 string.
+fn main() {
+    if get_target_os() == 2 { if get_arch_id() == 4 { asm { "bogus_op x0" } } }
+    println(1)
+}

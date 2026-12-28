@@ -1,0 +1,6 @@
+// #639 asm_strict_guard: `!=` -- dead on linux-arm64 (id 2), live on
+// android-arm64 (id 7), where the x86_64 string is foreign.
+fn main() {
+    if get_arch_id() != 2 { asm { "push rbp"; "pop rbp" } }
+    println(1)
+}
