@@ -15580,7 +15580,9 @@ rm -rf "$VX_T"
 # makes the move visible.
 #
 # What it reads: every file in the Makefile's SRCS (std/sha256.kr included),
-# with comments stripped (string-aware) and u8/u16/u32/u64 read as
+# with // comments stripped (string-aware; KernRift has no block comments,
+# and a `/*` in code must not hide what follows it -- #782, checked by an
+# in-row mutant) and u8/u16/u32/u64 read as
 # uint8..uint64, so spacing, tabs, line breaks and comments do not matter. A
 # mention of a predicate is its name as an identifier or as a string token
 # (fn_addr("ir_opt_is_side_effect")). ir_opt_is_side_effect may be mentioned
@@ -15817,7 +15819,10 @@ TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|
 # `alloc(65536 ...)` lines of ir_optimize into cg_alloc keeps the pin green.
 ALIAS = {"u8": "uint8", "u16": "uint16", "u32": "uint32", "u64": "uint64", "cg_alloc": "alloc"}
 def strip_comments(t):
-    # Drop // and /* */ comments; string and char literals are kept whole.
+    # Drop // comments; string and char literals are kept whole. KernRift has
+    # no block comments (LANGUAGE.md; the lexer reads only //), so `/*` is two
+    # tokens: this used to blank everything from a `/*` to the next `*/`,
+    # which could hide an edit inside a pinned window (#782).
     out, i, n = [], 0, len(t)
     while i < n:
         c = t[i]
@@ -15828,9 +15833,6 @@ def strip_comments(t):
             out.append(t[i:j + 1]); i = j + 1
         elif t.startswith("//", i):
             j = t.find("\n", i); i = n if j < 0 else j
-        elif t.startswith("/*", i):
-            j = t.find("*/", i + 2); k = n if j < 0 else j + 2
-            out.append("\n" * t.count("\n", i, k)); i = k
         else:
             out.append(c); i += 1
     return "".join(out)
@@ -15848,11 +15850,17 @@ def srcs():
         raise Refused("SRCS in the Makefile is not a list of %s files: %s" % (EXT, " ".join(files)))
     return files
 FILES = {}
-def load():
+def read_texts():
+    out = {}
     for f in srcs():
         p = os.path.join(ROOT, f)
         if not os.path.isfile(p): raise Refused("SRCS names %s, which does not exist" % f)
-        FILES[f] = toks(open(p).read())
+        out[f] = open(p).read()
+    return out
+def load(texts):
+    FILES.clear()
+    for f, t in texts.items():
+        FILES[f] = toks(t)
 def fn_defs(name):
     return [(f, i) for f, tk in FILES.items() for i in range(len(tk) - 1) if tk[i] == "fn" and tk[i + 1] == name]
 def ir_path():
@@ -16094,8 +16102,8 @@ def mentions(name):
             if (t == name or t == '"%s"' % name) and not (k > 1 and tk[k - 2] == "static"):
                 out.append(cur)
     return sorted(out)
-def check():
-    load()
+def check(texts):
+    load(texts)
     if len(ir_path()) != 1:
         return "SRCS lists %d files named %s, want 1" % (len(ir_path()), IR_FILE)
     se = parse_fn("ir_opt_is_side_effect", 1, 0)
@@ -16139,8 +16147,35 @@ def check():
             if n != 6:
                 return "dce_mark: `keep` appears %d times in ir_opt_dce, want 6 (all in the pinned mark loop)" % n
     return "ok"
+# #782 mutant: a `/*` in code (not a comment in KernRift) ahead of an edit
+# inside the pinned DCE mark window, with the `*/` only in a later comment:
+# `ii = ii - 1 /*` then `ii = ii - 2   // */`. Under the old block-comment
+# stripping what was left read exactly as the pin, so the row said ok; it
+# must be refused.
+def mutant_782(texts):
+    for f, t in texts.items():
+        m = re.search(r"\bfn ir_opt_dce\(", t)
+        if not m: continue
+        old = "            ii = ii - 1\n"
+        j = t.find(old, m.end())
+        if j < 0: return None
+        new = "            ii = ii - 1 /*\n            ii = ii - 2   // */\n"
+        out = dict(texts); out[f] = t[:j] + new + t[j + len(old):]
+        return out
+    return None
 try:
-    print(check())
+    texts = read_texts()
+    res = check(texts)
+    if res == "ok":
+        mt = mutant_782(texts)
+        if mt is None:
+            res = "#782 mutant: `ii = ii - 1` not found in ir_opt_dce"
+        else:
+            try:
+                if check(mt) == "ok": res = "#782 mutant (a `/*` in code ahead of an edit in the DCE mark window) passed"
+            except Refused:
+                pass
+    print(res)
 except Refused as e:
     print(e)
 except (IndexError, OSError) as e:
