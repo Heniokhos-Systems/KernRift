@@ -611,33 +611,33 @@ fn emit_elf_relocatable_rv32(uint64 text_len, uint64 data_len) {
 
 // ABI name for integer register x0..x31, written to fd.
 fn rv_regname(uint64 fd, uint64 n) {
-    if n == 0 { write(fd, "zero", 4) return }
-    if n == 1 { write(fd, "ra", 2) return }
-    if n == 2 { write(fd, "sp", 2) return }
-    if n == 3 { write(fd, "gp", 2) return }
-    if n == 4 { write(fd, "tp", 2) return }
-    if n == 5 { write(fd, "t0", 2) return }
-    if n == 6 { write(fd, "t1", 2) return }
-    if n == 7 { write(fd, "t2", 2) return }
-    if n == 8 { write(fd, "s0", 2) return }
-    if n == 9 { write(fd, "s1", 2) return }
+    if n == 0 { bwrite(fd, "zero", 4) return }
+    if n == 1 { bwrite(fd, "ra", 2) return }
+    if n == 2 { bwrite(fd, "sp", 2) return }
+    if n == 3 { bwrite(fd, "gp", 2) return }
+    if n == 4 { bwrite(fd, "tp", 2) return }
+    if n == 5 { bwrite(fd, "t0", 2) return }
+    if n == 6 { bwrite(fd, "t1", 2) return }
+    if n == 7 { bwrite(fd, "t2", 2) return }
+    if n == 8 { bwrite(fd, "s0", 2) return }
+    if n == 9 { bwrite(fd, "s1", 2) return }
     uint8[4] rb
     uint64 rl = 0
     if n >= 10 && n <= 17 {
-        write(fd, "a", 1)
+        bwrite(fd, "a", 1)
         rl = fmt_uint(rb, n - 10)      // a0..a7
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
         return
     }
     if n >= 18 && n <= 27 {
-        write(fd, "s", 1)
+        bwrite(fd, "s", 1)
         rl = fmt_uint(rb, n - 16)      // s2..s11
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
         return
     }
-    write(fd, "t", 1)
+    bwrite(fd, "t", 1)
     rl = fmt_uint(rb, n - 25)          // t3..t6 (x28..x31)
-    write(fd, rb, rl)
+    bwrite(fd, rb, rl)
 }
 
 // Print `imm` (a `bits`-wide field) as a signed decimal, sign-extended.
@@ -649,20 +649,20 @@ fn rv_write_simm(uint64 fd, uint64 imm, uint64 bits) {
     uint64 nl = 0
     if (low & signbit) != 0 {
         uint64 mag = m - low
-        write(fd, "-", 1)
+        bwrite(fd, "-", 1)
         nl = fmt_uint(nb, mag)
-        write(fd, nb, nl)
+        bwrite(fd, nb, nl)
         return
     }
     nl = fmt_uint(nb, low)
-    write(fd, nb, nl)
+    bwrite(fd, nb, nl)
 }
 
 // Print unsigned decimal.
 fn rv_write_udec(uint64 fd, uint64 v) {
     uint8[24] nb
     uint64 nl = fmt_uint(nb, v)
-    write(fd, nb, nl)
+    bwrite(fd, nb, nl)
 }
 
 // Print a 32-bit value in minimal lowercase hex (no leading zeros, no 0x),
@@ -687,12 +687,12 @@ fn rv_write_hexmin(uint64 fd, uint64 v) {
     uint64 pp0 = hb + idx
     unsafe { *(pp0 as uint8) = c0 }
     idx = idx + 1
-    write(fd, hb, idx)
+    bwrite(fd, hb, idx)
 }
 
 // Print "0x" + minimal hex (objdump shift-amount style, e.g. slli rd,rs,0x3).
 fn rv_write_hexpfx(uint64 fd, uint64 v) {
-    write(fd, "0x", 2)
+    bwrite(fd, "0x", 2)
     rv_write_hexmin(fd, v)
 }
 
@@ -702,13 +702,13 @@ fn rv_write_hexpfx(uint64 fd, uint64 v) {
 // addresses (reachable via the raw-hex asm escape hatch) fall back to
 // objdump's own fallback: the numeric address in hex.
 fn rv_write_csr(uint64 fd, uint64 csr) {
-    if csr == 0x300 { write(fd, "mstatus", 7) return }
-    if csr == 0x304 { write(fd, "mie", 3) return }
-    if csr == 0x305 { write(fd, "mtvec", 5) return }
-    if csr == 0x341 { write(fd, "mepc", 4) return }
-    if csr == 0x342 { write(fd, "mcause", 6) return }
-    if csr == 0x344 { write(fd, "mip", 3) return }
-    if csr == 0xF14 { write(fd, "mhartid", 7) return }
+    if csr == 0x300 { bwrite(fd, "mstatus", 7) return }
+    if csr == 0x304 { bwrite(fd, "mie", 3) return }
+    if csr == 0x305 { bwrite(fd, "mtvec", 5) return }
+    if csr == 0x341 { bwrite(fd, "mepc", 4) return }
+    if csr == 0x342 { bwrite(fd, "mcause", 6) return }
+    if csr == 0x344 { bwrite(fd, "mip", 3) return }
+    if csr == 0xF14 { bwrite(fd, "mhartid", 7) return }
     rv_write_hexpfx(fd, csr)
 }
 
@@ -717,16 +717,16 @@ fn rv_write_csr(uint64 fd, uint64 csr) {
 // "unknown" (objdump's own label for it — not reachable via asm_emit_rv's
 // fixed `fence` encoding, but the raw-hex escape can produce it).
 fn rv_write_fence_set(uint64 fd, uint64 v) {
-    if v == 0 { write(fd, "unknown", 7) return }
-    if (v & 8) != 0 { write(fd, "i", 1) }
-    if (v & 4) != 0 { write(fd, "o", 1) }
-    if (v & 2) != 0 { write(fd, "r", 1) }
-    if (v & 1) != 0 { write(fd, "w", 1) }
+    if v == 0 { bwrite(fd, "unknown", 7) return }
+    if (v & 8) != 0 { bwrite(fd, "i", 1) }
+    if (v & 4) != 0 { bwrite(fd, "o", 1) }
+    if (v & 2) != 0 { bwrite(fd, "r", 1) }
+    if (v & 1) != 0 { bwrite(fd, "w", 1) }
 }
 
 // Decode a 16-bit compressed instruction `h` -> one mnemonic + operands.
 fn rv_disasm_c(uint64 fd, uint64 h) {
-    if h == 0 { write(fd, "c.unimp", 7) return }
+    if h == 0 { bwrite(fd, "c.unimp", 7) return }
     uint64 op = h & 3
     uint64 f3 = (h >> 13) & 7
     uint64 rd = (h >> 7) & 0x1F
@@ -734,16 +734,16 @@ fn rv_disasm_c(uint64 fd, uint64 h) {
 
     if op == 1 {
         if f3 == 0 {
-            write(fd, "c.addi ", 7)
+            bwrite(fd, "c.addi ", 7)
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_simm(fd, imm6, 6)
             return
         }
         if f3 == 2 {
-            write(fd, "c.li ", 5)
+            bwrite(fd, "c.li ", 5)
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_simm(fd, imm6, 6)
             return
         }
@@ -751,63 +751,63 @@ fn rv_disasm_c(uint64 fd, uint64 h) {
             uint64 sub = (h >> 10) & 3
             uint64 rdp = ((h >> 7) & 7) + 8
             if sub == 0 {
-                write(fd, "c.srli ", 7)
+                bwrite(fd, "c.srli ", 7)
                 rv_regname(fd, rdp)
-                write(fd, ",", 1)
+                bwrite(fd, ",", 1)
                 rv_write_hexpfx(fd, imm6)
                 return
             }
             if sub == 1 {
-                write(fd, "c.srai ", 7)
+                bwrite(fd, "c.srai ", 7)
                 rv_regname(fd, rdp)
-                write(fd, ",", 1)
+                bwrite(fd, ",", 1)
                 rv_write_hexpfx(fd, imm6)
                 return
             }
             if sub == 2 {
-                write(fd, "c.andi ", 7)
+                bwrite(fd, "c.andi ", 7)
                 rv_regname(fd, rdp)
-                write(fd, ",", 1)
+                bwrite(fd, ",", 1)
                 rv_write_simm(fd, imm6, 6)
                 return
             }
             // sub == 3: CA group; encoder only emits c.sub (bits[6:5]==00).
             uint64 rs2p = ((h >> 2) & 7) + 8
             if ((h >> 5) & 3) == 0 && ((h >> 12) & 1) == 0 {
-                write(fd, "c.sub ", 6)
+                bwrite(fd, "c.sub ", 6)
                 rv_regname(fd, rdp)
-                write(fd, ",", 1)
+                bwrite(fd, ",", 1)
                 rv_regname(fd, rs2p)
                 return
             }
-            write(fd, ".unknown", 8)
+            bwrite(fd, ".unknown", 8)
             return
         }
-        write(fd, ".unknown", 8)
+        bwrite(fd, ".unknown", 8)
         return
     }
 
     if op == 2 {
         if f3 == 0 {
-            write(fd, "c.slli ", 7)
+            bwrite(fd, "c.slli ", 7)
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_hexpfx(fd, imm6)
             return
         }
         if f3 == 4 {
             uint64 rs2 = (h >> 2) & 0x1F
             if ((h >> 12) & 1) == 0 {
-                write(fd, "c.mv ", 5)
+                bwrite(fd, "c.mv ", 5)
             } else {
-                write(fd, "c.add ", 6)
+                bwrite(fd, "c.add ", 6)
             }
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_regname(fd, rs2)
             return
         }
-        write(fd, ".unknown", 8)
+        bwrite(fd, ".unknown", 8)
         return
     }
 
@@ -817,29 +817,29 @@ fn rv_disasm_c(uint64 fd, uint64 h) {
         // CL/CS offset: [12:10]=off[5:3], [6]=off[2], [5]=off[6]
         uint64 off = (((h >> 10) & 7) << 3) | (((h >> 6) & 1) << 2) | (((h >> 5) & 1) << 6)
         if f3 == 2 {
-            write(fd, "c.lw ", 5)
+            bwrite(fd, "c.lw ", 5)
             rv_regname(fd, rdp)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_udec(fd, off)
-            write(fd, "(", 1)
+            bwrite(fd, "(", 1)
             rv_regname(fd, rs1p)
-            write(fd, ")", 1)
+            bwrite(fd, ")", 1)
             return
         }
         if f3 == 6 {
-            write(fd, "c.sw ", 5)
+            bwrite(fd, "c.sw ", 5)
             rv_regname(fd, rdp)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_udec(fd, off)
-            write(fd, "(", 1)
+            bwrite(fd, "(", 1)
             rv_regname(fd, rs1p)
-            write(fd, ")", 1)
+            bwrite(fd, ")", 1)
             return
         }
-        write(fd, ".unknown", 8)
+        bwrite(fd, ".unknown", 8)
         return
     }
-    write(fd, ".unknown", 8)
+    bwrite(fd, ".unknown", 8)
 }
 
 // Decode a 32-bit instruction `insn` (at listing offset `addr`) -> mnemonic.
@@ -854,9 +854,9 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
 
     // ----- U-type: lui / auipc -----
     if op == 0x37 || op == 0x17 {
-        if op == 0x37 { write(fd, "lui ", 4) } else { write(fd, "auipc ", 6) }
+        if op == 0x37 { bwrite(fd, "lui ", 4) } else { bwrite(fd, "auipc ", 6) }
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_hexpfx(fd, (insn >> 12) & 0xFFFFF)
         return
     }
@@ -871,34 +871,34 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
         } else {
             tgt = addr + j
         }
-        write(fd, "jal ", 4)
+        bwrite(fd, "jal ", 4)
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_hexmin(fd, tgt)
         return
     }
 
     // ----- I-type: jalr -----
     if op == 0x67 {
-        write(fd, "jalr ", 5)
+        bwrite(fd, "jalr ", 5)
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_simm(fd, immI, 12)
-        write(fd, "(", 1)
+        bwrite(fd, "(", 1)
         rv_regname(fd, rs1)
-        write(fd, ")", 1)
+        bwrite(fd, ")", 1)
         return
     }
 
     // ----- B-type: branches -----
     if op == 0x63 {
-        if f3 == 0 { write(fd, "beq ", 4) }
-        else if f3 == 1 { write(fd, "bne ", 4) }
-        else if f3 == 4 { write(fd, "blt ", 4) }
-        else if f3 == 5 { write(fd, "bge ", 4) }
-        else if f3 == 6 { write(fd, "bltu ", 5) }
-        else if f3 == 7 { write(fd, "bgeu ", 5) }
-        else { write(fd, ".unknown", 8) return }
+        if f3 == 0 { bwrite(fd, "beq ", 4) }
+        else if f3 == 1 { bwrite(fd, "bne ", 4) }
+        else if f3 == 4 { bwrite(fd, "blt ", 4) }
+        else if f3 == 5 { bwrite(fd, "bge ", 4) }
+        else if f3 == 6 { bwrite(fd, "bltu ", 5) }
+        else if f3 == 7 { bwrite(fd, "bgeu ", 5) }
+        else { bwrite(fd, ".unknown", 8) return }
         uint64 b = (((insn >> 31) & 1) << 12) | (((insn >> 7) & 1) << 11) | (((insn >> 25) & 0x3F) << 5) | (((insn >> 8) & 0xF) << 1)
         uint64 tgt = 0
         if (b & (1 << 12)) != 0 {
@@ -907,43 +907,43 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
             tgt = addr + b
         }
         rv_regname(fd, rs1)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_regname(fd, rs2)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_hexmin(fd, tgt)
         return
     }
 
     // ----- I-type: loads -----
     if op == 0x03 {
-        if f3 == 0 { write(fd, "lb ", 3) }
-        else if f3 == 1 { write(fd, "lh ", 3) }
-        else if f3 == 2 { write(fd, "lw ", 3) }
-        else if f3 == 4 { write(fd, "lbu ", 4) }
-        else if f3 == 5 { write(fd, "lhu ", 4) }
-        else { write(fd, ".unknown", 8) return }
+        if f3 == 0 { bwrite(fd, "lb ", 3) }
+        else if f3 == 1 { bwrite(fd, "lh ", 3) }
+        else if f3 == 2 { bwrite(fd, "lw ", 3) }
+        else if f3 == 4 { bwrite(fd, "lbu ", 4) }
+        else if f3 == 5 { bwrite(fd, "lhu ", 4) }
+        else { bwrite(fd, ".unknown", 8) return }
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_simm(fd, immI, 12)
-        write(fd, "(", 1)
+        bwrite(fd, "(", 1)
         rv_regname(fd, rs1)
-        write(fd, ")", 1)
+        bwrite(fd, ")", 1)
         return
     }
 
     // ----- S-type: stores -----
     if op == 0x23 {
-        if f3 == 0 { write(fd, "sb ", 3) }
-        else if f3 == 1 { write(fd, "sh ", 3) }
-        else if f3 == 2 { write(fd, "sw ", 3) }
-        else { write(fd, ".unknown", 8) return }
+        if f3 == 0 { bwrite(fd, "sb ", 3) }
+        else if f3 == 1 { bwrite(fd, "sh ", 3) }
+        else if f3 == 2 { bwrite(fd, "sw ", 3) }
+        else { bwrite(fd, ".unknown", 8) return }
         uint64 immS = (((insn >> 25) & 0x7F) << 5) | ((insn >> 7) & 0x1F)
         rv_regname(fd, rs2)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_simm(fd, immS, 12)
-        write(fd, "(", 1)
+        bwrite(fd, "(", 1)
         rv_regname(fd, rs1)
-        write(fd, ")", 1)
+        bwrite(fd, ")", 1)
         return
     }
 
@@ -951,33 +951,33 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
     if op == 0x13 {
         if f3 == 1 {
             // slli: shamt in immI[4:0]
-            write(fd, "slli ", 5)
+            bwrite(fd, "slli ", 5)
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_regname(fd, rs1)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_hexpfx(fd, immI & 0x1F)
             return
         }
         if f3 == 5 {
-            if (immI >> 5) == 0x20 { write(fd, "srai ", 5) } else { write(fd, "srli ", 5) }
+            if (immI >> 5) == 0x20 { bwrite(fd, "srai ", 5) } else { bwrite(fd, "srli ", 5) }
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_regname(fd, rs1)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_hexpfx(fd, immI & 0x1F)
             return
         }
-        if f3 == 0 { write(fd, "addi ", 5) }
-        else if f3 == 2 { write(fd, "slti ", 5) }
-        else if f3 == 3 { write(fd, "sltiu ", 6) }
-        else if f3 == 4 { write(fd, "xori ", 5) }
-        else if f3 == 6 { write(fd, "ori ", 4) }
-        else { write(fd, "andi ", 5) }
+        if f3 == 0 { bwrite(fd, "addi ", 5) }
+        else if f3 == 2 { bwrite(fd, "slti ", 5) }
+        else if f3 == 3 { bwrite(fd, "sltiu ", 6) }
+        else if f3 == 4 { bwrite(fd, "xori ", 5) }
+        else if f3 == 6 { bwrite(fd, "ori ", 4) }
+        else { bwrite(fd, "andi ", 5) }
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_regname(fd, rs1)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_write_simm(fd, immI, 12)
         return
     }
@@ -985,32 +985,32 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
     // ----- OP (0x33): R-type + RV32M -----
     if op == 0x33 {
         if f7 == 0x01 {
-            if f3 == 0 { write(fd, "mul ", 4) }
-            else if f3 == 1 { write(fd, "mulh ", 5) }
-            else if f3 == 2 { write(fd, "mulhsu ", 7) }
-            else if f3 == 3 { write(fd, "mulhu ", 6) }
-            else if f3 == 4 { write(fd, "div ", 4) }
-            else if f3 == 5 { write(fd, "divu ", 5) }
-            else if f3 == 6 { write(fd, "rem ", 4) }
-            else { write(fd, "remu ", 5) }
+            if f3 == 0 { bwrite(fd, "mul ", 4) }
+            else if f3 == 1 { bwrite(fd, "mulh ", 5) }
+            else if f3 == 2 { bwrite(fd, "mulhsu ", 7) }
+            else if f3 == 3 { bwrite(fd, "mulhu ", 6) }
+            else if f3 == 4 { bwrite(fd, "div ", 4) }
+            else if f3 == 5 { bwrite(fd, "divu ", 5) }
+            else if f3 == 6 { bwrite(fd, "rem ", 4) }
+            else { bwrite(fd, "remu ", 5) }
         } else {
             if f3 == 0 {
-                if f7 == 0x20 { write(fd, "sub ", 4) } else { write(fd, "add ", 4) }
+                if f7 == 0x20 { bwrite(fd, "sub ", 4) } else { bwrite(fd, "add ", 4) }
             }
-            else if f3 == 1 { write(fd, "sll ", 4) }
-            else if f3 == 2 { write(fd, "slt ", 4) }
-            else if f3 == 3 { write(fd, "sltu ", 5) }
-            else if f3 == 4 { write(fd, "xor ", 4) }
+            else if f3 == 1 { bwrite(fd, "sll ", 4) }
+            else if f3 == 2 { bwrite(fd, "slt ", 4) }
+            else if f3 == 3 { bwrite(fd, "sltu ", 5) }
+            else if f3 == 4 { bwrite(fd, "xor ", 4) }
             else if f3 == 5 {
-                if f7 == 0x20 { write(fd, "sra ", 4) } else { write(fd, "srl ", 4) }
+                if f7 == 0x20 { bwrite(fd, "sra ", 4) } else { bwrite(fd, "srl ", 4) }
             }
-            else if f3 == 6 { write(fd, "or ", 3) }
-            else { write(fd, "and ", 4) }
+            else if f3 == 6 { bwrite(fd, "or ", 3) }
+            else { bwrite(fd, "and ", 4) }
         }
         rv_regname(fd, rd)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_regname(fd, rs1)
-        write(fd, ",", 1)
+        bwrite(fd, ",", 1)
         rv_regname(fd, rs2)
         return
     }
@@ -1020,14 +1020,14 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
         if f3 == 0 {
             uint64 pred = (insn >> 24) & 0xF
             uint64 succ = (insn >> 20) & 0xF
-            write(fd, "fence ", 6)
+            bwrite(fd, "fence ", 6)
             rv_write_fence_set(fd, pred)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_fence_set(fd, succ)
             return
         }
-        if f3 == 1 && insn == 0x0000100F { write(fd, "fence.i", 7) return }
-        write(fd, ".unknown", 8)
+        if f3 == 1 && insn == 0x0000100F { bwrite(fd, "fence.i", 7) return }
+        bwrite(fd, ".unknown", 8)
         return
     }
 
@@ -1035,41 +1035,41 @@ fn rv_disasm_word(uint64 fd, uint64 insn, uint64 addr) {
     if op == 0x73 {
         if f3 == 0 {
             if rd == 0 && rs1 == 0 {
-                if immI == 0 { write(fd, "ecall", 5) return }
-                if immI == 1 { write(fd, "ebreak", 6) return }
-                if immI == 0x105 { write(fd, "wfi", 3) return }
-                if immI == 0x302 { write(fd, "mret", 4) return }
+                if immI == 0 { bwrite(fd, "ecall", 5) return }
+                if immI == 1 { bwrite(fd, "ebreak", 6) return }
+                if immI == 0x105 { bwrite(fd, "wfi", 3) return }
+                if immI == 0x302 { bwrite(fd, "mret", 4) return }
             }
-            write(fd, ".unknown", 8)
+            bwrite(fd, ".unknown", 8)
             return
         }
         if f3 == 1 || f3 == 2 || f3 == 3 {
-            if f3 == 1 { write(fd, "csrrw ", 6) }
-            else if f3 == 2 { write(fd, "csrrs ", 6) }
-            else { write(fd, "csrrc ", 6) }
+            if f3 == 1 { bwrite(fd, "csrrw ", 6) }
+            else if f3 == 2 { bwrite(fd, "csrrs ", 6) }
+            else { bwrite(fd, "csrrc ", 6) }
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_csr(fd, immI)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_regname(fd, rs1)
             return
         }
         if f3 == 5 || f3 == 6 || f3 == 7 {
-            if f3 == 5 { write(fd, "csrrwi ", 7) }
-            else if f3 == 6 { write(fd, "csrrsi ", 7) }
-            else { write(fd, "csrrci ", 7) }
+            if f3 == 5 { bwrite(fd, "csrrwi ", 7) }
+            else if f3 == 6 { bwrite(fd, "csrrsi ", 7) }
+            else { bwrite(fd, "csrrci ", 7) }
             rv_regname(fd, rd)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_csr(fd, immI)
-            write(fd, ",", 1)
+            bwrite(fd, ",", 1)
             rv_write_udec(fd, rs1)
             return
         }
-        write(fd, ".unknown", 8)
+        bwrite(fd, ".unknown", 8)
         return
     }
 
-    write(fd, ".unknown", 8)
+    bwrite(fd, ".unknown", 8)
 }
 
 // Decode the instruction at out_buf offset `pos`, write one listing line
@@ -1080,21 +1080,21 @@ fn rv_disasm_at(uint64 fd, uint64 pos, uint64 text_start) -> uint64 {
     uint64 bp = out_buf + pos
     uint64 lo16 = 0
     unsafe { *(bp as uint16) -> lo16 }
-    write(fd, "  ", 2)
+    bwrite(fd, "  ", 2)
     write_hex32(fd, pos - text_start)
-    write(fd, ": ", 2)
+    bwrite(fd, ": ", 2)
     if (lo16 & 3) != 3 {
         write_hex32(fd, lo16 & 0xFFFF)
-        write(fd, "  ", 2)
+        bwrite(fd, "  ", 2)
         rv_disasm_c(fd, lo16 & 0xFFFF)
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
         return 2
     }
     uint64 insn = 0
     unsafe { *(bp as uint32) -> insn }
     write_hex32(fd, insn)
-    write(fd, "  ", 2)
+    bwrite(fd, "  ", 2)
     rv_disasm_word(fd, insn, pos - text_start)
-    write(fd, "\n", 1)
+    bwrite(fd, "\n", 1)
     return 4
 }

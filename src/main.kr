@@ -301,6 +301,7 @@ fn diag_span_of(uint64 tok_idx) {
 // the backend's first fatal exit ends the run. Front-end errors, the CLI and
 // single builds have no label and print nothing extra.
 fn fatal_exit() {
+    bwrite_flush()   // first: nothing a listing buffered may be lost or reordered
     if fat_slice_label != 0 {
         uint64 fe_a = "note: the error above is in the "
         write(2, fe_a, str_len(fe_a))
@@ -1094,7 +1095,7 @@ fn write_hex8(uint64 fd, uint64 val) {
     unsafe { *(hb as uint8) = h }
     uint64 p1 = hb + 1
     unsafe { *(p1 as uint8) = l }
-    write(fd, hb, 2)
+    bwrite(fd, hb, 2)
 }
 
 fn write_hex32(uint64 fd, uint64 val) {
@@ -1107,11 +1108,11 @@ fn write_hex32(uint64 fd, uint64 val) {
 fn write_a64_xreg(uint64 fd, uint64 reg) {
     uint8[4] rb
     if reg == 31 {
-        write(fd, "sp", 2)
+        bwrite(fd, "sp", 2)
     } else {
-        write(fd, "x", 1)
+        bwrite(fd, "x", 1)
         uint64 rl = fmt_uint(rb, reg)
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
     }
 }
 
@@ -1132,69 +1133,69 @@ fn img_x86_stack_align_check(uint64 st) {
 // Register 31 as the 32-bit stack pointer, for the fields where 31 means sp
 // (add/sub immediate without S); everywhere else write_a64_wreg's wzr.
 fn write_a64_wsp(uint64 fd, uint64 reg) {
-    if reg == 31 { write(fd, "wsp", 3)  return }
+    if reg == 31 { bwrite(fd, "wsp", 3)  return }
     write_a64_wreg(fd, reg)
 }
 
 fn write_a64_wreg(uint64 fd, uint64 reg) {
     uint8[4] rb
     if reg == 31 {
-        write(fd, "wzr", 3)
+        bwrite(fd, "wzr", 3)
     } else {
-        write(fd, "w", 1)
+        bwrite(fd, "w", 1)
         uint64 rl = fmt_uint(rb, reg)
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
     }
 }
 
 fn write_a64_sysreg(uint64 fd, uint64 op0, uint64 op1, uint64 crn, uint64 crm, uint64 op2) {
     // Common system registers
     if op0 == 3 && op1 == 3 && crn == 13 && crm == 0 && op2 == 2 {
-        write(fd, "tpidr_el0", 9)
+        bwrite(fd, "tpidr_el0", 9)
     } else if op0 == 3 && op1 == 0 && crn == 4 && crm == 0 && op2 == 1 {
-        write(fd, "elr_el1", 7)
+        bwrite(fd, "elr_el1", 7)
     } else if op0 == 3 && op1 == 0 && crn == 4 && crm == 0 && op2 == 0 {
-        write(fd, "spsr_el1", 8)
+        bwrite(fd, "spsr_el1", 8)
     } else if op0 == 3 && op1 == 0 && crn == 5 && crm == 2 && op2 == 0 {
-        write(fd, "esr_el1", 7)
+        bwrite(fd, "esr_el1", 7)
     } else if op0 == 3 && op1 == 0 && crn == 6 && crm == 0 && op2 == 0 {
-        write(fd, "far_el1", 7)
+        bwrite(fd, "far_el1", 7)
     } else if op0 == 3 && op1 == 0 && crn == 1 && crm == 0 && op2 == 0 {
-        write(fd, "sctlr_el1", 9)
+        bwrite(fd, "sctlr_el1", 9)
     } else if op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 0 {
-        write(fd, "ttbr0_el1", 9)
+        bwrite(fd, "ttbr0_el1", 9)
     } else if op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 1 {
-        write(fd, "ttbr1_el1", 9)
+        bwrite(fd, "ttbr1_el1", 9)
     } else if op0 == 3 && op1 == 0 && crn == 12 && crm == 0 && op2 == 0 {
-        write(fd, "vbar_el1", 8)
+        bwrite(fd, "vbar_el1", 8)
     } else if op0 == 3 && op1 == 3 && crn == 4 && crm == 2 && op2 == 0 {
-        write(fd, "nzcv", 4)
+        bwrite(fd, "nzcv", 4)
     } else if op0 == 3 && op1 == 3 && crn == 4 && crm == 2 && op2 == 1 {
-        write(fd, "daif", 4)
+        bwrite(fd, "daif", 4)
     } else if op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 0 {
-        write(fd, "midr_el1", 8)
+        bwrite(fd, "midr_el1", 8)
     } else if op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 5 {
-        write(fd, "mpidr_el1", 9)
+        bwrite(fd, "mpidr_el1", 9)
     } else if op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 1 {
-        write(fd, "cntpct_el0", 10)
+        bwrite(fd, "cntpct_el0", 10)
     } else {
         // Fallback: print s<op0>_<op1>_c<crn>_c<crm>_<op2>
         uint8[4] rb
-        write(fd, "s", 1)
+        bwrite(fd, "s", 1)
         uint64 rl = fmt_uint(rb, op0)
-        write(fd, rb, rl)
-        write(fd, "_", 1)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "_", 1)
         rl = fmt_uint(rb, op1)
-        write(fd, rb, rl)
-        write(fd, "_c", 2)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "_c", 2)
         rl = fmt_uint(rb, crn)
-        write(fd, rb, rl)
-        write(fd, "_c", 2)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "_c", 2)
         rl = fmt_uint(rb, crm)
-        write(fd, rb, rl)
-        write(fd, "_", 1)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "_", 1)
         rl = fmt_uint(rb, op2)
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
     }
 }
 
@@ -1202,18 +1203,18 @@ fn write_a64_sysreg(uint64 fd, uint64 op0, uint64 op1, uint64 crn, uint64 crm, u
 // r8..r15 come from the REX.R/B prefix bits added upstream.
 fn write_x86_reg64(uint64 fd, uint64 r) {
     uint8[4] rb
-    if r == 0 { write(fd, "rax", 3) }
-    else if r == 1 { write(fd, "rcx", 3) }
-    else if r == 2 { write(fd, "rdx", 3) }
-    else if r == 3 { write(fd, "rbx", 3) }
-    else if r == 4 { write(fd, "rsp", 3) }
-    else if r == 5 { write(fd, "rbp", 3) }
-    else if r == 6 { write(fd, "rsi", 3) }
-    else if r == 7 { write(fd, "rdi", 3) }
+    if r == 0 { bwrite(fd, "rax", 3) }
+    else if r == 1 { bwrite(fd, "rcx", 3) }
+    else if r == 2 { bwrite(fd, "rdx", 3) }
+    else if r == 3 { bwrite(fd, "rbx", 3) }
+    else if r == 4 { bwrite(fd, "rsp", 3) }
+    else if r == 5 { bwrite(fd, "rbp", 3) }
+    else if r == 6 { bwrite(fd, "rsi", 3) }
+    else if r == 7 { bwrite(fd, "rdi", 3) }
     else {
-        write(fd, "r", 1)
+        bwrite(fd, "r", 1)
         uint64 rl = fmt_uint(rb, r)
-        write(fd, rb, rl)
+        bwrite(fd, rb, rl)
     }
 }
 
@@ -1221,19 +1222,19 @@ fn write_x86_reg64(uint64 fd, uint64 r) {
 // bpl sil dil r8b..r15b (with REX, codes 4-7 are never ah..bh).
 fn write_x86_reg8_rex(uint64 fd, uint64 r) {
     uint8[4] rb
-    if r == 0 { write(fd, "al", 2) }
-    else if r == 1 { write(fd, "cl", 2) }
-    else if r == 2 { write(fd, "dl", 2) }
-    else if r == 3 { write(fd, "bl", 2) }
-    else if r == 4 { write(fd, "spl", 3) }
-    else if r == 5 { write(fd, "bpl", 3) }
-    else if r == 6 { write(fd, "sil", 3) }
-    else if r == 7 { write(fd, "dil", 3) }
+    if r == 0 { bwrite(fd, "al", 2) }
+    else if r == 1 { bwrite(fd, "cl", 2) }
+    else if r == 2 { bwrite(fd, "dl", 2) }
+    else if r == 3 { bwrite(fd, "bl", 2) }
+    else if r == 4 { bwrite(fd, "spl", 3) }
+    else if r == 5 { bwrite(fd, "bpl", 3) }
+    else if r == 6 { bwrite(fd, "sil", 3) }
+    else if r == 7 { bwrite(fd, "dil", 3) }
     else {
-        write(fd, "r", 1)
+        bwrite(fd, "r", 1)
         uint64 rl = fmt_uint(rb, r)
-        write(fd, rb, rl)
-        write(fd, "b", 1)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "b", 1)
     }
 }
 
@@ -1261,19 +1262,19 @@ fn write_x86_areg(uint64 fd, uint64 r) {
         return
     }
     uint8[4] rb
-    if r == 0 { write(fd, "eax", 3) }
-    else if r == 1 { write(fd, "ecx", 3) }
-    else if r == 2 { write(fd, "edx", 3) }
-    else if r == 3 { write(fd, "ebx", 3) }
-    else if r == 4 { write(fd, "esp", 3) }
-    else if r == 5 { write(fd, "ebp", 3) }
-    else if r == 6 { write(fd, "esi", 3) }
-    else if r == 7 { write(fd, "edi", 3) }
+    if r == 0 { bwrite(fd, "eax", 3) }
+    else if r == 1 { bwrite(fd, "ecx", 3) }
+    else if r == 2 { bwrite(fd, "edx", 3) }
+    else if r == 3 { bwrite(fd, "ebx", 3) }
+    else if r == 4 { bwrite(fd, "esp", 3) }
+    else if r == 5 { bwrite(fd, "ebp", 3) }
+    else if r == 6 { bwrite(fd, "esi", 3) }
+    else if r == 7 { bwrite(fd, "edi", 3) }
     else {
-        write(fd, "r", 1)
+        bwrite(fd, "r", 1)
         uint64 rl = fmt_uint(rb, r)
-        write(fd, rb, rl)
-        write(fd, "d", 1)
+        bwrite(fd, rb, rl)
+        bwrite(fd, "d", 1)
     }
 }
 
@@ -1831,24 +1832,24 @@ fn write_x86_mem(uint64 fd, uint64 bp_modrm, uint64 rex_xb) -> uint64 {
         }
         disp_ofs = 2
     }
-    if x86_lst_seg == 0x64 { write(fd, "fs:", 3) }
-    else if x86_lst_seg == 0x65 { write(fd, "gs:", 3) }
-    write(fd, "[", 1)
+    if x86_lst_seg == 0x64 { bwrite(fd, "fs:", 3) }
+    else if x86_lst_seg == 0x65 { bwrite(fd, "gs:", 3) }
+    bwrite(fd, "[", 1)
     uint64 sep = 0
     if mod_f == 0 && rm_f == 5 {
-        if x86_lst_a32 != 0 { write(fd, "eip", 3) } else { write(fd, "rip", 3) }
+        if x86_lst_a32 != 0 { bwrite(fd, "eip", 3) } else { bwrite(fd, "rip", 3) }
         sep = 1
     } else if has_base != 0 {
         write_x86_areg(fd, base_r)
         sep = 1
     }
     if has_index != 0 {
-        if sep != 0 { write(fd, "+", 1) }
+        if sep != 0 { bwrite(fd, "+", 1) }
         write_x86_areg(fd, index_r)
-        if scale_f == 0 { write(fd, "*1", 2) }
-        else if scale_f == 1 { write(fd, "*2", 2) }
-        else if scale_f == 2 { write(fd, "*4", 2) }
-        else { write(fd, "*8", 2) }
+        if scale_f == 0 { bwrite(fd, "*1", 2) }
+        else if scale_f == 1 { bwrite(fd, "*2", 2) }
+        else if scale_f == 2 { bwrite(fd, "*4", 2) }
+        else { bwrite(fd, "*8", 2) }
         sep = 1
     }
     uint64 consumed = disp_ofs - 1
@@ -1856,7 +1857,7 @@ fn write_x86_mem(uint64 fd, uint64 bp_modrm, uint64 rex_xb) -> uint64 {
         uint64 bp_d = bp_modrm + disp_ofs
         uint64 d8v = 0
         unsafe { *(bp_d as uint8) -> d8v }
-        write(fd, "+0x", 3)
+        bwrite(fd, "+0x", 3)
         write_hex8(fd, d8v)
         consumed = consumed + 1
     } else if disp32 != 0 {
@@ -1873,11 +1874,11 @@ fn write_x86_mem(uint64 fd, uint64 bp_modrm, uint64 rex_xb) -> uint64 {
         unsafe { *(bp_d2 as uint8) -> d32_2 }
         unsafe { *(bp_d3 as uint8) -> d32_3 }
         uint64 d32 = d32_0 | (d32_1 << 8) | (d32_2 << 16) | (d32_3 << 24)
-        if sep != 0 { write(fd, "+0x", 3) } else { write(fd, "0x", 2) }
+        if sep != 0 { bwrite(fd, "+0x", 3) } else { bwrite(fd, "0x", 2) }
         write_hex32(fd, d32)
         consumed = consumed + 4
     }
-    write(fd, "]", 1)
+    bwrite(fd, "]", 1)
     return consumed
 }
 
@@ -1911,6 +1912,7 @@ fn x86_modrm_extra(uint64 bp_modrm) -> uint64 {
 // site routes arch==2 here explicitly instead of silently falling through
 // to the x86_64 or arm64 arm of a binary if/else. See task 0.2 audit.
 fn riscv32_nyi(uint64 what) {
+    bwrite_flush()
     uint64 pre = "error: riscv32 "
     write(2, pre, str_len(pre))
     write(2, what, str_len(what))
@@ -1952,21 +1954,21 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
     uint64 code_end = codegen_output_len()
     if asm_listing_end_override != 0 { code_end = asm_listing_end_override }
     uint64 wmsg_903 = "; KernRift assembly listing\n"
-    write(fd, wmsg_903, str_len(wmsg_903))
+    bwrite(fd, wmsg_903, str_len(wmsg_903))
     if arch == 0 {
-        write(fd, "; Architecture: x86_64\n", 23)
+        bwrite(fd, "; Architecture: x86_64\n", 23)
     } else if arch == 1 {
-        write(fd, "; Architecture: ARM64\n", 22)
+        bwrite(fd, "; Architecture: ARM64\n", 22)
     } else if arch == 2 {
-        write(fd, "; Architecture: RV32IMC\n", 24)
+        bwrite(fd, "; Architecture: RV32IMC\n", 24)
     } else if arch == 4 {
-        write(fd, "; Architecture: ARM32 (ARMv7-A A32)\n", 36)
+        bwrite(fd, "; Architecture: ARM32 (ARMv7-A A32)\n", 36)
     } else if arch == 5 {
-        write(fd, "; Architecture: x86 (IA-32 / i686)\n", 35)
+        bwrite(fd, "; Architecture: x86 (IA-32 / i686)\n", 35)
     } else {
         riscv32_nyi("asm listing")
     }
-    write(fd, "\n", 1)
+    bwrite(fd, "\n", 1)
 
     // Build sorted function offset list for labeling
     uint64 fi = 0
@@ -1986,29 +1988,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         if sect_info != 0 {
             // The table holds the name decoded, as a string literal is (#701).
             uint64 sect_ptr = fn_section_ptr(sect_info)
-            write(fd, "\n.section ", 10)
-            write(fd, sect_ptr, fn_section_len(sect_info))
+            bwrite(fd, "\n.section ", 10)
+            bwrite(fd, sect_ptr, fn_section_len(sect_info))
             if arch == 0 {
-                write(fd, ",\"ax\",@progbits\n", 16)
+                bwrite(fd, ",\"ax\",@progbits\n", 16)
             } else if arch == 1 {
-                write(fd, ",\"ax\",%progbits\n", 16)
+                bwrite(fd, ",\"ax\",%progbits\n", 16)
             } else if arch == 2 {
-                write(fd, ",\"ax\",@progbits\n", 16)
+                bwrite(fd, ",\"ax\",@progbits\n", 16)
             } else if arch == 4 {
-                write(fd, ",\"ax\",%progbits\n", 16)
+                bwrite(fd, ",\"ax\",%progbits\n", 16)
             } else if arch == 5 {
-                write(fd, ",\"ax\",@progbits\n", 16)
+                bwrite(fd, ",\"ax\",@progbits\n", 16)
             } else {
                 riscv32_nyi("asm listing")
             }
         }
         // Print function label
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
         uint64 tstart = tok_text_start(fn_tok)
         uint64 tlen = tok_text_len(fn_tok)
         uint64 name_ptr = source + tstart
-        write(fd, name_ptr, tlen)
-        write(fd, ":\n", 2)
+        bwrite(fd, name_ptr, tlen)
+        bwrite(fd, ":\n", 2)
 
         // Find end of this function (next function offset or code_end)
         uint64 fn_end = code_end
@@ -2029,81 +2031,81 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         if arch == 1 {
             // ARM64: fixed 4-byte instructions
             while pos + 4 <= fn_end {
-                write(fd, "  ", 2)
+                bwrite(fd, "  ", 2)
                 write_hex32(fd, pos - text_start)
-                write(fd, ": ", 2)
+                bwrite(fd, ": ", 2)
                 uint64 bp = out_buf + pos
                 uint32 insn = 0
                 unsafe { *(bp as uint32) -> insn }
                 uint64 wi = insn
                 write_hex32(fd, wi)
-                write(fd, "  ", 2)
+                bwrite(fd, "  ", 2)
                 uint8[16] drb
                 uint64 drl = 0
                 uint64 rd = wi & 0x1F
                 uint64 rn = (wi >> 5) & 0x1F
                 uint64 rm = (wi >> 16) & 0x1F
                 // Decode common ARM64 instructions
-                if wi == 0xD503201F { write(fd, "nop", 3) }
-                else if wi == 0xD65F03C0 { write(fd, "ret", 3) }
-                else if wi == 0xD503207F { write(fd, "wfi", 3) }
-                else if wi == 0xD503205F { write(fd, "wfe", 3) }
-                else if wi == 0xD503209F { write(fd, "sev", 3) }
-                else if wi == 0xD503203F { write(fd, "yield", 5) }
+                if wi == 0xD503201F { bwrite(fd, "nop", 3) }
+                else if wi == 0xD65F03C0 { bwrite(fd, "ret", 3) }
+                else if wi == 0xD503207F { bwrite(fd, "wfi", 3) }
+                else if wi == 0xD503205F { bwrite(fd, "wfe", 3) }
+                else if wi == 0xD503209F { bwrite(fd, "sev", 3) }
+                else if wi == 0xD503203F { bwrite(fd, "yield", 5) }
                 // CRC32C (asm_a64_crc32c): crc32cb wD, wN, wM (sf=0, sz=00) and
                 // crc32cx wD, wN, xM (sf=1, sz=11). crc32b/crc32x (the IEEE
                 // polynomial, bit 12 clear) are not these and stay unnamed.
                 else if (wi & 0xFFE0FC00) == 0x1AC05000 || (wi & 0xFFE0FC00) == 0x9AC05C00 {
-                    if (wi & 0x80000000) != 0 { write(fd, "crc32cx ", 8) } else { write(fd, "crc32cb ", 8) }
+                    if (wi & 0x80000000) != 0 { bwrite(fd, "crc32cx ", 8) } else { bwrite(fd, "crc32cb ", 8) }
                     write_a64_wreg(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     write_a64_wreg(fd, rn)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     if (wi & 0x80000000) != 0 { write_a64_xzr(fd, rm) } else { write_a64_wreg(fd, rm) }
                 }
-                else if wi == 0xD5033FDF { write(fd, "isb", 3) }
-                else if wi == 0xD5033BBF { write(fd, "dmb ish", 7) }
-                else if wi == 0xD5033B9F { write(fd, "dsb ish", 7) }
-                else if wi == 0xD5033F9F { write(fd, "dsb sy", 6) }
-                else if wi == 0xD5033FBF { write(fd, "dmb sy", 6) }
+                else if wi == 0xD5033FDF { bwrite(fd, "isb", 3) }
+                else if wi == 0xD5033BBF { bwrite(fd, "dmb ish", 7) }
+                else if wi == 0xD5033B9F { bwrite(fd, "dsb ish", 7) }
+                else if wi == 0xD5033F9F { bwrite(fd, "dsb sy", 6) }
+                else if wi == 0xD5033FBF { bwrite(fd, "dmb sy", 6) }
                 else if (wi & 0xFFFFFFE0) == 0xD50B7E20 {
-                    write(fd, "dc civac, ", 10)
+                    bwrite(fd, "dc civac, ", 10)
                     write_a64_xzr(fd, rd)
                 }
                 else if (wi & 0xFFFFFFE0) == 0xD50B7520 {
-                    write(fd, "ic ivau, ", 9)
+                    bwrite(fd, "ic ivau, ", 9)
                     write_a64_xzr(fd, rd)
                 }
-                else if wi == 0xD69F03E0 { write(fd, "eret", 4) }
-                else if wi == 0xD4000001 { write(fd, "svc #0", 6) }
+                else if wi == 0xD69F03E0 { bwrite(fd, "eret", 4) }
+                else if wi == 0xD4000001 { bwrite(fd, "svc #0", 6) }
                 // MOVZ 64-bit
                 else if (wi & 0xFF800000) == 0xD2800000 {
-                    write(fd, "movz ", 5)
+                    bwrite(fd, "movz ", 5)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", #", 3)
+                    bwrite(fd, ", #", 3)
                     uint64 imm16 = (wi >> 5) & 0xFFFF
                     drl = fmt_uint(drb, imm16)
-                    write(fd, drb, drl)
+                    bwrite(fd, drb, drl)
                     uint64 hw = (wi >> 21) & 0x3
                     if hw != 0 {
-                        write(fd, ", lsl #", 7)
+                        bwrite(fd, ", lsl #", 7)
                         drl = fmt_uint(drb, hw * 16)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
                 }
                 // MOVK 64-bit
                 else if (wi & 0xFF800000) == 0xF2800000 {
-                    write(fd, "movk ", 5)
+                    bwrite(fd, "movk ", 5)
                     write_a64_xreg(fd, rd)
-                    write(fd, ", #", 3)
+                    bwrite(fd, ", #", 3)
                     uint64 imm16 = (wi >> 5) & 0xFFFF
                     drl = fmt_uint(drb, imm16)
-                    write(fd, drb, drl)
+                    bwrite(fd, drb, drl)
                     uint64 hw = (wi >> 21) & 0x3
                     if hw != 0 {
-                        write(fd, ", lsl #", 7)
+                        bwrite(fd, ", lsl #", 7)
                         drl = fmt_uint(drb, hw * 16)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
                 }
                 // ADD/SUB immediate (bits 28:24 = 10001). Bit 29 (S) makes it
@@ -2116,26 +2118,26 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 is_sub = (wi >> 30) & 1
                     uint64 sflag = (wi >> 29) & 1
                     if sflag != 0 && rd == 31 {
-                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
+                        if is_sub != 0 { bwrite(fd, "cmp ", 4) } else { bwrite(fd, "cmn ", 4) }
                     } else {
-                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
-                        if sflag != 0 { write(fd, "s", 1) }
-                        write(fd, " ", 1)
+                        if is_sub != 0 { bwrite(fd, "sub", 3) } else { bwrite(fd, "add", 3) }
+                        if sflag != 0 { bwrite(fd, "s", 1) }
+                        bwrite(fd, " ", 1)
                         if is_64 != 0 {
                             if sflag != 0 { write_a64_xzr(fd, rd) } else { write_a64_xreg(fd, rd) }
                         } else {
                             if sflag != 0 { write_a64_wreg(fd, rd) } else { write_a64_wsp(fd, rd) }
                         }
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                     }
                     if is_64 != 0 { write_a64_xreg(fd, rn) } else { write_a64_wsp(fd, rn) }
-                    write(fd, ", #", 3)
+                    bwrite(fd, ", #", 3)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     drl = fmt_uint(drb, imm12)
-                    write(fd, drb, drl)
+                    bwrite(fd, drb, drl)
                     // bit 22: the immediate is shifted left by 12 (#143 A19e-h
                     // review finding 4: d14023ff read as `sub sp, sp, #8`)
-                    if (wi & 0x400000) != 0 { write(fd, ", lsl #12", 9) }
+                    if (wi & 0x400000) != 0 { bwrite(fd, ", lsl #12", 9) }
                 }
                 // ADD/SUB register (shifted): bits 28:24 = 01011, bit 21 = 0.
                 // Register 31 is the zero register in all three fields of this
@@ -2147,148 +2149,148 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 is_sub = (wi >> 30) & 1
                     uint64 sflag = (wi >> 29) & 1
                     if sflag != 0 && rd == 31 {
-                        if is_sub != 0 { write(fd, "cmp ", 4) } else { write(fd, "cmn ", 4) }
+                        if is_sub != 0 { bwrite(fd, "cmp ", 4) } else { bwrite(fd, "cmn ", 4) }
                     } else {
-                        if is_sub != 0 { write(fd, "sub", 3) } else { write(fd, "add", 3) }
-                        if sflag != 0 { write(fd, "s", 1) }
-                        write(fd, " ", 1)
+                        if is_sub != 0 { bwrite(fd, "sub", 3) } else { bwrite(fd, "add", 3) }
+                        if sflag != 0 { bwrite(fd, "s", 1) }
+                        bwrite(fd, " ", 1)
                         if is_64 != 0 { write_a64_xzr(fd, rd) } else { write_a64_wreg(fd, rd) }
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                     }
                     if is_64 != 0 {
                         write_a64_xzr(fd, rn)
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         write_a64_xzr(fd, rm)
                     } else {
                         write_a64_wreg(fd, rn)
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         write_a64_wreg(fd, rm)
                     }
                     uint64 sh_amt = (wi >> 10) & 0x3F
                     if sh_amt != 0 {
                         uint64 sh_ty = (wi >> 22) & 3
-                        if sh_ty == 0 { write(fd, ", lsl #", 7) }
-                        else if sh_ty == 1 { write(fd, ", lsr #", 7) }
-                        else if sh_ty == 2 { write(fd, ", asr #", 7) }
-                        else { write(fd, ", <reserved shift> #", 20) }
+                        if sh_ty == 0 { bwrite(fd, ", lsl #", 7) }
+                        else if sh_ty == 1 { bwrite(fd, ", lsr #", 7) }
+                        else if sh_ty == 2 { bwrite(fd, ", asr #", 7) }
+                        else { bwrite(fd, ", <reserved shift> #", 20) }
                         drl = fmt_uint(drb, sh_amt)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
                 }
                 // LDR 64-bit unsigned offset
                 else if (wi & 0xFFC00000) == 0xF9400000 {
-                    write(fd, "ldr ", 4)
+                    bwrite(fd, "ldr ", 4)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     uint64 off = imm12 * 8
                     if off != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, off)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // STR 64-bit unsigned offset
                 else if (wi & 0xFFC00000) == 0xF9000000 {
-                    write(fd, "str ", 4)
+                    bwrite(fd, "str ", 4)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     uint64 off = imm12 * 8
                     if off != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, off)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // LDR / STR 64-bit pre/post-index (A1, #245): imm9 signed, unscaled
                 else if (wi & 0xFFA00400) == 0xF8000400 {
-                    if (wi & 0x00400000) != 0 { write(fd, "ldr ", 4) } else { write(fd, "str ", 4) }
+                    if (wi & 0x00400000) != 0 { bwrite(fd, "ldr ", 4) } else { bwrite(fd, "str ", 4) }
                     write_a64_xzr(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm9 = (wi >> 12) & 0x1FF
                     uint64 pre = (wi >> 11) & 1
-                    if pre == 0 { write(fd, "], #", 4) } else { write(fd, ", #", 3) }
+                    if pre == 0 { bwrite(fd, "], #", 4) } else { bwrite(fd, ", #", 3) }
                     if (imm9 & 0x100) != 0 {
-                        write(fd, "-", 1)
+                        bwrite(fd, "-", 1)
                         drl = fmt_uint(drb, 512 - imm9)
                     } else {
                         drl = fmt_uint(drb, imm9)
                     }
-                    write(fd, drb, drl)
-                    if pre != 0 { write(fd, "]!", 2) }
+                    bwrite(fd, drb, drl)
+                    if pre != 0 { bwrite(fd, "]!", 2) }
                 }
                 // LDR 32-bit unsigned offset
                 else if (wi & 0xFFC00000) == 0xB9400000 {
-                    write(fd, "ldr ", 4)
+                    bwrite(fd, "ldr ", 4)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     uint64 off = imm12 * 4
                     if off != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, off)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // STR 32-bit unsigned offset
                 else if (wi & 0xFFC00000) == 0xB9000000 {
-                    write(fd, "str ", 4)
+                    bwrite(fd, "str ", 4)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     uint64 off = imm12 * 4
                     if off != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, off)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // LDRB unsigned offset
                 else if (wi & 0xFFC00000) == 0x39400000 {
-                    write(fd, "ldrb ", 5)
+                    bwrite(fd, "ldrb ", 5)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     if imm12 != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, imm12)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // STRB unsigned offset
                 else if (wi & 0xFFC00000) == 0x39000000 {
-                    write(fd, "strb ", 5)
+                    bwrite(fd, "strb ", 5)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm12 = (wi >> 10) & 0xFFF
                     if imm12 != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         drl = fmt_uint(drb, imm12)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
                 // STP 64-bit: signed offset / pre-index / post-index
                 else if (wi & 0xFFC00000) == 0xA9000000 || (wi & 0xFFC00000) == 0xA9800000 || (wi & 0xFFC00000) == 0xA8800000 {
-                    write(fd, "stp ", 4)
+                    bwrite(fd, "stp ", 4)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 rt2 = (wi >> 10) & 0x1F
                     write_a64_xzr(fd, rt2)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm7 = (wi >> 15) & 0x7F
                     uint64 soff = imm7
@@ -2297,29 +2299,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     // post-index (A1, #281): `[xN], #imm`, also #0; it was listed
                     // as the signed-offset form
                     uint64 is_post = 0
-                    if (wi & 0xFFC00000) == 0xA8800000 { is_post = 1  write(fd, "]", 1) }
+                    if (wi & 0xFFC00000) == 0xA8800000 { is_post = 1  bwrite(fd, "]", 1) }
                     if soff != 0 || is_post != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         if (soff & 0x8000000000000000) != 0 {
-                            write(fd, "-", 1)
+                            bwrite(fd, "-", 1)
                             soff = 0 - soff
                         }
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    if is_post == 0 { write(fd, "]", 1) }
+                    if is_post == 0 { bwrite(fd, "]", 1) }
                     if (wi & 0xFFC00000) == 0xA9800000 {
-                        write(fd, "!", 1)
+                        bwrite(fd, "!", 1)
                     }
                 }
                 // LDP 64-bit: signed offset / pre-index / post-index
                 else if (wi & 0xFFC00000) == 0xA9400000 || (wi & 0xFFC00000) == 0xA9C00000 || (wi & 0xFFC00000) == 0xA8C00000 {
-                    write(fd, "ldp ", 4)
+                    bwrite(fd, "ldp ", 4)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 rt2 = (wi >> 10) & 0x1F
                     write_a64_xzr(fd, rt2)
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
                     uint64 imm7 = (wi >> 15) & 0x7F
                     uint64 soff = imm7
@@ -2328,171 +2330,171 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     // post-index (A1, #281): `[xN], #imm`, also #0; it was listed
                     // as the signed-offset form
                     uint64 is_post = 0
-                    if (wi & 0xFFC00000) == 0xA8C00000 { is_post = 1  write(fd, "]", 1) }
+                    if (wi & 0xFFC00000) == 0xA8C00000 { is_post = 1  bwrite(fd, "]", 1) }
                     if soff != 0 || is_post != 0 {
-                        write(fd, ", #", 3)
+                        bwrite(fd, ", #", 3)
                         if (soff & 0x8000000000000000) != 0 {
-                            write(fd, "-", 1)
+                            bwrite(fd, "-", 1)
                             soff = 0 - soff
                         }
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    if is_post == 0 { write(fd, "]", 1) }
+                    if is_post == 0 { bwrite(fd, "]", 1) }
                     if (wi & 0xFFC00000) == 0xA9C00000 {
-                        write(fd, "!", 1)
+                        bwrite(fd, "!", 1)
                     }
                 }
                 // BL: 1001 01 imm26
                 else if (wi & 0xFC000000) == 0x94000000 {
-                    write(fd, "bl ", 3)
+                    bwrite(fd, "bl ", 3)
                     uint64 imm26 = wi & 0x3FFFFFF
                     if (imm26 & 0x2000000) != 0 {
                         uint64 soff = (0x4000000 - imm26) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm26 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // B: 0001 01 imm26
                 else if (wi & 0xFC000000) == 0x14000000 {
-                    write(fd, "b ", 2)
+                    bwrite(fd, "b ", 2)
                     uint64 imm26 = wi & 0x3FFFFFF
                     if (imm26 & 0x2000000) != 0 {
                         uint64 soff = (0x4000000 - imm26) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm26 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // B.cond: 0101 0100 imm19 0 cond
                 else if (wi & 0xFF000010) == 0x54000000 {
-                    write(fd, "b.", 2)
+                    bwrite(fd, "b.", 2)
                     uint64 cond = wi & 0xF
-                    if cond == 0 { write(fd, "eq", 2) }
-                    else if cond == 1 { write(fd, "ne", 2) }
-                    else if cond == 2 { write(fd, "cs", 2) }
-                    else if cond == 3 { write(fd, "cc", 2) }
-                    else if cond == 4 { write(fd, "mi", 2) }
-                    else if cond == 5 { write(fd, "pl", 2) }
-                    else if cond == 6 { write(fd, "vs", 2) }
-                    else if cond == 7 { write(fd, "vc", 2) }
-                    else if cond == 8 { write(fd, "hi", 2) }
-                    else if cond == 9 { write(fd, "ls", 2) }
-                    else if cond == 10 { write(fd, "ge", 2) }
-                    else if cond == 11 { write(fd, "lt", 2) }
-                    else if cond == 12 { write(fd, "gt", 2) }
-                    else if cond == 13 { write(fd, "le", 2) }
-                    else if cond == 14 { write(fd, "al", 2) }
-                    else { write(fd, "nv", 2) }
-                    write(fd, " ", 1)
+                    if cond == 0 { bwrite(fd, "eq", 2) }
+                    else if cond == 1 { bwrite(fd, "ne", 2) }
+                    else if cond == 2 { bwrite(fd, "cs", 2) }
+                    else if cond == 3 { bwrite(fd, "cc", 2) }
+                    else if cond == 4 { bwrite(fd, "mi", 2) }
+                    else if cond == 5 { bwrite(fd, "pl", 2) }
+                    else if cond == 6 { bwrite(fd, "vs", 2) }
+                    else if cond == 7 { bwrite(fd, "vc", 2) }
+                    else if cond == 8 { bwrite(fd, "hi", 2) }
+                    else if cond == 9 { bwrite(fd, "ls", 2) }
+                    else if cond == 10 { bwrite(fd, "ge", 2) }
+                    else if cond == 11 { bwrite(fd, "lt", 2) }
+                    else if cond == 12 { bwrite(fd, "gt", 2) }
+                    else if cond == 13 { bwrite(fd, "le", 2) }
+                    else if cond == 14 { bwrite(fd, "al", 2) }
+                    else { bwrite(fd, "nv", 2) }
+                    bwrite(fd, " ", 1)
                     uint64 imm19 = (wi >> 5) & 0x7FFFF
                     if (imm19 & 0x40000) != 0 {
                         uint64 soff = (0x80000 - imm19) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm19 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // CBNZ 64-bit
                 else if (wi & 0xFF000000) == 0xB5000000 {
-                    write(fd, "cbnz ", 5)
+                    bwrite(fd, "cbnz ", 5)
                     write_a64_xreg(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 imm19 = (wi >> 5) & 0x7FFFF
                     if (imm19 & 0x40000) != 0 {
                         uint64 soff = (0x80000 - imm19) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm19 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // CBZ 64-bit
                 else if (wi & 0xFF000000) == 0xB4000000 {
-                    write(fd, "cbz ", 4)
+                    bwrite(fd, "cbz ", 4)
                     write_a64_xreg(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 imm19 = (wi >> 5) & 0x7FFFF
                     if (imm19 & 0x40000) != 0 {
                         uint64 soff = (0x80000 - imm19) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm19 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // CBNZ 32-bit
                 else if (wi & 0xFF000000) == 0x35000000 {
-                    write(fd, "cbnz ", 5)
+                    bwrite(fd, "cbnz ", 5)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 imm19 = (wi >> 5) & 0x7FFFF
                     if (imm19 & 0x40000) != 0 {
                         uint64 soff = (0x80000 - imm19) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm19 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // CBZ 32-bit
                 else if (wi & 0xFF000000) == 0x34000000 {
-                    write(fd, "cbz ", 4)
+                    bwrite(fd, "cbz ", 4)
                     write_a64_wreg(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 imm19 = (wi >> 5) & 0x7FFFF
                     if (imm19 & 0x40000) != 0 {
                         uint64 soff = (0x80000 - imm19) * 4
-                        write(fd, "<-", 2)
+                        bwrite(fd, "<-", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     } else {
                         uint64 soff = imm19 * 4
-                        write(fd, "<+", 2)
+                        bwrite(fd, "<+", 2)
                         drl = fmt_uint(drb, soff)
-                        write(fd, drb, drl)
+                        bwrite(fd, drb, drl)
                     }
-                    write(fd, ">", 1)
+                    bwrite(fd, ">", 1)
                 }
                 // MRS
                 else if (wi & 0xFFF00000) == 0xD5300000 {
-                    write(fd, "mrs ", 4)
+                    bwrite(fd, "mrs ", 4)
                     write_a64_xzr(fd, rd)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 sop0 = ((wi >> 19) & 1) + 2
                     uint64 sop1 = (wi >> 16) & 0x7
                     uint64 scrn = (wi >> 12) & 0xF
@@ -2502,14 +2504,14 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 }
                 // MSR
                 else if (wi & 0xFFF00000) == 0xD5100000 {
-                    write(fd, "msr ", 4)
+                    bwrite(fd, "msr ", 4)
                     uint64 sop0 = ((wi >> 19) & 1) + 2
                     uint64 sop1 = (wi >> 16) & 0x7
                     uint64 scrn = (wi >> 12) & 0xF
                     uint64 scrm = (wi >> 8) & 0xF
                     uint64 sop2 = (wi >> 5) & 0x7
                     write_a64_sysreg(fd, sop0, sop1, scrn, scrm, sop2)
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     write_a64_xzr(fd, rd)
                 }
                 // Load/store exclusive and load-acquire/store-release, the
@@ -2528,41 +2530,41 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 ex_o0 = (wi >> 15) & 1
                     uint64 ex_sz = (wi >> 30) & 3
                     if ex_o2 == 0 && ex_l != 0 {
-                        if ex_o0 != 0 { write(fd, "ldaxr", 5) } else { write(fd, "ldxr", 4) }
+                        if ex_o0 != 0 { bwrite(fd, "ldaxr", 5) } else { bwrite(fd, "ldxr", 4) }
                     } else if ex_o2 == 0 {
-                        if ex_o0 != 0 { write(fd, "stlxr", 5) } else { write(fd, "stxr", 4) }
+                        if ex_o0 != 0 { bwrite(fd, "stlxr", 5) } else { bwrite(fd, "stxr", 4) }
                     } else if ex_l != 0 {
-                        if ex_o0 != 0 { write(fd, "ldar", 4) } else { write(fd, "ldlar", 5) }
+                        if ex_o0 != 0 { bwrite(fd, "ldar", 4) } else { bwrite(fd, "ldlar", 5) }
                     } else {
-                        if ex_o0 != 0 { write(fd, "stlr", 4) } else { write(fd, "stllr", 5) }
+                        if ex_o0 != 0 { bwrite(fd, "stlr", 4) } else { bwrite(fd, "stllr", 5) }
                     }
-                    if ex_sz == 0 { write(fd, "b", 1) }
-                    if ex_sz == 1 { write(fd, "h", 1) }
-                    write(fd, " ", 1)
+                    if ex_sz == 0 { bwrite(fd, "b", 1) }
+                    if ex_sz == 1 { bwrite(fd, "h", 1) }
+                    bwrite(fd, " ", 1)
                     if ex_o2 == 0 && ex_l == 0 {
                         write_a64_wreg(fd, rm)
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                     }
                     if ex_sz != 3 {
                         write_a64_wreg(fd, rd)
                     } else if rd == 31 {
-                        write(fd, "xzr", 3)
+                        bwrite(fd, "xzr", 3)
                     } else {
                         write_a64_xreg(fd, rd)
                     }
-                    write(fd, ", [", 3)
+                    bwrite(fd, ", [", 3)
                     write_a64_xreg(fd, rn)
-                    write(fd, "]", 1)
+                    bwrite(fd, "]", 1)
                 }
-                write(fd, "\n", 1)
+                bwrite(fd, "\n", 1)
                 pos = pos + 4
             }
         } else if arch == 0 {
             // x86_64: variable length — hex dump with basic decode
             while pos < fn_end {
-                write(fd, "  ", 2)
+                bwrite(fd, "  ", 2)
                 write_hex32(fd, pos - text_start)
-                write(fd, ": ", 2)
+                bwrite(fd, ": ", 2)
                 uint64 bp = out_buf + pos
                 uint64 b0 = 0
                 unsafe { *(bp as uint8) -> b0 }
@@ -2579,7 +2581,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         uint64 pfx_b = 0
                         unsafe { *(pfx_p as uint8) -> pfx_b }
                         write_hex8(fd, pfx_b)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         pfx_i = pfx_i + 1
                     }
                     bp = bp + pfx_n
@@ -2602,7 +2604,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                 // Decode some common patterns
                 if b0 == 0xC3 {
                     write_hex8(fd, b0)
-                    write(fd, "                 ret", 20)
+                    bwrite(fd, "                 ret", 20)
                     pos = pos + 1
                 } else if b0 == 0xF2 && pos + 6 <= fn_end && (x86_lb(bp + 1) & 0xF8) == 0x48 && x86_lb(bp + 2) == 0x0F && x86_lb(bp + 3) == 0x38 && (x86_lb(bp + 4) & 0xFE) == 0xF0 && (x86_lb(bp + 5) & 0xC0) == 0xC0 {
                     // CRC32C (asm_x86_crc32): crc32 r64, r8 (F2 REX.W 0F 38 F0 /r)
@@ -2612,14 +2614,14 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 cr_i = 0
                     while cr_i < 6 {
                         write_hex8(fd, x86_lb(bp + cr_i))
-                        if cr_i < 5 { write(fd, " ", 1) }
+                        if cr_i < 5 { bwrite(fd, " ", 1) }
                         cr_i = cr_i + 1
                     }
                     uint64 cr_rex = x86_lb(bp + 1)
                     uint64 cr_m = x86_lb(bp + 5)
-                    write(fd, "  crc32 ", 8)
+                    bwrite(fd, "  crc32 ", 8)
                     write_x86_reg64(fd, ((cr_m >> 3) & 7) | (((cr_rex >> 2) & 1) << 3))
-                    write(fd, ", ", 2)
+                    bwrite(fd, ", ", 2)
                     uint64 cr_src = (cr_m & 7) | ((cr_rex & 1) << 3)
                     if x86_lb(bp + 4) == 0xF1 { write_x86_reg64(fd, cr_src) }
                     else { write_x86_reg8_rex(fd, cr_src) }
@@ -2633,28 +2635,28 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 vx_i = 0
                     while vx_i < vex_len {
                         write_hex8(fd, x86_lb(bp + vx_i))
-                        if vx_i + 1 < vex_len { write(fd, " ", 1) }
+                        if vx_i + 1 < vex_len { bwrite(fd, " ", 1) }
                         vx_i = vx_i + 1
                     }
-                    if x86_insn_kind == 2 { write(fd, "  (evex)", 8) }
-                    else if x86_insn_kind == 3 { write(fd, "  (xop)", 7) }
-                    else { write(fd, "  (vex)", 7) }
+                    if x86_insn_kind == 2 { bwrite(fd, "  (evex)", 8) }
+                    else if x86_insn_kind == 3 { bwrite(fd, "  (xop)", 7) }
+                    else { bwrite(fd, "  (vex)", 7) }
                     pos = pos + vex_len
                 } else if b0 == 0x98 || b0 == 0x99 {
                     // cwde / cdq: sign-extend eax (a signed 32-bit division)
                     write_hex8(fd, b0)
-                    if b0 == 0x98 { write(fd, "                 cwde", 21) }
-                    else { write(fd, "                 cdq", 20) }
+                    if b0 == 0x98 { bwrite(fd, "                 cwde", 21) }
+                    else { bwrite(fd, "                 cdq", 20) }
                     pos = pos + 1
                 } else if b0 == 0x48 && (b1_w == 0x98 || b1_w == 0x99) {
                     // cdqe / cqo: REX.W 98 / 99, before every signed 64-bit
                     // division. The REX.W arm used to dump 48 99 and the
                     // next byte as one three-byte line.
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, b1_w)
-                    if b1_w == 0x98 { write(fd, "              cdqe", 18) }
-                    else { write(fd, "              cqo", 17) }
+                    if b1_w == 0x98 { bwrite(fd, "              cdqe", 18) }
+                    else { bwrite(fd, "              cqo", 17) }
                     pos = pos + 2
                 } else if b0 == 0x0F {
                     uint64 bp1 = bp + 1
@@ -2662,9 +2664,9 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     unsafe { *(bp1 as uint8) -> b1 }
                     if b1 == 0x05 {
                         write_hex8(fd, b0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, b1)
-                        write(fd, "              syscall", 21)
+                        bwrite(fd, "              syscall", 21)
                         pos = pos + 2
                     } else if b1 == 0xAE {
                         uint64 bp2 = bp + 2
@@ -2672,12 +2674,12 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         unsafe { *(bp2 as uint8) -> b2 }
                         if b2 == 0xF0 {
                             write_hex8(fd, b0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b2)
                             uint64 wmsg_1461 = "           mfence"
-                            write(fd, wmsg_1461, str_len(wmsg_1461))
+                            bwrite(fd, wmsg_1461, str_len(wmsg_1461))
                             pos = pos + 3
                         } else {
                             // lfence/sfence/clflush/fxsave/ldmxcsr/...: the
@@ -2688,7 +2690,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 ae_i = 0
                             while ae_i < ae_n {
                                 write_hex8(fd, x86_lb(bp + ae_i))
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 ae_i = ae_i + 1
                             }
                             pos = pos + ae_n
@@ -2708,34 +2710,34 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         uint64 bp5 = bp + 5
                         unsafe { *(bp5 as uint8) -> i3 }
                         write_hex8(fd, b0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, b1)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, i0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, i1)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, i2)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, i3)
-                        write(fd, "  ", 2)
+                        bwrite(fd, "  ", 2)
                         uint64 jcc32_cc = b1 - 0x80
-                        if jcc32_cc == 0 { write(fd, "jo 0x", 5) }
-                        else if jcc32_cc == 1 { write(fd, "jno 0x", 6) }
-                        else if jcc32_cc == 2 { write(fd, "jb 0x", 5) }
-                        else if jcc32_cc == 3 { write(fd, "jnb 0x", 6) }
-                        else if jcc32_cc == 4 { write(fd, "je 0x", 5) }
-                        else if jcc32_cc == 5 { write(fd, "jne 0x", 6) }
-                        else if jcc32_cc == 6 { write(fd, "jbe 0x", 6) }
-                        else if jcc32_cc == 7 { write(fd, "ja 0x", 5) }
-                        else if jcc32_cc == 8 { write(fd, "js 0x", 5) }
-                        else if jcc32_cc == 9 { write(fd, "jns 0x", 6) }
-                        else if jcc32_cc == 10 { write(fd, "jp 0x", 5) }
-                        else if jcc32_cc == 11 { write(fd, "jnp 0x", 6) }
-                        else if jcc32_cc == 12 { write(fd, "jl 0x", 5) }
-                        else if jcc32_cc == 13 { write(fd, "jge 0x", 6) }
-                        else if jcc32_cc == 14 { write(fd, "jle 0x", 6) }
-                        else { write(fd, "jg 0x", 5) }
+                        if jcc32_cc == 0 { bwrite(fd, "jo 0x", 5) }
+                        else if jcc32_cc == 1 { bwrite(fd, "jno 0x", 6) }
+                        else if jcc32_cc == 2 { bwrite(fd, "jb 0x", 5) }
+                        else if jcc32_cc == 3 { bwrite(fd, "jnb 0x", 6) }
+                        else if jcc32_cc == 4 { bwrite(fd, "je 0x", 5) }
+                        else if jcc32_cc == 5 { bwrite(fd, "jne 0x", 6) }
+                        else if jcc32_cc == 6 { bwrite(fd, "jbe 0x", 6) }
+                        else if jcc32_cc == 7 { bwrite(fd, "ja 0x", 5) }
+                        else if jcc32_cc == 8 { bwrite(fd, "js 0x", 5) }
+                        else if jcc32_cc == 9 { bwrite(fd, "jns 0x", 6) }
+                        else if jcc32_cc == 10 { bwrite(fd, "jp 0x", 5) }
+                        else if jcc32_cc == 11 { bwrite(fd, "jnp 0x", 6) }
+                        else if jcc32_cc == 12 { bwrite(fd, "jl 0x", 5) }
+                        else if jcc32_cc == 13 { bwrite(fd, "jge 0x", 6) }
+                        else if jcc32_cc == 14 { bwrite(fd, "jle 0x", 6) }
+                        else { bwrite(fd, "jg 0x", 5) }
                         uint64 jcc32_imm = i0 | (i1 << 8) | (i2 << 16) | (i3 << 24)
                         write_hex32(fd, jcc32_imm)
                         pos = pos + 6
@@ -2752,7 +2754,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 db = 0
                             unsafe { *(dp as uint8) -> db }
                             write_hex8(fd, db)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             di = di + 1
                         }
                         pos = pos + cnt
@@ -2770,14 +2772,14 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 lk_b = 0
                             unsafe { *(lk_p as uint8) -> lk_b }
                             write_hex8(fd, lk_b)
-                            if lk_i + 1 < lk_len { write(fd, " ", 1) }
+                            if lk_i + 1 < lk_len { bwrite(fd, " ", 1) }
                             lk_i = lk_i + 1
                         }
-                        write(fd, "  lock ...", 10)
+                        bwrite(fd, "  lock ...", 10)
                         pos = pos + lk_len
                     } else {
                         write_hex8(fd, b0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         // A Windows listing prints EVERY byte this line consumes
                         // (below): the #143 checker reads the byte column as the
                         // image (rule C0), and this walker also lands here on an
@@ -2786,7 +2788,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         // keep the old line (their listings stay byte-identical).
                         if target_os != 2 {
                             uint64 wmsg_1535 = "...          lock ..."
-                            write(fd, wmsg_1535, str_len(wmsg_1535))
+                            bwrite(fd, wmsg_1535, str_len(wmsg_1535))
                         }
                         // Dump rest of instruction (up to 7 more bytes)
                         uint64 li = 1
@@ -2808,40 +2810,40 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 lkb = 0
                                 unsafe { *(lkp as uint8) -> lkb }
                                 write_hex8(fd, lkb)
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 lk = lk + 1
                             }
-                            write(fd, "         lock ...", 17)
+                            bwrite(fd, "         lock ...", 17)
                         }
                         pos = pos + li
                     }
                 } else if b0 >= 0x50 && b0 <= 0x57 {
                     // push reg (0x50-0x57)
                     write_hex8(fd, b0)
-                    write(fd, "                 push ", 22)
+                    bwrite(fd, "                 push ", 22)
                     uint64 push_r = b0 - 0x50
-                    if push_r == 0 { write(fd, "rax", 3) }
-                    else if push_r == 1 { write(fd, "rcx", 3) }
-                    else if push_r == 2 { write(fd, "rdx", 3) }
-                    else if push_r == 3 { write(fd, "rbx", 3) }
-                    else if push_r == 4 { write(fd, "rsp", 3) }
-                    else if push_r == 5 { write(fd, "rbp", 3) }
-                    else if push_r == 6 { write(fd, "rsi", 3) }
-                    else { write(fd, "rdi", 3) }
+                    if push_r == 0 { bwrite(fd, "rax", 3) }
+                    else if push_r == 1 { bwrite(fd, "rcx", 3) }
+                    else if push_r == 2 { bwrite(fd, "rdx", 3) }
+                    else if push_r == 3 { bwrite(fd, "rbx", 3) }
+                    else if push_r == 4 { bwrite(fd, "rsp", 3) }
+                    else if push_r == 5 { bwrite(fd, "rbp", 3) }
+                    else if push_r == 6 { bwrite(fd, "rsi", 3) }
+                    else { bwrite(fd, "rdi", 3) }
                     pos = pos + 1
                 } else if b0 >= 0x58 && b0 <= 0x5F {
                     // pop reg (0x58-0x5F)
                     write_hex8(fd, b0)
-                    write(fd, "                 pop ", 21)
+                    bwrite(fd, "                 pop ", 21)
                     uint64 pop_r = b0 - 0x58
-                    if pop_r == 0 { write(fd, "rax", 3) }
-                    else if pop_r == 1 { write(fd, "rcx", 3) }
-                    else if pop_r == 2 { write(fd, "rdx", 3) }
-                    else if pop_r == 3 { write(fd, "rbx", 3) }
-                    else if pop_r == 4 { write(fd, "rsp", 3) }
-                    else if pop_r == 5 { write(fd, "rbp", 3) }
-                    else if pop_r == 6 { write(fd, "rsi", 3) }
-                    else { write(fd, "rdi", 3) }
+                    if pop_r == 0 { bwrite(fd, "rax", 3) }
+                    else if pop_r == 1 { bwrite(fd, "rcx", 3) }
+                    else if pop_r == 2 { bwrite(fd, "rdx", 3) }
+                    else if pop_r == 3 { bwrite(fd, "rbx", 3) }
+                    else if pop_r == 4 { bwrite(fd, "rsp", 3) }
+                    else if pop_r == 5 { bwrite(fd, "rbp", 3) }
+                    else if pop_r == 6 { bwrite(fd, "rsi", 3) }
+                    else { bwrite(fd, "rdi", 3) }
                     pos = pos + 1
                 } else if b0 == 0xF3 && pos + 2 <= fn_end && x86_lb(bp + 1) == 0x90 {
                     // PAUSE is F3 90. Without this case the F3 dumps as a bare
@@ -2850,14 +2852,14 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     // generic arm, which keeps F3 0F B8 (popcnt) and a 16-bit
                     // operand under a later 66 on one line.
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, 0x90)
-                    write(fd, "              pause", 19)
+                    bwrite(fd, "              pause", 19)
                     pos = pos + 2
                 } else if b0 == 0x90 {
                     // nop
                     write_hex8(fd, b0)
-                    write(fd, "                 nop", 20)
+                    bwrite(fd, "                 nop", 20)
                     pos = pos + 1
                 } else if b0 == 0xE8 && pos + 5 <= fn_end {
                     // call rel32
@@ -2874,15 +2876,15 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     unsafe { *(bp3 as uint8) -> c2 }
                     unsafe { *(bp4 as uint8) -> c3 }
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, c0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, c1)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, c2)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, c3)
-                    write(fd, "     call 0x", 12)
+                    bwrite(fd, "     call 0x", 12)
                     uint64 call_imm = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)
                     write_hex32(fd, call_imm)
                     pos = pos + 5
@@ -2901,15 +2903,15 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     unsafe { *(bp3 as uint8) -> j2 }
                     unsafe { *(bp4 as uint8) -> j3 }
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, j0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, j1)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, j2)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, j3)
-                    write(fd, "     jmp 0x", 11)
+                    bwrite(fd, "     jmp 0x", 11)
                     uint64 jmp32_imm = j0 | (j1 << 8) | (j2 << 16) | (j3 << 24)
                     write_hex32(fd, jmp32_imm)
                     pos = pos + 5
@@ -2919,9 +2921,9 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 jmp8_off = 0
                     unsafe { *(bp1 as uint8) -> jmp8_off }
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, jmp8_off)
-                    write(fd, "              jmp 0x", 20)
+                    bwrite(fd, "              jmp 0x", 20)
                     write_hex8(fd, jmp8_off)
                     pos = pos + 2
                 } else if b0 >= 0x70 && b0 <= 0x7F && pos + 2 <= fn_end {
@@ -2930,26 +2932,26 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 jcc8_off = 0
                     unsafe { *(bp1 as uint8) -> jcc8_off }
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, jcc8_off)
-                    write(fd, "              ", 14)
+                    bwrite(fd, "              ", 14)
                     uint64 jcc8_cc = b0 - 0x70
-                    if jcc8_cc == 0 { write(fd, "jo 0x", 5) }
-                    else if jcc8_cc == 1 { write(fd, "jno 0x", 6) }
-                    else if jcc8_cc == 2 { write(fd, "jb 0x", 5) }
-                    else if jcc8_cc == 3 { write(fd, "jnb 0x", 6) }
-                    else if jcc8_cc == 4 { write(fd, "je 0x", 5) }
-                    else if jcc8_cc == 5 { write(fd, "jne 0x", 6) }
-                    else if jcc8_cc == 6 { write(fd, "jbe 0x", 6) }
-                    else if jcc8_cc == 7 { write(fd, "ja 0x", 5) }
-                    else if jcc8_cc == 8 { write(fd, "js 0x", 5) }
-                    else if jcc8_cc == 9 { write(fd, "jns 0x", 6) }
-                    else if jcc8_cc == 10 { write(fd, "jp 0x", 5) }
-                    else if jcc8_cc == 11 { write(fd, "jnp 0x", 6) }
-                    else if jcc8_cc == 12 { write(fd, "jl 0x", 5) }
-                    else if jcc8_cc == 13 { write(fd, "jge 0x", 6) }
-                    else if jcc8_cc == 14 { write(fd, "jle 0x", 6) }
-                    else { write(fd, "jg 0x", 5) }
+                    if jcc8_cc == 0 { bwrite(fd, "jo 0x", 5) }
+                    else if jcc8_cc == 1 { bwrite(fd, "jno 0x", 6) }
+                    else if jcc8_cc == 2 { bwrite(fd, "jb 0x", 5) }
+                    else if jcc8_cc == 3 { bwrite(fd, "jnb 0x", 6) }
+                    else if jcc8_cc == 4 { bwrite(fd, "je 0x", 5) }
+                    else if jcc8_cc == 5 { bwrite(fd, "jne 0x", 6) }
+                    else if jcc8_cc == 6 { bwrite(fd, "jbe 0x", 6) }
+                    else if jcc8_cc == 7 { bwrite(fd, "ja 0x", 5) }
+                    else if jcc8_cc == 8 { bwrite(fd, "js 0x", 5) }
+                    else if jcc8_cc == 9 { bwrite(fd, "jns 0x", 6) }
+                    else if jcc8_cc == 10 { bwrite(fd, "jp 0x", 5) }
+                    else if jcc8_cc == 11 { bwrite(fd, "jnp 0x", 6) }
+                    else if jcc8_cc == 12 { bwrite(fd, "jl 0x", 5) }
+                    else if jcc8_cc == 13 { bwrite(fd, "jge 0x", 6) }
+                    else if jcc8_cc == 14 { bwrite(fd, "jle 0x", 6) }
+                    else { bwrite(fd, "jg 0x", 5) }
                     write_hex8(fd, jcc8_off)
                     pos = pos + 2
                 } else if b0 == 0xB8 && pos + 5 <= fn_end {
@@ -2967,15 +2969,15 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     unsafe { *(bp3 as uint8) -> m2 }
                     unsafe { *(bp4 as uint8) -> m3 }
                     write_hex8(fd, b0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, m0)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, m1)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, m2)
-                    write(fd, " ", 1)
+                    bwrite(fd, " ", 1)
                     write_hex8(fd, m3)
-                    write(fd, "     mov eax, 0x", 16)
+                    bwrite(fd, "     mov eax, 0x", 16)
                     uint64 mov_eax_imm = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
                     write_hex32(fd, mov_eax_imm)
                     pos = pos + 5
@@ -3006,13 +3008,13 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         uint64 db_ii = 0
                         unsafe { *(dp_ii as uint8) -> db_ii }
                         write_hex8(fd, db_ii)
-                        if dbi_ii + 1 < tlen_ii { write(fd, " ", 1) }
+                        if dbi_ii + 1 < tlen_ii { bwrite(fd, " ", 1) }
                         dbi_ii = dbi_ii + 1
                     }
                     if whole_ii != 0 {
-                        write(fd, "  imul ", 7)
+                        bwrite(fd, "  imul ", 7)
                         write_x86_reg64(fd, ((modrm_ii >> 3) & 7) | (((b0 >> 2) & 1) << 3))
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         if (modrm_ii >> 6) == 3 {
                             write_x86_reg64(fd, (modrm_ii & 7) | ((b0 & 1) << 3))
                         } else {
@@ -3028,7 +3030,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             ib_ii = ib_ii + 1
                         }
                         if imm_len_ii == 1 && imm_ii >= 0x80 { imm_ii = imm_ii | 0xFFFFFF00 }
-                        write(fd, ", 0x", 4)
+                        bwrite(fd, ", 0x", 4)
                         write_hex32(fd, imm_ii)
                     }
                     pos = pos + tlen_ii
@@ -3048,28 +3050,28 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                     uint64 dbix = 0
                     while dbix < tlen_x {
                         write_hex8(fd, x86_lb(bp + dbix))
-                        if dbix + 1 < tlen_x { write(fd, " ", 1) }
+                        if dbix + 1 < tlen_x { bwrite(fd, " ", 1) }
                         dbix = dbix + 1
                     }
                     if whole_x != 0 {
-                        write(fd, "  mov ", 6)
+                        bwrite(fd, "  mov ", 6)
                         if ((modrm_x >> 6) & 3) == 3 {
                             if b1_x == 0x89 {
                                 write_x86_reg64(fd, rm_x)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, reg_x)
                             } else {
                                 write_x86_reg64(fd, reg_x)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, rm_x)
                             }
                         } else if b1_x == 0x89 {
                             write_x86_mem(fd, bp2x, b0 & 3)
-                            write(fd, ", ", 2)
+                            bwrite(fd, ", ", 2)
                             write_x86_reg64(fd, reg_x)
                         } else {
                             write_x86_reg64(fd, reg_x)
-                            write(fd, ", ", 2)
+                            bwrite(fd, ", ", 2)
                             write_x86_mem(fd, bp2x, b0 & 3)
                         }
                     }
@@ -3095,31 +3097,31 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 dbbc = 0
                             unsafe { *(dppc as uint8) -> dbbc }
                             write_hex8(fd, dbbc)
-                            if dbic + 1 < tlen_c { write(fd, " ", 1) }
+                            if dbic + 1 < tlen_c { bwrite(fd, " ", 1) }
                             dbic = dbic + 1
                         }
-                        write(fd, "  mov ", 6)
+                        bwrite(fd, "  mov ", 6)
                         // REX.R → reg field (bit 3); REX.B would be 0x4D, unhandled here
                         // so rm stays 0..7 (rax..rdi), reg becomes r8..r15.
                         uint64 reg_hi = reg_c | 8
                         if mod_c == 3 {
                             if b1_c == 0x89 {
                                 write_x86_reg64(fd, rm_c)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, reg_hi)
                             } else {
                                 write_x86_reg64(fd, reg_hi)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, rm_c)
                             }
                         } else {
                             if b1_c == 0x89 {
                                 write_x86_mem(fd, bp2c, 0)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, reg_hi)
                             } else {
                                 write_x86_reg64(fd, reg_hi)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_mem(fd, bp2c, 0)
                             }
                         }
@@ -3136,7 +3138,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 dbc = 0
                             unsafe { *(dpc as uint8) -> dbc }
                             write_hex8(fd, dbc)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             dic = dic + 1
                         }
                         pos = pos + cnt_c
@@ -3167,17 +3169,17 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         unsafe { *(cp2 as uint8) -> cb2 }
                         unsafe { *(cp3 as uint8) -> cb3 }
                         write_hex8(fd, b0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, b1)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, cb0)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, cb1)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, cb2)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         write_hex8(fd, cb3)
-                        write(fd, " cmp rax, 0x", 12)
+                        bwrite(fd, " cmp rax, 0x", 12)
                         uint64 cmp_imm = cb0 | (cb1 << 8) | (cb2 << 16) | (cb3 << 24)
                         write_hex32(fd, cmp_imm)
                         pos = pos + 6
@@ -3200,29 +3202,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             unsafe { *(bp5 as uint8) -> ri2 }
                             unsafe { *(bp6 as uint8) -> ri3 }
                             write_hex8(fd, b0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, modrm)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, ri0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, ri1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, ri2)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, ri3)
-                            write(fd, " mov ", 5)
+                            bwrite(fd, " mov ", 5)
                             uint64 mov_reg = modrm - 0xC0
-                            if mov_reg == 0 { write(fd, "rax", 3) }
-                            else if mov_reg == 1 { write(fd, "rcx", 3) }
-                            else if mov_reg == 2 { write(fd, "rdx", 3) }
-                            else if mov_reg == 3 { write(fd, "rbx", 3) }
-                            else if mov_reg == 4 { write(fd, "rsp", 3) }
-                            else if mov_reg == 5 { write(fd, "rbp", 3) }
-                            else if mov_reg == 6 { write(fd, "rsi", 3) }
-                            else { write(fd, "rdi", 3) }
-                            write(fd, ", 0x", 4)
+                            if mov_reg == 0 { bwrite(fd, "rax", 3) }
+                            else if mov_reg == 1 { bwrite(fd, "rcx", 3) }
+                            else if mov_reg == 2 { bwrite(fd, "rdx", 3) }
+                            else if mov_reg == 3 { bwrite(fd, "rbx", 3) }
+                            else if mov_reg == 4 { bwrite(fd, "rsp", 3) }
+                            else if mov_reg == 5 { bwrite(fd, "rbp", 3) }
+                            else if mov_reg == 6 { bwrite(fd, "rsi", 3) }
+                            else { bwrite(fd, "rdi", 3) }
+                            bwrite(fd, ", 0x", 4)
                             uint64 mov_imm = ri0 | (ri1 << 8) | (ri2 << 16) | (ri3 << 24)
                             write_hex32(fd, mov_imm)
                             pos = pos + 7
@@ -3237,7 +3239,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 db = 0
                                 unsafe { *(dp as uint8) -> db }
                                 write_hex8(fd, db)
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 di = di + 1
                             }
                             pos = pos + cnt
@@ -3261,22 +3263,22 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             unsafe { *(bp5 as uint8) -> si2 }
                             unsafe { *(bp6 as uint8) -> si3 }
                             write_hex8(fd, b0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, modrm81)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, si0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, si1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, si2)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, si3)
                             if modrm81 == 0xEC {
-                                write(fd, " sub rsp, 0x", 12)
+                                bwrite(fd, " sub rsp, 0x", 12)
                             } else {
-                                write(fd, " add rsp, 0x", 12)
+                                bwrite(fd, " add rsp, 0x", 12)
                             }
                             uint64 sub_imm32 = si0 | (si1 << 8) | (si2 << 16) | (si3 << 24)
                             write_hex32(fd, sub_imm32)
@@ -3292,7 +3294,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 db = 0
                                 unsafe { *(dp as uint8) -> db }
                                 write_hex8(fd, db)
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 di = di + 1
                             }
                             pos = pos + cnt
@@ -3307,16 +3309,16 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 si8 = 0
                             unsafe { *(bp3 as uint8) -> si8 }
                             write_hex8(fd, b0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, modrm83)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, si8)
                             if modrm83 == 0xEC {
-                                write(fd, "        sub rsp, 0x", 19)
+                                bwrite(fd, "        sub rsp, 0x", 19)
                             } else {
-                                write(fd, "        add rsp, 0x", 19)
+                                bwrite(fd, "        add rsp, 0x", 19)
                             }
                             write_hex8(fd, si8)
                             pos = pos + 4
@@ -3331,7 +3333,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 db = 0
                                 unsafe { *(dp as uint8) -> db }
                                 write_hex8(fd, db)
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 di = di + 1
                             }
                             pos = pos + cnt
@@ -3356,43 +3358,43 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 db_xm = 0
                                 unsafe { *(dp_xm as uint8) -> db_xm }
                                 write_hex8(fd, db_xm)
-                                if dbi_xm + 1 < tlen_xm { write(fd, " ", 1) }
+                                if dbi_xm + 1 < tlen_xm { bwrite(fd, " ", 1) }
                                 dbi_xm = dbi_xm + 1
                             }
                             if whole_xm != 0 {
-                                write(fd, "  xor ", 6)
+                                bwrite(fd, "  xor ", 6)
                                 write_x86_mem(fd, bp2, 0)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, (modrm_xor >> 3) & 7)
                             }
                             pos = pos + tlen_xm
                         } else {
                             write_hex8(fd, b0)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, b1)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             write_hex8(fd, modrm_xor)
-                            write(fd, "           xor ", 15)
+                            bwrite(fd, "           xor ", 15)
                             // rm field = modrm & 0x07, reg field = (modrm >> 3) & 0x07
                             uint64 xor_rm = modrm_xor & 0x07
                             uint64 xor_reg = (modrm_xor >> 3) & 0x07
-                            if xor_rm == 0 { write(fd, "rax", 3) }
-                            else if xor_rm == 1 { write(fd, "rcx", 3) }
-                            else if xor_rm == 2 { write(fd, "rdx", 3) }
-                            else if xor_rm == 3 { write(fd, "rbx", 3) }
-                            else if xor_rm == 4 { write(fd, "rsp", 3) }
-                            else if xor_rm == 5 { write(fd, "rbp", 3) }
-                            else if xor_rm == 6 { write(fd, "rsi", 3) }
-                            else { write(fd, "rdi", 3) }
-                            write(fd, ", ", 2)
-                            if xor_reg == 0 { write(fd, "rax", 3) }
-                            else if xor_reg == 1 { write(fd, "rcx", 3) }
-                            else if xor_reg == 2 { write(fd, "rdx", 3) }
-                            else if xor_reg == 3 { write(fd, "rbx", 3) }
-                            else if xor_reg == 4 { write(fd, "rsp", 3) }
-                            else if xor_reg == 5 { write(fd, "rbp", 3) }
-                            else if xor_reg == 6 { write(fd, "rsi", 3) }
-                            else { write(fd, "rdi", 3) }
+                            if xor_rm == 0 { bwrite(fd, "rax", 3) }
+                            else if xor_rm == 1 { bwrite(fd, "rcx", 3) }
+                            else if xor_rm == 2 { bwrite(fd, "rdx", 3) }
+                            else if xor_rm == 3 { bwrite(fd, "rbx", 3) }
+                            else if xor_rm == 4 { bwrite(fd, "rsp", 3) }
+                            else if xor_rm == 5 { bwrite(fd, "rbp", 3) }
+                            else if xor_rm == 6 { bwrite(fd, "rsi", 3) }
+                            else { bwrite(fd, "rdi", 3) }
+                            bwrite(fd, ", ", 2)
+                            if xor_reg == 0 { bwrite(fd, "rax", 3) }
+                            else if xor_reg == 1 { bwrite(fd, "rcx", 3) }
+                            else if xor_reg == 2 { bwrite(fd, "rdx", 3) }
+                            else if xor_reg == 3 { bwrite(fd, "rbx", 3) }
+                            else if xor_reg == 4 { bwrite(fd, "rsp", 3) }
+                            else if xor_reg == 5 { bwrite(fd, "rbp", 3) }
+                            else if xor_reg == 6 { bwrite(fd, "rsi", 3) }
+                            else { bwrite(fd, "rdi", 3) }
                             pos = pos + 3
                         }
                     } else if b1 == 0x87 && pos + 3 <= fn_end {
@@ -3409,13 +3411,13 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 db_x = 0
                             unsafe { *(dp_x as uint8) -> db_x }
                             write_hex8(fd, db_x)
-                            if dbi_x + 1 < tlen_x { write(fd, " ", 1) }
+                            if dbi_x + 1 < tlen_x { bwrite(fd, " ", 1) }
                             dbi_x = dbi_x + 1
                         }
-                        write(fd, "  xchg ", 7)
+                        bwrite(fd, "  xchg ", 7)
                         uint64 xch_reg = (modrm_x >> 3) & 7
                         write_x86_reg64(fd, xch_reg)
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         if (modrm_x >> 6) == 3 {
                             write_x86_reg64(fd, modrm_x & 7)
                         } else {
@@ -3436,17 +3438,17 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 db_a = 0
                             unsafe { *(dp_a as uint8) -> db_a }
                             write_hex8(fd, db_a)
-                            if dbi_a + 1 < tlen_a { write(fd, " ", 1) }
+                            if dbi_a + 1 < tlen_a { bwrite(fd, " ", 1) }
                             dbi_a = dbi_a + 1
                         }
-                        if b1 == 0x01 { write(fd, "  add ", 6) }
-                        else           { write(fd, "  sub ", 6) }
+                        if b1 == 0x01 { bwrite(fd, "  add ", 6) }
+                        else           { bwrite(fd, "  sub ", 6) }
                         if (modrm_a >> 6) == 3 {
                             write_x86_reg64(fd, modrm_a & 7)
                         } else {
                             write_x86_mem(fd, bp2a, 0)
                         }
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         write_x86_reg64(fd, (modrm_a >> 3) & 7)
                         pos = pos + tlen_a
                     } else if b1 == 0x0F && pos + 4 <= fn_end {
@@ -3468,13 +3470,13 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 dbb2 = 0
                                 unsafe { *(dpp2 as uint8) -> dbb2 }
                                 write_hex8(fd, dbb2)
-                                if dbi2 + 1 < tlen_im { write(fd, " ", 1) }
+                                if dbi2 + 1 < tlen_im { bwrite(fd, " ", 1) }
                                 dbi2 = dbi2 + 1
                             }
-                            write(fd, "  imul ", 7)
+                            bwrite(fd, "  imul ", 7)
                             uint64 im_reg = (modrm_im >> 3) & 7
                             write_x86_reg64(fd, im_reg)
-                            write(fd, ", ", 2)
+                            bwrite(fd, ", ", 2)
                             if (modrm_im >> 6) == 3 {
                                 write_x86_reg64(fd, modrm_im & 7)
                             } else {
@@ -3493,7 +3495,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                                 uint64 db_o = 0
                                 unsafe { *(dp_o as uint8) -> db_o }
                                 write_hex8(fd, db_o)
-                                write(fd, " ", 1)
+                                bwrite(fd, " ", 1)
                                 di_o = di_o + 1
                             }
                             pos = pos + cnt_o
@@ -3526,29 +3528,29 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 dbb = 0
                             unsafe { *(dpp as uint8) -> dbb }
                             write_hex8(fd, dbb)
-                            if dbi + 1 < total_len { write(fd, " ", 1) }
+                            if dbi + 1 < total_len { bwrite(fd, " ", 1) }
                             dbi = dbi + 1
                         }
                         if whole_mov != 0 {
-                            write(fd, "  mov ", 6)
+                            bwrite(fd, "  mov ", 6)
                             if mod_f == 3 {
                                 // reg-reg: "mov <rm>, <reg>" for 0x89; "mov <reg>, <rm>" for 0x8B
                                 if b1 == 0x89 {
                                     write_x86_reg64(fd, rm_f)
-                                    write(fd, ", ", 2)
+                                    bwrite(fd, ", ", 2)
                                     write_x86_reg64(fd, reg_f)
                                 } else {
                                     write_x86_reg64(fd, reg_f)
-                                    write(fd, ", ", 2)
+                                    bwrite(fd, ", ", 2)
                                     write_x86_reg64(fd, rm_f)
                                 }
                             } else if b1 == 0x89 {
                                 write_x86_mem(fd, bp2, 0)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_reg64(fd, reg_f)
                             } else {
                                 write_x86_reg64(fd, reg_f)
-                                write(fd, ", ", 2)
+                                bwrite(fd, ", ", 2)
                                 write_x86_mem(fd, bp2, 0)
                             }
                         }
@@ -3567,13 +3569,13 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 dbb = 0
                             unsafe { *(dpp as uint8) -> dbb }
                             write_hex8(fd, dbb)
-                            if dbi + 1 < total_len { write(fd, " ", 1) }
+                            if dbi + 1 < total_len { bwrite(fd, " ", 1) }
                             dbi = dbi + 1
                         }
-                        write(fd, "  lea ", 6)
+                        bwrite(fd, "  lea ", 6)
                         uint64 lea_reg = (modrm_lea >> 3) & 7
                         write_x86_reg64(fd, lea_reg)
-                        write(fd, ", ", 2)
+                        bwrite(fd, ", ", 2)
                         write_x86_mem(fd, bp2, 0)
                         pos = pos + total_len
                     } else {
@@ -3589,7 +3591,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                             uint64 db = 0
                             unsafe { *(dp as uint8) -> db }
                             write_hex8(fd, db)
-                            write(fd, " ", 1)
+                            bwrite(fd, " ", 1)
                             di = di + 1
                         }
                         pos = pos + cnt
@@ -3612,12 +3614,12 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
                         uint64 db = 0
                         unsafe { *(dp as uint8) -> db }
                         write_hex8(fd, db)
-                        write(fd, " ", 1)
+                        bwrite(fd, " ", 1)
                         di = di + 1
                     }
                     pos = pos + cnt
                 }
-                write(fd, "\n", 1)
+                bwrite(fd, "\n", 1)
             }
         } else if arch == 2 {
             // RV32IMC: mixed 2-/4-byte instructions — step by the length
@@ -3645,6 +3647,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
     // loops, naked functions, user asm). Windows listings only, so every other
     // listing stays byte-identical.
     if target_os == 2 { uw_write_annotations(fd, source, text_start) }
+    bwrite_flush()   // the listing went through bwrite (codegen.kr): out before the close
     file_close(fd)
 }
 
@@ -5607,7 +5610,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16789 / codegen_aarch64.kr:7005).
+                    // early-return, codegen.kr:16836 / codegen_aarch64.kr:7005).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -13345,7 +13348,7 @@ fn compile_fat_apk(uint64 input_path, uint64 output_path) {
 
 // A1 (#281): register 31 in a transfer or data field is xzr, not sp.
 fn write_a64_xzr(uint64 fd, uint64 reg) {
-    if reg == 31 { write(fd, "xzr", 3)  return }
+    if reg == 31 { bwrite(fd, "xzr", 3)  return }
     write_a64_xreg(fd, reg)
 }
 

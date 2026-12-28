@@ -401,19 +401,19 @@ fn uw_fn_finalize() {
 
 // The x86_64 name of 64-bit register `r` (0..15), as the checker spells it.
 fn uw_write_reg64(uint64 fd, uint64 r) {
-    if r == 0 { write(fd, "rax", 3) } else if r == 1 { write(fd, "rcx", 3) }
-    else if r == 2 { write(fd, "rdx", 3) } else if r == 3 { write(fd, "rbx", 3) }
-    else if r == 4 { write(fd, "rsp", 3) } else if r == 5 { write(fd, "rbp", 3) }
-    else if r == 6 { write(fd, "rsi", 3) } else if r == 7 { write(fd, "rdi", 3) }
-    else if r == 8 { write(fd, "r8", 2) } else if r == 9 { write(fd, "r9", 2) }
+    if r == 0 { bwrite(fd, "rax", 3) } else if r == 1 { bwrite(fd, "rcx", 3) }
+    else if r == 2 { bwrite(fd, "rdx", 3) } else if r == 3 { bwrite(fd, "rbx", 3) }
+    else if r == 4 { bwrite(fd, "rsp", 3) } else if r == 5 { bwrite(fd, "rbp", 3) }
+    else if r == 6 { bwrite(fd, "rsi", 3) } else if r == 7 { bwrite(fd, "rdi", 3) }
+    else if r == 8 { bwrite(fd, "r8", 2) } else if r == 9 { bwrite(fd, "r9", 2) }
     else if r < 16 {
-        write(fd, "r1", 2)
+        bwrite(fd, "r1", 2)
         uint8[2] db
         uint8 d = 48 + r - 10
         uint64 dp = db + 0
         unsafe { *(dp as uint8) = d }
-        write(fd, db, 1)
-    } else { write(fd, "r?", 2) }
+        bwrite(fd, db, 1)
+    } else { bwrite(fd, "r?", 2) }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,54 +425,54 @@ fn uw_write_reg64(uint64 fd, uint64 r) {
 fn uw_write_annotations(uint64 fd, uint64 source, uint64 text_start) {
     if uw_collecting() == 0 { return }
     if uw_code_end != 0xFFFFFFFFFFFFFFFF {
-        write(fd, "; uw-code-end ", 14)
+        bwrite(fd, "; uw-code-end ", 14)
         write_hex32(fd, uw_code_end - text_start)
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
     }
     uint64 i = 0
     while i < uw_leaf_count {
-        write(fd, "; uw-leaf ", 10)
+        bwrite(fd, "; uw-leaf ", 10)
         uint64 nm = uw_tab_get(uw_leaves, i, 4, 3)
-        write(fd, nm, str_len(nm))
-        if uw_tab_get(uw_leaves, i, 4, 2) == 0 { write(fd, " called ", 8) } else { write(fd, " deadend ", 9) }
+        bwrite(fd, nm, str_len(nm))
+        if uw_tab_get(uw_leaves, i, 4, 2) == 0 { bwrite(fd, " called ", 8) } else { bwrite(fd, " deadend ", 9) }
         write_hex32(fd, uw_tab_get(uw_leaves, i, 4, 0) - text_start)
-        write(fd, "-", 1)
+        bwrite(fd, "-", 1)
         write_hex32(fd, uw_tab_get(uw_leaves, i, 4, 1) - text_start)
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
         i = i + 1
     }
     i = 0
     while i < uw_loop_count {
-        write(fd, "; uw-loops ", 11)
+        bwrite(fd, "; uw-loops ", 11)
         write_hex32(fd, uw_tab_get(uw_loops, i, 5, 0) - text_start)
-        write(fd, "-", 1)
+        bwrite(fd, "-", 1)
         write_hex32(fd, uw_tab_get(uw_loops, i, 5, 1) - text_start)
-        write(fd, " ", 1)
+        bwrite(fd, " ", 1)
         write_hex32(fd, uw_tab_get(uw_loops, i, 5, 2) - text_start)
-        write(fd, "-", 1)
+        bwrite(fd, "-", 1)
         write_hex32(fd, uw_tab_get(uw_loops, i, 5, 3) - text_start)
-        write(fd, " ", 1)
+        bwrite(fd, " ", 1)
         uw_write_reg64(fd, uw_tab_get(uw_loops, i, 5, 4))
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
         i = i + 1
     }
     i = 0
     while i < uw_rec_count {
         uint64 tk = uw_get(i, 96)
         if uw_get(i, 16) == 1 && tk != 0xFFFFFFFFFFFFFFFF {
-            write(fd, "; uw-naked ", 11)
-            write(fd, source + tok_text_start(tk), tok_text_len(tk))
-            write(fd, "\n", 1)
+            bwrite(fd, "; uw-naked ", 11)
+            bwrite(fd, source + tok_text_start(tk), tok_text_len(tk))
+            bwrite(fd, "\n", 1)
         }
         i = i + 1
     }
     i = 0
     while i < uw_asm_count {
-        write(fd, "; uw-asm ", 9)
+        bwrite(fd, "; uw-asm ", 9)
         write_hex32(fd, uw_tab_get(uw_asms, i, 2, 0) - text_start)
-        write(fd, "-", 1)
+        bwrite(fd, "-", 1)
         write_hex32(fd, uw_tab_get(uw_asms, i, 2, 1) - text_start)
-        write(fd, "\n", 1)
+        bwrite(fd, "\n", 1)
         i = i + 1
     }
 }

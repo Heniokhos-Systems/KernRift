@@ -512,6 +512,7 @@ fn debug_var_record_loc(uint64 fn_idx, uint64 name_tok, uint64 loc_value, uint64
 fn cg_alloc_or_die(uint64 n, uint64 what) -> uint64 {
     uint64 p = alloc(n)
     if p == 0 {
+        bwrite_flush()
         uint64 oom_m = "krc: out of memory growing "
         write(2, oom_m, str_len(oom_m))
         write(2, what, str_len(what))
@@ -531,6 +532,7 @@ fn cg_alloc_or_die(uint64 n, uint64 what) -> uint64 {
 fn cg_alloc(uint64 n) -> uint64 {
     uint64 p = alloc(n)
     if p == 0 {
+        bwrite_flush()
         uint64 oom_m = "krc: out of memory (allocating "
         write(2, oom_m, str_len(oom_m))
         uint8[24] nb
@@ -1901,6 +1903,51 @@ fn diag_sugg_print() {
     write(2, "; did you mean '", 16)
     write(2, cg_source + tok_text_start(cand), tok_text_len(cand))
     write(2, "'?", 2)
+}
+
+// ---------------------------------------------------------------------------
+// 64 KiB buffered writer for the --emit=asm listing and the --emit=ir dump:
+// one write(2) per 64 KiB instead of one per token or hex byte, with the
+// same bytes in the same order. Allocated on first use, so other modes pay
+// nothing. The buffer holds bytes for one fd at a time (a write to another
+// fd flushes first). The rule that keeps the output identical, pinned by
+// the row bwrite_no_raw_write_reachable: no function reachable from a
+// bwrite caller writes raw output (fatal_exit, and the few error writers
+// on the way to it, call bwrite_flush() first), the listing and dump entry
+// points flush before they return, and every file_close among them comes
+// right after a flush.
+// ---------------------------------------------------------------------------
+static uint64 krc_wbuf = 0
+static uint64 krc_wbuf_len = 0
+static uint64 krc_wbuf_fd = 0xFFFFFFFFFFFFFFFF
+static uint64 KRC_WBUF_CAP = 65536
+
+@export
+fn bwrite_flush() {
+    if krc_wbuf_len != 0 && krc_wbuf_fd != 0xFFFFFFFFFFFFFFFF {
+        write(krc_wbuf_fd, krc_wbuf, krc_wbuf_len)
+        krc_wbuf_len = 0
+    }
+}
+
+@export
+fn bwrite(uint64 fd, uint64 ptr, uint64 len) {
+    if len == 0 { return }
+    if krc_wbuf == 0 { krc_wbuf = cg_alloc(KRC_WBUF_CAP) }
+    if krc_wbuf_fd != fd {
+        bwrite_flush()
+        krc_wbuf_fd = fd
+    }
+    if len >= KRC_WBUF_CAP {
+        bwrite_flush()
+        write(fd, ptr, len)
+        return
+    }
+    if krc_wbuf_len + len > KRC_WBUF_CAP {
+        bwrite_flush()
+    }
+    memcpy(krc_wbuf + krc_wbuf_len, ptr, len)
+    krc_wbuf_len = krc_wbuf_len + len
 }
 
 // ---------------------------------------------------------------------------
@@ -23841,11 +23888,12 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1951 (asm listing) and
-// main.kr:6213 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1953 (asm listing) and
+// main.kr:6216 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {
+    bwrite_flush()
     if import_failed != 0 {
         uint64 imp_err = "error: compilation aborted: one or more imports could not be opened\n"
         write(2, imp_err, str_len(imp_err))

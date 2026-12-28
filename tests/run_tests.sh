@@ -16154,6 +16154,226 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# bwrite_no_raw_write_reachable: the --emit=asm listing and the --emit=ir dump
+# write through bwrite (codegen.kr), a 64 KiB buffer, and the output is the
+# same bytes in the same order only while nothing writes around the buffer.
+# kr-fatpar's version broke exactly that: two writers added on main after its
+# base (the crc32 listing names, the ir_dump br_cond/callee text) still
+# called write() raw, so their text landed ahead of everything buffered. This
+# row reads the sources (the Makefile's SRCS, comments stripped
+# string-aware), takes U = every function that calls bwrite, R = every
+# function reachable from U by direct calls, and requires:
+#   - no raw output in R -- write, print, println, print_str, println_str,
+#     file_write, syscall -- and no exit/exit_group, except in bwrite and
+#     bwrite_flush themselves and in FLUSH_FIRST, the error writers a listing
+#     can reach, each of which calls bwrite_flush() before its first raw
+#     output (and exits only through fatal_exit);
+#   - fatal_exit's first statement is bwrite_flush();
+#   - every file_close in R comes right after bwrite_flush();
+#   - every entry point (in R, able to reach bwrite, called from outside R:
+#     emit_asm_listing and ir_dump) has no `return` and ends with
+#     bwrite_flush() (or bwrite_flush() then file_close), so the buffer is
+#     empty whenever control is outside R.
+# Calls through a computed pointer (fn_addr, call_ptr) are not followed; a
+# raw writer reached that way is not seen. The row runs its own mutants, one
+# per rule and per raw-output builtin, and requires each to be refused for
+# its reason (one puts a `/*` in code ahead of a raw write: KernRift has no
+# block comments, so it must not hide the write), and a control (a raw write
+# in a function nothing reaches) to pass. asm_listing_order (below the
+# crc32 rows) and ir_dump_names_both_targets_and_callee are the run checks
+# of the same property.
+TOTAL=$((TOTAL + 1))
+BWPIN=$(python3 - "$DIR/.." <<'PYEOF'
+import re, sys, os
+ROOT = sys.argv[1]
+TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
+# Raw output: every builtin that writes to an fd without the buffer. exit
+# and exit_group end the process (a buffered byte would be lost).
+RAW = {"write", "print", "println", "print_str", "println_str", "file_write", "syscall"}
+EXIT = {"exit", "exit_group"}
+# Raw writers allowed in R, each because it calls bwrite_flush() before its
+# first raw output: the buffer is empty when it writes. They are the error
+# paths a listing can reach (each ends in fatal_exit).
+FLUSH_FIRST = {"fatal_exit", "riscv32_nyi", "open_output_or_die", "cg_alloc", "cg_alloc_or_die"}
+# The buffer's own two functions: bwrite_flush writes the buffer, bwrite
+# writes a chunk too big for it after flushing.
+BUFFER = {"bwrite", "bwrite_flush"}
+def strip_comments(t):
+    # Drop // comments; string and char literals are kept whole. KernRift has
+    # no block comments (LANGUAGE.md; the lexer reads only //), so a `/*` is
+    # two tokens and must not hide what follows it.
+    out, i, n = [], 0, len(t)
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c and t[j] != "\n":
+                j += 2 if t[j] == "\\" else 1
+            out.append(t[i:j + 1]); i = j + 1
+        elif t.startswith("//", i):
+            j = t.find("\n", i); i = n if j < 0 else j
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+class Refused(Exception): pass
+def srcs():
+    mk = open(os.path.join(ROOT, "Makefile")).read().replace("\\\n", " ")
+    m = re.search(r"^SRCS\s*=([^\n]*)", mk, re.M)
+    if not m: raise Refused("cannot read SRCS from the Makefile")
+    return m.group(1).split()
+def parse(texts):
+    fns = {}
+    for f, text in texts.items():
+        tk = TOK.findall(strip_comments(text))
+        i = 0
+        while i < len(tk) - 2:
+            if tk[i] == "fn" and re.fullmatch(r"[A-Za-z_]\w*", tk[i + 1]):
+                name, j = tk[i + 1], i + 2
+                if tk[j] == ".": name, j = name + "." + tk[j + 1], j + 2
+                if tk[j] != "(": i += 1; continue
+                while tk[j] != "{": j += 1
+                d, k = 1, j + 1
+                while d: d += {"{": 1, "}": -1}.get(tk[k], 0); k += 1
+                if name in fns: raise Refused("%s is defined twice" % name)
+                fns[name] = tk[j + 1:k - 1]; i = k
+            else:
+                i += 1
+    return fns
+def called(b, k):
+    # tk[k] is a call: followed by `(`, not a method/field (`.x(`), not a definition
+    return k + 1 < len(b) and b[k + 1] == "(" and not (k and b[k - 1] in (".", "fn"))
+def check(texts):
+    fns = parse(texts)
+    for n in BUFFER:
+        if n not in fns: raise Refused("%s is not defined" % n)
+    calls = {n: [b[k] for k in range(len(b)) if b[k] in fns and called(b, k)] for n, b in fns.items()}
+    U = sorted(n for n in fns if n not in BUFFER and "bwrite" in calls[n])
+    for need in ("emit_asm_listing", "ir_dump"):
+        if need not in U: raise Refused("%s does not call bwrite" % need)
+    R, st = set(), list(U)
+    while st:
+        x = st.pop()
+        if x in R: continue
+        R.add(x); st.extend(calls[x])
+    def raw_at(n):
+        b = fns[n]
+        return [k for k in range(len(b)) if b[k] in RAW | EXIT and called(b, k)]
+    # 1. fatal_exit's first statement is bwrite_flush().
+    if fns.get("fatal_exit", [])[:3] != ["bwrite_flush", "(", ")"]:
+        raise Refused("fatal_exit does not start with bwrite_flush()")
+    for n in sorted(R):
+        b = fns[n]
+        ra = raw_at(n)
+        if n in BUFFER: continue
+        if n in FLUSH_FIRST:
+            # 2. an allowed raw writer flushes before its first raw output
+            fl = [k for k in range(len(b) - 2) if b[k:k + 3] == ["bwrite_flush", "(", ")"]]
+            if ra and (not fl or fl[0] > ra[0]):
+                raise Refused("%s writes raw (`%s(`) before it calls bwrite_flush()" % (n, b[ra[0]]))
+            ex = [k for k in ra if b[k] in EXIT]
+            if ex and n != "fatal_exit":
+                raise Refused("%s calls %s(): every exit in R goes through fatal_exit" % (n, b[ex[0]]))
+            continue
+        # 3. nothing else in R writes raw output or exits
+        if ra:
+            raise Refused("%s is reachable from a bwrite caller and calls %s(): use bwrite, or flush first and add it to FLUSH_FIRST" % (n, b[ra[0]]))
+    # 4. every file_close in R comes right after bwrite_flush()
+    for n in sorted(R):
+        b = fns[n]
+        for k in range(len(b)):
+            if b[k] == "file_close" and called(b, k) and b[k - 3:k] != ["bwrite_flush", "(", ")"]:
+                raise Refused("%s calls file_close without bwrite_flush() right before it" % n)
+    # 5. an entry point (a function in R that can reach bwrite, called from
+    # outside R) leaves the buffer empty: no `return`, and its body ends with
+    # bwrite_flush(), or with bwrite_flush() file_close(x).
+    reach = {n for n in R if n in U}
+    changed = True
+    while changed:
+        changed = False
+        for n in R:
+            if n not in reach and any(c in reach for c in calls[n]): reach.add(n); changed = True
+    outside = {c for n in fns if n not in R for c in calls[n]}
+    entries = sorted(n for n in reach if n in outside)
+    for need in ("emit_asm_listing", "ir_dump"):
+        if need not in entries: raise Refused("%s is not an entry point (called from outside R)" % need)
+    for n in entries:
+        b = fns[n]
+        if "return" in b: raise Refused("entry point %s has a `return` (it must end in bwrite_flush())" % n)
+        if b[-3:] != ["bwrite_flush", "(", ")"] and not (b[-7:-4] == ["bwrite_flush", "(", ")"] and b[-4:-2] == ["file_close", "("] and b[-1] == ")"):
+            raise Refused("entry point %s does not end with bwrite_flush() (or bwrite_flush() then file_close)" % n)
+    return "ok (%d bwrite callers, %d reachable, entries %s)" % (len(U), len(R), ",".join(entries))
+def load():
+    texts = {}
+    for f in srcs():
+        p = os.path.join(ROOT, f)
+        if not os.path.isfile(p): raise Refused("SRCS names %s, which does not exist" % f)
+        texts[f] = open(p).read()
+    return texts
+def mutate(texts, fn, old, new):
+    # replace the first `old` inside fn's definition (raw text)
+    for f, t in texts.items():
+        m = re.search(r"\bfn %s\(" % re.escape(fn), t)
+        if not m: continue
+        j = t.find(old, m.end())
+        if j < 0: raise Refused("mutant: `%s` not found in %s" % (old, fn))
+        out = dict(texts); out[f] = t[:j] + new + t[j + len(old):]
+        return out
+    raise Refused("mutant: %s not found" % fn)
+# Each mutant must be refused, with the reason naming what it broke; the
+# control (a raw write in a function nothing reaches) must pass.
+MUTANTS = [
+ ("raw write in emit_asm_listing", "emit_asm_listing", "bwrite(fd, ", "write(fd, ", "emit_asm_listing is reachable"),
+ ("println in write_a64_wreg", "write_a64_wreg", "bwrite(", "println(\"x\")\n    bwrite(", "write_a64_wreg is reachable"),
+ ("raw write in ir_dump", "ir_dump", "bwrite(1, ", "write(1, ", "ir_dump is reachable"),
+ ("print_str in a callee", "write_hex8", "bwrite(", "print_str(\"x\")\n    bwrite(", "write_hex8 is reachable"),
+ ("file_write in a callee", "uw_write_reg64", "bwrite(", "file_write(fd, 0, 0)\n    bwrite(", "uw_write_reg64 is reachable"),
+ ("syscall in a callee", "rv_regname", "bwrite(", "syscall(1, 0, 0)\n    bwrite(", "rv_regname is reachable"),
+ ("`/*` in code ahead of a raw write", "write_x86_mem", "bwrite(", "uint64 zz = 1 /*2\n    write(fd, \"x\", 1)\n    // */\n    bwrite(", "write_x86_mem is reachable"),
+ ("fatal_exit without its flush", "fatal_exit", "bwrite_flush()", "", "fatal_exit does not start"),
+ ("exit() in a listing helper", "write_x86_mem", "bwrite(", "exit(1)\n    bwrite(", "write_x86_mem is reachable"),
+ ("flush moved after the write", "riscv32_nyi", "bwrite_flush()\n    uint64 pre = \"error: riscv32 \"\n    write(2, pre, str_len(pre))",
+  "uint64 pre = \"error: riscv32 \"\n    write(2, pre, str_len(pre))\n    bwrite_flush()", "riscv32_nyi writes raw"),
+ ("exit() in an allowed writer", "riscv32_nyi", "fatal_exit()", "exit(1)", "every exit in R goes through fatal_exit"),
+ ("file_close without the flush", "emit_asm_listing", "bwrite_flush()   //", "//", "file_close without bwrite_flush"),
+ ("entry without its final flush", "ir_dump", "    bwrite_flush()   //", "    //", "entry point ir_dump does not end"),
+ ("return in an entry", "ir_dump", "uint64 bi = 0", "uint64 bi = 0\n    if bi == 1 { return }", "entry point ir_dump has a `return`"),
+]
+CONTROL = ("raw write in an unreachable function", "ir_dump", "fn ir_dump() {", "fn ir_dump_unreached() { write(1, \"x\", 1) }\nfn ir_dump() {")
+try:
+    texts = load()
+    res = check(texts)
+    bad = []
+    for label, fn, old, new, want in MUTANTS:
+        try:
+            m = mutate(texts, fn, old, new)
+        except Refused as e:
+            bad.append("%s: %s" % (label, e)); continue
+        try:
+            r = check(m)
+            bad.append("mutant '%s' passed" % label)
+        except Refused as e:
+            if want not in str(e): bad.append("mutant '%s' refused for another reason: %s" % (label, e))
+    label, fn, old, new = CONTROL
+    # the control's function goes in front of ir_dump, so search the file text
+    for f, t in texts.items():
+        if old in t:
+            m = dict(texts); m[f] = t.replace(old, new, 1); break
+    try:
+        check(m)
+    except Refused as e:
+        bad.append("control '%s' refused: %s" % (label, e))
+    print("; ".join(bad) if bad else res)
+except Refused as e:
+    print(e)
+except (IndexError, OSError, KeyError) as e:
+    print("could not read the sources: %s" % e)
+PYEOF
+)
+case "$BWPIN" in
+    ok*) PASS=$((PASS + 1)); echo "  bwrite_no_raw_write_reachable: PASS ($BWPIN)" ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL: bwrite_no_raw_write_reachable ($BWPIN)" ;;
+esac
+
 echo ""
 echo "--- v2.6 method calls ---"
 run_test "method_call" 'struct P { u64 x; u64 y }
@@ -34608,8 +34828,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5573 and arm64 through the one at
-# src/main.kr:5588 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5576 and arm64 through the one at
+# src/main.kr:5591 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -34647,7 +34867,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9850) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9897) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -43596,6 +43816,80 @@ done
 if [ -z "$crc_lw" ]; then PASS=$((PASS + 1)); echo "  crc32_listing_names_forms: PASS (8 x86 and 4 arm64 crc32 lines named, crc32x raw word unnamed, IR and --legacy)"
 else FAIL=$((FAIL + 1)); echo "FAIL: crc32_listing_names_forms ($(cut -c1-400 <<< "$crc_lw"))"; fi
 rm -rf "$CRC_D"
+
+# asm_listing_order: the listing is written through bwrite, so a writer left
+# raw puts its text ahead of everything buffered (the header included). Two
+# fixtures with a call and every crc32 form, on x86_64, arm64, Windows x86_64
+# (whose listing ends with the unwind checker's annotations,
+# uw_write_annotations) and macOS arm64. Every line must be a `;` comment, a
+# `label:`, blank or an offset line, the file must start with the header and
+# the architecture line, the offsets must strictly increase, every crc32 line
+# must be an offset line (8 on x86, 4 on arm64), and on Windows the
+# `; uw-code-end` annotation must follow the last code line. Red first: a
+# compiler with the x86 `  crc32 ` write, or the arm64 `crc32cx ` write, left
+# raw fails its two legs.
+TOTAL=$((TOTAL + 1))
+ALO_D=$(mktemp -d "$SUITE_TMP/alo.XXXXXX")
+cat > $ALO_D/x86.kr <<'ALOKR'
+fn helper(uint64 a) -> uint64 { return a + 1 }
+fn main() {
+    asm { "crc32 rax, rcx"; "crc32 rax, cl"; "crc32 r15, r12b"; "crc32 r9, r10"; "crc32 rsp, spl"; "crc32 rdi, dil"; "crc32 r8, bpl"; "crc32 rbx, sil" }
+    exit(helper(0))
+}
+ALOKR
+cat > $ALO_D/a64.kr <<'ALOKR'
+fn helper(uint64 a) -> uint64 { return a + 1 }
+fn main() {
+    asm { "crc32cb w0, w1, w2"; "crc32cx w2, wzr, x0"; "crc32cb wzr, w30, wzr"; "crc32cx w30, w29, x30"; "0x9AC04C00" }
+    exit(helper(0))
+}
+ALOKR
+cat > $ALO_D/check.py <<'ALOPY'
+import re, sys
+# <listing> <arch line> <crc32 lines wanted> <win 0|1>
+path, arch, want, win = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1"
+try:
+    L = open(path).read().split("\n")
+except OSError:
+    print("no listing"); sys.exit()
+if L and L[-1] == "": L.pop()
+why = []
+if L[:2] != ["; KernRift assembly listing", "; Architecture: " + arch]:
+    why.append("does not start with the header and '; Architecture: %s': %r" % (arch, L[:2]))
+prev, crc, last_off, uw = -1, 0, -1, -1
+for i, l in enumerate(L, 1):
+    m = re.fullmatch(r"  ([0-9a-f]{8}): (.*)", l)
+    if m:
+        off = int(m.group(1), 16)
+        if off <= prev:
+            why.append("line %d: offset %s does not follow %08x" % (i, m.group(1), prev)); break
+        prev, last_off = off, i
+        if re.search(r"\bcrc32", m.group(2)): crc += 1
+    elif l == "" or l.startswith(";") or re.fullmatch(r"[A-Za-z_][\w.]*:", l):
+        if l.startswith("; uw-code-end "): uw = i
+    else:
+        why.append("line %d is not a comment, label, blank or offset line: %r" % (i, l[:60])); break
+if crc != want: why.append("%d crc32 lines, want %d" % (crc, want))
+if win and uw < 0: why.append("no '; uw-code-end' annotation")
+if win and uw >= 0 and uw < last_off: why.append("'; uw-code-end' at line %d comes before code line %d" % (uw, last_off))
+if not win and uw >= 0: why.append("a '; uw-code-end' annotation outside a Windows listing")
+print("; ".join(why) or "ok")
+ALOPY
+alo_why=""
+while IFS='|' read -r alo_f alo_fl alo_ar alo_n alo_w; do
+    rm -f $ALO_D/o.s
+    $KRC $alo_fl --emit=asm $ALO_D/$alo_f -o $ALO_D/o.s > /dev/null 2>&1
+    alo_r=$(python3 $ALO_D/check.py $ALO_D/o.s "$alo_ar" "$alo_n" "$alo_w")
+    [ "$alo_r" = ok ] || alo_why="$alo_why [$alo_fl: $alo_r]"
+done <<'ALOLEGS'
+x86.kr|--arch=x86_64 --target=linux|x86_64|8|0
+a64.kr|--arch=arm64 --target=linux|ARM64|4|0
+x86.kr|--arch=x86_64 --target=windows|x86_64|8|1
+a64.kr|--arch=arm64 --target=macos|ARM64|4|0
+ALOLEGS
+if [ -z "$alo_why" ]; then PASS=$((PASS + 1)); echo "  asm_listing_order: PASS (4 legs: header first, offsets increasing, every crc32 line in place, Windows annotations last)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_order$(cut -c1-400 <<< "$alo_why")"; fi
+rm -rf "$ALO_D"
 
 # std/font.kr: font_init is split into parts (no more than 12 glyph calls each) so its frame stays
 # small -- KernRift gives every expression its own frame slot and never reuses one, so the single
