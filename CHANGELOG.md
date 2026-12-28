@@ -380,7 +380,7 @@ as they appear in the source: `@module_license("G\x50L")` gave `license=G\x50L` 
 `@section(".text.a\x62c")` the listing line `.section .text.a\x62c`. Every `@module_*` string (license,
 author, description, name, misc device, PCI driver) and `@section` name is now decoded, and #698's 55-byte
 limit counts the decoded bytes, the bytes written. A NUL (`\0`, `\x00`) in a `@module_*` string is refused
-at the string (`.modinfo` and struct module strings end at the first NUL), and so is a NUL, line feed or
+at the string (`.modinfo` entries and the struct module and device name strings end at the first NUL), and so is a NUL, line feed or
 carriage return in a `@section` name (it is written on one line of the listing).
 
 **`@section` past the 1024th was dropped (#710).** The table of function sections held 1024 entries and

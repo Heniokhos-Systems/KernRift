@@ -101,11 +101,11 @@ Module-wide annotations take a string argument and may appear anywhere at
 the top level (conventionally at the top of the file); per-function
 annotations take no arguments and tag the `fn` that follows.
 
-The strings are string literals: their escapes are decoded (`\n`, `\t`,
-`\"`, `\\`, `\xHH`) before they are written, and length limits count the
-decoded bytes. A NUL (`\0` or `\x00`) is refused at the string, because
-`.modinfo` entries and the struct module and device name strings end at the
-first NUL.
+The strings are string literals: their escapes are decoded before they are
+written -- `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\a`, `\b`, `\f`, `\v`, `\e`
+and `\xHH` -- and length limits count the decoded bytes. `\0` decodes too,
+but a NUL (`\0` or `\x00`) is refused at the string, because `.modinfo`
+entries and the struct module and device name strings end at the first NUL.
 
 ### Module metadata
 

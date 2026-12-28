@@ -36182,17 +36182,20 @@ else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_name_too_long_refused ($LKM_WHY)
 # literals, but their escapes were written as source bytes -- license=G\x50L
 # (which the kernel does not read as GPL), a misc device named d\x41. They are
 # decoded now like any other literal, into .modinfo, struct module.name and
-# the misc device name. Red: the raw escapes in all three.
+# the misc device and PCI driver names. Red: the raw escapes in all four.
 TOTAL=$((TOTAL + 1))
 LKM_WHY=""
 { printf '@module_license("G\\x50L")\n@module_name("ab\\x41")\n@module_author("\\\\")\n'
   printf '@module_description("x\\ny\\t\\"q\\"")\n@module_register_misc_device("d\\x41")\n'
+  printf '@module_register_pci_driver("p\\x41\\x42")\n'
   printf 'extern fn misc_register(uint64 dev) -> int32\nextern fn misc_deregister(uint64 dev) -> int32\n'
+  printf 'extern fn __pci_register_driver(uint64 drv, uint64 owner, uint64 name) -> int32\nextern fn pci_unregister_driver(uint64 drv)\n'
+  printf '@pci_probe_handler\nfn pr(uint64 dev, uint64 id) -> int64 { return 0 }\n@pci_remove_handler\nfn rm(uint64 dev) { return }\n'
   printf '@lkm_ioctl_handler\nfn a(uint64 f, uint64 c, uint64 x) -> int64 { return 0 }\n'; } > "$LKM_DIR/esc.kr"
 rm -f "$LKM_DIR/esc.ko"
 if ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/esc.kr" -o "$LKM_DIR/esc.ko" > "$LKM_DIR/esc.err" 2>&1; then
     LKM_WHY="did not build: $(grep -m1 "error:" "$LKM_DIR/esc.err" | cut -c1-120)"
-elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/esc.ko" misc 2>&1); then
+elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/esc.ko" misc+pci 2>&1); then
     LKM_WHY="$(tail -1 <<< "$LKM_O")"
 else
     LKM_WHY=$(python3 - "$LKM_DIR/esc.ko" <<'LKMESCPY' 2>&1
@@ -36210,43 +36213,56 @@ for k in (b'license=GPL', b'name=abA', b'author=\\', b'description=x\ny\t"q"'):
     if k not in modinfo:
         bad.append('.modinfo lacks %r' % k)
 sym, strtab = secs['.symtab'], secs['.strtab']
+want = {b'_lkm_name_str': (b'dA\0', 'misc device name'), b'_lkm_pci_name': (b'pAB\0', 'PCI driver name')}
 for i in range(1, sym[5] // 24):
     st_name, info, other, shndx, val, size = struct.unpack_from('<IBBHQQ', f, sym[4] + i * 24)
-    if f[strtab[4] + st_name:f.index(b'\0', strtab[4] + st_name)] == b'_lkm_name_str':
+    nm_ = f[strtab[4] + st_name:f.index(b'\0', strtab[4] + st_name)]
+    if nm_ in want:
         o = sh[shndx][4] + val
         got = f[o:o + size]
-        if got != b'dA\0':
-            bad.append('misc device name %r, want dA' % got)
-        break
-else:
-    bad.append('no _lkm_name_str symbol')
+        if got != want[nm_][0]:
+            bad.append('%s %r, want %r' % (want[nm_][1], got, want[nm_][0]))
+        del want[nm_]
+for k in want:
+    bad.append('no %s symbol' % k.decode())
 print('; '.join(bad))
 LKMESCPY
 )
 fi
-if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_strings_escapes_decoded: PASS (license=GPL, name=abA, author=\\, description with LF/TAB/quotes, misc name dA)"
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_strings_escapes_decoded: PASS (license=GPL, name=abA, author=\\, description with LF/TAB/quotes, misc name dA, PCI name pAB)"
 else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_strings_escapes_decoded ($LKM_WHY)"; fi
 
 # lkm_module_string_nul_refused (#701): a decoded NUL (\0 or \x00) would end a
-# .modinfo entry or a struct module / misc device string early, so the rest
-# would be silently lost; refused at the string, for every @module_* string.
+# .modinfo entry or a struct module / misc device / PCI driver string early,
+# so the rest would be silently lost; refused at the string, for every
+# @module_* string.
 # Red: built, exit 0.
 TOTAL=$((TOTAL + 1))
 LKM_WHY=""
-for LKM_S in 'description:a\0b' 'author:a\x00b' 'name:n\0' 'license:GPL\0x'; do
+for LKM_S in 'description:a\0b' 'author:a\x00b' 'name:n\0' 'license:GPL\0x' 'register_misc_device:d\0x' 'register_pci_driver:p\x00q'; do
     LKM_A=${LKM_S%%:*}
     { [ $LKM_A = license ] || printf '@module_license("GPL")\n'
-      printf '@module_%s("%s")\n@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n' "$LKM_A" "${LKM_S#*:}"; } > "$LKM_DIR/nul.kr"
+      printf '@module_%s("%s")\n' "$LKM_A" "${LKM_S#*:}"
+      case $LKM_A in
+      register_misc_device)
+        printf 'extern fn misc_register(uint64 dev) -> int32\nextern fn misc_deregister(uint64 dev) -> int32\n'
+        printf '@lkm_ioctl_handler\nfn a(uint64 f, uint64 c, uint64 x) -> int64 { return 0 }\n' ;;
+      register_pci_driver)
+        printf 'extern fn __pci_register_driver(uint64 drv, uint64 owner, uint64 name) -> int32\nextern fn pci_unregister_driver(uint64 drv)\n'
+        printf '@pci_probe_handler\nfn pr(uint64 dev, uint64 id) -> int64 { return 0 }\n@pci_remove_handler\nfn rm(uint64 dev) { return }\n'
+        printf '@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n' ;;
+      *) printf '@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n' ;;
+      esac; } > "$LKM_DIR/nul.kr"
     LKM_LN=2; [ $LKM_A = license ] && LKM_LN=1
     LKM_COL=$(( ${#LKM_A} + 10 ))
     rm -f "$LKM_DIR/nul.ko"
     $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/nul.kr" -o "$LKM_DIR/nul.ko" > "$LKM_DIR/nul.err" 2>&1; LKM_RC=$?
-    LKM_WANT="$LKM_DIR/nul.kr:$LKM_LN:$LKM_COL: error: @module_$LKM_A contains a NUL byte (\\0 or \\x00): .modinfo and struct module strings end at the first NUL"
+    LKM_WANT="$LKM_DIR/nul.kr:$LKM_LN:$LKM_COL: error: @module_$LKM_A contains a NUL byte (\\0 or \\x00): .modinfo entries and the struct module and device name strings end at the first NUL"
     if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nul.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nul.err"; then
         LKM_WHY="$LKM_WHY [$LKM_S: exit $LKM_RC, want 1, no output and the refusal at $LKM_LN:$LKM_COL; got: $(head -1 "$LKM_DIR/nul.err" | cut -c1-140)]"
     fi
 done
-if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_string_nul_refused: PASS (description, author, name, license with \\0 / \\x00 refused at the string)"
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_string_nul_refused: PASS (description, author, name, license, misc device and PCI driver names with \\0 / \\x00 refused at the string)"
 else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_string_nul_refused ($LKM_WHY)"; fi
 
 # The checker must REJECT a plain relocatable object, else it proves nothing.
