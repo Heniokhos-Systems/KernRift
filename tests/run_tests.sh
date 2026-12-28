@@ -16171,8 +16171,10 @@ fi
 #   - fatal_exit's first statement is bwrite_flush();
 #   - every file_close in R comes right after bwrite_flush();
 #   - every entry point (in R, able to reach bwrite, called from outside R:
-#     emit_asm_listing and ir_dump) has no `return` and ends with
-#     bwrite_flush() (or bwrite_flush() then file_close), so the buffer is
+#     emit_asm_listing, ir_dump, diag_report_all, diag_print_source_line_buf)
+#     either has no `return` and ends with bwrite_flush() (or bwrite_flush()
+#     then file_close), or has every call from outside R followed at once by
+#     bwrite_flush() (diag_print_source_line, the wrapper), so the buffer is
 #     empty whenever control is outside R.
 # Calls through a computed pointer (fn_addr, call_ptr) are not followed; a
 # raw writer reached that way is not seen. The row runs its own mutants, one
@@ -16284,23 +16286,37 @@ def check(texts):
             if b[k] == "file_close" and called(b, k) and b[k - 3:k] != ["bwrite_flush", "(", ")"]:
                 raise Refused("%s calls file_close without bwrite_flush() right before it" % n)
     # 5. an entry point (a function in R that can reach bwrite, called from
-    # outside R) leaves the buffer empty: no `return`, and its body ends with
-    # bwrite_flush(), or with bwrite_flush() file_close(x).
+    # outside R) leaves the buffer empty when control returns outside R:
+    # either it has no `return` and its body ends with bwrite_flush() (or
+    # bwrite_flush() then file_close(x)), or every call to it from outside R
+    # is followed at once by bwrite_flush().
     reach = {n for n in R if n in U}
     changed = True
     while changed:
         changed = False
         for n in R:
             if n not in reach and any(c in reach for c in calls[n]): reach.add(n); changed = True
-    outside = {c for n in fns if n not in R for c in calls[n]}
-    entries = sorted(n for n in reach if n in outside)
+    sites = {}   # entry -> [(caller, flushed right after)]
+    for n, b in fns.items():
+        if n in R: continue
+        for k in range(len(b)):
+            if b[k] in reach and called(b, k):
+                d, j = 0, k + 1
+                while True:
+                    d += {"(": 1, ")": -1}.get(b[j], 0); j += 1
+                    if d == 0: break
+                sites.setdefault(b[k], []).append((n, b[j:j + 3] == ["bwrite_flush", "(", ")"]))
+    entries = sorted(sites)
     for need in ("emit_asm_listing", "ir_dump"):
         if need not in entries: raise Refused("%s is not an entry point (called from outside R)" % need)
     for n in entries:
         b = fns[n]
-        if "return" in b: raise Refused("entry point %s has a `return` (it must end in bwrite_flush())" % n)
-        if b[-3:] != ["bwrite_flush", "(", ")"] and not (b[-7:-4] == ["bwrite_flush", "(", ")"] and b[-4:-2] == ["file_close", "("] and b[-1] == ")"):
-            raise Refused("entry point %s does not end with bwrite_flush() (or bwrite_flush() then file_close)" % n)
+        ends = "return" not in b and (b[-3:] == ["bwrite_flush", "(", ")"] or (b[-7:-4] == ["bwrite_flush", "(", ")"] and b[-4:-2] == ["file_close", "("] and b[-1] == ")"))
+        if ends: continue
+        bad = sorted({c for c, ok in sites[n] if not ok})
+        if bad:
+            why = "has a `return`" if "return" in b else "does not end with bwrite_flush() (or bwrite_flush() then file_close)"
+            raise Refused("entry point %s %s, and its call from %s is not followed by bwrite_flush()" % (n, why, ",".join(bad)))
     return "ok (%d bwrite callers, %d reachable, entries %s)" % (len(U), len(R), ",".join(entries))
 def load():
     texts = {}
@@ -16336,6 +16352,7 @@ MUTANTS = [
  ("exit() in an allowed writer", "riscv32_nyi", "fatal_exit()", "exit(1)", "every exit in R goes through fatal_exit"),
  ("file_close without the flush", "emit_asm_listing", "bwrite_flush()   //", "//", "file_close without bwrite_flush"),
  ("entry without its final flush", "ir_dump", "    bwrite_flush()   //", "    //", "entry point ir_dump does not end"),
+ ("flush after an outside call removed", "diag_print_source_line", "    bwrite_flush()\n", "", "its call from diag_print_source_line is not followed by bwrite_flush()"),
  ("return in an entry", "ir_dump", "uint64 bi = 0", "uint64 bi = 0\n    if bi == 1 { return }", "entry point ir_dump has a `return`"),
 ]
 CONTROL = ("raw write in an unreachable function", "ir_dump", "fn ir_dump() {", "fn ir_dump_unreached() { write(1, \"x\", 1) }\nfn ir_dump() {")

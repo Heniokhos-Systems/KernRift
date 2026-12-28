@@ -778,18 +778,18 @@ fn diag_col_of(uint64 start) -> uint64 {
 fn diag_print_carets(uint64 col, uint64 len) {
     uint64 i = 1
     while i < col {
-        write(2, " ", 1)
+        bwrite(2, " ", 1)
         i = i + 1
     }
-    write(2, "^", 1)
+    bwrite(2, "^", 1)
     if len > 1 {
         uint64 j = 1
         while j < len {
-            write(2, "~", 1)
+            bwrite(2, "~", 1)
             j = j + 1
         }
     }
-    write(2, "\n", 1)
+    bwrite(2, "\n", 1)
 }
 
 // Print the source line containing byte offset `start`, plus a caret
@@ -797,7 +797,7 @@ fn diag_print_carets(uint64 col, uint64 len) {
 //
 //      42 | uint8 x = some_int64
 //         |            ^~~~~~~~~~~
-fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
+fn diag_print_source_line_buf(uint64 start, uint64 len, uint64 line) {
     uint64 src = diag_src()
     if src == 0 { return }
     // Find line bounds: scan back to '\n' or BOF, forward to '\n' or EOF.
@@ -821,27 +821,32 @@ fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
         line_end = line_end + 1
     }
     // Print "    LL | <line>\n"
-    write(2, "  ", 2)
+    bwrite(2, "  ", 2)
     uint8[24] lbuf
     uint64 llen = fmt_uint(lbuf, line)
     // Right-align to width 4
     uint64 pad = 4
     if llen < pad {
         uint64 sp = pad - llen
-        while sp > 0 { write(2, " ", 1); sp = sp - 1 }
+        while sp > 0 { bwrite(2, " ", 1); sp = sp - 1 }
     }
-    write(2, lbuf, llen)
-    write(2, " | ", 3)
+    bwrite(2, lbuf, llen)
+    bwrite(2, " | ", 3)
     uint64 lline = line_end - line_start
-    write(2, src + line_start, lline)
-    write(2, "\n", 1)
+    bwrite(2, src + line_start, lline)
+    bwrite(2, "\n", 1)
     // Print "       | <spaces>^~~~\n"
-    write(2, "  ", 2)
+    bwrite(2, "  ", 2)
     uint64 sp2 = pad
-    while sp2 > 0 { write(2, " ", 1); sp2 = sp2 - 1 }
-    write(2, " | ", 3)
+    while sp2 > 0 { bwrite(2, " ", 1); sp2 = sp2 - 1 }
+    bwrite(2, " | ", 3)
     uint64 col = start - line_start
     diag_print_carets(col + 1, len)
+}
+
+fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
+    diag_print_source_line_buf(start, len, line)
+    bwrite_flush()
 }
 
 fn diag_msg_text(uint64 msg_id) -> uint64 {
@@ -895,54 +900,55 @@ fn diag_report_all() {
 
         // Print "file:line:col: severity: message"
         uint64 file_path = srcmap_file(tstart)
-        if file_path != 0 { write(2, file_path, str_len(file_path)) }
-        write(2, ":", 1)
+        if file_path != 0 { bwrite(2, file_path, str_len(file_path)) }
+        bwrite(2, ":", 1)
         uint8[24] lbuf
         uint64 llen = fmt_uint(lbuf, tok_line)
-        write(2, lbuf, llen)
-        write(2, ":", 1)
+        bwrite(2, lbuf, llen)
+        bwrite(2, ":", 1)
         uint64 clen = fmt_uint(lbuf, col)
-        write(2, lbuf, clen)
-        if wsev == 0 { write(2, ": error: ", 9) }
-        if wsev == 1 { write(2, ": warning: ", 11) }
-        if wsev == 2 { write(2, ": note: ", 8) }
+        bwrite(2, lbuf, clen)
+        if wsev == 0 { bwrite(2, ": error: ", 9) }
+        if wsev == 1 { bwrite(2, ": warning: ", 11) }
+        if wsev == 2 { bwrite(2, ": note: ", 8) }
         // Free-form message takes precedence; else look up by id.
         if mptr != 0 {
-            write(2, mptr, str_len(mptr))
+            bwrite(2, mptr, str_len(mptr))
         } else {
             uint64 msg = diag_msg_text(wmid)
-            write(2, msg, str_len(msg))
+            bwrite(2, msg, str_len(msg))
             // Append variable name for legacy diagnostics that need it.
             if wmid == 1 || wmid == 3 || wmid == 4 || wmid == 9 {
-                write(2, " '", 2)
-                write(2, sema_source + tstart, tlen)
-                write(2, "'", 1)
+                bwrite(2, " '", 2)
+                bwrite(2, sema_source + tstart, tlen)
+                bwrite(2, "'", 1)
             }
         }
-        write(2, "\n", 1)
+        bwrite(2, "\n", 1)
         // Source line + caret pointer
-        diag_print_source_line(tstart, tlen, tok_line)
+        diag_print_source_line_buf(tstart, tlen, tok_line)
         i = i + 1
     }
     // Say what was dropped rather than truncating in silence.
     if diag_dropped > 0 {
         uint8[24] dbuf
-        write(2, "  ... ", 6)
+        bwrite(2, "  ... ", 6)
         uint64 dlen = fmt_uint(dbuf, diag_dropped)
-        write(2, dbuf, dlen)
-        write(2, " further diagnostic(s) suppressed (cap 1024)\n", 45)
+        bwrite(2, dbuf, dlen)
+        bwrite(2, " further diagnostic(s) suppressed (cap 1024)\n", 45)
     }
     // Summary line
     if diag_count > 0 {
-        write(2, "\n", 1)
+        bwrite(2, "\n", 1)
         uint8[24] ebuf
         uint64 elen = fmt_uint(ebuf, diag_error_count)
-        write(2, ebuf, elen)
-        write(2, " error(s), ", 11)
+        bwrite(2, ebuf, elen)
+        bwrite(2, " error(s), ", 11)
         uint64 wlen = fmt_uint(ebuf, diag_warn_count)
-        write(2, ebuf, wlen)
-        write(2, " warning(s)\n", 12)
+        bwrite(2, ebuf, wlen)
+        bwrite(2, " warning(s)\n", 12)
     }
+    bwrite_flush()
 }
 
 // ---------------------------------------------------------------------------
