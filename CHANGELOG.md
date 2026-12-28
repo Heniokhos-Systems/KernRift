@@ -320,7 +320,8 @@ overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadli
 differ is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network,
 no `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
 `--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
-and a corpus run does that first. Each qemu must start inside the sandbox, or its target's pairs are reported
+and a corpus run does that first. Each target's runner must run a one-line program
+BASE builds, inside the sandbox, or its target's pairs are reported
 unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch GPU or
 PCI hardware are compared but never run. Sources neither compiler builds are retried with `--freestanding`; the
 summary says how many were rescued and how many are not covered. It exits non-zero when a run differs or only one
