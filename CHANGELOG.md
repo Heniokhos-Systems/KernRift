@@ -315,6 +315,14 @@ overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadli
 
 ### Added
 
+**`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.kr` under
+`tests/`, `std/`, `examples/` and `benchmarks/` with two compilers on each Linux target. Each pair whose bytes
+differ is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network,
+no `/sys`, no GPU device nodes, and a self-test that must pass before anything runs. Sources that touch GPU or
+PCI hardware are compared but never run. Sources neither compiler builds are retried with `--freestanding`; the
+summary says how many were rescued and how many are not covered. It exits non-zero when a run differs or only one
+compiler builds a source. Used for #711; the suite does not run it.
+
 **Inline asm: CRC32C instructions, x86_64 `crc32` and arm64 `crc32cb` / `crc32cx`.** `crc32 r64, r8`
 (`F2 REX.W 0F 38 F0 /r`) and `crc32 r64, r64` (`F2 REX.W 0F 38 F1 /r`) take the 8-bit names `al`..`dil`,
 `r8b`..`r15b` for the byte form; `ah`..`bh` (unencodable beside REX), 32/16-bit registers and memory operands

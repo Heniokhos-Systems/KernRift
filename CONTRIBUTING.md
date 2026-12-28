@@ -166,6 +166,10 @@ Tests live in `tests/run_tests.sh`. The common helpers:
 For a behavior that could differ between backends, also add a case to
 `tests/diff_ir_legacy.sh` / `diff_ir_legacy_stdout.sh`.
 
+For a compiler change, `scripts/compiler-identity.sh kr CHECKOUT BASE_COMPILER NEW_COMPILER OUTDIR` builds
+the corpus with both compilers and runs, in a sandbox, every program whose bytes differ (`OUTDIR` outside the
+checkout; the header lists the outcomes). It is a review aid, not part of the suite.
+
 ## Architecture & internals
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the pipeline and
