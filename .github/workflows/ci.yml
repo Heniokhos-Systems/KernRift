@@ -807,6 +807,11 @@ jobs:
           else
             echo "FAIL: fat-binary krc via kr runner on Linux ARM64"
           fi
+          # #755 tripwire: warn well before this step's 60-min limit, so the next
+          # bump is planned from a warning rather than found by a timeout. $SECONDS
+          # is this step's shell's age. ci_timeout_check.py pins this line: present,
+          # the last command before the exit, at most (limit - 10) min.
+          if [ "$SECONDS" -ge 2700 ]; then echo "::warning title=Linux ARM64 suite near its limit (#755)::Self-compile + tests took $((SECONDS / 60)) min of its 60-min timeout-minutes; re-measure and raise it (and the job's) before it times out"; fi
           exit 0
 
       - name: Upload linux-arm64 debug log

@@ -673,9 +673,12 @@ without the `parser_init` reset). Nine new rows (5853 tests).
 **Linux ARM64 CI: the suite step's limit 35 -> 60 min, the job's 45 -> 70 (#755).** `ubuntu-24.04-arm` hands
 out Neoverse-V3 and Neoverse-N2 machines; over 52 runs (2026-12-21..28) the step took 20-28 min on V3 and
 30-35 min on N2, and the old 35 cut five N2 runs off with no failing row (an N2 run of 278e87d3 needed ~36.5).
-`tests/helpers/ci_timeout_check.py` and the row `ci_timeouts_have_margin` pin it: every `timeout-minutes` an
-integer, every job's own limit at least each of its steps' + 5 (else the job limit fires first), and that step
-at least 60; six mutants of the real workflows must each fail with their own message. Also
+The step now ends with a `::warning::` once it has run 45 min, so the next bump is planned rather than found
+by a timeout. `tests/helpers/ci_timeout_check.py` and the row `ci_timeouts_have_margin` pin it: every
+`timeout-minutes` key one the checker parsed (a workflow in another shape fails, not skipped), each an integer,
+every job's own limit at least each of its steps' + 5 (else the job limit fires first), that step at least 60,
+and its warning the last command before its `exit 0`, at most (limit - 10) min; eleven mutants of the real
+workflows must each fail with exactly their own messages. Also
 `threads_teb_read_disasm_615` greps the disassembly through here-strings, not `printf | grep -q`: with SIGPIPE
 ignored, as CI runs the suite, printf outlived the matching grep and logged `printf: write error: Broken pipe`
 (noise only; the verdict was grep's). One new row (5854 tests).

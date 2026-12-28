@@ -6506,15 +6506,21 @@ CQUEOF
 fi
 
 # ci_timeouts_have_margin (#755): tests/helpers/ci_timeout_check.py on the real
-# workflows -- every timeout-minutes a positive integer literal; a job's own
+# workflows -- every timeout-minutes key is one its parser read (a file in
+# another shape fails, not skipped), each an integer literal; a job's own
 # limit >= each of its steps' + 5 (else the job limit fires first and the
 # step's continue-on-error never applies); ci.yml's Linux ARM64 "Self-compile
-# + tests" step >= 60 (Neoverse-N2 runners needed ~36.5 min of the old 35).
-# Then mutants of the real workflows, each of which must fail with its own
-# message: that step back at 35, the ARM64 job at 64 (step 60 + 4), the job's
-# limit an expression, the step's limit deleted, the step renamed, and
-# release.yml's Homebrew job at 34 (its brew step is 30). A mutant whose edit
-# did not apply fails the row too, so no leg passes vacuously.
+# + tests" step >= 60 (Neoverse-N2 runners needed ~36.5 min of the old 35)
+# and, as its last command before the final exit 0, a `::warning::` once
+# $SECONDS passes <= (limit - 10) min, so the next bump is planned. Then
+# mutants of the real workflows, each of which must fail with exactly its own
+# messages: that step back at 35 (floor and warning both), the ARM64 job at 64
+# (step 60 + 4), the job's limit an expression, the step's limit deleted, the
+# step renamed, release.yml's Homebrew job at 34 (its brew step is 30), a new
+# 4-space-indented workflow whose job limit is under its step's, a flow-mapping
+# job, the warning deleted, warning at 3001 s, and the warning moved after the
+# exit. A mutant whose edit did not apply fails the row too, so no leg passes
+# vacuously.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row ci_timeouts_have_margin "no python3"
 else
@@ -6530,34 +6536,51 @@ rc, out = run(wdir)
 seen = out.split()[1] if rc == 0 and out.startswith('ok ') else '?'
 if seen == '?':
     bad.append('real workflows: rc %d: %s' % (rc, out.strip().replace('\n', ' | ')))
+STEP = 'step "Self-compile + tests (everything to debug-kit)"'
 ARM_STEP = r'(\n        timeout-minutes: )60(\n        run: \|\n          set \+e\n          mkdir -p debug-kit\n)'
 ARM_JOB = r'(\n    timeout-minutes: )70(\n    steps:\n      - name: Checkout\n        uses: actions/checkout@v5\n\n      - name: Download freshly built krc-linux-arm64\n)'
-MUTANTS = [
-    ('step-35', 'ci.yml', ARM_STEP, r'\g<1>35\2', 'timeout-minutes 35 < 60'),
-    ('job-64', 'ci.yml', ARM_JOB, r'\g<1>64\2', 'job build-test-linux-arm64 timeout-minutes 64 < step "Self-compile + tests (everything to debug-kit)" 60 + 5'),
-    ('job-expr', 'ci.yml', ARM_JOB, r'\1${{ inputs.t }}\2', "job build-test-linux-arm64 timeout-minutes '${{ inputs.t }}' is not a positive integer"),
-    ('step-deleted', 'ci.yml', ARM_STEP, r'\n\2', 'step "Self-compile + tests (everything to debug-kit)" has no timeout-minutes'),
+WARN = r'(\n          )(if \[ "\$SECONDS" -ge )2700( \]; then echo "::warning title=Linux ARM64 suite near its limit \(#755\)::[^\n]*; fi)(\n          exit 0\n\n      - name: Upload linux-arm64 debug log\n)'
+FOUR = 'jobs:\n    slow:\n        runs-on: ubuntu-latest\n        timeout-minutes: 10\n        steps:\n            - name: long\n              timeout-minutes: 30\n              run: sleep 1\n'
+FLOW = 'jobs:\n  flow: {runs-on: ubuntu-latest, timeout-minutes: abc, steps: [{run: "true"}]}\n'
+MISS = 'timeout-minutes keys but the checker read'
+MUTANTS = [   # name, file, pattern (None: a new file), replacement, the FAIL messages wanted
+    ('step-35', 'ci.yml', ARM_STEP, r'\g<1>35\2', ['timeout-minutes 35 < 60', 'warns at 2700 s, past (timeout-minutes 35 - 10) * 60 = 1500']),
+    ('job-64', 'ci.yml', ARM_JOB, r'\g<1>64\2', ['job build-test-linux-arm64 timeout-minutes 64 < %s 60 + 5' % STEP]),
+    ('job-expr', 'ci.yml', ARM_JOB, r'\1${{ inputs.t }}\2', ["job build-test-linux-arm64 timeout-minutes '${{ inputs.t }}' is not a positive integer"]),
+    ('step-deleted', 'ci.yml', ARM_STEP, r'\n\2', ['%s has no timeout-minutes' % STEP]),
     ('step-renamed', 'ci.yml', r'(- name: )Self-compile \+ tests( \(everything to debug-kit\))', r'\1Self-build and tests\2',
-     'job build-test-linux-arm64 has 0 steps named "Self-compile + tests ...", want 1'),
-    ('brew-job-34', 'release.yml', r'(\n    timeout-minutes: )45(\n    # read-only)', r'\g<1>34\2', 'job brew-test timeout-minutes 34 < step "brew install + brew test" 30 + 5'),
+     ['job build-test-linux-arm64 has 0 steps named "Self-compile + tests ...", want 1']),
+    ('brew-job-34', 'release.yml', r'(\n    timeout-minutes: )45(\n    # read-only)', r'\g<1>34\2', ['job brew-test timeout-minutes 34 < step "brew install + brew test" 30 + 5']),
+    ('four-space-file', 'extra.yml', None, FOUR, ['extra.yml has 2 %s 0' % MISS]),
+    ('flow-job', 'flow.yml', None, FLOW, ['flow.yml has 1 %s 0' % MISS]),
+    ('warn-deleted', 'ci.yml', WARN, r'\4', ['%s has 0 `if [ "$SECONDS" -ge N ]' % STEP]),
+    ('warn-3001', 'ci.yml', WARN, r'\g<1>\g<2>3001\3\4', ['warns at 3001 s, past (timeout-minutes 60 - 10) * 60 = 3000']),
+    ('warn-after-exit', 'ci.yml', WARN, r'\n          exit 0\1\g<2>2700\3\n\n      - name: Upload linux-arm64 debug log\n', ['warning is not the last command before the final `exit 0`']),
 ]
 for name, f, pat, rep, want in MUTANTS:
     d = os.path.join(scratch, name)
     shutil.copytree(wdir, d)
-    src = open(os.path.join(d, f), encoding='utf-8').read()
-    new, n = re.subn(pat, rep, src)
-    if n != 1:
-        bad.append('%s: the edit applied %d times, want 1' % (name, n))
-        continue
-    open(os.path.join(d, f), 'w', encoding='utf-8').write(new)
+    path = os.path.join(d, f)
+    if pat is None:
+        if os.path.exists(path):
+            bad.append('%s: %s already exists' % (name, f))
+            continue
+        new = rep
+    else:
+        new, n = re.subn(pat, rep, open(path, encoding='utf-8').read())
+        if n != 1:
+            bad.append('%s: the edit applied %d times, want 1' % (name, n))
+            continue
+    open(path, 'w', encoding='utf-8').write(new)
     rc, out = run(d)
-    if rc != 1 or want not in out:
-        bad.append('%s: rc %d, want 1 and "%s": %s' % (name, rc, want, out.strip().replace('\n', ' | ')))
-    elif out.count('FAIL:') != 1:
-        bad.append('%s: %d FAIL lines, want only its own: %s' % (name, out.count('FAIL:'), out.strip().replace('\n', ' | ')))
+    miss = [w for w in want if w not in out]
+    if rc != 1 or miss:
+        bad.append('%s: rc %d, want 1 and %s: %s' % (name, rc, miss, out.strip().replace('\n', ' | ')))
+    elif out.count('FAIL:') != len(want):
+        bad.append('%s: %d FAIL lines, want only its own %d: %s' % (name, out.count('FAIL:'), len(want), out.strip().replace('\n', ' | ')))
 print('FAIL: ' + '; '.join(bad) if bad else
-      'PASS (%s timeouts read; ARM64 self-compile step >= 60, every job limit >= its steps + 5; %d mutants refused)'
-      % (seen, len(MUTANTS)))
+      'PASS (%s timeouts read, every key parsed; ARM64 self-compile step >= 60 with its 45-min warning; every job '
+      'limit >= its steps + 5; %d mutants refused)' % (seen, len(MUTANTS)))
 CTMEOF
 )
     rm -rf "$CTM_D"
