@@ -6610,7 +6610,17 @@ else
         gcg_leg subdir "$GCG_D/repo/sub" "git says the top of its work tree is $GCG_R/repo, not $GCG_R/repo/sub"
     else GCG_WHY="$GCG_WHY [git init failed in $GCG_D/repo]"; fi
     printf 'gitdir: %s/nowhere\n' "$GCG_R" > "$GCG_D/dang/.git"
-    gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: fatal: not a git repository: $GCG_R/nowhere"
+    # git's own words for this differ by version (2.53: "not a git repository:
+    # .../nowhere"; 2.56: "gitfile does not point to a valid repository:
+    # .../dang/.git"), so the leg asks the same isolated git for them and wants
+    # the guard to quote them -- and wants them to be a refusal naming this file
+    # or its target, so a git that accepted the file is still caught.
+    GCG_DM=$(gcg_git -C "$GCG_R/dang" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+    case "$GCG_DM" in
+        "fatal: "*"$GCG_R/nowhere"*|"fatal: "*"$GCG_R/dang/.git"*)
+            gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: $GCG_DM" ;;
+        *) GCG_WHY="$GCG_WHY [dangling: git did not refuse the .git file naming it or its target: '$GCG_DM']" ;;
+    esac
 fi
 for GCG_C in "suite_tmp_single_root|^# suite_tmp_single_root: no test script|subprocess.run(['git', 'ls-files'" \
              "make_check_runs_every_step|^# 11. make_check_runs_every_step (#373)|git ls-files -z | tar" \
