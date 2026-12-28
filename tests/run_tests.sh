@@ -16231,7 +16231,7 @@ EXIT = {"exit", "exit_group"}
 # Raw writers allowed in R, each because it calls bwrite_flush() before its
 # first raw output: the buffer is empty when it writes. They are the error
 # paths a listing can reach (each ends in fatal_exit).
-FLUSH_FIRST = {"fatal_exit", "riscv32_nyi", "open_output_or_die", "cg_alloc", "cg_alloc_or_die"}
+FLUSH_FIRST = {"fatal_exit", "riscv32_nyi", "open_output_or_die", "cg_alloc", "cg_alloc_or_die", "cg_arena_oom"}
 # The buffer's own two functions: bwrite_flush writes the buffer, bwrite
 # writes a chunk too big for it after flushing.
 BUFFER = {"bwrite", "bwrite_flush"}
@@ -28153,8 +28153,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5176 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5185, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5177 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5186, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -34919,7 +34919,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9897) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9976) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -53740,6 +53740,163 @@ fi
 unset KR_S2_V KR_S2_VV
 wine_prefix_done T10
 rm -rf "$T10_D"
+
+# --- cg_alloc's arena: every free goes through cg_dealloc; the registry grows
+# cg_alloc (codegen.kr) bump-allocates requests up to 1 MiB from 16 MiB slabs
+# and cg_dealloc leaves an arena block in place. Two source tripwires (SRCS,
+# // comments and strings stripped), each with in-row mutants that must be
+# refused and a control that must pass:
+#   - cg_dealloc_is_the_only_dealloc: no `dealloc(` call outside cg_dealloc
+#     and cg_arena_new_slab (the allocator's own), three functions of
+#     src/format_espimage.kr freeing their own esp_alloc buffers, and
+#     std/sha256.kr's sha256_hash freeing its own ctx (named per function,
+#     not per file). A raw dealloc of an arena block would unmap part of a
+#     slab under the blocks next to it.
+#   - cg_arena_registry_grows: the slab registry, which cg_dealloc reads to
+#     recognise an arena pointer, doubles when full (kr-fatpar's stopped at
+#     64 slabs, after which a 65th slab's blocks were dealloc'd as interior
+#     pointers -- review m6). cg_arena_new_slab must compare cg_arena_nslabs
+#     only with cg_arena_cap, double it from a start of 1, and record every
+#     slab; neither it nor cg_dealloc may compare cg_arena_nslabs with a
+#     literal. The start of 1 is pinned so that growth runs on every fat
+#     self-compile: a self-compile takes 1 slab single-target and 4 fat
+#     (counted with a build that logs each slab), so the fat one doubles
+#     the registry 1 -> 2 -> 4 in each of the suite's fat builds of krc.kr
+#     (self_import_mode_matches_concat compares two of them byte for byte;
+#     the bootstrap is single-target and stays at 1). The many-slab case
+#     (121 slabs, registry 1 -> 128, with 64 KiB slabs) was run once by
+#     hand (commit message); this row is the source pin.
+TOTAL=$((TOTAL + 2))
+ARPIN=$(python3 - "$DIR/.." <<'PYEOF'
+import re, sys, os
+ROOT = sys.argv[1]
+TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
+# (file, function) pairs allowed a raw dealloc: the allocator's own two;
+# format_espimage.kr's three, each freeing a buffer it took from esp_alloc
+# (that file is also compiled on its own); sha256_hash, freeing the ctx it
+# allocated (std code cannot name cg_dealloc). Nothing else in those two
+# files may: krc hands sha256 its own buffers (apk_p256.kr), so a dealloc of
+# `data` there would unmap part of an arena slab.
+ALLOW = {("src/codegen.kr", "cg_dealloc"), ("src/codegen.kr", "cg_arena_new_slab"),
+         ("src/format_espimage.kr", "espimg_byte"), ("src/format_espimage.kr", "esp_image_begin"),
+         ("src/format_espimage.kr", "esp_image_finish"), ("std/sha256.kr", "sha256_hash")}
+def strip_comments(t):
+    # // only: KernRift has no block comments.
+    out, i, n = [], 0, len(t)
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c and t[j] != "\n":
+                j += 2 if t[j] == "\\" else 1
+            out.append(t[i:j + 1]); i = j + 1
+        elif t.startswith("//", i):
+            j = t.find("\n", i); i = n if j < 0 else j
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+class Refused(Exception): pass
+def load():
+    mk = open(os.path.join(ROOT, "Makefile")).read().replace("\\\n", " ")
+    m = re.search(r"^SRCS\s*=([^\n]*)", mk, re.M)
+    if not m: raise Refused("cannot read SRCS from the Makefile")
+    return {f: open(os.path.join(ROOT, f)).read() for f in m.group(1).split()}
+def fns_of(tk):
+    out, i = {}, 0
+    while i < len(tk) - 2:
+        if tk[i] == "fn" and re.fullmatch(r"[A-Za-z_]\w*", tk[i + 1]):
+            name, j = tk[i + 1], i + 2
+            if tk[j] == ".": name, j = name + "." + tk[j + 1], j + 2
+            if tk[j] != "(": i += 1; continue
+            while tk[j] != "{": j += 1
+            d, k = 1, j + 1
+            while d: d += {"{": 1, "}": -1}.get(tk[k], 0); k += 1
+            out[name] = tk[j + 1:k - 1]; i = k
+        else:
+            i += 1
+    return out
+def check_dealloc(texts):
+    for f, t in texts.items():
+        for name, b in fns_of(TOK.findall(strip_comments(t))).items():
+            if (f, name) in ALLOW: continue
+            for k in range(len(b) - 1):
+                if b[k] == "dealloc" and b[k + 1] == "(" and not (k and b[k - 1] == "."):
+                    raise Refused("%s (%s) calls dealloc(): use cg_dealloc" % (name, f))
+    return "ok"
+def check_registry(texts):
+    fns = {}
+    for f, t in texts.items():
+        fns.update(fns_of(TOK.findall(strip_comments(t))))
+    for need in ("cg_arena_new_slab", "cg_dealloc", "cg_alloc"):
+        if need not in fns: raise Refused("%s is not defined" % need)
+    ns = fns["cg_arena_new_slab"]
+    s = " ".join(ns)
+    for want in ("if cg_arena_nslabs >= cg_arena_cap {", "uint64 ncap = cg_arena_cap * 2",
+                 "if ncap == 0 { ncap = 1 }",
+                 "cg_arena_cap = ncap", "cg_arena_nslabs = cg_arena_nslabs + 1"):
+        if " ".join(TOK.findall(want)) not in s:
+            raise Refused("cg_arena_new_slab does not contain `%s`" % want)
+    # every slab recorded: the store and the count bump are not inside an `if` on the count
+    for name in ("cg_arena_new_slab", "cg_dealloc"):
+        b = fns[name]
+        for k in range(len(b) - 2):
+            if b[k] == "cg_arena_nslabs" and b[k + 1] in ("<", "<=", ">", ">=", "==", "!=") and re.fullmatch(r"\d+|0[xX][0-9A-Fa-f]+", b[k + 2]):
+                raise Refused("%s compares cg_arena_nslabs with the literal %s" % (name, b[k + 2]))
+            if re.fullmatch(r"\d+|0[xX][0-9A-Fa-f]+", b[k]) and b[k + 1] in ("<", "<=", ">", ">=", "==", "!=") and b[k + 2] == "cg_arena_nslabs":
+                raise Refused("%s compares cg_arena_nslabs with the literal %s" % (name, b[k]))
+    if " ".join(TOK.findall("while i < cg_arena_nslabs {")) not in " ".join(fns["cg_dealloc"]):
+        raise Refused("cg_dealloc does not walk every slab (`while i < cg_arena_nslabs {`)")
+    return "ok"
+def mutate(texts, fn, old, new):
+    for f, t in texts.items():
+        m = re.search(r"\bfn %s\(" % re.escape(fn), t)
+        if not m: continue
+        j = t.find(old, m.end())
+        if j < 0: raise Refused("mutant: `%s` not found in %s" % (old, fn))
+        out = dict(texts); out[f] = t[:j] + new + t[j + len(old):]
+        return out
+    raise Refused("mutant: %s not found" % fn)
+DEALLOC_MUT = [
+ ("dealloc in grow_buf", "grow_buf", "cg_dealloc(old_ptr)", "dealloc(old_ptr)"),
+ ("dealloc in an ir pass", "ir_insn_ensure", "ir_insn_cap = ir_insn_cap * 2", "dealloc(ir_insn_buf)\n    ir_insn_cap = ir_insn_cap * 2"),
+ ("`/*` ahead of a dealloc", "grow_buf", "cg_dealloc(old_ptr)", "uint64 zz = 1 /*2\n    dealloc(old_ptr)\n    // */"),
+ ("dealloc in sha256_update", "sha256_update", "{", "{\n    dealloc(data)"),
+ ("dealloc in another espimage function", "esp_alloc", "{", "{\n    dealloc(0)"),
+]
+DEALLOC_CTL = ("a dealloc in a // comment", "grow_buf", "cg_dealloc(old_ptr)", "cg_dealloc(old_ptr)   // not dealloc(old_ptr)")
+REG_MUT = [
+ ("a fixed cap of 64", "cg_arena_new_slab", "if cg_arena_nslabs >= cg_arena_cap {", "if cg_arena_nslabs >= cg_arena_cap && cg_arena_nslabs < 64 {"),
+ ("no doubling", "cg_arena_new_slab", "uint64 ncap = cg_arena_cap * 2", "uint64 ncap = cg_arena_cap"),
+ ("a start of 4", "cg_arena_new_slab", "if ncap == 0 { ncap = 1 }", "if ncap == 0 { ncap = 4 }"),
+ ("a literal bound in cg_dealloc", "cg_dealloc", "while i < cg_arena_nslabs {", "while i < cg_arena_nslabs && 64 > cg_arena_nslabs {"),
+ ("cg_dealloc walks fewer slabs", "cg_dealloc", "while i < cg_arena_nslabs {", "while i + 1 < cg_arena_nslabs {"),
+]
+def run(check, muts, ctl, texts):
+    r = check(texts)
+    for label, fn, old, new in muts:
+        try:
+            check(mutate(texts, fn, old, new)); return "mutant '%s' passed" % label
+        except Refused:
+            pass
+    if ctl:
+        try: check(mutate(texts, *ctl[1:]))
+        except Refused as e: return "control '%s' refused: %s" % (ctl[0], e)
+    return r
+try:
+    texts = load()
+    print(run(check_dealloc, DEALLOC_MUT, DEALLOC_CTL, texts))
+    print(run(check_registry, REG_MUT, None, texts))
+except Refused as e:
+    print(e); print(e)
+except (IndexError, OSError) as e:
+    print("could not read the sources: %s" % e); print("could not read the sources")
+PYEOF
+)
+AR_D=$(printf '%s\n' "$ARPIN" | sed -n 1p); AR_R=$(printf '%s\n' "$ARPIN" | sed -n 2p)
+if [ "$AR_D" = ok ]; then PASS=$((PASS + 1)); echo "  cg_dealloc_is_the_only_dealloc: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: cg_dealloc_is_the_only_dealloc ($AR_D)"; fi
+if [ "$AR_R" = ok ]; then PASS=$((PASS + 1)); echo "  cg_arena_registry_grows: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: cg_arena_registry_grows ($AR_R)"; fi
 
 # --- An uninitialised static's zero fill is .bss, not compiler memory -------
 # emit_static_data used to emit every zero of a static array into the output

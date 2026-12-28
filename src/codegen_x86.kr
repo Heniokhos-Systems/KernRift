@@ -273,7 +273,7 @@ fn x86_win_iat_call(uint64 slot) {
         uint64 new_cap = x86_pe_iat_cap * 2
         uint64 new_buf = cg_alloc_or_die(new_cap * 8, "x86 pe iat fixups grow")
         memcpy(new_buf, x86_pe_iat_fixups, x86_pe_iat_cap * 8)
-        dealloc(x86_pe_iat_fixups)
+        cg_dealloc(x86_pe_iat_fixups)
         x86_pe_iat_fixups = new_buf
         x86_pe_iat_cap = new_cap
     }

@@ -1213,7 +1213,7 @@ fn fn_sig_register(uint64 name_tok, uint64 param_count, uint64 has_return) {
         uint64 newcap = fn_sig_cap * 2
         uint64 newtab = cg_alloc(newcap * 16)
         memcpy(newtab, fn_sig_table, fn_sig_count * 16)
-        dealloc(fn_sig_table)
+        cg_dealloc(fn_sig_table)
         fn_sig_table = newtab
         fn_sig_cap = newcap
     }
@@ -1260,7 +1260,7 @@ fn fn_sig_hash_sync() {
             uint64 ncap = fn_sig_hash_cap
             if ncap == 0 { ncap = 4096 }
             while ncap < need { ncap = ncap * 2 }
-            if fn_sig_hash_tbl != 0 { dealloc(fn_sig_hash_tbl) }
+            if fn_sig_hash_tbl != 0 { cg_dealloc(fn_sig_hash_tbl) }
             fn_sig_hash_tbl = cg_alloc(ncap * 8)
             fn_sig_hash_cap = ncap
             fn_sig_hash_mask = ncap - 1

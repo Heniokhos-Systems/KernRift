@@ -1833,7 +1833,7 @@ fn apk_pack_and_sign(uint64 so_arm64, uint64 len_arm64, uint64 so_x64, uint64 le
     }
     if final_len > out_cap {
         uint64 new_buf = cg_alloc_or_die(final_len + 4096, "apk out_buf")
-        dealloc(out_buf)
+        cg_dealloc(out_buf)
         out_buf = new_buf
         out_cap = final_len + 4096
     }

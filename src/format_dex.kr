@@ -102,7 +102,7 @@ fn dex_sha1(uint64 msg, uint64 len, uint64 out20) {
         h4 = (h4 + e) & 0xFFFFFFFF
         off = off + 64
     }
-    dealloc(padded)
+    cg_dealloc(padded)
 
     // Store 20-byte big-endian digest
     u64[5] hs

@@ -529,7 +529,72 @@ fn cg_alloc_or_die(uint64 n, uint64 what) -> uint64 {
 // which names the buffer), except the sites that check the result
 // themselves; src/format_espimage.kr, which the suite also compiles on its
 // own, has its own copy (esp_alloc).
+//
+// Requests up to 1 MiB are bump-allocated from 16 MiB slabs (alloc() is a
+// fresh mmap/VirtualAlloc per call, and the pair with dealloc() costs a few
+// microseconds). Arena memory is never reused: a slab is fresh zeroed
+// memory from alloc() and the bump pointer only moves forward, so a block
+// is zero when handed out, exactly as alloc() memory is. Blocks are 16-byte
+// aligned (not page aligned) and sit next to each other, so a write past
+// the requested size lands in the next block, where alloc()'s page rounding
+// used to hide it. cg_dealloc ignores arena blocks (krc is a batch compiler:
+// the slabs go at exit) and deallocs anything else. Larger requests bypass
+// the arena and are freed for real.
+static uint64 CG_ARENA_SLAB = 16777216
+static uint64 CG_ARENA_MAX_REQ = 1048576
+static uint64 cg_arena_cur = 0
+static uint64 cg_arena_end = 0
+// Every slab, as [start u64, end u64] pairs: cg_dealloc must recognise any
+// arena pointer, so the registry doubles from 1 entry (a fat self-compile's
+// 4 slabs grow it 1 -> 2 -> 4) instead of stopping at a fixed count.
+static uint64 cg_arena_slabs = 0
+static uint64 cg_arena_nslabs = 0
+static uint64 cg_arena_cap = 0
+
+// The same message as cg_alloc's, with the size that was refused (a slab,
+// or the slab registry).
+fn cg_arena_oom(uint64 n) {
+    bwrite_flush()
+    uint64 oom_a = "krc: out of memory (allocating "
+    write(2, oom_a, str_len(oom_a))
+    uint8[24] nb
+    uint64 nl = fmt_uint(nb, n)
+    write(2, nb, nl)
+    write(2, " bytes)\n", 8)
+    fatal_exit()
+}
+
+fn cg_arena_new_slab() {
+    uint64 slab = alloc(CG_ARENA_SLAB)
+    if slab == 0 { cg_arena_oom(CG_ARENA_SLAB) }
+    if cg_arena_nslabs >= cg_arena_cap {
+        uint64 ncap = cg_arena_cap * 2
+        if ncap == 0 { ncap = 1 }
+        uint64 nt = alloc(ncap * 16)
+        if nt == 0 { cg_arena_oom(ncap * 16) }
+        if cg_arena_slabs != 0 {
+            memcpy(nt, cg_arena_slabs, cg_arena_nslabs * 16)
+            dealloc(cg_arena_slabs)
+        }
+        cg_arena_slabs = nt
+        cg_arena_cap = ncap
+    }
+    store64(cg_arena_slabs + cg_arena_nslabs * 16, slab)
+    store64(cg_arena_slabs + cg_arena_nslabs * 16 + 8, slab + CG_ARENA_SLAB)
+    cg_arena_nslabs = cg_arena_nslabs + 1
+    cg_arena_cur = slab
+    cg_arena_end = slab + CG_ARENA_SLAB
+}
+
 fn cg_alloc(uint64 n) -> uint64 {
+    if n <= CG_ARENA_MAX_REQ {
+        uint64 need = (n + 15) & ~15
+        if need == 0 { need = 16 }
+        if cg_arena_cur + need > cg_arena_end { cg_arena_new_slab() }
+        uint64 ap = cg_arena_cur
+        cg_arena_cur = cg_arena_cur + need
+        return ap
+    }
     uint64 p = alloc(n)
     if p == 0 {
         bwrite_flush()
@@ -544,10 +609,24 @@ fn cg_alloc(uint64 n) -> uint64 {
     return p
 }
 
+// Free a pointer from cg_alloc, cg_alloc_or_die or alloc(): an arena block
+// is left in place (see cg_alloc), anything else goes to dealloc(). Every
+// dealloc in the compiler's sources goes through here (row
+// cg_dealloc_is_the_only_dealloc), so no arena block is ever unmapped.
+fn cg_dealloc(uint64 p) {
+    if p == 0 { return }
+    uint64 i = 0
+    while i < cg_arena_nslabs {
+        if p >= load64(cg_arena_slabs + i * 16) && p < load64(cg_arena_slabs + i * 16 + 8) { return }
+        i = i + 1
+    }
+    dealloc(p)
+}
+
 fn grow_buf(uint64 old_ptr, uint64 used_bytes, uint64 new_bytes) -> uint64 {
     uint64 np = cg_alloc_or_die(new_bytes, "a compiler table")
     memcpy(np, old_ptr, used_bytes)
-    dealloc(old_ptr)
+    cg_dealloc(old_ptr)
     return np
 }
 
@@ -780,7 +859,7 @@ fn emit_byte(uint8 b) {
         if new_cap < 4096 { new_cap = 4096 }
         uint64 new_buf = cg_alloc_or_die(new_cap, "the output buffer")
         memcpy(new_buf, out_buf, out_len)
-        dealloc(out_buf)
+        cg_dealloc(out_buf)
         out_buf = new_buf
         out_cap = new_cap
     }
@@ -2515,7 +2594,7 @@ fn struct_fields_ensure(uint64 needed) {
         memcpy(nt + i * new_entry, struct_table + i * struct_entry_size, struct_entry_size)
         i = i + 1
     }
-    dealloc(struct_table)
+    cg_dealloc(struct_table)
     struct_table = nt
     struct_entry_size = new_entry
     struct_fields_max = new_fields
@@ -3455,7 +3534,7 @@ fn static_hash_sync() {
         uint64 ncap = static_hash_cap
         if ncap == 0 { ncap = 4096 }
         while ncap < need { ncap = ncap * 2 }
-        if static_hash_tbl != 0 { dealloc(static_hash_tbl) }
+        if static_hash_tbl != 0 { cg_dealloc(static_hash_tbl) }
         static_hash_tbl = cg_alloc(ncap * 8)
         static_hash_cap = ncap
         static_hash_mask = ncap - 1
@@ -18218,7 +18297,7 @@ fn dce_capacity_ensure() {
         }
         i = i + 1
     }
-    dealloc(dce_hash_tbl)
+    cg_dealloc(dce_hash_tbl)
     dce_hash_tbl = ntbl
     dce_hash_cap = ncap
 }
@@ -18372,8 +18451,8 @@ fn dce_fn_hash_grow() {
         }
         i = i + 1
     }
-    if old_id != 0 { dealloc(old_id) }
-    if old_nd != 0 { dealloc(old_nd) }
+    if old_id != 0 { cg_dealloc(old_id) }
+    if old_nd != 0 { cg_dealloc(old_nd) }
 }
 
 // Register a function in the DCE function map. Grows by doubling — this used
@@ -20367,7 +20446,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     modinfo_len = _lkm_modinfo_kv_lit(modinfo_buf, modinfo_len,
                                        "vermagic", 8,
                                        release_buf, vermagic_total_len)
-    dealloc(release_buf)
+    cg_dealloc(release_buf)
     if modinfo_len > modinfo_cap { lkm_buf_overrun(".modinfo", modinfo_len, modinfo_cap) }
 
     // ---- Build .gnu.linkonce.this_module content (1280 bytes) ----
@@ -23964,7 +24043,7 @@ fn codegen_write_output(uint64 output_path) {
             write_all_or_die(fd, zb, zn, output_path)
             zleft = zleft - zn
         }
-        dealloc(zb)
+        cg_dealloc(zb)
     }
     file_close(fd)
 }

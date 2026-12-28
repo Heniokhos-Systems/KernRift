@@ -1508,21 +1508,21 @@ fn ir_arm32_gen(uint64 fn_node) {
     uint64 bo_need = ir_bb_count
     if bo_need < 4096 { bo_need = 4096 }
     if bo_need > ir_block_offsets_cap {
-        if ir_block_offsets != 0 { dealloc(ir_block_offsets) }
+        if ir_block_offsets != 0 { cg_dealloc(ir_block_offsets) }
         ir_block_offsets = cg_alloc(bo_need * 8)
         ir_block_offsets_cap = bo_need
     }
     uint64 br_need = ir_bb_count * 4
     if br_need < 2048 { br_need = 2048 }
     if br_need > ir_br_fixups_cap {
-        if ir_br_fixups != 0 { dealloc(ir_br_fixups) }
+        if ir_br_fixups != 0 { cg_dealloc(ir_br_fixups) }
         ir_br_fixups = cg_alloc(br_need * 8)
         ir_br_fixups_cap = br_need
     }
     uint64 ret_need = ir_bb_count
     if ret_need < 1024 { ret_need = 1024 }
     if ret_need > ir_ret_fixups_cap {
-        if ir_ret_fixups != 0 { dealloc(ir_ret_fixups) }
+        if ir_ret_fixups != 0 { cg_dealloc(ir_ret_fixups) }
         ir_ret_fixups = cg_alloc(ret_need * 4)
         ir_ret_fixups_cap = ret_need
     }

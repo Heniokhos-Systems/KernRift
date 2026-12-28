@@ -817,8 +817,9 @@ fn ir_insn_set_imm(uint64 idx, uint64 val) {
 // Ensure one free 32-byte slot in the instruction arena. Doubles on demand
 // via the shared grow_buf helper (codegen.kr). The parallel src-tok table
 // grows in lockstep — it shares ir_insn_cap so per-insn indexing matches.
-// grow_buf is mmap-backed (fresh mapping + copy + dealloc), so the old base
-// is garbage after growth: callers must never cache a pointer INTO the
+// grow_buf makes a fresh mapping, copies and frees the old one (cg_dealloc:
+// unmapped, or, for a cg_alloc arena block, left in place but stale), so the
+// old base is garbage after growth: callers must never cache a pointer INTO the
 // instruction arena across an ir_emit call — always recompute from
 // ir_insn_buf / ir_insn_base(idx) after any call that can emit.
 fn ir_insn_ensure() {
@@ -1503,7 +1504,7 @@ fn ir_emit_copy_to_snapshot(uint64 snap_buf, uint64 snap_count, uint64 bb) {
         ir_emit(IR_COPY, target, source, 0, 0, bb)
         ci = ci + 1
     }
-    dealloc(pairs)
+    cg_dealloc(pairs)
 }
 
 // ---------------------------------------------------------------------------
@@ -5627,7 +5628,7 @@ fn ir_lower_stmt(uint64 node) {
             ir_var_map_count = if_snap_count
         }
         ir_current_bb = bb_merge
-        dealloc(if_snap)
+        cg_dealloc(if_snap)
         return
     }
 
@@ -5757,8 +5758,8 @@ fn ir_lower_stmt(uint64 node) {
         }
         ir_var_map_count = hdr_count
         ir_current_bb = bb_exit
-        dealloc(snap_buf)
-        dealloc(hdr_buf)
+        cg_dealloc(snap_buf)
+        cg_dealloc(hdr_buf)
         ir_for_end = saved_ir_for_end
         return
     }
@@ -5901,7 +5902,7 @@ fn ir_lower_stmt(uint64 node) {
         }
         ir_var_map_count = match_snap_count
         ir_current_bb = bb_exit
-        dealloc(match_snap)
+        cg_dealloc(match_snap)
         return
     }
 
@@ -7846,7 +7847,7 @@ fn ir_compute_liveness() {
             // dataflow loop visits every BB many times before converging,
             // so per-BB alloc/dealloc overhead is significant.
             if set_bytes > ir_live_tmp_cap {
-                if ir_live_tmp != 0 { dealloc(ir_live_tmp) }
+                if ir_live_tmp != 0 { cg_dealloc(ir_live_tmp) }
                 ir_live_tmp = cg_alloc(set_bytes)
                 ir_live_tmp_cap = set_bytes
             }
@@ -9165,7 +9166,7 @@ fn ir_graph_color() {
     // Doubling keeps the number of regrows logarithmic when functions arrive
     // in increasing size order, instead of one realloc per function.
     if ig_needed > ir_ig_cap {
-        if ir_ig_buf != 0 { dealloc(ir_ig_buf) }
+        if ir_ig_buf != 0 { cg_dealloc(ir_ig_buf) }
         uint64 want = ir_ig_cap * 2
         if want < ig_needed { want = ig_needed }
         if want > IR_IG_MAX { want = IR_IG_MAX }
@@ -9324,7 +9325,7 @@ fn ir_graph_color() {
     // interference, no Briggs degree heuristic. If this ever triggers
     // extra spills, switch to conservative coalescing here.
     if ir_uf_cap < vcount {
-        if ir_uf_parent != 0 { dealloc(ir_uf_parent) }
+        if ir_uf_parent != 0 { cg_dealloc(ir_uf_parent) }
         ir_uf_cap = vcount
         if ir_uf_cap < 64 { ir_uf_cap = 64 }
         ir_uf_parent = cg_alloc(ir_uf_cap * 4)
@@ -9340,7 +9341,7 @@ fn ir_graph_color() {
     // Degree cache for Briggs: deg[v] = popcount(row[v]). Followers'
     // entries are kept in sync with their rep until they're absorbed.
     if ir_uf_deg_cap < vcount {
-        if ir_uf_deg != 0 { dealloc(ir_uf_deg) }
+        if ir_uf_deg != 0 { cg_dealloc(ir_uf_deg) }
         ir_uf_deg_cap = vcount
         if ir_uf_deg_cap < 64 { ir_uf_deg_cap = 64 }
         ir_uf_deg = cg_alloc(ir_uf_deg_cap * 4)
@@ -17947,21 +17948,21 @@ fn ir_emit_x86_function(uint64 fn_node) {
     uint64 bo_need = ir_bb_count
     if bo_need < 4096 { bo_need = 4096 }
     if bo_need > ir_block_offsets_cap {
-        if ir_block_offsets != 0 { dealloc(ir_block_offsets) }
+        if ir_block_offsets != 0 { cg_dealloc(ir_block_offsets) }
         ir_block_offsets = cg_alloc(bo_need * 8)
         ir_block_offsets_cap = bo_need
     }
     uint64 br_need = ir_bb_count * 4
     if br_need < 2048 { br_need = 2048 }
     if br_need > ir_br_fixups_cap {
-        if ir_br_fixups != 0 { dealloc(ir_br_fixups) }
+        if ir_br_fixups != 0 { cg_dealloc(ir_br_fixups) }
         ir_br_fixups = cg_alloc(br_need * 8)
         ir_br_fixups_cap = br_need
     }
     uint64 ret_need = ir_bb_count
     if ret_need < 1024 { ret_need = 1024 }
     if ret_need > ir_ret_fixups_cap {
-        if ir_ret_fixups != 0 { dealloc(ir_ret_fixups) }
+        if ir_ret_fixups != 0 { cg_dealloc(ir_ret_fixups) }
         ir_ret_fixups = cg_alloc(ret_need * 4)
         ir_ret_fixups_cap = ret_need
     }

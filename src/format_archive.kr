@@ -359,8 +359,8 @@ fn lz4_compress_block(uint64 src, uint64 src_len, uint64 dst) -> uint64 {
         dst_pos = dst_pos + final_lit
     }
 
-    dealloc(hash_table2)
-    dealloc(hash_table)
+    cg_dealloc(hash_table2)
+    cg_dealloc(hash_table)
     return dst_pos
 }
 

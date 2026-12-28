@@ -773,9 +773,9 @@ fn uw_write_tables(uint64 text_start, uint64 pdata_rva, uint64 arch, uint64 coff
         }
         i = i + 1
     }
-    dealloc(tmp)
-    dealloc(uniq_off)
-    dealloc(uniq_len)
+    cg_dealloc(tmp)
+    cg_dealloc(uniq_off)
+    cg_dealloc(uniq_len)
     uw_xdata_vsize = codegen_output_len() - xsec
     if coff == 0 {
         while ((codegen_output_len() - xsec) & 0x1FF) != 0 { emit_byte(0) }

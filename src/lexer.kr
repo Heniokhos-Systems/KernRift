@@ -258,7 +258,7 @@ fn tok_intern_grow() {
         }
         i = i + 1
     }
-    if tok_intern_tbl != 0 { dealloc(tok_intern_tbl) }
+    if tok_intern_tbl != 0 { cg_dealloc(tok_intern_tbl) }
     tok_intern_tbl = ntbl
     tok_intern_cap = ncap
 }
@@ -290,7 +290,7 @@ fn tok_intern_reset(uint64 capacity) {
     tok_intern_used = 0
     if tok_intern_tbl != 0 { memset(tok_intern_tbl, 0, tok_intern_cap * 8) }
     if tok_intern_ids == 0 || tok_intern_ids_cap < capacity + 1 {
-        if tok_intern_ids != 0 { dealloc(tok_intern_ids) }
+        if tok_intern_ids != 0 { cg_dealloc(tok_intern_ids) }
         tok_intern_ids = cg_alloc((capacity + 1) * 4)
         tok_intern_ids_cap = capacity + 1
     }

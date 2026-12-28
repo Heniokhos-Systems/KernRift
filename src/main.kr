@@ -4764,7 +4764,7 @@ fn krc_arena_free(uint64 p, uint64 len) {
         guard_free(p, len)
         return
     }
-    dealloc(p)
+    cg_dealloc(p)
 }
 
 // The containers whose finalizer lays the statics out in a writable region of
@@ -5610,7 +5610,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16836 / codegen_aarch64.kr:7005).
+                    // early-return, codegen.kr:16915 / codegen_aarch64.kr:7005).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -7883,21 +7883,21 @@ fn compress_pair_best(
     uint64 comp_ba = cg_alloc(cap)
     uint64 len_ba = lz4_compress_frame(pair_ba, pair_len, comp_ba)
 
-    dealloc(pair_ab)
-    dealloc(pair_ba)
+    cg_dealloc(pair_ab)
+    cg_dealloc(pair_ba)
 
     if len_ab <= len_ba {
         unsafe { *(out_comp_ptr as uint64) = comp_ab }
         unsafe { *(out_comp_len_ptr as uint64) = len_ab }
         unsafe { *(out_a_off_ptr as uint64) = 0 }
         unsafe { *(out_b_off_ptr as uint64) = a_len }
-        dealloc(comp_ba)
+        cg_dealloc(comp_ba)
     } else {
         unsafe { *(out_comp_ptr as uint64) = comp_ba }
         unsafe { *(out_comp_len_ptr as uint64) = len_ba }
         unsafe { *(out_a_off_ptr as uint64) = b_len }
         unsafe { *(out_b_off_ptr as uint64) = 0 }
-        dealloc(comp_ab)
+        cg_dealloc(comp_ab)
     }
 
     unsafe { *(out_pair_len_ptr as uint64) = pair_len }
