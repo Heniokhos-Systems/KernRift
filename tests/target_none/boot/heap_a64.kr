@@ -4,10 +4,20 @@
 //          halt cannot be heap_bump_halt(1,...) (uninitialised).
 //   parked PC == load + offset(self-branch) — the machine is inside
 //          heap_bump_halt's loop{}, so the halt is not a stray abort.
-// Together: fail_reason == 2, observed from outside, no stdlib edits.
+//   HEAP HALT reason=2 request=1048576 END — the module's own report, through
+//          the reporter registered below (#634), as a whole line.
+// Together: fail_reason == 2, observed from outside.
 import "../std/uart_pl011.kr"
 import "../std/heap_bump.kr"
+// The heap_bump reporter (#634): heap_bump_halt calls it once, on the CPU
+// whose halt records the reason, before parking. It prints and returns; it
+// must not allocate, and it has no `loop { }` (L3 locates the halt by the
+// image's ONE self-branch, heap_bump_halt's own).
+fn heap_report(uint64 reason, uint64 request) {
+    print("HEAP HALT reason=") print(reason) print(" request=") print(request) println_str(" END")
+}
 fn main() -> uint64 {
+    heap_bump_on_halt(fn_addr("heap_report"))
     pl011_init()
     println_str("PRE")
     heap_bump_init(0x40500000, 4096)

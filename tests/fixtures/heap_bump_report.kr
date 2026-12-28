@@ -1,0 +1,45 @@
+// #634: std/heap_bump.kr's reporting hook, hosted (rows heap_bump_hosted_report_*).
+// The program registers a reporter with heap_bump_on_halt; the CPU whose halt
+// records the reason calls it once with (reason, request), and then parks in
+// heap_bump_halt's `loop { }`. Hosted, the reporter can print the line and exit
+// with the reason, so the row reads both. The row seds HBR_MODE:
+//   0  exhaustion: init, alloc(64), then alloc(1 MiB) from a 1 KiB region ->
+//      "HEAP HALT reason=2 request=1048576 END", exit 2
+//   1  never initialised: the first alloc(64) -> "... reason=1 request=64 END",
+//      exit 1
+//   2  a reporter that allocates (the contract says it must not): it prints
+//      "HBR REPORTER IN reason=2 request=1048576" (so the row knows it ran),
+//      then its own alloc halts again, the first-halt-wins compare-and-swap
+//      fails, and that CPU parks -- no HEAP HALT line, a hang (the row's
+//      timeout, 124)
+// The reporter prints with print/println_str only: nothing that allocates.
+import "../../std/heap_bump.kr"
+
+static u8[4096] region
+static u64 HBR_MODE = 0
+
+fn hbr_line(u64 reason, u64 request) {
+    print("HEAP HALT reason=") print(reason) print(" request=") print(request) println_str(" END")
+}
+
+fn hbr_report(u64 reason, u64 request) {
+    hbr_line(reason, request)
+    exit(reason)
+}
+
+fn hbr_report_allocates(u64 reason, u64 request) {
+    print("HBR REPORTER IN reason=") print(reason) print(" request=") print(request) println_str("")
+    u64 p = alloc(1048576)
+    hbr_line(reason, request + p)
+    exit(reason)
+}
+
+fn main() {
+    if HBR_MODE == 2 { heap_bump_on_halt(fn_addr("hbr_report_allocates")) }
+    else { heap_bump_on_halt(fn_addr("hbr_report")) }
+    u64 base = (region + 15) & 0xFFFFFFFFFFFFFFF0
+    if HBR_MODE != 1 { heap_bump_init(base, 1024) }
+    u64 a = alloc(64)
+    u64 b = alloc(1048576)
+    exit(9 + a + b)
+}

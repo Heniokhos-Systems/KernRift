@@ -1,5 +1,5 @@
 #!/bin/bash
-# wine_helper_check.sh [--prefix | --starts | --stop-waits] SCRATCH [WINE]: prints what is wrong
+# wine_helper_check.sh [--prefix | --starts | --stop-waits | --timeout-kill] SCRATCH [WINE]: prints what is wrong
 # with helpers/wine/wine and helpers/wine/wineserver, nothing when they are right.
 # Real Wine is not started: a stand-in says what it was given. With WINE, its
 # wineserver must be found (that one real call gets a prefix that is never created).
@@ -14,9 +14,13 @@
 #                  run_tests.sh's wine_box_probe, #585)
 #   --stop-waits   kr_wine_prefix_stop returns only after the prefix's wineserver has
 #                  gone (row wine_prefix_stop_waits)
+#   --timeout-kill the setup and then only the timeout -s KILL/TERM legs, which the main
+#                  run also runs (#612; row no_display_no_gpu_for_pe_programs runs this mode
+#                  under a subreaper that never reaps). Where they cannot run here it prints
+#                  "not run: <why>" and exits 3.
 # The suite's own prefix root and start log are not this script's: each leg sets its own.
 unset KR_WINE_PREFIX_ROOT KR_WINE_START_LOG
-MODE=""; case "${1-}" in --prefix|--starts|--stop-waits) MODE=$1; shift ;; esac
+MODE=""; case "${1-}" in --prefix|--starts|--stop-waits|--timeout-kill) MODE=$1; shift ;; esac
 D=$1; H=$(dirname "$(realpath -- "$0")")/wine
 bad() { echo "[$1]"; }
 mkdir -p "$D"
@@ -159,6 +163,24 @@ run() {   # NAME WANT COMMAND...: the status and output of the helper
 }
 gpu=$(ls -d /dev/dri /dev/kfd /dev/dxg /dev/nvidia* 2> /dev/null)
 box=""; bwrap --bind / / --dev /dev true > /dev/null 2>&1 && box=1
+timeout_kill() {   # [why]: the timeout -s KILL/TERM legs; with "why", say why they cannot run here (status 3)
+    if [ -z "$box$gpu" ] || { [ -n "$box" ] && setpriv --pdeathsig KILL true 2> /dev/null; }; then
+        for s in KILL TERM; do
+            rm -f "$D/pid"; timeout -s $s 1 "$H/wine" sleep "$D/pid" > /dev/null 2>&1; p=$(cat "$D/pid" 2> /dev/null)
+            # alive, not kill -0 (#612): killed with bwrap, the program is reparented to the nearest
+            # subreaper and is a zombie until that one reaps it -- gone, not still running
+            for _ in 1 2 3 4 5 6 7 8 9 10; do alive "${p:-0}" || break; sleep 0.2; done
+            if [ -z "$p" ]; then bad "timeout -s $s: the program did not start"
+            elif alive "$p"; then bad "timeout -s $s leaves the program running"; kill -9 "$p"; fi
+        done
+        return 0
+    fi
+    [ -z "${1-}" ] && return 0
+    if [ -n "$box" ]; then echo "not run: bwrap works but setpriv has no --pdeathsig"
+    else echo "not run: there is a GPU device and bwrap does not work"; fi
+    return 3
+}
+if [ "$MODE" = --timeout-kill ]; then timeout_kill why; exit; fi
 [ -z "$box" ] && [ -n "$gpu" ] || run "as it is here" "$ran" env
 if [ -n "$gpu" ]; then run "no bwrap, a GPU" "126 *not started: bwrap does not work here*" env PATH="$D/nobox:$PATH"
 else run "no bwrap, no GPU" "$ran" env PATH="$D/nobox:$PATH"; fi
@@ -183,14 +205,7 @@ want=42; [ -n "$box" ] || [ -z "$gpu" ] || want=126     # not started: no bwrap,
 out=$(KR_WINE_REAL="$D/stand-in" "$D/link" a < /dev/null 2>&1); rc=$?
 [ $rc = $want ] || bad "through a link: $rc '$out', want $want"
 
-if [ -z "$box$gpu" ] || { [ -n "$box" ] && setpriv --pdeathsig KILL true 2> /dev/null; }; then
-    for s in KILL TERM; do
-        rm -f "$D/pid"; timeout -s $s 1 "$H/wine" sleep "$D/pid" > /dev/null 2>&1; p=$(cat "$D/pid" 2> /dev/null)
-        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "${p:-0}" 2> /dev/null || break; sleep 0.2; done
-        if [ -z "$p" ]; then bad "timeout -s $s: the program did not start"
-        elif kill -0 "$p" 2> /dev/null; then bad "timeout -s $s leaves the program running"; kill -9 "$p"; fi
-    done
-fi
+timeout_kill
 
 for d in opt/bin deb/bin none; do printf '#!/bin/bash\n' > "$D/$d/wine"; chmod +x "$D/$d/wine"; done
 printf '#!/bin/bash\necho "server $*"; exit 3\n' > "$D/opt/bin/wineserver"; chmod +x "$D/opt/bin/wineserver"; cp "$D/opt/bin/wineserver" "$D/deb/lib/arch/wine/"

@@ -33,6 +33,25 @@ kr_git_location_vars() {   # the fixed list, then what the git on PATH names
 unset $KR_GIT_LOCATION_FIXED $KR_GIT_PATHSPEC_VARS
 KR_GIT_LOCATION_VARS=$(kr_git_location_vars | tr '\n' ' ')
 unset $KR_GIT_LOCATION_VARS
+# kr_git_tree_why ROOT [GITFN] (#609): nothing when ROOT is the top of a git work
+# tree (ROOT/.git exists -- a worktree's is a file -- and git's --show-toplevel
+# is ROOT); otherwise the one line a row that needs `git ls-files` FAILs with.
+# The citations script's rule. GITFN (default git) is the command to run; row
+# git_checkout_guard passes an isolated wrapper. No environment switch.
+kr_git_tree_why() {
+    local g="${2:-git}" rr top err
+    rr=$(cd "$1" 2> /dev/null && pwd -P) || { echo "needs a git checkout (git ls-files): $1 is not a directory"; return 1; }
+    if [ ! -e "$rr/.git" ] && [ ! -L "$rr/.git" ]; then
+        echo "needs a git checkout (git ls-files): not inside a git work tree: $rr has no .git"; return 1
+    fi
+    if ! top=$("$g" -C "$rr" rev-parse --show-toplevel 2> /dev/null); then
+        err=$("$g" -C "$rr" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+        echo "needs a git checkout (git ls-files): not inside a git work tree: git says: ${err:-rev-parse failed}"; return 1
+    fi
+    top=$(realpath -- "$top" 2> /dev/null || printf '%s' "$top")
+    [ "$top" = "$rr" ] && return 0
+    echo "needs a git checkout (git ls-files): git says the top of its work tree is $top, not $rr"; return 1
+}
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 KRC="${KRC:-$DIR/../build/krc3}"
@@ -3798,6 +3817,53 @@ for HB_V in "arm32|arm" "x86|i386" "riscv32|riscv32"; do
     if [ -z "$HB_W" ]; then PASS=$((PASS + 1)); echo "  $HB_R: PASS (IR and --legacy build; under $(basename "$HB_Q"): 3 allocations, 16-byte steps, counters agree, exit 42)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $HB_R ($HB_W)"; fi
 done
+# 8. #634: std/heap_bump.kr's reporting hook. heap_bump_halt used to record
+#    (reason, request) and park with no word, so a bare program that ran out of
+#    heap just hung. A program may now register a reporter (heap_bump_on_halt);
+#    the CPU whose halt records the reason calls it once with (reason, request),
+#    then parks as before. tests/fixtures/heap_bump_report.kr, built per arch,
+#    IR and --legacy, in three modes (its HBR_MODE line, sed here): exhaustion
+#    prints "HEAP HALT reason=2 request=1048576 END" and exits 2; use before
+#    heap_bump_init prints "... reason=1 request=64 END" and exits 1; a reporter
+#    that allocates (the contract forbids it) prints exactly its entry line,
+#    "HBR REPORTER IN reason=2 request=1048576", before that alloc, then no
+#    HEAP HALT line, and hangs (timeout 2, 5 under qemu -> 124): the entry line
+#    tells "the reporter ran and its alloc parked" from a reporter never called,
+#    a hang before the first alloc, or a qemu that never started. With no reporter registered the
+#    module behaves as before: rows heap_bump_hosted_single_cpu_* and
+#    heap_bump_halt_first_reason_kept below.
+HBR_F="$DIR/fixtures/heap_bump_report.kr"
+for HBR_V in "x86_64|x86_64" "arm64|aarch64" "arm32|arm" "x86|i386" "riscv32|riscv32"; do
+    IFS='|' read -r HBR_A HBR_Q <<< "$HBR_V"; HBR_R=heap_bump_hosted_report_$HBR_A; TOTAL=$((TOTAL + 1))
+    if [ "$HBR_A" = x86_64 ] && [ "$(uname -m)" = x86_64 ]; then HBR_Q=""
+    elif [ "$HBR_A" = arm64 ] && [ "$(uname -m)" = aarch64 ]; then HBR_Q=""
+    elif [ "$HBR_A" = x86_64 ]; then skip_row $HBR_R "needs an x86_64 host"; continue
+    else HBR_Q=$(qemu_bin $HBR_Q) || { skip_row $HBR_R "no qemu-${HBR_V#*|}"; continue; }; fi
+    HBR_W=""
+    for HBR_M in 0 1 2; do
+        HBR_S="$SUITE_TMP/hbr_${HBR_A}_$HBR_M.kr"
+        sed "s/^static u64 HBR_MODE = 0$/static u64 HBR_MODE = $HBR_M/" "$HBR_F" > "$HBR_S"
+        [ "$HBR_M" = 0 ] || ! cmp -s "$HBR_F" "$HBR_S" || { HBR_W="$HBR_W mode $HBR_M: the HBR_MODE line was not found;"; continue; }
+        sed -i "s#^import \"../../std/heap_bump.kr\"\$#import \"$DIR/../std/heap_bump.kr\"#" "$HBR_S"
+        for HBR_L in "" --legacy; do
+            HBR_O="$SUITE_TMP/hbr_${HBR_A}_$$"; rm -f "$HBR_O"
+            HBR_E=$(timeout -k 5 "$RUN_TEST_TIMEOUT" $KRC_RAW_CC --arch=$HBR_A $HBR_L "$HBR_S" -o "$HBR_O" 2>&1)
+            if [ ! -s "$HBR_O" ]; then HBR_W="$HBR_W mode $HBR_M ${HBR_L:-IR}: does not build ($(printf '%s\n' "$HBR_E" | grep -m1 -i error | sed 's/^.*error: /error: /' | cut -c1-120));"; continue; fi
+            chmod +x "$HBR_O"
+            case $HBR_M in
+                0) HBR_T=10; HBR_WANT="2|HEAP HALT reason=2 request=1048576 END" ;;
+                1) HBR_T=10; HBR_WANT="1|HEAP HALT reason=1 request=64 END" ;;
+                2) HBR_T=2; [ -n "$HBR_Q" ] && HBR_T=5; HBR_WANT="124|HBR REPORTER IN reason=2 request=1048576" ;;
+            esac
+            HBR_OUT=$(timeout -k 2 $HBR_T $HBR_Q "$HBR_O" < /dev/null 2>&1); HBR_RC=$?
+            [ "$HBR_RC|$HBR_OUT" = "$HBR_WANT" ] || HBR_W="$HBR_W mode $HBR_M ${HBR_L:-IR}: exit $HBR_RC '$(printf '%s' "$HBR_OUT" | head -2 | tr '\n' ' ' | cut -c1-100)', want '$HBR_WANT';"
+            rm -f "$HBR_O"
+        done
+        rm -f "$HBR_S"
+    done
+    if [ -z "$HBR_W" ]; then PASS=$((PASS + 1)); echo "  $HBR_R: PASS (IR and --legacy${HBR_Q:+, under $(basename "$HBR_Q")}: exhaustion reports reason=2 request=1048576 and exits 2, use before init reports reason=1 request=64 and exits 1, a reporter that allocates prints only its entry line and hangs)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $HBR_R ($HBR_W)"; fi
+done
 
 # f16 is refused on riscv32, as on every 32-bit architecture.
 TOTAL=$((TOTAL + 1))
@@ -6595,6 +6661,77 @@ CTMEOF
 fi
 
 # --- One scratch root: rows (#250, #262) --------------------------------------
+# git_checkout_guard (#609): four rows list files with git ls-files
+# (suite_tmp_single_root, make_check_runs_every_step, no_grep_q_under_pipefail,
+# docs_asm_examples_follow_rules). Outside a git checkout (a `git archive`
+# copy) the list was empty and each said something misleading ("SCANNED 2
+# files", "the scan is broken", a make check in an empty copy, a SKIP). They
+# now ask kr_git_tree_why ROOT first, which prints nothing when ROOT is the top
+# of a git work tree and otherwise the one line every such row FAILs with.
+# Legs, every git call through gcg_git (no location or pathspec variable, no
+# global or system config, a scratch HOME, discovery stopped at the scratch
+# dir): a plain directory is refused for having no .git; a fresh `git init`
+# is accepted; a subdirectory of it holding a stray empty .git directory is
+# refused (git skips that, finds the repo above, and its top is not ROOT); a .git
+# FILE pointing nowhere is refused with git's own message. Static: each of the
+# four rows calls kr_git_tree_why before its ls-files.
+TOTAL=$((TOTAL + 1)); GCG_WHY=""
+GCG_D=$(mktemp -d "$SUITE_TMP/gcg.XXXXXX"); mkdir -p "$GCG_D/home" "$GCG_D/plain" "$GCG_D/repo" "$GCG_D/dang"
+gcg_git() {
+    local v u=()
+    for v in $KR_GIT_LOCATION_VARS $KR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME="$GCG_D/home" GIT_CEILING_DIRECTORIES="$GCG_D" git "$@"
+}
+if ! declare -F kr_git_tree_why > /dev/null; then
+    GCG_WHY="$GCG_WHY [kr_git_tree_why is not defined]"
+else
+    gcg_leg() {   # <tag> <root> <want: empty or a grep -F text>
+        local got; got=$(kr_git_tree_why "$2" gcg_git)
+        if [ -z "$3" ]; then [ -z "$got" ] || GCG_WHY="$GCG_WHY [$1: refused: $got]"
+        else [[ $got == "needs a git checkout (git ls-files): "* ]] && grep -qF -- "$3" <<< "$got" \
+                 || GCG_WHY="$GCG_WHY [$1: said '$got', want 'needs a git checkout (git ls-files): ...$3...']"; fi
+    }
+    GCG_R=$(cd "$GCG_D" && pwd -P)
+    gcg_leg plain "$GCG_D/plain" "not inside a git work tree: $GCG_R/plain has no .git"
+    if gcg_git -C "$GCG_D/repo" init -q > /dev/null 2>&1; then
+        mkdir -p "$GCG_D/repo/sub/.git"
+        gcg_leg repo "$GCG_D/repo" ""
+        gcg_leg subdir "$GCG_D/repo/sub" "git says the top of its work tree is $GCG_R/repo, not $GCG_R/repo/sub"
+    else GCG_WHY="$GCG_WHY [git init failed in $GCG_D/repo]"; fi
+    printf 'gitdir: %s/nowhere\n' "$GCG_R" > "$GCG_D/dang/.git"
+    # git's own words for this differ by version (2.53: "not a git repository:
+    # .../nowhere"; 2.56: "gitfile does not point to a valid repository:
+    # .../dang/.git"), so the leg asks the same isolated git for them and wants
+    # the guard to quote them -- and wants them to be a refusal naming this file
+    # or its target, so a git that accepted the file is still caught.
+    GCG_DM=$(gcg_git -C "$GCG_R/dang" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+    case "$GCG_DM" in
+        "fatal: "*"$GCG_R/nowhere"*|"fatal: "*"$GCG_R/dang/.git"*)
+            gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: $GCG_DM" ;;
+        *) GCG_WHY="$GCG_WHY [dangling: git did not refuse the .git file naming it or its target: '$GCG_DM']" ;;
+    esac
+fi
+for GCG_C in "suite_tmp_single_root|^# suite_tmp_single_root: no test script|subprocess.run(['git', 'ls-files'" \
+             "make_check_runs_every_step|^# 11. make_check_runs_every_step (#373)|git ls-files -z | tar" \
+             "no_grep_q_under_pipefail|^# A script with pipefail must not pipe into|ls-files '*.sh' '.github/workflows/*.yml'" \
+             "docs_asm_examples_follow_rules|^# docs_asm_examples_follow_rules (#290)|git ls-files 'docs/*.md' README.md"; do
+    IFS='|' read -r GCG_N GCG_S GCG_L <<< "$GCG_C"
+    GCG_O=$(awk -v s="$GCG_S" -v l="$GCG_L" '
+        !st && index($0, substr(s, 2)) == 1 { st = NR }
+        st && !g && /kr_git_tree_why/ { g = NR }
+        st && index($0, l) { print (g ? g : 0) " " NR; exit }' "$DIR/run_tests.sh")
+    case "$GCG_O" in
+        "") GCG_WHY="$GCG_WHY [$GCG_N: its header or its ls-files line was not found]" ;;
+        "0 "*) GCG_WHY="$GCG_WHY [$GCG_N: no kr_git_tree_why before its ls-files (line ${GCG_O#0 })]" ;;
+    esac
+done
+rm -rf "$GCG_D"
+if [ -z "$GCG_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  git_checkout_guard: PASS (no .git, a subdirectory with a stray .git and a dangling .git file are refused with the reason, git's own message included; a fresh repo is accepted; the 4 ls-files rows ask it first)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: git_checkout_guard$GCG_WHY"
+fi
+
 # suite_tmp_single_root: no test script writes under a literal /tmp any more.
 # Scope by DISCOVERY, not a list: every tracked tests/**/*.sh and *.py (the
 # :(glob) pathspec, so tests/run_tests.sh and the other top-level scripts are
@@ -6608,6 +6745,10 @@ fi
 # stages the cwd, so that would copy every row's files to the laptop), and a
 # standalone script that makes scratch without sourcing helpers/test_tmp.sh.
 TOTAL=$((TOTAL + 1))
+STR_GIT=$(kr_git_tree_why "$DIR/..")
+if [ -n "$STR_GIT" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($STR_GIT)"
+else
 STR_OUT=$(cd "$DIR/.." && python3 -I - <<'STR_PYEOF' 2>&1
 import re, subprocess
 T = '/' + 'tmp'   # spelled apart: this row's own text must not match itself
@@ -6684,6 +6825,7 @@ if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" |
     PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); no literal scratch path under the system temp dir, no cd into the scratch dir, every standalone script sources test_tmp.sh and exports TMPDIR, the 8 32-bit scripts included)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
+fi
 fi
 
 # suite_tmp_root_rule: tests/helpers/test_tmp.sh's rule, under bash AND dash
@@ -15290,6 +15432,8 @@ PY
 #      left. A step run in the foreground keeps running (the shell defers its
 #      trap until the step ends); anything left is killed by pid here.
 # Timeouts: the check steps take ~6 s together (measured, K0); 300 s for (a).
+# The copy is the tree's git ls-files (#609): outside a checkout, say so.
+TC_GIT=$(kr_git_tree_why "$DIR/.."); [ -z "$TC_GIT" ] || TC_WHY="$TC_WHY [$TC_GIT]"
 if [ -z "$TC_WHY" ]; then
     TC_RR="$DIR/.."
     TC_MC=$(mktemp -d "$SUITE_TMP/krc_mcr.XXXXXX")
@@ -19652,9 +19796,13 @@ TOTAL=$((TOTAL + 1))
 PGQ_A=(-f "$DIR/helpers/shell_strip.awk" -f "$DIR/helpers/pipefail_grep_q.awk"); PGQ_F=("$DIR/fixtures/pipefail_grep_q.txt" "$DIR/fixtures/pipefail_grep_q_shebang.txt")
 PGQ_WANT=$(awk '/# REPORT/ { print FILENAME ":" FNR }' "${PGQ_F[@]}")
 PGQ_FIX=$(diff <(awk "${PGQ_A[@]}" "${PGQ_F[@]}") - <<< "$PGQ_WANT" | grep '^[<>]' | sed 's#^\(.\).*/#\1#' | tr '\n' ' ')
-PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
+# Outside a git checkout there is nothing to list (#609): a FAIL naming why, not
+# a SKIP; inside one, a listing with no script at all is a FAIL too.
+PGQ_GIT=$(kr_git_tree_why "$DIR/.."); PGQ_LIST=""
+[ -n "$PGQ_GIT" ] || PGQ_LIST=$(git -C "$DIR/.." ls-files '*.sh' '.github/workflows/*.yml' 2> /dev/null)
 PGQ_HITS=$(cd "$DIR/.." && [ -n "$PGQ_LIST" ] && xargs -d '\n' awk "${PGQ_A[@]}" <<< "$PGQ_LIST" 2>&1)
-if [ -z "$PGQ_LIST" ] && [ -z "$PGQ_FIX" ]; then skip_row no_grep_q_under_pipefail "not a git checkout"
+if [ -n "$PGQ_GIT" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail ($PGQ_GIT)"
+elif [ -z "$PGQ_LIST" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_grep_q_under_pipefail (git ls-files listed no shell script or workflow in the checkout)"
 elif [ -n "$PGQ_WANT" ] && [ -z "$PGQ_FIX" ] && [ -z "$PGQ_HITS" ]; then
     PASS=$((PASS + 1)); echo "  no_grep_q_under_pipefail: PASS ($(wc -l <<< "$PGQ_LIST") files)"
 else
@@ -19672,8 +19820,24 @@ NDG_FIX=$(diff <(awk "${NDG_A[@]}" "$NDG_F") <(awk '/# REPORT/ { print FILENAME 
 [ -z "$NDG_FIX" ] || NDG_WHY="$NDG_WHY [wine_start.awk on its fixture, < reported and > not reported by mistake: $NDG_FIX]"
 NDG_H=$(cd "$DIR/.." && find Makefile .github tests scripts packaging \( -name '*.sh' -o -name '*.py' -o -name '*.yml' -o -name Makefile \) -print0 | xargs -0 awk "${NDG_A[@]}" 2>&1)
 [ -z "$NDG_H" ] || NDG_WHY="$NDG_WHY [started without the helper: $(cut -c1-120 <<< "$NDG_H" | tr '\n' ' ')]"
-if [ -z "$NDG_WHY" ]; then PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"
-else FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"; fi
+# #612: the timeout -s KILL/TERM legs again, under a subreaper that never reaps
+# anything but its own child (as the gate's pgtimeout.py may not, yet): a
+# program killed with bwrap is then a zombie, which is not "still running".
+NDG_TK=$(python3 -c '
+import ctypes, os, sys
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:   # PR_SET_CHILD_SUBREAPER
+    print("prctl(PR_SET_CHILD_SUBREAPER) failed"); sys.exit(4)
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+' "$DIR/helpers/wine_helper_check.sh" --timeout-kill "$NDG_D/tk" 2>&1); NDG_TKRC=$?
+NDG_TKSKIP=""
+if [ "$NDG_TKRC" = 3 ] && [[ $NDG_TK == "not run: "* ]]; then NDG_TKSKIP=${NDG_TK#not run: }
+elif [ "$NDG_TKRC" != 0 ] || [ -n "$NDG_TK" ]; then NDG_WHY="$NDG_WHY [under a subreaper that does not reap: rc $NDG_TKRC $(tr '\n' ' ' <<< "$NDG_TK")]"; fi
+if [ -n "$NDG_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: no_display_no_gpu_for_pe_programs$NDG_WHY"
+elif [ -n "$NDG_TKSKIP" ]; then skip_row no_display_no_gpu_for_pe_programs "timeout-kill leg not run: $NDG_TKSKIP"
+else PASS=$((PASS + 1)); echo "  no_display_no_gpu_for_pe_programs: PASS"; fi
 # wine_box_probe_unit (#585): wine_box_probe says whether helpers/wine/wine
 # starts programs on this host (empty) or refuses every start, because bwrap
 # does not work and the host has a GPU device (the helper's own message,
@@ -19837,9 +20001,13 @@ fi
 # wine_runner_kills_group (#532): a Python runner leaves nothing of a Windows
 # program running. helpers/proc_group.run_group, through helpers/wine/wine with
 # a stand-in for Wine that starts a child (a sleep, detached from its pipes)
-# and then exits at once or outlives a 2 s limit: the child dies either way, by
-# argv and by executable=; after the timeout the stand-in wineserver beside it
-# gets -k then -w for exactly the run's prefix. check_options.py, run through
+# and then exits at once (a 120 s limit, which only catches a hang) or sleeps
+# 600 s past a 2 s limit: the child dies either way, by argv and by executable=;
+# after the timeout the stand-in wineserver beside it gets -k then -w for
+# exactly the run's prefix. A sleep leg whose stand-in started no child inside
+# the limit exercised nothing and reruns with the limit doubled (4, 8, 16,
+# 32 s), then FAILs; a child must be dead within 10 s (#597: no load-dependent
+# bound). check_options.py, run through
 # the stand-in, leaves no child and stops the prefix once, at its end. These
 # legs need the helper to start programs: the row SKIPs where it starts none
 # (wine_box_probe, #585).
@@ -19860,13 +20028,19 @@ os.makedirs(os.path.join(d, 'bin'))
 os.makedirs(os.path.join(d, 'root'))
 stand, log, pids = os.path.join(d, 'bin', 'stand-in'), os.path.join(d, 'server.log'), os.path.join(d, 'pids')
 pfx = os.path.join(d, 'root', 'pfx')
-open(stand, 'w').write('#!/bin/bash\nsleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
-                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 10\n' % pids)
+open(stand, 'w').write('#!/bin/bash\n[ -n "${KR_TEST_WRK_DELAY-}" ] && sleep "$KR_TEST_WRK_DELAY"\n'
+                       'sleep 100 > /dev/null 2>&1 < /dev/null &\necho $! >> "%s"\n'
+                       '[ "${WRK_MODE-exit}" = exit ] && exit 0\nsleep 600\n' % pids)
 open(os.path.join(d, 'bin', 'wineserver'), 'w').write('#!/bin/bash\necho "$* $WINEPREFIX" >> "%s"\n' % log)
 for f in ('stand-in', 'wineserver'):
     os.chmod(os.path.join(d, 'bin', f), 0o755)
-for k in ('KR_WINE_START_LOG',):
+for k in ('KR_WINE_START_LOG', 'KR_TEST_WRK_DELAY'):
     os.environ.pop(k, None)
+# a startup delay for the stand-in (#597): never inherited; only `wrk_row ROW starts delay=<s>`
+# sets it, for the red/green demonstration, never the suite's own rows
+delay = {}
+if len(sys.argv) > 4 and sys.argv[4].startswith('delay='):
+    delay = {'KR_TEST_WRK_DELAY': sys.argv[4][len('delay='):]}
 os.environ.update(KR_WINE_REAL=stand, KR_WINE_PREFIX_ROOT=os.path.join(d, 'root'), WINEPREFIX=pfx)
 bad = []
 def alive(pid):
@@ -19883,27 +20057,37 @@ def children(name):
     got = [int(x) for x in read(pids).split()]
     if not got:
         bad.append('%s: the stand-in started no child' % name)
-    time.sleep(0.3)
+    end = time.monotonic() + 10   # the children sleep 100 s: only a hang lasts this long
+    while any(alive(pid) for pid in got) and time.monotonic() < end:
+        time.sleep(0.1)
     for pid in got:
         if alive(pid):
             bad.append('%s: the child %d still runs' % (name, pid))
             os.kill(pid, 9)
 STOP = '-k %s|-w %s|' % (pfx, pfx)
 part = sys.argv[3]   # starts: the legs where the helper starts the stand-in; static: the rest
+reruns = 0
 if part == 'starts':
     for mode in ('exit', 'sleep'):
         for how in ('argv', 'executable='):
             name = '%s, %s' % (mode, how)
-            reset()
-            env = dict(os.environ, WRK_MODE=mode)
+            env = dict(os.environ, WRK_MODE=mode, **delay)
             argv, kw = ([helper, 'x'], {}) if how == 'argv' else (['not-the-program', 'x'], {'executable': helper})
-            timed = False
-            try:
-                r = proc_group.run_group(argv, 2, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
-                if r.returncode != 0:
-                    bad.append('%s: rc %d' % (name, r.returncode))
-            except subprocess.TimeoutExpired:
-                timed = True
+            # exit: 120 s only catches a hang. sleep: the stand-in sleeps 600 s, so the limit
+            # always ends it; a run whose stand-in wrote no child pid inside the limit tested
+            # nothing and reruns with the limit doubled; the checks below apply to the last run
+            for limit in ((120,) if mode == 'exit' else (2, 4, 8, 16, 32)):
+                reset()
+                timed = False
+                try:
+                    r = proc_group.run_group(argv, limit, capture_output=True, stdin=subprocess.DEVNULL, env=env, **kw)
+                    if r.returncode != 0:
+                        bad.append('%s: rc %d' % (name, r.returncode))
+                except subprocess.TimeoutExpired:
+                    timed = True
+                if not (timed and mode == 'sleep' and not read(pids).split() and limit < 32):
+                    break
+                reruns += 1
             if timed != (mode == 'sleep'):
                 bad.append('%s: timed out: %s' % (name, timed))
             children(name)
@@ -19962,16 +20146,17 @@ if bad:
     print('FAIL: ' + '; '.join(bad))
 elif part == 'starts':
     print('PASS (the child dies after a normal exit and after a timeout, by argv and by executable=; -k then -w for '
-          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once)')
+          'the prefix after a timeout; check_options.py through the stand-in leaves nothing and stops once; '
+          'sleep-leg reruns: %d)' % reruns)
 else:
     print('PASS (stop_wine: -k then -w for the prefix, nothing for another runner or without WINEPREFIX; the three '
           'runners use run_group and leave no helpers/__pycache__)')
 WRKEOF
 )
-wrk_row() {   # ROW PART: the script above, one of its two parts
+wrk_row() {   # ROW PART [delay=<s>]: the script above, one of its two parts (delay: #597 demo only)
     local d o
     d=$(mktemp -d "$SUITE_TMP/wrk.XXXXXX")
-    o=$(python3 -B - "$DIR" "$d" "$2" <<< "$WRK_PY" 2>&1)
+    o=$(python3 -B - "$DIR" "$d" "$2" ${3:+"$3"} <<< "$WRK_PY" 2>&1)
     rm -rf "$d"
     case "$o" in
         PASS*) PASS=$((PASS + 1)); echo "  $1: $o" ;;
@@ -21736,12 +21921,39 @@ pe_rva_off() {   # <file> <rva> -> file offset
     local s; s=$(pe_section "$1" "$2"); [ -z "$s" ] && return 1
     set -- $s "$2"; echo $(( $3 + $4 - $1 ))
 }
+# #596: pe_section re-reads the table per lookup (8 tools per section), so walking N thunks cost ~17*N tools. The
+# walkers load it once instead: pe_secs_load fills the CALLER's `local PS_N; local -a PS_VA PS_SZ PS_RP` (dynamic
+# scope) with one od, under pe_section's #548 bounds (else PS_N=0: every lookup fails); per section, in table order,
+# va, size = max(virtual, raw), rawptr. pe_secs_off maps an RVA as pe_rva_off does (first section holding it wins).
+pe_secs_load() {   # <file>
+    local f="$1" lf nsec osz sh i v
+    PS_N=0; PS_VA=(); PS_SZ=(); PS_RP=()
+    lf=$(pe_lfanew "$f"); nsec=$(pe_u "$f" $((lf + 6)) 2); osz=$(pe_u "$f" $((lf + 20)) 2)
+    sh=$((lf + 24 + osz))
+    [ "${nsec:-0}" -le 96 ] && [ $((sh + 40 * ${nsec:-0})) -le "$(pe_fsize "$f")" ] && [ "${nsec:-0}" -gt 0 ] || return 0
+    v=($(od -An -v -tu4 -j "$sh" -N $((40 * nsec)) "$f"))
+    [ ${#v[@]} -eq $((10 * nsec)) ] || return 0
+    for ((i = 0; i < nsec; i++)); do
+        PS_VA[i]=${v[i * 10 + 3]}; PS_RP[i]=${v[i * 10 + 5]}; PS_SZ[i]=${v[i * 10 + 2]}
+        [ "${v[i * 10 + 4]}" -gt "${PS_SZ[i]}" ] && PS_SZ[i]=${v[i * 10 + 4]}
+    done
+    PS_N=$nsec
+}
+pe_secs_off() {   # <rva> -> file offset from pe_secs_load's table, or nothing and status 1 (no section holds it)
+    local i
+    case "$1" in '' | *[!0-9]*) return 1 ;; esac
+    for ((i = 0; i < PS_N; i++)); do
+        if [ "$1" -ge "${PS_VA[i]}" ] && [ "$1" -lt $((PS_VA[i] + PS_SZ[i])) ]; then echo $((PS_RP[i] + $1 - PS_VA[i])); return 0; fi
+    done
+    return 1
+}
 pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
     # #548: the descriptor list must end (a null descriptor) inside the file, else <bad-eof>; a krc image imports
     # from at most 3 DLLs and has 57 IAT slots in all (format_pe.kr), so more than 16 descriptors or 64 thunks in
     # one (mi_names' ILT walk stops at 64 too) is <bad-cap>. Single-word tokens keep pe_calls' 5-field lines; <unbound> is never printed for either.
-    local f="$1" d k oft ft j e o size
-    size=$(pe_fsize "$f")
+    # #596: a thunk (FirstThunk) or ILT (OriginalFirstThunk) entry that no section holds is <bad>, as a name RVA is.
+    local f="$1" d k oft ft j e o t size PS_N; local -a PS_VA PS_SZ PS_RP
+    size=$(pe_fsize "$f"); pe_secs_load "$f"
     for ((k = 0; ; k++)); do
         [ $k -lt 16 ] || { echo "<bad-cap>"; return; }
         d=$(($2 + k * 20))
@@ -21750,11 +21962,13 @@ pe_slot_name() {   # <file> <idt_file_off> <target_rva> -> the name bound there
         [ "$oft" = "0" ] && [ "$ft" = "0" ] && break
         for ((j = 0; ; j++)); do
             [ $j -lt 64 ] || { echo "<bad-cap>"; return; }
-            e=$(pe_u "$f" "$(pe_rva_off "$f" $((ft + j * 8)))" 8)
+            t=$(pe_secs_off $((ft + j * 8))) || { echo "<bad>"; return; }
+            e=$(pe_u "$f" "$t" 8)
             { [ -z "$e" ] || [ "$e" = "0" ]; } && break
             [ $((ft + j * 8)) = "$3" ] || continue
-            e=$(pe_u "$f" "$(pe_rva_off "$f" $((oft + j * 8)))" 8)
-            o=$(pe_rva_off "$f" "$e") || { echo "<bad>"; return; }
+            t=$(pe_secs_off $((oft + j * 8))) || { echo "<bad>"; return; }
+            e=$(pe_u "$f" "$t" 8)
+            o=$(pe_secs_off "$e") || { echo "<bad>"; return; }
             dd if="$f" bs=1 skip=$((o + 2)) count=48 2>/dev/null | tr '\0' '\n' | sed -n 1p
             return
         done
@@ -22486,15 +22700,16 @@ rm -rf "$WSR_DIR"
 MI_DIR=$SUITE_TMP/krc_mi_$$; rm -rf "$MI_DIR"; mkdir -p "$MI_DIR"
 mi_dlls() {   # <pe> -> the import descriptors' DLL names, in order, space-separated
     # #548: <bad-eof> when the list runs to EOF without its null descriptor, <bad-cap> past 16 (as pe_slot_name)
-    local f="$1" idt d nm o out="" size
-    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
+    local f="$1" idt d nm o out="" size PS_N; local -a PS_VA PS_SZ PS_RP
+    pe_secs_load "$f"
+    idt=$(pe_secs_off "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || { echo "noimports"; return; }
     size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
         [ $(((d - idt) / 20)) -lt 16 ] || { echo "<bad-cap>"; return; }
         [ $((d + 20)) -le "$size" ] || { echo "<bad-eof>"; return; }
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
-        o=$(pe_rva_off "$f" "$nm") || { echo "<bad>"; return; }
+        o=$(pe_secs_off "$nm") || { echo "<bad>"; return; }
         out="$out $(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
     done
     echo "${out# }"
@@ -22564,22 +22779,25 @@ done
 # std/win32_threads.kr, which std/win32.kr imports. tests/fixtures/w32_affinity.kr calls all six. mi_names lists one DLL's imported names (the ILT entries
 # of its descriptor, hint/name read back by NAME -- never a slot number).
 mi_names() {   # <pe> <dll> -> that descriptor's import names, space-separated
-    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors
-    local f="$1" want="$2" idt d nm o oft k e out="" size
-    idt=$(pe_rva_off "$f" "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
+    # #548: no output and status 2 when the list runs to EOF without its null descriptor, 3 past 16 descriptors;
+    # #596: 4 when the matching descriptor's OriginalFirstThunk lies in no section
+    local f="$1" want="$2" idt d nm o oft k e t out="" size PS_N; local -a PS_VA PS_SZ PS_RP
+    pe_secs_load "$f"
+    idt=$(pe_secs_off "$(pe_u "$f" $(( $(pe_lfanew "$f") + 144 )) 4)") || return
     size=$(pe_fsize "$f")
     for ((d = idt; ; d += 20)); do
         [ $(((d - idt) / 20)) -lt 16 ] || return 3
         [ $((d + 20)) -le "$size" ] || return 2
         nm=$(pe_u "$f" $((d + 12)) 4)
         { [ "$nm" = 0 ] && [ "$(pe_u "$f" $((d + 16)) 4)" = 0 ]; } && break
-        o=$(pe_rva_off "$f" "$nm") || return
+        o=$(pe_secs_off "$nm") || return
         [ "$(dd if="$f" bs=1 skip="$o" count=32 2>/dev/null | tr '\0' '\n' | sed -n 1p)" = "$want" ] || continue
         oft=$(pe_u "$f" "$d" 4)
+        t=$(pe_secs_off "$oft") || return 4
         for ((k = 0; k < 64; k++)); do
-            e=$(pe_u "$f" $(( $(pe_rva_off "$f" "$oft") + k * 8 )) 4)
+            e=$(pe_u "$f" $((t + k * 8)) 4)
             [ "$e" = 0 ] && break
-            o=$(pe_rva_off "$f" $((e + 2))) || return
+            o=$(pe_secs_off $((e + 2))) || return
             out="$out $(dd if="$f" bs=1 skip="$o" count=40 2>/dev/null | tr '\0' '\n' | sed -n 1p)"
         done
     done
@@ -23180,7 +23398,15 @@ bp_desc() { local i; for ((i = 0; i < $1; i++)); do bp_le 4 $((0x1000)); bp_z 8;
 { bp_pe 1 256; bp_desc 12; printf 'AAAAAAAAAAAAAAAA'; } > "$BP_D/pe_unterm12"                  # 12: EOF comes before the cap
 { bp_pe 1 4096; bp_le 4 $((0x1100)); bp_z 8; bp_le 4 $((0x1080)); bp_le 4 $((0x1100)); bp_z 236
   for ((BP_I = 0; BP_I < 80; BP_I++)); do bp_le 8 $((0x2000)); done; bp_z 3200; } > "$BP_D/pe_thunks"    # one DLL, 80 thunks (cap 64), then the null descriptor
-bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads, so do not shrink 60 s back toward 15-20 s
+bp_imp1() {   # OFT FT -> one DLL "AAAA" (Name 0x1100) with OFT / FT as given and the null descriptor; at 0x1080 one thunk
+    # (hint/name 0x1200 = "Fn") then a null one. 0x9000 lies outside every section (#596)
+    bp_pe 1 4096; bp_le 4 "$1"; bp_z 8; bp_le 4 $((0x1100)); bp_le 4 "$2"; bp_z 108
+    bp_le 8 $((0x1200)); bp_z 120; printf 'AAAA'; bp_z 252; bp_z 2; printf 'Fn'; bp_z 3580
+}
+bp_imp1 $((0x1080)) $((0x1080)) > "$BP_D/pe_imp_ok"      # both thunk arrays inside .idata
+bp_imp1 $((0x1080)) $((0x9000)) > "$BP_D/pe_ft_out"      # FirstThunk outside every section
+bp_imp1 $((0x9000)) $((0x1080)) > "$BP_D/pe_oft_out"     # OriginalFirstThunk outside every section
+bp_run() {   # SECS FN ARGS... -> "rc|stdout|stderr lines". #591: SECS only catches a hang (rc 124). The shell helpers fork od/dd per field; the worst case, pe_slot_name pe_thunks (64 thunks), took ~17 s at load 65 on 24 threads before #596 (1093 tools) and 1.2 s at load 48 after it (141 tools; 8.4 s before at that load). 60 s only catches a hang: do not shrink it
     # #616: `trap "" PIPE` runs the helpers with SIGPIPE ignored, as the GitHub runner starts the whole suite. There a
     # writer whose reader has exited prints "tr: write error: Broken pipe" instead of dying, so one early-exiting reader
     # (`dd bs=1 | tr | head -1` was one) adds a stderr line at random and these rows fail. Under CI the trap changes
@@ -23199,7 +23425,7 @@ bp_err() {   # -> "; stderr '<first 3 lines>'" of the LAST bp_run (BP_D/err is s
     x=$(head -n 3 "$BP_D/err"); x=${x//$'\n'/ / }; printf "; stderr '%s'" "${x:0:200}"
 }
 # Every function bp_run exports (they all run under the stderr-counting rows below); bp_helpers_no_early_exit_reader reads the same list
-BP_FNS="mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_slot_name mi_dlls mi_names s1_layout_py bp_sigign_probe"
+BP_FNS="mo_u mo_hdr macho_imports mo_text pe_u pe_fsize pe_lfanew pe_section pe_rva_off pe_secs_load pe_secs_off pe_slot_name mi_dlls mi_names s1_layout_py bp_sigign_probe"
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_F in mo_zero mo_trunc mo_bigns mo_seg16 mo_fx_eof mo_fx_imp mo_fx_sym mo_fx_name elf empty; do
     BP_G=$(bp_run 60 macho_imports "$BP_D/$BP_F"); [ "$BP_G" = "0|malformed|0" ] || BP_WHY="$BP_WHY [macho_imports $BP_F: '$BP_G', want '0|malformed|0'$(bp_err)]"
@@ -23210,14 +23436,50 @@ else FAIL=$((FAIL + 1)); echo "  macho_helpers_bounded_on_malformed: FAIL (rc|ou
 TOTAL=$((TOTAL + 1)); BP_WHY=""
 for BP_C in "pe_section pe_nsec 999999|0||0" "pe_slot_name pe_unterm 512 1|0|<bad-cap>|0" "mi_dlls pe_unterm|0|<bad-cap>|0" \
             "mi_names pe_unterm AAAA|3||0" "pe_slot_name pe_unterm12 512 1|0|<bad-eof>|0" "mi_dlls pe_unterm12|0|<bad-eof>|0" \
-            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0"; do
+            "mi_names pe_unterm12 AAAA|2||0" "pe_slot_name pe_thunks 512 1|0|<bad-cap>|0" \
+            "pe_slot_name pe_imp_ok 512 4224|0|Fn|0" "mi_names pe_imp_ok AAAA|0|Fn|0" "mi_dlls pe_imp_ok|0|AAAA|0" \
+            "pe_slot_name pe_ft_out 512 36864|0|<bad>|0" "pe_slot_name pe_oft_out 512 4224|0|<bad>|0" "mi_names pe_oft_out AAAA|4||0"; do
     set -- ${BP_C%%|*}; BP_FN=$1; BP_IMG=$2; shift 2
     BP_G=$(bp_run 60 $BP_FN "$BP_D/$BP_IMG" "$@"); [ "$BP_G" = "${BP_C#*|}" ] || BP_WHY="$BP_WHY [${BP_C%%|*}: '$BP_G', want '${BP_C#*|}'$(bp_err)]"
 done
 # #616: the helpers above ran with SIGPIPE ignored (read from a child's /proc/self/status, not from any tool's message)
 BP_G=$(bp_run 60 bp_sigign_probe); [ "$BP_G" = "0|1|0" ] || BP_WHY="$BP_WHY [bp_sigign_probe: '$BP_G', want '0|1|0' (SIGPIPE ignored under bp_run)$(bp_err)]"
-if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64; SIGPIPE ignored)"
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_bounded_on_malformed: PASS (sections cap, descriptor EOF / cap, thunk cap 64; thunk / ILT outside every section; SIGPIPE ignored)"
 else FAIL=$((FAIL + 1)); echo "  pe_helpers_bounded_on_malformed: FAIL (rc|out|stderr lines; 124 = hung:$BP_WHY)"; fi
+# #596: the PE helpers' cost follows the entries they walk, not entries x section-table reads: pe_secs_load reads the
+# table once and pe_secs_off maps RVAs from it. A PATH shim counts every od/dd/tr/wc/sed/awk/head a helper starts:
+# pe_slot_name on pe_thunks (64 thunks walked, 2 tools each: pe_u) <= 3*64+30; on a real krc PE (w32_affinity.kr,
+# x86_64), mi_names kernel32.dll and mi_dlls (5 tools per name / DLL: pe_u, then dd | tr | sed for the string)
+# <= 6 per entry + 30. Outputs: as the bp_ list above and the mi_* rows pin.
+TOTAL=$((TOTAL + 1)); BP_WHY=""; BP_SH=$BP_D/shim; mkdir -p "$BP_SH"
+for BP_T in od dd tr wc sed awk head; do
+    BP_P=$(command -v "$BP_T") || { BP_WHY="$BP_WHY [no $BP_T on PATH]"; continue; }
+    printf '#!/bin/sh\necho %s >> "$BP_CNT"\nexec %s "$@"\n' "$BP_T" "$BP_P" > "$BP_SH/$BP_T"; chmod +x "$BP_SH/$BP_T"
+done
+bp_count() {   # FN ARGS... -> "rc|stdout|stderr lines|tools started": bp_run's form, the counting shim first on PATH
+    local o; : > "$BP_D/cnt"
+    o=$( export -f $BP_FNS 2> /dev/null; export BP_CNT="$BP_D/cnt" PATH="$BP_SH:$PATH"
+         timeout -k 2 60 bash -c 'trap "" PIPE; "$0" "$@"' "$@" 2> "$BP_D/err" )
+    echo "$?|$o|$(wc -l < "$BP_D/err" | tr -d ' ')|$(wc -l < "$BP_D/cnt" | tr -d ' ')"
+}
+BP_G=$(bp_count pe_slot_name "$BP_D/pe_thunks" 512 1); BP_X=${BP_G##*|}; BP_M="pe_slot_name pe_thunks $BP_X"
+{ [ "${BP_G%|*}" = "0|<bad-cap>|0" ] && [ "$BP_X" -le 222 ]; } || BP_WHY="$BP_WHY [pe_slot_name pe_thunks: $BP_X execs (bound 222), '${BP_G%|*}' want '0|<bad-cap>|0'$(bp_err)]"
+if ! krc_raw --arch=x86_64 --target=windows --emit=pe "$DIR/fixtures/w32_affinity.kr" -o "$BP_D/w.exe" > "$BP_D/b.err" 2>&1 || [ ! -s "$BP_D/w.exe" ]; then
+    BP_WHY="$BP_WHY [build w32_affinity.kr: $(grep -m1 error "$BP_D/b.err" | cut -c1-120)]"
+else
+    for BP_C in "mi_names kernel32.dll" "mi_dlls"; do
+        set -- $BP_C; BP_G=$(bp_count "$1" "$BP_D/w.exe" "${@:2}"); BP_X=${BP_G##*|}; BP_O=${BP_G#*|}; BP_O=${BP_O%|*|*}
+        BP_E=$(set -- $BP_O; echo $#); BP_M="$BP_M, ${BP_C%% *} $BP_X for $BP_E"
+        { [ "${BP_G%%|*}" = 0 ] && [ "${BP_G%|*}" = "0|$BP_O|0" ] && [ "$BP_E" -gt 0 ] && [ "$BP_X" -le $((6 * BP_E + 30)) ]; } \
+            || BP_WHY="$BP_WHY [${BP_C%% *} w32_affinity: $BP_X execs for $BP_E entries (bound $((6 * BP_E + 30))), '${BP_G%|*}'$(bp_err)]"
+        case "${BP_C%% *}" in
+            mi_names) for BP_T in GetCurrentThread GetActiveProcessorCount ExitProcess; do case " $BP_O " in *" $BP_T "*) ;; *) BP_WHY="$BP_WHY [mi_names w32_affinity: no $BP_T in '$BP_O']" ;; esac; done ;;
+            mi_dlls) [ "${BP_O%% *}" = kernel32.dll ] || BP_WHY="$BP_WHY [mi_dlls w32_affinity: '$BP_O', want kernel32.dll first]" ;;
+        esac
+    done
+fi
+if [ -z "$BP_WHY" ]; then PASS=$((PASS + 1)); echo "  pe_helpers_exec_bound: PASS (tools started: $BP_M)"
+else FAIL=$((FAIL + 1)); echo "  pe_helpers_exec_bound: FAIL ($BP_WHY)"; fi
 # #616: no function bp_run exports may end a pipe in a reader that exits before EOF: head in any form, grep with
 # -q/-m/-l/-L anywhere in its options, sed with a q command, awk ... exit, dd count=, read -- also behind any number of
 # { or ( and behind VAR=, command, env, exec, nice, stdbuf, timeout. With SIGPIPE ignored the writer then prints an
@@ -24116,6 +24378,47 @@ for csh_n in $(grep -n '^fn ' "$DIR/../src/ir.kr" | cut -d: -f1); do
 done
 csh_lang="$CSH_D/docs/LANGUAGE.md"; csh_eff="$CSH_D/docs/EFFECT_SYSTEM.md"; csh_rt="$CSH_D/tests/run_tests.sh"
 csh_plant() { printf "$2" "${@:3}" >> "$1"; wc -l < "$1"; }   # FILE FORMAT ARGS -> the planted line's number
+
+# ir_citations_script_args (#626): the generator's own arguments. It used to
+# test only `"--check" in sys.argv`, so ANY other argument -- a typo such as
+# --chekc, a stray word, a prefix such as --w, or --check together with
+# --write -- fell through to "rewrite the manifest". Before each such leg the
+# copy gets a stale manifest (the current one minus its last entry), so a
+# rewrite changes its bytes: each must exit 2 and leave the bytes alone.
+# --help exits 0 with its usage on stdout, also writing nothing. A bare run and
+# --write rewrite the stale manifest back to the full one, exit 0.
+TOTAL=$((TOTAL + 1)); CSH_WHY=""
+csh_reset
+csh_man="$CSH_D/tests/$(basename "$CITE_MANIFEST")"
+csh_full=$(md5sum < "$CITE_MANIFEST")
+csh_stale() { cp "$CITE_MANIFEST" "$csh_man" && sed -i '$d' "$csh_man" && md5sum < "$csh_man"; }
+for csh_a in --chekc x --w "--check --write" --help; do
+    csh_before=$(csh_stale)
+    [ "$csh_before" != "$csh_full" ] || CSH_WHY="$CSH_WHY [$csh_a: the planted manifest is not stale]"
+    # shellcheck disable=SC2086 # word-split on purpose: "--check --write" is two arguments
+    python3 "$CSH_D/scripts/gen-ir-reference-citations.py" $csh_a > "$CSH_D/args.out" 2> "$CSH_D/args.err"
+    csh_rc=$?; csh_want=2; [ "$csh_a" = --help ] && csh_want=0
+    [ "$csh_rc" = "$csh_want" ] || CSH_WHY="$CSH_WHY [$csh_a: rc $csh_rc, want $csh_want: $(cat "$CSH_D/args.out" "$CSH_D/args.err" | head -1)]"
+    [ "$(md5sum < "$csh_man")" = "$csh_before" ] || CSH_WHY="$CSH_WHY [$csh_a: md5 changed (the manifest was rewritten)]"
+    if [ "$csh_a" = --help ]; then
+        grep -q '^usage:' "$CSH_D/args.out" || CSH_WHY="$CSH_WHY [--help: no 'usage:' on stdout]"
+    else
+        grep -q 'usage:' "$CSH_D/args.err" || CSH_WHY="$CSH_WHY [$csh_a: no 'usage:' on stderr]"
+    fi
+done
+for csh_a in "" --write; do
+    csh_stale > /dev/null
+    # shellcheck disable=SC2086 # the bare leg passes no argument at all
+    python3 "$CSH_D/scripts/gen-ir-reference-citations.py" $csh_a > "$CSH_D/args.out" 2>&1
+    csh_rc=$?
+    [ "$csh_rc" = 0 ] || CSH_WHY="$CSH_WHY [${csh_a:-bare}: rc $csh_rc, want 0: $(head -1 "$CSH_D/args.out")]"
+    [ "$(md5sum < "$csh_man")" = "$csh_full" ] || CSH_WHY="$CSH_WHY [${csh_a:-bare}: the stale manifest was not restored to the full one]"
+done
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_citations_script_args: PASS (--chekc, x, --w and --check --write exit 2 with usage and leave a stale manifest untouched; --help exits 0; bare and --write restore the full manifest)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_citations_script_args$CSH_WHY"
+fi
 
 # ir_reference_citations_md_src_cite: (i) a LANGUAGE.md citation of a src/
 # line is recorded, and editing that line fails --check; (ii) a backwards
@@ -35015,8 +35318,9 @@ done
 # no stack setup, a hardcoded load address"; sub-project B2 closed all three —
 # --emit=image takes --load-addr= and --stack-top= emits an entry stub — and
 # the boot gate further down this file DOES run heap_bump under QEMU. But L3
-# reads a HALT, discriminated by a parked PC over QMP; a halted guest cannot
-# print the request that was refused, which is what these cases assert.) So
+# reads a HALT, discriminated by a parked PC over QMP, and the one line its
+# reporter prints (#634); these cases assert the refused request for many
+# shapes, which a boot per case would make slow.) So
 # the allocator's overrun paths would otherwise ship reviewed but never once
 # executed -- and a reviewed-not-executed bound is exactly what was wrong with
 # the first version of this allocator. It rounded the request up BEFORE
@@ -37494,6 +37798,15 @@ fi
 # from those packages: a good one and one per refusal, each read-only and with a gpg / curl on PATH that
 # record a call and fail. No row signs, downloads or writes outside SUITE_TMP.
 # One function, so its working names stay local and no suite global is clobbered; the counters are global.
+# pkr_k_why RAW PATH (#613): RAW is the value of KRC_RAW, PATH the binary the rows will use. Nothing for a
+# readable ELF; otherwise the one line saying which variable is wrong and how (row pkg_rows_krc_raw_message).
+pkr_k_why() {
+    local who
+    if [ -n "$1" ]; then who="KRC_RAW ($2)"; else who="KRC_RAW is unset and \$KRC ($2)"; fi
+    if [ ! -f "$2" ] || [ ! -r "$2" ]; then echo "$who does not exist or cannot be read"; return 1; fi
+    if [ "$(head -c 4 -- "$2" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then echo "$who is not an ELF"; return 1; fi
+    return 0
+}
 pkr_rows() {
 local a b d f k l n o p r t u v w x kv k0 k1 leg called fprs got hit hx krsh labels left m0 m1 out rb rc refs s0 s1 si st want W pkr_bad pkr_nstd
 PKR="$SUITE_TMP/pkgrows"; mkdir -p "$PKR"
@@ -37508,7 +37821,7 @@ case "$(uname -m)" in
 esac
 # the compiler binary itself: under `make test` $KRC is the build/krc-test wrapper script, not an ELF
 PKR_K="${KRC_RAW:-$KRC}"
-PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+PKR_VER=""
 # PATH shims: gpg / gpgv / curl that record the call and fail (check-only must need none of them)
 mkdir -p "$PKR/shim"
 for t in gpg gpgv curl; do printf '#!/bin/sh\ntouch "%s/called.%s"\nexit 1\n' "$PKR" "$t" > "$PKR/shim/$t"; chmod +x "$PKR/shim/$t"; done
@@ -37519,17 +37832,19 @@ pkr_stub() {   # <e_machine as a printf octal escape> <tag>: a 64-byte ELF64 hea
 PKR_D="$PKR/dist"; PKR_BRC=1; PKR_BCALLED=""
 if [ -z "$PKR_WHY" ]; then
     mkdir -p "$PKR_D" "$PKR/out"
-    cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
-    { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
-    pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
-    chmod +x "$PKR_D"/*
-    if [ "$(head -c 4 "$PKR_K" 2> /dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
-        # never a fallback to some build/ compiler: the rows fail, saying why
-        echo "no bare compiler binary: KRC_RAW is unset and \$KRC ($PKR_K) is not an ELF" > "$PKR/build.err"
+    # Checked before the binary is run or copied (#613). Never a fallback to some build/ compiler: on a
+    # complaint nothing runs, PKR_BRC stays 1 and every row fails with this line.
+    pkr_k_why "${KRC_RAW-}" "$PKR_K" > "$PKR/build.err"
+    if [ -s "$PKR/build.err" ]; then
         : > "$PKR/build.out"
     else
-    (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
-    PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
+        PKR_VER=$("$PKR_K" --version 2> /dev/null | awk 'NR == 1 {print $2}')
+        cp "$PKR_K" "$PKR_D/krc-linux-$PKR_HX"
+        { cat "$PKR_K"; printf 'kr-bin stand-in'; } > "$PKR_D/kr-linux-$PKR_HX"
+        pkr_stub "$PKR_OM" krc > "$PKR_D/krc-linux-$PKR_OX"; pkr_stub "$PKR_OM" kr-bin > "$PKR_D/kr-linux-$PKR_OX"
+        chmod +x "$PKR_D"/*
+        (cd "$PKR/out" && PATH="$PKR/shim:$PATH" timeout -k 5 180 bash "$PKR_DEB" --local "$PKR_D" "$PKR_VER") > "$PKR/build.out" 2> "$PKR/build.err"
+        PKR_BRC=$?; PKR_BCALLED=$(pkr_called)
     fi
 fi
 PKR_L_amd64="$PKR/out/kernrift_${PKR_VER}_amd64_local.deb"; PKR_L_arm64="$PKR/out/kernrift_${PKR_VER}_arm64_local.deb"
@@ -37538,7 +37853,8 @@ TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_control_provides "$PKR_WHY"
 else
     pkr_bad=""
-    [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"
+    if [ ! -f "$PKR_D/krc-linux-$PKR_HX" ]; then pkr_bad="build-deb.sh --local not run: $(head -1 "$PKR/build.err")"
+    else [ "$PKR_BRC" = 0 ] || pkr_bad="build-deb.sh --local exited $PKR_BRC: $(head -2 "$PKR/build.err" | tr '\n' ' ')"; fi
     [ -n "$pkr_bad" ] || [ -z "$PKR_BCALLED" ] || pkr_bad="build-deb.sh --local called: $PKR_BCALLED(a local build downloads nothing)"
     for a in amd64 arm64; do
         [ -n "$pkr_bad" ] && break
@@ -37557,7 +37873,9 @@ TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_layout_kr_wrapper "$PKR_WHY"
 else
     pkr_bad=""; pkr_nstd=$(ls "$PKR_ROOT"/std/*.kr | wc -l)
+    [ -f "$PKR_D/krc-linux-$PKR_HX" ] || pkr_bad="build-deb.sh --local not run: $(head -1 "$PKR/build.err")"
     for p in amd64:x86_64 arm64:arm64; do
+        [ -z "$pkr_bad" ] || break
         a=${p%%:*}; x="$PKR/x_$a"; f="$PKR/out/kernrift_${PKR_VER}_${a}_local.deb"
         rm -rf "$x"; dpkg-deb -x "$f" "$x" 2> /dev/null || { pkr_bad="$a: cannot extract $(basename "$f")"; break; }
         cmp -s "$x/usr/bin/kr" "$PKR_ROOT/packaging/kr.sh" || { pkr_bad="$a: usr/bin/kr is not packaging/kr.sh"; break; }
@@ -37581,6 +37899,9 @@ fi
 
 TOTAL=$((TOTAL + 1))
 if [ -n "$PKR_WHY" ]; then skip_row deb_arch_check_refuses "$PKR_WHY"
+elif [ ! -f "$PKR_D/krc-linux-x86_64" ]; then
+    # pkr_k_why refused the compiler (#613), so there is no stub dist/ to doctor
+    FAIL=$((FAIL + 1)); echo "FAIL: deb_arch_check_refuses (no stub dist/: $(head -1 "$PKR/build.err"))"
 else
     # an x86-64 binary (e_machine 62) in the arm64 slot: refused, and no package of either arch written
     mkdir -p "$PKR/dist2" "$PKR/out2"; cp "$PKR_D"/* "$PKR/dist2/"
@@ -37626,8 +37947,9 @@ if [ -z "$PKR_FWHY" ]; then
     mkdir -p "$PKR_G/debs"
     { pkr_reldeb "$PKR_L_amd64" "$PKR_G/debs/kernrift_${PKR_VER}_amd64.deb" \
       && pkr_reldeb "$PKR_L_arm64" "$PKR_G/debs/kernrift_${PKR_VER}_arm64.deb" && pkr_index "$PKR_G"; } \
-        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages"
-    (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
+        2> /dev/null || PKR_FWHY="FIXTURE: could not build the good fixture repo from the --local packages$( [ "$PKR_BRC" = 0 ] || printf ' (%s)' "$(head -1 "$PKR/build.err")")"
+    # no stub dist/ when pkr_k_why refused the compiler (#613): nothing to sum, and every row fails on PKR_FWHY
+    [ -n "$PKR_FWHY" ] || (cd "$PKR_D" && sha256sum krc-linux-x86_64 kr-linux-x86_64 krc-linux-arm64 kr-linux-arm64) > "$PKR/SUMS"
 fi
 pkr_fixture() {   # <name>: a copy of the good repo
     rm -rf "$PKR/repo_$1"; cp -a "$PKR_G" "$PKR/repo_$1"
@@ -37964,6 +38286,43 @@ else
 fi
 chmod -R u+w "$PKR" 2> /dev/null
 }
+# pkg_rows_krc_raw_message (#613): the packaging rows run the bare compiler
+# binary, PKR_K = ${KRC_RAW:-$KRC}. When it was not an ELF they all said
+# "KRC_RAW is unset" even with KRC_RAW set (to a script, say), and a missing
+# one was run and copied first, so cp and exec errors reached the log. The
+# helper pkr_k_why RAW PATH prints nothing for a readable ELF and otherwise the
+# one line saying which variable is wrong and how; pkr_rows writes that line,
+# and only that line, into build.err, before it runs or copies anything.
+TOTAL=$((TOTAL + 1)); PKM_WHY=""
+PKM="$SUITE_TMP/pkr_k_why"; mkdir -p "$PKM"
+printf '#!/bin/sh\necho krc 0.0.0\n' > "$PKM/script"; chmod +x "$PKM/script"
+{ printf '\177ELF\002\001\001'; head -c 57 /dev/zero; } > "$PKM/elf"
+if ! declare -F pkr_k_why > /dev/null; then
+    PKM_WHY="$PKM_WHY [pkr_k_why is not defined]"
+else
+    for pkm_c in "|$PKM/script|KRC_RAW is unset and \$KRC ($PKM/script) is not an ELF" \
+                 "|$PKM/missing|KRC_RAW is unset and \$KRC ($PKM/missing) does not exist or cannot be read" \
+                 "$PKM/script|$PKM/script|KRC_RAW ($PKM/script) is not an ELF" \
+                 "$PKM/missing|$PKM/missing|KRC_RAW ($PKM/missing) does not exist or cannot be read" \
+                 "$PKM/elf|$PKM/elf|"; do
+        pkm_raw=${pkm_c%%|*}; pkm_rest=${pkm_c#*|}; pkm_path=${pkm_rest%%|*}; pkm_want=${pkm_rest#*|}
+        pkm_got=$(pkr_k_why "$pkm_raw" "$pkm_path")
+        [ "$pkm_got" = "$pkm_want" ] || PKM_WHY="$PKM_WHY [pkr_k_why '$pkm_raw' '$pkm_path' said '$pkm_got', want '$pkm_want']"
+    done
+fi
+# Static: in pkr_rows exactly one command writes stdout into build.err, and it
+# is the pkr_k_why call (stderr redirects such as the build's own are not it).
+pkm_sel=$(declare -f pkr_rows | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ *;$//' \
+    | grep -E '(^|[^0-9&])>>? ?"\$PKR/build\.err"')
+pkm_want='pkr_k_why "${KRC_RAW-}" "$PKR_K" > "$PKR/build.err"'
+[ "$(printf '%s\n' "$pkm_sel" | grep -c .)" = 1 ] && [ "$pkm_sel" = "$pkm_want" ] \
+    || PKM_WHY="$PKM_WHY [pkr_rows writes stdout into build.err from: $(printf '%s' "$pkm_sel" | tr '\n' '|'); want only: $pkm_want]"
+rm -rf "$PKM"
+if [ -z "$PKM_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  pkg_rows_krc_raw_message: PASS (pkr_k_why names KRC_RAW or \$KRC when it cannot be read or is not an ELF, and says nothing for an ELF; it is the only stdout writer of build.err in pkr_rows)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: pkg_rows_krc_raw_message$PKM_WHY"
+fi
 pkr_rows
 
 # The built runner binary, when present, must agree too. Built by `make kr-runner`.
@@ -45281,7 +45640,7 @@ peu_missing() { local t m=""; for t in "$@"; do command -v "$t" > /dev/null 2>&1
 # (why is not known -- never reproduced outside a full run), and every later
 # run in that prefix fails the same way. So the ONE retry of exactly "53 with
 # empty stdout" first stops that prefix's wineserver and rebuilds the prefix.
-# No program these rows launch exits 53 (their own codes are 1..35, Wine's
+# No program these rows launch exits 53 (their own codes are 1..35 and pool_cycles.kr's 51 and 52, Wine's
 # launch failures are 1), so the retry cannot hide a regression; it sets
 # T10_RETRY53=1 and the PASS text says so (t10_note). The stderr of the failed
 # attempt is kept in <err>.53 and shown in that note.
@@ -46648,7 +47007,7 @@ fi
 peu_tracked_corpus() {
     PEU_TRK=0; PEU_CWHY=""
     if ! command -v git > /dev/null 2>&1; then PEU_CWHY="no git on PATH"; return 1; fi
-    if [ "$(git -C "$1" rev-parse --is-inside-work-tree 2> /dev/null)" != "true" ]; then PEU_CWHY="$1 is not inside a git work tree"; return 1; fi
+    PEU_CWHY=$(kr_git_tree_why "$1") || return 1
     PEU_TRK=$(git -C "$1" ls-files -- 'tests/fixtures/*.kr' 'tests/fixtures/win_abi_frames/*.kr' 'examples/*.kr' 'tests/smoke/*.kr' 2> /dev/null \
         | grep -cE '^(tests/fixtures|tests/fixtures/win_abi_frames|examples|tests/smoke)/[^/]+\.kr$')
     [ "$PEU_TRK" -gt 0 ] 2> /dev/null && return 0
@@ -46664,7 +47023,7 @@ mkdir -p "$PEU_SG/plain/tests/fixtures" "$PEU_SG/repo/tests/fixtures"
 printf 'fn main() { exit(0) }\n' > "$PEU_SG/plain/tests/fixtures/a.kr"; cp "$PEU_SG/plain/tests/fixtures/a.kr" "$PEU_SG/repo/tests/fixtures/a.kr"
 export GIT_CEILING_DIRECTORIES="$PEU_SG"
 peu_tracked_corpus "$PEU_SG/plain" && PEU_SGW="$PEU_SGW plain-dir-accepted($PEU_TRK);"
-case "$PEU_CWHY" in *"not inside a git work tree"*) ;; *) PEU_SGW="$PEU_SGW plain-dir-reason:'$PEU_CWHY';" ;; esac
+case "$PEU_CWHY" in "needs a git checkout (git ls-files): not inside a git work tree: "*" has no .git") ;; *) PEU_SGW="$PEU_SGW plain-dir-reason:'$PEU_CWHY';" ;; esac
 if git -C "$PEU_SG/repo" init -q > /dev/null 2>&1; then
     peu_tracked_corpus "$PEU_SG/repo" && PEU_SGW="$PEU_SGW untracked-accepted($PEU_TRK);"
     case "$PEU_CWHY" in *"lists no tracked corpus"*) ;; *) PEU_SGW="$PEU_SGW untracked-reason:'$PEU_CWHY';" ;; esac
@@ -48028,6 +48387,7 @@ a1_cover_mut asm_write_class_cover_variable_keyword 2 'must be a string literal'
 # `msr VBAR_EL1, x0` and `msr DAIFClr, #0xF`).
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row docs_asm_examples_follow_rules "needs python3"
+elif A1_GIT=$(kr_git_tree_why "$DIR/.."); [ -n "$A1_GIT" ]; then echo "FAIL: docs_asm_examples_follow_rules ($A1_GIT)"; FAIL=$((FAIL + 1))
 else
     A1_O=$(cd "$DIR/.." && python3 -B - $(git ls-files 'docs/*.md' README.md) <<'A1PY' 2>&1
 import re, sys
@@ -48418,7 +48778,41 @@ THPY
 }
 th_pass() { PASS=$((PASS + 1)); echo "  $1: PASS ($2)"; }
 th_fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; }
+# th_ctl_src SRC: a stress program's _nolock_control source on stdout -- every `// LOCK` line deleted, every
+# `// NOLOCK: <code>` line turned into <code>. The one transformation: the Linux and Wine control rows and
+# threads_stress_mid_yield_control_only all use it.
+# th_lucky PROG RC: true when a control run did not show the race -- exit 42, or for cond also the bound (124),
+# since stress_cond's control exits 7 on a lost item and a bare hang shows nothing the program detected.
+th_lucky() { [ "$2" = 42 ] || { [ "$1" = cond ] && [ "$2" = 124 ]; }; }
+th_ctl_src() { sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$1"; }
 
+# threads_stress_mid_yield_control_only (#635), on every host: bump in stress_spin/mutex/sem/cond yields between its
+# read and write only when MID_YIELD != 0, and every control comes from th_ctl_src.
+# - mutex, sem, cond: MID_YIELD = 1 in the program itself and no NOLOCK line touches it, so each control is exactly
+#   the program minus its LOCK lines and the stress row runs the very workload the control shows to be racy.
+# - spin: MID_YIELD = 0 in the program, and only the one `// NOLOCK: MID_YIELD = 1` line sets it, in the control
+#   alone. A ticket-lock holder that yields gives its CPU to a spinner: on 2 CPUs with 6 busy loops the program then
+#   went past the 60 s bound in 5 runs of 5, so the spin row keeps its fast path.
+TOTAL=$((TOTAL + 1)); TMY_WHY=""
+for TMY_P in spin mutex sem cond; do
+    TMY_F="$DIR/threads/stress_$TMY_P.kr"
+    TMY_A=$(grep -v '^[[:space:]]*//' "$TMY_F" | grep -cE 'MID_YIELD[[:space:]]*=[^=]')
+    [ "$TMY_A" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: $TMY_A code lines write MID_YIELD (want only its declaration);"
+    [ "$(grep -c '^    if MID_YIELD != 0 {$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'if MID_YIELD != 0 {' in bump;"
+    TMY_N=$(grep -c '^[[:space:]]*// NOLOCK: .*MID_YIELD' "$TMY_F")
+    TMY_C=$(th_ctl_src "$TMY_F" | grep -cE '^[[:space:]]+MID_YIELD = 1$')
+    if [ $TMY_P = spin ]; then
+        [ "$(grep -c '^static u64 MID_YIELD = 0$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY spin: not exactly one 'static u64 MID_YIELD = 0';"
+        [ "$TMY_N" = 1 ] && [ "$(grep -c '^[[:space:]]*// NOLOCK: MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY spin: not exactly one NOLOCK line on MID_YIELD, '// NOLOCK: MID_YIELD = 1';"
+        [ "$TMY_C" = 1 ] || TMY_WHY="$TMY_WHY spin: th_ctl_src gives $TMY_C 'MID_YIELD = 1' lines (want 1);"
+    else
+        [ "$(grep -c '^static u64 MID_YIELD = 1$' "$TMY_F")" = 1 ] || TMY_WHY="$TMY_WHY $TMY_P: not exactly one 'static u64 MID_YIELD = 1' (the yield must be on in the program);"
+        [ "$TMY_N" = 0 ] || TMY_WHY="$TMY_WHY $TMY_P: $TMY_N NOLOCK lines touch MID_YIELD (the control must be the program minus LOCK);"
+        [ "$TMY_C" = 0 ] || TMY_WHY="$TMY_WHY $TMY_P: th_ctl_src gives $TMY_C 'MID_YIELD = 1' code lines (want 0);"
+    fi
+done
+if [ -z "$TMY_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_stress_mid_yield_control_only: PASS (mutex, sem, cond: MID_YIELD = 1 in the program and no NOLOCK line touches it; spin: MID_YIELD = 0, set to 1 only by the control's NOLOCK line, because a ticket-lock holder that yields went past the 60 s bound under confined load)"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_stress_mid_yield_control_only ($TMY_WHY)"; fi
 for TH_A in x86_64 arm64; do
     TH_QEMU=0; [ $TH_A = arm64 ] && [ $TH_NATIVE_A64 = 0 ] && TH_QEMU=1
     # ---- H1/H2: thread_pool_hello (ML's example, import line only) ----
@@ -48448,17 +48842,20 @@ for TH_A in x86_64 arm64; do
         fi
         TH_R=threads_${TH_P}_nolock_control_$TH_A; TOTAL=$((TOTAL + 1))
         if or_runner $TH_A "$TH_R"; then
-            sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
+            th_ctl_src "$DIR/threads/stress_$TH_P.kr" > "$DIR/threads/.ctl_$TH_P.$$.kr"
             TH_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$TH_P.kr")
             if [ "$TH_CN" -lt 1 ]; then th_fail $TH_R "stress_$TH_P.kr has no '// LOCK' lines -- the control would be the program itself"
             elif th_build $TH_A "$DIR/threads/.ctl_$TH_P.$$.kr" $TH_D/c_$TH_P; then
                 # A race is probabilistic: up to 5 runs, and one wrong result
                 # (or no progress) is enough; 5 lucky runs in a row FAIL the row.
+                # cond wants a code: its control exits 7 on a lost item, so the
+                # bound (124) counts as a lucky run there.
                 TH_K=0; TH_RC=42
-                while [ $TH_K -lt 5 ] && [ "$TH_RC" = 42 ]; do
+                while [ $TH_K -lt 5 ] && th_lucky $TH_P "$TH_RC"; do
                     TH_RC=$(th_exec $TH_A $TH_D/c_$TH_P 10 $TH_N); TH_K=$((TH_K + 1))
                 done
-                if [ "$TH_RC" != 42 ]; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result or no progress)"
+                if ! th_lucky $TH_P "$TH_RC"; then th_pass $TH_R "without its $TH_CN lock lines: exit $TH_RC on run $TH_K of at most 5 (wrong result$([ $TH_P = cond ] || printf ' or no progress'))"
+                elif [ $TH_P = cond ]; then th_fail $TH_R "the program without its synchronisation gave 42 or only the bound (last exit $TH_RC) in 5 runs out of 5 -- want exit 7 (a lost item) or another wrong result"
                 else th_fail $TH_R "the program without its synchronisation exited 42 in 5 runs out of 5 -- the stress row cannot tell the primitive from none"; fi
             else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
             rm -f "$DIR/threads/.ctl_$TH_P.$$.kr"
@@ -48508,9 +48905,11 @@ THPY
     TH_R=threads_pool_shutdown_init_cycles_$TH_A; TOTAL=$((TOTAL + 1))
     if or_runner $TH_A "$TH_R"; then
         if th_build $TH_A "$DIR/threads/pool_cycles.kr" $TH_D/pc; then
-            TH_RC=$(th_exec $TH_A $TH_D/pc 60)
-            if [ "$TH_RC" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown"
-            else th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"; fi
+            TH_RC=$(th_exec $TH_A $TH_D/pc 60); TH_RG=x
+            [ "$TH_RC" = 42 ] && TH_RG=$(th_exec $TH_A $TH_D/pc 60 gate)   # #623: the gated cycle, a green leg only
+            if [ "$TH_RC" = 42 ] && [ "$TH_RG" = 42 ]; then th_pass $TH_R "100 init/submit/wait/shutdown cycles, every job once, nothing after shutdown; the gated cycle: shutdown waited for its held workers"
+            elif [ "$TH_RC" != 42 ]; then th_fail $TH_R "exit $TH_RC, want 42 (124 = a cycle hung; codes in tests/threads/pool_cycles.kr)"
+            else th_fail $TH_R "the gated cycle: exit $TH_RG, want 42 (51 = shutdown returned with its workers held, 52 = inconclusive, 124 = hung)"; fi
         else th_fail $TH_R "does not compile: $(printf '%s\n' "$TH_BERR" | grep -m1 -i error | cut -c1-160)"; fi
     fi
     TH_R=threads_pool_shutdown_op128_control_$TH_A; TOTAL=$((TOTAL + 1))
@@ -49806,16 +50205,18 @@ else
     for PL_P in spin mutex cond sem barrier once; do
         PL_CN=$(grep -c ' // LOCK$' "$DIR/threads/stress_$PL_P.kr")
         if [ "$PL_CN" -lt 1 ]; then PL_W="$PL_W stress_$PL_P.kr has no '// LOCK' lines;"; continue; fi
-        sed -e '/ \/\/ LOCK$/d' -e 's#^\([[:space:]]*\)// NOLOCK: #\1#' "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
+        th_ctl_src "$DIR/threads/stress_$PL_P.kr" > "$PL_D/nl/tests/threads/stress_$PL_P.kr"
         PL_N=20000; [ $PL_P = once ] && PL_N=5000
-        PL_K=0; PL_RC=42
-        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do
+        PL_K=0; PL_RC=42; PL_ST=""
+        # cond wants a code (exit 7 = a lost item): the bound counts as a lucky run there.
+        while [ $PL_K -lt 5 ] && th_lucky $PL_P "$PL_RC"; do
             pl_exec "$PL_D/nl" "stress_$PL_P" 20 $PL_N || { PL_W="$PL_W the $PL_P control does not build: $(pl_berr);"; break; }
-            PL_K=$((PL_K + 1))
+            PL_K=$((PL_K + 1)); PL_ST="$PL_ST $PL_RC"
         done
         if [ "$PL_RC" = build ]; then :
+        elif [ $PL_P = cond ] && th_lucky cond "$PL_RC"; then PL_W="$PL_W cond without its $PL_CN lock lines gave only 42 or the bound in 5 runs of 5 (statuses$PL_ST; want status 7, a lost item, or another wrong result);"
         elif [ "$PL_RC" != 42 ]; then PL_T="$PL_T $PL_P: status $PL_RC on run $PL_K;"
-        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5;"; fi
+        else PL_W="$PL_W $PL_P without its $PL_CN lock lines exited 42 in 5 runs of 5 (statuses$PL_ST);"; fi
     done
     rm -rf "$PL_D/nl"
     if [ -z "$PL_W" ]; then t10_ok threads_win_nolock_controls_wine "each stress program without its lock lines gives a wrong result or the bound within 5 runs:$PL_T"
@@ -49844,20 +50245,36 @@ if pl_mutant joinnowait std/thread.kr '    if get_target_os() == 2 { if get_arch
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_join_nowait_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
 rm -rf "$PL_D/m_joinnowait"
-# Rows 12-13: 100 x pool init / submit / wait / shutdown; without shutdown's joins, the arrays are freed under
-# parked workers (a crash) or a job runs after shutdown.
-pl_run threads_win_shutdown_cycles_wine pool_cycles 42 '' 60 \
-    "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown"
+# Rows 12-13: 100 x pool init / submit / wait / shutdown, then pool_cycles' `gate` cycle (#623): shutdown with every
+# worker held in the test-only pickup hook for 500 ms. With the joins it returns after the hold (42); without them
+# it returns at once with the workers still held: status 51, exactly -- 52 (main itself stalled 500 ms) is
+# inconclusive and reruns (at most 5 runs). A crash no longer counts as detection: the ungated mutant was caught
+# only when a worker touched freed memory (2 runs of 8).
+TOTAL=$((TOTAL + 1))
+if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_cycles_wine
+elif ! pl_exec "" pool_cycles 60; then t10_bad threads_win_shutdown_cycles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" != 42 ] || [ -n "$PL_STUBW" ]; then t10_bad threads_win_shutdown_cycles_wine "100 cycles: $(pl_why), want status 42"
+elif ! pl_exec "" pool_cycles 60 gate; then t10_bad threads_win_shutdown_cycles_wine "build: $(pl_berr)"
+elif [ "$PL_RC" != 42 ] || [ -n "$PL_STUBW" ]; then t10_bad threads_win_shutdown_cycles_wine "the gated cycle: $(pl_why), want status 42 (51 = shutdown returned with its workers held, 52 = inconclusive; codes in tests/threads/pool_cycles.kr)"
+else t10_ok threads_win_shutdown_cycles_wine "100 x init(4) / a job per worker / wait / shutdown: every job exactly once, nothing after shutdown; the gated cycle: shutdown waited for its held workers"
+     PL_OK="$PL_OK threads_win_shutdown_cycles_wine"; fi
 if pl_mutant nojoin std/thread.kr '    i = 0\n    while i < tp_n {\n        thr_join(load64(_kr_tp_h + i * 8))\n        i = i + 1\n    }\n' ''; then
     TOTAL=$((TOTAL + 1))
     if [ -z "$T10_WINE" ]; then wine_na threads_win_shutdown_nojoin_mutant_red_wine
     elif ! pl_pre threads_win_shutdown_cycles_wine; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "$PL_PREW"
     else
-        PL_K=0; PL_RC=42
-        while [ $PL_K -lt 5 ] && [ "$PL_RC" = 42 ]; do pl_exec "$PL_D/m_nojoin" pool_cycles 60 || break; PL_K=$((PL_K + 1)); done
+        # 52 and 42 are both inconclusive for the mutant: 52 = the helper was delayed (shutdown took >= 500 ms and
+        # hold was still 0); 42 = main stalled >= 500 ms anywhere between `entering` and its read of hold, so the
+        # helper set hold meanwhile. Up to 5 runs; pass on the first 51.
+        PL_K=0; PL_RC=52; PL_IN=""
+        while [ $PL_K -lt 5 ] && { [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; }; do
+            pl_exec "$PL_D/m_nojoin" pool_cycles 60 gate || break; PL_K=$((PL_K + 1))
+            case $PL_RC in 52|42) PL_IN="$PL_IN $PL_RC" ;; esac
+        done
         if [ "$PL_RC" = build ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant does not build: $(pl_berr)"
-        elif [ "$PL_RC" != 42 ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: status $PL_RC on run $PL_K (the canary or a crash)"
-        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins passed 5 runs of 5"; fi
+        elif [ "$PL_RC" = 51 ] && [ -z "$PL_STUBW" ]; then t10_ok threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: status 51 on run $PL_K (returned while its workers were held; $((PL_K - 1)) inconclusive before${PL_IN:+:$PL_IN})"
+        elif [ "$PL_RC" = 52 ] || [ "$PL_RC" = 42 ]; then t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins: inconclusive in 5 runs of 5 (statuses$PL_IN; 52 = the helper was delayed, 42 = main stalled >= 500 ms between entering and its read of hold, so the helper had set it) -- never status 51"
+        else t10_bad threads_win_shutdown_nojoin_mutant_red_wine "shutdown without its joins, gated cycle: $(pl_why), want status 51 (a crash or any other status is not detection)"; fi
     fi
 else TOTAL=$((TOTAL + 1)); t10_bad threads_win_shutdown_nojoin_mutant_red_wine "the mutant could not be made: $PL_MWHY"; fi
 rm -rf "$PL_D/m_nojoin"
@@ -51921,6 +52338,49 @@ PEU_O=$(bash "$DIR/windows/native_exec.sh" --selftest-stdin 2>&1); PEU_RC=$?
 if [ "$PEU_RC" = 0 ] && grep -q ', 0 wrong$' <<< "$PEU_O"; then pe_row_ok native_exec_stdin_selftest "$(tail -1 <<< "$PEU_O")"
 else pe_row_bad native_exec_stdin_selftest "rc=$PEU_RC $(grep -m2 WRONG <<< "$PEU_O" | tr '\n' '|' | cut -c1-200)$(tail -1 <<< "$PEU_O")"; fi
 
+# native_exec_manifest_selftest (#630): the staging manifest of the cwd lists
+# every file or refuses the run in one line (exit 125); it used to drop a
+# directory it could not list (0311) and the files of one it could not search
+# (0644), send a symlinked directory as an empty one, and die in a traceback on
+# an unreadable file or program. Legs (native_exec.sh --selftest-manifest): a
+# normal tree listed exactly, a file vanishing mid-walk skipped, a symlinked
+# directory, 0311, 0644, a 0000 file and an unreadable program outside the cwd
+# each refused naming it, a bad 5th argument refused. Static: the real call
+# site passes exactly its four arguments. Mutant: without onerror= and the
+# lstat refusal, exactly the 0311 and 0644 legs must fail. Under euid 0 the
+# permission legs and the mutant cannot be made (root reads past them): the
+# row is a counted skip then, allowed on a full run only for euid 0.
+TOTAL=$((TOTAL + 1)); NEM_WHY=""; NEM_X="$DIR/windows/native_exec.sh"
+NEM_O=$(bash "$NEM_X" --selftest-manifest 2>&1); NEM_RC=$?
+NEM_S=$(sed -n 's/^native_exec manifest selftest: \([0-9]*\) cases, \([0-9]*\) wrong, \([0-9]*\) skipped$/\1 \2 \3/p' <<< "$NEM_O")
+read -r NEM_N NEM_W NEM_K <<< "${NEM_S:-x x x}"
+if [ -z "$NEM_S" ]; then NEM_WHY="$NEM_WHY [no summary line (rc $NEM_RC): $(tail -2 <<< "$NEM_O" | tr '\n' '|' | cut -c1-200)]"
+elif [ "$NEM_RC" != 0 ] || [ "$NEM_W" != 0 ]; then NEM_WHY="$NEM_WHY [$(grep WRONG <<< "$NEM_O" | sed 's/^  case [^:]*: //; s/  <-- WRONG$//' | tr '\n' ';' | cut -c1-500)]"; fi
+NEM_REAL='py manifest "$PWD" "$EXE" "$LJ/manifest.txt" "$LJ/blobs.lst" || die "manifest failed"'
+[ "$(grep -cxF -- "$NEM_REAL" "$NEM_X")" = 1 ] && [ "$(grep -c 'py manifest ' "$NEM_X")" = 2 ] \
+    || NEM_WHY="$NEM_WHY [static: want the real call site exactly once with its 4 arguments, and only the selftest's other call]"
+if [ -z "$NEM_WHY" ] && [ "$NEM_K" = 0 ]; then
+    NEM_M="$SUITE_TMP/nem_mutant.sh"
+    NEM_E=$(python3 -I - "$NEM_X" "$NEM_M" <<'NEMPY'
+import sys
+s = open(sys.argv[1]).read()
+for old, new in ((", onerror=on_err", ""), ("refuse('cannot stat %s: %s' % (rel, e.strerror))", "continue")):
+    if s.count(old) != 1: print("the mutant edit %r applies %d times, want once" % (old, s.count(old))); sys.exit(1)
+    s = s.replace(old, new)
+open(sys.argv[2], "w").write(s)
+NEMPY
+)
+    if [ -n "$NEM_E" ]; then NEM_WHY="$NEM_WHY [mutant: $NEM_E]"
+    else
+        NEM_MW=$(bash "$NEM_M" --selftest-manifest 2>&1 | sed -n 's/^  case \([^:]*\): .*<-- WRONG$/\1/p' | paste -sd,)
+        [ "$NEM_MW" = "0311,0644" ] || NEM_WHY="$NEM_WHY [mutant without onerror= and the lstat refusal failed '$NEM_MW', want exactly 0311,0644]"
+    fi
+    rm -f "$NEM_M"
+fi
+if [ -n "$NEM_WHY" ]; then FAIL=$((FAIL + 1)); echo "FAIL: native_exec_manifest_selftest$NEM_WHY"
+elif [ "$NEM_K" != 0 ]; then skip_row native_exec_manifest_selftest "permission legs and mutant need a non-root user"
+else PASS=$((PASS + 1)); echo "  native_exec_manifest_selftest: PASS ($NEM_N cases; the mutant without onerror= and the lstat refusal fails exactly 0311 and 0644)"; fi
+
 # The native corpus is complete (#143, A15-17 review finding 1): every name of
 # this file that matches the corpus pattern (PAT in native_corpus_check.py,
 # require_rows' Windows pattern, qemu excluded) is a row of tests/windows/native_corpus.lst or a listed non-row
@@ -52007,6 +52467,62 @@ else
     PEU_O=$(python3 -B "$DIR/windows/native_judge.py" --selftest 2>&1); PEU_RC=$?
     if [ "$PEU_RC" = 0 ] && grep -q ', 0 wrong$' <<< "$PEU_O"; then pe_row_ok native_judge_selftest "$(tail -1 <<< "$PEU_O")"
     else pe_row_bad native_judge_selftest "rc=$PEU_RC $(grep -m2 WRONG <<< "$PEU_O" | tr '\n' '|' | cut -c1-200)$(tail -1 <<< "$PEU_O")"; fi
+fi
+
+# native_suite_builds_prerequisites (#599): tests/windows/native_suite.sh ran
+# tests/run_tests.sh directly, so in a fresh clone build/krc.kr, build/krc2 and
+# build/kr-bin (which `make test` builds first) were missing and the native run
+# failed far from the cause. It must build them first (make build/krc2
+# build/kr-bin; build/krc.kr comes as krc2's prerequisite), stop with exit 2
+# and a message before any remote contact when that fails or leaves a file
+# missing, and build nothing for --summary-only. On a scratch tree: the script
+# itself, and stubs for its Makefile, run_tests.sh, native_exec.sh, the three
+# per-family scripts and the judge, each logging its call.
+TOTAL=$((TOTAL + 1)); NSB_WHY=""
+NSB_D=$(mktemp -d "$SUITE_TMP/nsb.XXXXXX"); NSB_T="$NSB_D/tree"; mkdir -p "$NSB_T/tests/windows"
+cp "$DIR/windows/native_suite.sh" "$NSB_T/tests/windows/"
+printf 'build/krc2 build/kr-bin:\n\t@echo "make $@ mode=$(NSB_MODE)" >> $(NSB_LOG)\n\t@[ "$(NSB_MODE)" != fail ] || exit 1\n\t@mkdir -p build; [ "$(NSB_MODE)" = nokrckr ] || touch build/krc.kr; printf "#!/bin/sh\\n" > $@; chmod +x $@\n' > "$NSB_T/Makefile"
+printf '#!/bin/bash\nf=""; for x in build/krc.kr build/krc2 build/kr-bin; do [ -e "$x" ] || f="$f $x"; done\necho "run_tests missing:${f:- none}" >> "$NSB_LOG"\n' > "$NSB_T/tests/run_tests.sh"
+for NSB_S in native_exec.sh native_concurrent.sh native_hostrows.sh native_handles.sh; do
+    printf '#!/bin/bash\necho "%s $*" >> "$NSB_LOG"\n' "$NSB_S" > "$NSB_T/tests/windows/$NSB_S"; chmod +x "$NSB_T/tests/windows/$NSB_S"
+done
+printf 'import os\nopen(os.environ["NSB_LOG"], "a").write("judge\\n")\n' > "$NSB_T/tests/windows/native_judge.py"
+nsb_run() {   # <leg> <mode> [--summary-only]: fresh build/, the script, its log -> NSB_RC NSB_OUT NSB_CALLS
+    rm -rf "$NSB_T/build" "$NSB_D/out_$1" "$NSB_D/$1.log"; : > "$NSB_D/$1.log"
+    NSB_OUT=$(cd "$NSB_D" && NSB_MODE=$2 NSB_LOG="$NSB_D/$1.log" timeout -k 5 60 bash "$NSB_T/tests/windows/native_suite.sh" ${3:-} "$NSB_D/out_$1" 2>&1 < /dev/null); NSB_RC=$?
+    NSB_CALLS=$(cat "$NSB_D/$1.log")
+}
+nsb_nothing_else() {   # <leg>: after a refusal, nothing but make ran
+    ! grep -q '^run_tests' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: run_tests.sh ran after a failed make]"
+    ! grep -q '^native_exec.sh' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: native_exec.sh stub called]"
+    ! grep -qE '^(native_concurrent|native_hostrows|native_handles)\.sh|^judge' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [$1: a per-family script or the judge ran]"
+}
+nsb_run a ok
+grep -qx 'make build/krc2 mode=ok' <<< "$NSB_CALLS" && grep -qx 'make build/kr-bin mode=ok' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [a: make did not build build/krc2 and build/kr-bin]"
+NSB_RT=$(grep '^run_tests' <<< "$NSB_CALLS")
+case "$NSB_RT" in
+    "run_tests missing: none") ;;
+    "") NSB_WHY="$NSB_WHY [a: run_tests.sh never started]" ;;
+    *build/krc.kr*) NSB_WHY="$NSB_WHY [a: run_tests.sh started without build/krc.kr ($NSB_RT)]" ;;
+    *) NSB_WHY="$NSB_WHY [a: $NSB_RT]" ;;
+esac
+grep -qx judge <<< "$NSB_CALLS" && [ "$NSB_RC" = 0 ] || NSB_WHY="$NSB_WHY [a: rc $NSB_RC, judge ran: $(grep -cx judge <<< "$NSB_CALLS")]"
+nsb_run b fail
+[ "$NSB_RC" = 2 ] && grep -qF "native_suite.sh: cannot build the suite's prerequisites (make build/krc2 build/kr-bin) -- see $NSB_D/out_b/prereq.log" <<< "$NSB_OUT" \
+    || NSB_WHY="$NSB_WHY [b: rc $NSB_RC '$(head -1 <<< "$NSB_OUT")', want 2 and the cannot-build message]"
+nsb_nothing_else b
+nsb_run c ok --summary-only
+! grep -q '^make' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [c: --summary-only ran make]"
+grep -qx judge <<< "$NSB_CALLS" && ! grep -q '^run_tests' <<< "$NSB_CALLS" || NSB_WHY="$NSB_WHY [c: calls '$(tr '\n' '|' <<< "$NSB_CALLS")', want the judge only]"
+nsb_run d nokrckr
+if [ "$NSB_RC" = 2 ] && grep -qF "native_suite.sh: make succeeded but build/krc.kr is missing" <<< "$NSB_OUT"; then :
+else NSB_WHY="$NSB_WHY [d: no refusal for a missing build/krc.kr (rc $NSB_RC '$(head -1 <<< "$NSB_OUT")')]"; fi
+nsb_nothing_else d
+rm -rf "$NSB_D"
+if [ -z "$NSB_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  native_suite_builds_prerequisites: PASS (make builds build/krc2 and build/kr-bin before the suite, which then finds all three files; a failing make and a make that leaves no build/krc.kr stop with exit 2 before anything remote; --summary-only builds nothing)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: native_suite_builds_prerequisites$NSB_WHY"
 fi
 
 # --- #268: every native-run ssh/scp takes its options from ssh_opts.sh ------
@@ -54578,7 +55094,12 @@ wine_template_untouched|the native runner starts no Wine"
 [ -z "$WINE_BOX_WHY" ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
 }wine_helper_starts_and_logs|the Wine helper starts no program on this host
 wine_runner_kills_group|the Wine helper starts no program on this host
-wine_prefix_new_unit|the Wine helper starts no program on this host"
+wine_prefix_new_unit|the Wine helper starts no program on this host
+no_display_no_gpu_for_pe_programs|the Wine helper starts no program on this host"
+# Under euid 0, native_exec_manifest_selftest's permission legs and its mutant
+# cannot be made (#630): root reads past 0311/0644/0000. Only then.
+[ "$(id -u)" != 0 ] || SKIP_ALLOW="${SKIP_ALLOW:+$SKIP_ALLOW
+}native_exec_manifest_selftest|permission legs and mutant need a non-root user"
 RC_BADSKIP=""
 while IFS= read -r RC_S; do
     [ -z "$RC_S" ] && continue

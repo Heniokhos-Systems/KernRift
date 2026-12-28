@@ -42,6 +42,20 @@
 //     guaranteed; QEMU `virt` honours them, so the SMP claim is QEMU-only there
 //     until an MMU module maps RAM as Normal memory.
 //
+// SAYING WHY IT HALTED (#634). This module has no output channel of its own (it
+// does not know the board's UART), so a halt used to be silent: a program that
+// ran out of heap just hung. A program can register a reporter:
+//   fn my_report(uint64 reason, uint64 request) { ... print it ... }
+//   heap_bump_on_halt(fn_addr("my_report"))
+// heap_bump_halt calls it once, on the CPU whose halt records the reason (first
+// halt wins, below), with reason 1 = uninitialised or 2 = exhausted and the
+// request that could not be served; when it returns, that CPU parks as before.
+// Register it on one CPU, before starting any other CPU (it is read plainly,
+// like the limit), and before heap_bump_init: init's own reason-1 halts happen
+// before any alloc. THE REPORTER MUST NOT ALLOCATE. An alloc inside it halts
+// again, that halt loses the first-halt-wins race, and the CPU parks there:
+// safe, but the report never appears.
+//
 // Next free byte, and one past the last usable byte. Both zero until
 // heap_bump_init runs, which is what makes "used before initialised"
 // detectable rather than a wild pointer. The cursor and the counters are
@@ -51,15 +65,18 @@
 static uint64[1] heap_bump_next
 static uint64 heap_bump_limit = 0
 
-// Post-mortem state, readable from a debugger or a JTAG probe after a halt.
+// Post-mortem state: passed to the reporter if one is registered (above), and
+// readable from a debugger or a JTAG probe after a halt either way.
 // FIRST HALT WINS: with several CPUs halting, the record is the first one's
-// reason and its request, never a mix of two. There is a brief window, between
-// the winning CPU's compare-and-swap on the reason and its store of the
-// request, in which the reason is set and the request still reads 0; once every
-// halting CPU is parked the pair is final -- read it after the machine stops.
+// reason and its request, never a mix of two, and only that CPU reports. There
+// is a brief window, between the winning CPU's compare-and-swap on the reason
+// and its store of the request, in which the reason is set and the request
+// still reads 0; once every halting CPU is parked the pair is final -- read it
+// after the machine stops.
 static uint64[1] heap_bump_fail_reason     // 1 = uninitialised, 2 = exhausted
 static uint64 heap_bump_fail_request = 0   // the size that could not be served
 static uint64[1] heap_bump_total           // bytes handed out so far
+static uint64 heap_bump_report = 0         // the reporter's address, 0 = none (#634)
 
 // Every allocation is a multiple of 16 bytes, so every block is 16-byte aligned
 // exactly when the base handed to heap_bump_init is (it is not rounded up). 16
@@ -75,12 +92,25 @@ static uint64 HEAP_BUMP_ALIGN = 16
 // the corruption surfaces somewhere else entirely, long after the allocation
 // that caused it. Wrapping the pointer past the end of the region is the same
 // failure with extra steps. There is no stderr to complain to and exit() is
-// refused on bare metal, so the loudest available refusal is to record why
-// and stop the machine where the fault happened, with the reason and the
-// offending size still in memory for whoever attaches a debugger.
+// refused on bare metal, so the loudest available refusal is to record why,
+// tell the program's reporter if it registered one, and stop the machine where
+// the fault happened, with the reason and the offending size still in memory
+// for whoever attaches a debugger.
+//
+// The `loop { }` below is the module's ONLY one, on purpose: boot leg L3 finds
+// the halt by the image's unique self-branch.
 fn heap_bump_halt(uint64 reason, uint64 request) {
-    if atomic_cas(heap_bump_fail_reason, 0, reason) != 0 { heap_bump_fail_request = request }
+    if atomic_cas(heap_bump_fail_reason, 0, reason) != 0 {
+        heap_bump_fail_request = request
+        if heap_bump_report != 0 { call_ptr(heap_bump_report, reason, request) }
+    }
     loop { }
+}
+
+// Register the reporter heap_bump_halt calls (see "SAYING WHY IT HALTED" in the
+// header). 0 unregisters it.
+fn heap_bump_on_halt(uint64 fn_ptr) {
+    heap_bump_report = fn_ptr
 }
 
 // Hand this module a region. `base` is the first usable byte and `len` its

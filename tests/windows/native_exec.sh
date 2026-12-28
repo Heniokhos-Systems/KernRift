@@ -10,6 +10,7 @@
 #   native_exec.sh --env-forward            print NAME=<base64 value> of every variable it would forward
 #   native_exec.sh --stdin-probe            print how stdin would be forwarded (no laptop contact)
 #   native_exec.sh --selftest-stdin         stdin classification + runner-text checks (no laptop contact)
+#   native_exec.sh --selftest-manifest      the staging manifest's refusals (no laptop contact, #630)
 #
 # Laptop side (user ruling, phase 5): INLINE PowerShell only. No script file is
 # ever copied to the laptop and -EncodedCommand is never used (the laptop's
@@ -242,27 +243,65 @@ if cmd == 'quote':                    # quote ARGS... -> base64 of the line afte
     print(base64.b64encode(line[len(a0) + 1:].encode('utf-8')).decode())
 elif cmd == 'rawrest':                # rawrest B64 -> base64 of the raw line after its argv[0]
     print(base64.b64encode(rawrest(base64.b64decode(sys.argv[2]))).decode())
-elif cmd == 'manifest':               # manifest CWD EXE -> lines "<sha|D> <rel>"; blobs list
+elif cmd == 'manifest':               # manifest CWD EXE OUT BLOBS [vanish=<rel>] -> lines "<sha|D> <rel>"; blobs list
+    # vanish=<rel> is --selftest-manifest's alone: <rel> is unlinked right
+    # before its entry is looked at (a file that vanishes mid-walk). The real
+    # call passes exactly four arguments; any other shape is refused.
+    if len(sys.argv) > 7 or (len(sys.argv) == 7 and not sys.argv[6].startswith('vanish=')):
+        sys.stderr.write('native_exec.sh: manifest takes CWD EXE OUT BLOBS [vanish=<rel>]; refusing the run\n'); sys.exit(125)
+    vanish = sys.argv[6][len('vanish='):] if len(sys.argv) == 7 else None
     cwd, exe = sys.argv[2], sys.argv[3]
+    import errno, stat
+    # Every file of the cwd is listed, or the run is refused in one line (#630):
+    # a directory that cannot be listed, a file that cannot be stat'ed or read,
+    # a symlinked directory (its contents are not the cwd's to send) and an
+    # unreadable program all refuse. Only ENOENT -- an entry that vanished
+    # between the listing and the look -- is skipped, as before.
+    def refuse(msg):
+        sys.stderr.write('native_exec.sh: %s; refusing the run\n' % msg); sys.exit(125)
+    def on_err(e):
+        if e.errno != errno.ENOENT:
+            refuse('cannot list %s: %s' % (os.path.relpath(e.filename, cwd).replace(os.sep, '/'), e.strerror))
     seen = {}
     out = []
-    for root, dirs, files in os.walk(cwd):
+    for root, dirs, files in os.walk(cwd, onerror=on_err):
         rel_root = os.path.relpath(root, cwd)
         if rel_root == '.':
             dirs[:] = [d for d in dirs if not d.startswith('pfx')]
         dirs.sort(); files.sort()
         for d in dirs:
-            out.append('D ' + os.path.normpath(os.path.join(rel_root, d)).replace(os.sep, '/'))
+            rel = os.path.normpath(os.path.join(rel_root, d)).replace(os.sep, '/')
+            if os.path.islink(os.path.join(root, d)):
+                refuse('cannot send the symlinked directory %s' % rel)
+            out.append('D ' + rel)
         for f in files:
             p = os.path.join(root, f)
-            if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > 16 << 20:
-                continue
-            h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
             rel = os.path.normpath(os.path.join(rel_root, f)).replace(os.sep, '/')
+            if vanish is not None and rel == vanish:
+                os.unlink(p)
+            try:
+                st = os.lstat(p)
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    continue
+                refuse('cannot stat %s: %s' % (rel, e.strerror))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 16 << 20:
+                continue
+            try:
+                data = open(p, 'rb').read()
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    continue
+                refuse('cannot read %s: %s' % (rel, e.strerror))
+            h = hashlib.sha256(data).hexdigest()
             out.append('%s %s' % (h, rel)); seen[h] = p
     ap = os.path.abspath(exe)
     if not ap.startswith(os.path.abspath(cwd) + os.sep):
-        h = hashlib.sha256(open(ap, 'rb').read()).hexdigest()
+        try:
+            data = open(ap, 'rb').read()
+        except OSError as e:
+            refuse('cannot read the program %s: %s' % (ap, e.strerror))
+        h = hashlib.sha256(data).hexdigest()
         out.append('%s %s' % (h, os.path.basename(ap))); seen[h] = ap
     open(sys.argv[4], 'w').write('\n'.join(out) + '\n')
     open(sys.argv[5], 'w').write('\n'.join('%s %s' % (h, p) for h, p in sorted(seen.items())) + '\n')
@@ -368,6 +407,63 @@ rc=125"
             case "$rt" in *"$k"*) chk "runner has $k" ok ok ;; *) chk "runner has $k" missing ok ;; esac
         done
         rm -rf "$d"; echo "native_exec stdin selftest: $n cases, $bad wrong"; [ "$bad" = 0 ]; exit $? ;;
+    --selftest-manifest)
+        # #630: the manifest of the cwd must list every file it is given or
+        # refuse the run in one line (exit 125) -- never drop one silently.
+        d=$(mktemp -d); bad=0; n=0; sk=0
+        mchk() { n=$((n + 1)); if [ "$2" = ok ]; then echo "  case $1: ok"; else echo "  case $1: $2  <-- WRONG"; bad=$((bad + 1)); fi; }
+        mskip() { n=$((n + 1)); sk=$((sk + 1)); echo "  case $1: skipped (euid 0 reads past permissions)"; }
+        mrun() {   # <cwd> <exe> [vanish=<rel>] -> MRC, MERR (stderr), MOUT (manifest)
+            rm -f "$d/m.txt" "$d/b.lst"
+            MERR=$(cd "$1" && py manifest "$1" "$2" "$d/m.txt" "$d/b.lst" ${3:+"$3"} 2>&1 > /dev/null); MRC=$?
+            MOUT=$(cat "$d/m.txt" 2> /dev/null)
+        }
+        mref() {   # <case> <want stderr line> <symptom when not refused>: refused in exactly that one line
+            if [ "$MRC" = 125 ] && [ "$MERR" = "native_exec.sh: $2; refusing the run" ]; then mchk "$1" ok
+            elif grep -q Traceback <<< "$MERR"; then mchk "$1" "$1: traceback, not a one-line refusal"
+            elif [ "$MRC" = 0 ]; then mchk "$1" "$3"
+            else mchk "$1" "$1: rc $MRC '$(head -1 <<< "$MERR")', want 125 and '$2'"; fi
+        }
+        root=0; [ "$(id -u)" = 0 ] && root=1
+        t="$d/t"; mkdir -p "$t/sub/pfxkeep" "$t/pfx1"; printf a > "$t/a.txt"; printf b > "$t/sub/b.txt"
+        printf p > "$t/pfx1/p.txt"; printf k > "$t/sub/pfxkeep/k.txt"; ln -s a.txt "$t/link"; printf e > "$d/exe.bin"
+        msha() { sha256sum < "$1" | cut -c1-64; }
+        # walk order: a directory's D lines, then its files; the top-level pfx1
+        # and the file symlink are left out, the exe outside the cwd is added
+        want="D sub
+$(msha "$t/a.txt") a.txt
+D sub/pfxkeep
+$(msha "$t/sub/b.txt") sub/b.txt
+$(msha "$t/sub/pfxkeep/k.txt") sub/pfxkeep/k.txt
+$(msha "$d/exe.bin") exe.bin"
+        mrun "$t" "$d/exe.bin"
+        [ "$MRC/$MERR" = 0/ ] && [ "$MOUT" = "$want" ] && mchk 'normal tree' ok \
+            || mchk 'normal tree' "normal tree: rc $MRC '$MERR', manifest '$(tr '\n' '|' <<< "$MOUT")'"
+        mkdir -p "$d/v/s"; printf 1 > "$d/v/s/gone.txt"; printf 2 > "$d/v/s/kept.txt"
+        mrun "$d/v" "$d/v/s/kept.txt" vanish=s/gone.txt
+        [ "$MRC/$MERR" = 0/ ] && ! grep -q 'gone.txt' <<< "$MOUT" && grep -q ' s/kept.txt$' <<< "$MOUT" && mchk 'vanished file' ok \
+            || mchk 'vanished file' "vanished file: rc $MRC '$MERR', manifest '$(tr '\n' '|' <<< "$MOUT")'"
+        mkdir -p "$d/l/real"; printf r > "$d/l/real/r.txt"; mkdir -p "$d/l/c"; ln -s ../real "$d/l/c/dl"; printf x > "$d/l/c/x.txt"
+        mrun "$d/l/c" "$d/l/c/x.txt"
+        mref 'symlinked dir' 'cannot send the symlinked directory dl' 'symlinked dir: D line, not refused'
+        mrun "$t" "$t/a.txt" bogus=1
+        [ "$MRC" = 125 ] && grep -q 'manifest takes CWD EXE OUT BLOBS' <<< "$MERR" && mchk 'bad 5th argument' ok || mchk 'bad 5th argument' "bad 5th argument: rc $MRC '$MERR'"
+        if [ "$root" = 1 ]; then mskip 0311; mskip 0644; mskip 0000; mskip 'unreadable exe'
+        else
+            mkdir -p "$d/p1/sub311"; printf s > "$d/p1/sub311/s.txt"; printf x > "$d/p1/x.txt"; chmod 311 "$d/p1/sub311"
+            mrun "$d/p1" "$d/p1/x.txt"; chmod 755 "$d/p1/sub311"
+            mref 0311 'cannot list sub311: Permission denied' '0311: listed, not refused'
+            mkdir -p "$d/p2/sub644"; printf s > "$d/p2/sub644/s.txt"; printf x > "$d/p2/x.txt"; chmod 644 "$d/p2/sub644"
+            mrun "$d/p2" "$d/p2/x.txt"; chmod 755 "$d/p2/sub644"
+            mref 0644 'cannot stat sub644/s.txt: Permission denied' '0644: file dropped, not refused'
+            mkdir -p "$d/p3"; printf s > "$d/p3/z.txt"; printf x > "$d/p3/x.txt"; chmod 000 "$d/p3/z.txt"
+            mrun "$d/p3" "$d/p3/x.txt"; chmod 644 "$d/p3/z.txt"
+            mref 0000 'cannot read z.txt: Permission denied' '0000: file dropped, not refused'
+            mkdir -p "$d/p4"; printf x > "$d/p4/x.txt"; printf e > "$d/ue.bin"; chmod 000 "$d/ue.bin"
+            mrun "$d/p4" "$d/ue.bin"; chmod 644 "$d/ue.bin"
+            mref 'unreadable exe' "cannot read the program $d/ue.bin: Permission denied" 'unreadable exe: added, not refused'
+        fi
+        rm -rf "$d"; echo "native_exec manifest selftest: $n cases, $bad wrong, $sk skipped"; [ "$bad" = 0 ]; exit $? ;;
     --env-forward) py envlist; exit $? ;;
     --end-session)
         [ -n "${NATIVE_SESSION:-}" ] || die "--end-session needs NATIVE_SESSION"

@@ -2,10 +2,19 @@
 // alloc halts with reason 1 — parking at the SAME loop{} as exhaustion.
 // The leg's MID assertion is what tells them apart; this program proves
 // that assertion is load-bearing (a PRE/POST pair alone passes here, which
-// is review 2's C3-R2 exactly).
+// is review 2's C3-R2 exactly). The reporter (#634) says so too:
+// "HEAP HALT reason=1 request=64 END".
 import "../std/uart_pl011.kr"
 import "../std/heap_bump.kr"
+// The heap_bump reporter (#634): heap_bump_halt calls it once, on the CPU
+// whose halt records the reason, before parking. It prints and returns; it
+// must not allocate, and it has no `loop { }` (L3 locates the halt by the
+// image's ONE self-branch, heap_bump_halt's own).
+fn heap_report(uint64 reason, uint64 request) {
+    print("HEAP HALT reason=") print(reason) print(" request=") print(request) println_str(" END")
+}
 fn main() -> uint64 {
+    heap_bump_on_halt(fn_addr("heap_report"))
     pl011_init()
     println_str("PRE")
     uint64 p = alloc(64)

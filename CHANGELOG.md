@@ -681,7 +681,7 @@ and its warning the last command before its `exit 0`, at most (limit - 10) min; 
 workflows must each fail with exactly their own messages. Also
 `threads_teb_read_disasm_615` greps the disassembly through here-strings, not `printf | grep -q`: with SIGPIPE
 ignored, as CI runs the suite, printf outlived the matching grep and logged `printf: write error: Broken pipe`
-(noise only; the verdict was grep's). One new row (5854 tests).
+(noise only; the verdict was grep's). One new row (5866 tests with S1c's).
 
 **`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
 end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings

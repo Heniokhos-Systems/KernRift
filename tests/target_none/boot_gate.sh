@@ -1591,19 +1591,29 @@ leg2() {
 }
 
 # =============================================================================
-# L3 — heap exhaustion, DISCRIMINATED: PRE+MID on the wire, POST absent, and
-#      the machine parked INSIDE heap_bump_halt's loop (QMP PC == load +
-#      unique self-branch offset). Controls prove each assertion load-bearing:
+# L3 — heap exhaustion, DISCRIMINATED: PRE+MID on the wire, POST absent, the
+#      module's own report line, and the machine parked INSIDE heap_bump_halt's
+#      loop (QMP PC == load + unique self-branch offset). Controls prove each
+#      assertion load-bearing:
 #      (a) uninitialised variant parks at the SAME loop but never prints MID;
 #      (b) crash variant prints MID but parks AWAY from the loop.
 #
 #      WHY THE PC IS NEEDED AT ALL. Exhaustion and heap_bump_halt(1, ...) end
-#      in the SAME `loop { }` (std/heap_bump.kr:59-67), so "it halted" carries
-#      no information about WHY. Reading the parked PC turns the halt site
-#      itself into the evidence, without touching the stdlib module under test.
+#      in the SAME `loop { }` (heap_bump_halt in std/heap_bump.kr), so "it
+#      halted" carries no information about WHY. Reading the parked PC turns
+#      the halt site itself into the evidence.
 #
-#      ABSENCE OF POST, honestly stated. The run's wait ends the instant MID
-#      reaches the wire, so on its own "no POST yet" would be vacuous. It is
+#      THE REPORT LINE (#634). Both programs register a reporter with
+#      heap_bump_on_halt; heap_bump_halt calls it once, then parks. The wait's
+#      expect is the anchored whole line (`^HEAP HALT reason=2 request=1048576
+#      END$`, the uninit control's `reason=1 request=64`), so it ends only once
+#      the whole report is on the wire, and the leg asserts it with `grep -qx`.
+#      The reporter has no `loop { }` of its own (it would be a second
+#      self-branch), and the parked-PC sampler wants two equal consecutive
+#      reads, so the reporter's last instructions after END are not "parked".
+#
+#      ABSENCE OF POST, honestly stated. The run's wait ends the instant the
+#      report line reaches the wire, so on its own "no POST yet" would be vacuous. It is
 #      not vacuous here for two reasons that are both observed rather than
 #      argued: the capture is read AFTER the parked-PC sampling and the kill,
 #      so the absence window covers the settle too; and a machine proven
@@ -1637,13 +1647,14 @@ leg3() {
         bad "L3_unique_halt_loop" "self-branch count: $loopoff"; return
     fi
     ok "L3_unique_halt_loop" "single loop{} at file offset $loopoff"
-    if ! a64_boot_qmp "$A64_LOAD" "$WORK/h.img" "$entry" "$WORK/l3_ser.txt" "MID"; then
+    if ! a64_boot_qmp "$A64_LOAD" "$WORK/h.img" "$entry" "$WORK/l3_ser.txt" "^HEAP HALT reason=2 request=1048576 END\$"; then
         bad "L3_exhaustion_halt" "the boot did not run (stub generation or qemu launch failed)"; return
     fi
     want_pc=$(printf %x $(( A64_LOAD + loopoff )))
     if [ "$PARKED_PC" = "$want_pc" ] && grep -q "PRE" "$WORK/l3_ser.txt" \
-       && grep -q "MID" "$WORK/l3_ser.txt" && ! grep -q "POST" "$WORK/l3_ser.txt"; then
-        ok "L3_exhaustion_halt" "PRE+MID, no POST, parked at 0x$want_pc == heap_bump_halt's loop"
+       && grep -q "MID" "$WORK/l3_ser.txt" && ! grep -q "POST" "$WORK/l3_ser.txt" \
+       && grep -qx "HEAP HALT reason=2 request=1048576 END" "$WORK/l3_ser.txt"; then
+        ok "L3_exhaustion_halt" "PRE+MID, no POST, the module's report 'HEAP HALT reason=2 request=1048576 END', parked at 0x$want_pc == heap_bump_halt's loop"
     else
         bad "L3_exhaustion_halt" "serial='$(tr '\n' ' ' <"$WORK/l3_ser.txt")' pc=$PARKED_PC want=$want_pc"
     fi
@@ -1657,13 +1668,14 @@ leg3() {
     if ! l2=$(loop_offset_a64 "$WORK/hu.img"); then
         bad "L3_control_uninit" "self-branch count: $l2"; return
     fi
-    if ! a64_boot_qmp "$A64_LOAD" "$WORK/hu.img" "$e2" "$WORK/l3a_ser.txt" "PRE"; then
+    if ! a64_boot_qmp "$A64_LOAD" "$WORK/hu.img" "$e2" "$WORK/l3a_ser.txt" "^HEAP HALT reason=1 request=64 END\$"; then
         bad "L3_control_uninit" "the boot did not run"; return
     fi
     pc2=$(printf %x $(( A64_LOAD + l2 )))
     if [ "$PARKED_PC" = "$pc2" ] && grep -q "PRE" "$WORK/l3a_ser.txt" \
-       && ! grep -q "MID" "$WORK/l3a_ser.txt"; then
-        ok "L3_control_uninit" "reason-1 halt parks at the SAME loop (0x$pc2) with MID absent — MID is what discriminates"
+       && ! grep -q "MID" "$WORK/l3a_ser.txt" \
+       && grep -qx "HEAP HALT reason=1 request=64 END" "$WORK/l3a_ser.txt"; then
+        ok "L3_control_uninit" "reason-1 halt ('HEAP HALT reason=1 request=64 END') parks at the SAME loop (0x$pc2) with MID absent — MID is what discriminates"
     else
         bad "L3_control_uninit" "serial='$(tr '\n' ' ' <"$WORK/l3a_ser.txt")' pc=$PARKED_PC loop=$pc2"
     fi
@@ -3744,7 +3756,8 @@ leg9() {
 # QEMU. Again nothing was retired or renamed.
 # #160 stage 1 took it 89 -> 96 with L13's seven rows (U2 plain and with
 # --check-stack-align, L7's sentinel with the flag, U3, U4' plain and with the
-# flag, U10); nothing retired or renamed.
+# flag, U10); nothing retired or renamed. #634 took it to 97 with
+# L10_control_api_matches (the plain control mirrors std/heap_bump.kr's API).
 # =============================================================================
 # L10 -- heap_bump on four CPUs at once (FT-S3, #335). std/heap_bump.kr's
 #        alloc used to be a plain read-modify-write of the cursor, so two CPUs
@@ -3807,6 +3820,13 @@ leg9() {
 #        loop ~3x longer), 2-4/25 when they did not. With the lockstep rounds
 #        it is 98/100 over both layouts and two runs. The a64 control
 #        overlapped in 25/25 boots under the same load before and after.
+#        #634's halt-report hook changed the images (memsz a64 subject
+#        8688 -> 9360, control 8552 -> 9280; x86 subject 15472 -> 15456,
+#        control 15304 -> 15336; the x86 statics still share page 0x403000
+#        with relax()'s callers, the a64 ones still do not). Re-measured
+#        under the same #631 load, one boot of each image per round, 20
+#        rounds: every control boot overlapped (a64 20/20, x86 20/20,
+#        x86 overlap counts 25-656) and every subject boot passed (40/40).
 #
 #        The row judgements live in column-0 functions (l10_boot,
 #        l10_host_expect, l10_image_end, l10_make_control, l10_judge_x86,
@@ -4002,9 +4022,30 @@ l10_control() {
     if [ -n "$got" ]; then ok "$row" "$got"
     else bad "$row" "5 boots of the pre-S3 allocator never showed an overlap (last: '${line:-no HEAPSMP line}'): the leg does not discriminate"; fi
 }
+# L10_control_api_matches (#634). The controls are built from the SUBJECTS with
+# only the allocator import switched (l10_make_control), so the plain module must
+# define every function std/heap_bump.kr defines -- a std API addition (such as
+# heap_bump_on_halt) otherwise turns both controls into "did not compile". And
+# the plain module must stay 8a55d7fa's allocator: below its header (the lines
+# above `// KernRift bare-metal allocator`), with the lines marked
+# `// S1c hook (not in 8a55d7fa)` removed, its sha256 is that of
+#     git show 8a55d7fa:std/heap_bump.kr | sha256sum
+# pinned here so the gate needs no git (it runs in an exported copy too).
+L10_PLAIN_SHA=2a0758683e315645079701744a83e6e438de3dd5c6829920d87317404b8a04f7
+l10_control_api() {   # <std module> <plain module>
+    local f miss="" h
+    for f in $(sed -n 's/^fn \([A-Za-z_][A-Za-z0-9_]*\)(.*/\1/p' "$1"); do
+        grep -q "^fn $f(" "$2" || miss="$miss $f"
+    done
+    h=$(sed -n '/^\/\/ KernRift bare-metal allocator/,$p' "$2" | grep -v '// S1c hook (not in 8a55d7fa)$' | sha256sum | cut -d' ' -f1)
+    if [ -n "$miss" ]; then bad L10_control_api_matches "heap_bump_plain_ctl.kr does not define:$miss (std/heap_bump.kr does; the subject-derived controls would not compile)"
+    elif [ "$h" != "$L10_PLAIN_SHA" ]; then bad L10_control_api_matches "heap_bump_plain_ctl.kr below its header, minus the marked hook lines, has sha256 $h, want $L10_PLAIN_SHA (8a55d7fa's std/heap_bump.kr): an unmarked edit"
+    else ok L10_control_api_matches "the plain module defines all $(sed -n 's/^fn \([A-Za-z_][A-Za-z0-9_]*\)(.*/\1/p' "$1" | wc -l) std functions and is 8a55d7fa's allocator plus the marked hook lines"; fi
+}
 leg10() {
     echo "--- L10: heap_bump on four CPUs (FT-S3) ---"
     cp "$BOOT/heap_bump_plain_ctl.kr" "$WORK/"
+    l10_control_api "$REPO/std/heap_bump.kr" "$BOOT/heap_bump_plain_ctl.kr"
     local a st e rows r cpu ser crow ccpu
     for a in a64 x86; do
         st=$X86_STACK_TOP; [ $a = a64 ] && st=$A64_STACK_TOP
@@ -4639,7 +4680,7 @@ run_leg leg9 L9_reset_vector_report_and_anchors L9_reset_vector_boots L9_halt_pa
              L9_control_reset_jmp_spins_silent \
              L9_control_zeroed_payload L9_control_kentoff_steers_the_call \
              L9_stack_top_above_2_31_boots
-run_leg leg10 L_heap_bump_smp_no_overlap_a64 L_heap_bump_smp_control_plain_overlaps_a64 \
+run_leg leg10 L10_control_api_matches L_heap_bump_smp_no_overlap_a64 L_heap_bump_smp_control_plain_overlaps_a64 \
               L_heap_bump_smp_no_overlap_x86 L_heap_bump_smp_no_overlap_x86_xapic \
               L_heap_bump_smp_control_plain_overlaps_x86
 run_leg leg11 L11_fp_x86_multiboot L11_fp_x86_cr0_ts L11_fp_x86_cr0_em \

@@ -1,8 +1,21 @@
 // The PRE-S3 std/heap_bump.kr (KernRift 8a55d7fa), byte for byte below this
-// header: a plain read-modify-write bump. It exists only as the CONTROL of boot
-// leg L10 (tests/target_none/boot_gate.sh, FT-S3 #335): four CPUs allocating
-// through it must be seen handing out the same block twice, or the leg is not
-// discriminating. Never import it from a program.
+// header except the reporting hook (heap_bump_report, heap_bump_reported,
+// heap_bump_on_halt and the guarded call in heap_bump_halt), added so the
+// subject-derived controls compile: a plain read-modify-write bump. It exists
+// only as the CONTROL of boot leg L10 (tests/target_none/boot_gate.sh, FT-S3
+// #335): four CPUs allocating through it must be seen handing out the same
+// block twice, or the leg is not discriminating. Never import it from a program.
+//
+// THE HOOK MIRRORS std/heap_bump.kr's API (#634): L10 builds each control from
+// its subject by switching only the import, so this module must define every
+// function the std one does (boot leg L10_control_api_matches checks it). The
+// hook is made only of whole ADDED lines, each ending in the marker
+// `// S1c hook (not in 8a55d7fa)`; no 8a55d7fa line is edited (the call is a new
+// line before `loop { }`). L10_control_api_matches pins the sha256 of this file
+// below the header with the marked lines removed, so an unmarked edit, or an
+// edit to an original line, fails the gate -- on purpose. The once-only guard is
+// a plain flag, in keeping with this module's non-atomic record: two CPUs may
+// both report here; the control's verdict is the overlap line, not the report.
 //
 // KernRift bare-metal allocator — bump pointer over an explicitly supplied
 // region.
@@ -51,6 +64,9 @@ static uint64 heap_bump_total = 0          // bytes handed out so far
 // this tree require (SysV/AAPCS stack alignment, and enough for any scalar or
 // SIMD spill a caller might place in the block).
 static uint64 HEAP_BUMP_ALIGN = 16
+static uint64 heap_bump_report = 0   // S1c hook (not in 8a55d7fa)
+static uint64 heap_bump_reported = 0   // S1c hook (not in 8a55d7fa)
+fn heap_bump_on_halt(uint64 fn_ptr) { heap_bump_report = fn_ptr }   // S1c hook (not in 8a55d7fa)
 
 // Halting is what "refuse loudly" means with no OS underneath.
 //
@@ -65,6 +81,7 @@ static uint64 HEAP_BUMP_ALIGN = 16
 fn heap_bump_halt(uint64 reason, uint64 request) {
     heap_bump_fail_reason = reason
     heap_bump_fail_request = request
+    if heap_bump_reported == 0 { heap_bump_reported = 1  if heap_bump_report != 0 { call_ptr(heap_bump_report, reason, request) } }   // S1c hook (not in 8a55d7fa)
     loop { }
 }
 
