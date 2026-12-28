@@ -319,7 +319,9 @@ overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadli
 `tests/`, `std/`, `examples/` and `benchmarks/` with two compilers on each Linux target. Each pair whose bytes
 differ is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network,
 no `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
-`--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths). Sources that touch GPU or
+`--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
+and a corpus run does that first. Each qemu must start inside the sandbox, or its target's pairs are reported
+unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch GPU or
 PCI hardware are compared but never run. Sources neither compiler builds are retried with `--freestanding`; the
 summary says how many were rescued and how many are not covered. It exits non-zero when a run differs or only one
 compiler builds a source. Used for #711; the suite does not run it.
