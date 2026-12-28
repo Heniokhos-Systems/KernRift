@@ -328,6 +328,43 @@ jobs:
             exit 1
           fi
 
+      - name: "--timings on macOS x86_64 (stderr only, output unchanged)"
+        run: |
+          # --timings is stderr only (row timings_flag_stderr_only on Linux). On
+          # macOS time_ns() reads mach_absolute_time; a host without a clock
+          # would print 0.0% on every line, which still matches. Each leg
+          # compiles with and without the flag: both exit 0, the same output,
+          # the same stdout ("(X ms)" masked), no stderr without the flag, and
+          # with it the header, the 23 phase lines, the total and (fat) the 9
+          # slice lines.
+          set -u
+          K=./bins/krc-macos-x64
+          printf 'fn sq(uint64 x) -> uint64 { return x * x }\nfn main() -> uint64 {\n    return sq(3) - 9\n}\n' > /tmp/tm.kr
+          FAIL=0
+          for leg in single fat; do
+            A="--arch=x86_64 --emit=macho"; [ $leg = fat ] && A=""
+            for on in 0 1; do
+              F=""; [ $on = 1 ] && F=--timings
+              set +e; $K $F $A /tmp/tm.kr -o /tmp/tm_out > /tmp/tm_so$on 2> /tmp/tm_se$on; echo $? > /tmp/tm_rc$on; set -e
+              mv /tmp/tm_out /tmp/tm_o$on 2>/dev/null || true
+              sed -i '' -E 's/\([0-9.]+ ms\)/(X ms)/' /tmp/tm_so$on
+            done
+            echo "--- $leg, stderr with --timings:"; cat /tmp/tm_se1
+            W=""
+            [ "$(cat /tmp/tm_rc0)/$(cat /tmp/tm_rc1)" = 0/0 ] || W="$W exit $(cat /tmp/tm_rc0)/$(cat /tmp/tm_rc1)"
+            cmp -s /tmp/tm_o0 /tmp/tm_o1 || W="$W output differs"
+            cmp -s /tmp/tm_so0 /tmp/tm_so1 || W="$W stdout differs"
+            [ ! -s /tmp/tm_se0 ] || W="$W stderr without the flag"
+            grep -qx 'timings (ms, % of total):' /tmp/tm_se1 || W="$W no header"
+            grep -qE '^  total [0-9]+ ms$' /tmp/tm_se1 || W="$W no total"
+            n=$(grep -cE '^  [a-z0-9-]+ [0-9]+\.[0-9]{2} ms [0-9]+\.[0-9]%$' /tmp/tm_se1 || true)
+            [ "$n" = 23 ] || W="$W $n of 23 phase lines"
+            s=$(grep -cE '^timings slice .+ done [0-9]+ ms$' /tmp/tm_se1 || true)
+            if [ $leg = fat ]; then [ "$s" = 9 ] || W="$W $s of 9 slice lines"; else [ "$s" = 0 ] || W="$W slice lines in a single build"; fi
+            if [ -z "$W" ]; then echo "  timings_macos_$leg: PASS"; else echo "FAIL: timings_macos_$leg ($W)"; FAIL=1; fi
+          done
+          exit $FAIL
+
       - name: Full krc self-host fixed point (macOS x86_64 via Rosetta)
         run: |
           # krc3 → krc4 → krc5 on actual macOS hardware. krc4 == krc5

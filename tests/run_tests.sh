@@ -15564,7 +15564,7 @@ rm -rf "$VX_T"
 # ir_opt_is_side_effect, ir_dce_src2_is_vreg and ir_dce_imm_is_vreg, so the
 # tables are the predicates) and of those two shape predicates, the CSE loop
 # from its `while` through the invalidation block, and the whole ir_optimize
-# body (the pass list). The three tables may be named only in
+# body (the pass list, its --timings tm_mark calls included). The three tables may be named only in
 # ir_opt_luts_init and the pinned start of ir_opt_dce. It also
 # reads ir_opt_cse_is_pure and ir_licm_is_hoistable (same grammar, but their
 # blocks may return 0 or 1, first match deciding) and requires the plain
@@ -15770,33 +15770,43 @@ uint64 opt_clear = ir_vreg_next
 if opt_clear > 65536 { opt_clear = 65536 }
 memset(ir_const_known, 0, opt_clear)
 memset(ir_w32_clean, 0, opt_clear)
+tm_mark(16)
 ir_opt_const_fold()
+tm_mark(17)
 ir_opt_dce()
 uint64 rw0 = ir_opt_rewrites
+tm_mark(18)
 ir_opt_cse()
-if ir_opt_rewrites != rw0 { ir_opt_dce() }
+if ir_opt_rewrites != rw0 { tm_mark(17); ir_opt_dce() }
 uint64 rw1 = ir_opt_rewrites
+tm_mark(19)
 ir_opt_licm()
-if ir_opt_rewrites != rw1 { ir_opt_dce() }
+if ir_opt_rewrites != rw1 { tm_mark(17); ir_opt_dce() }
 uint64 rw2 = ir_opt_rewrites
+tm_mark(20)
 ir_opt_recognize_rotate()
 if ir_opt_rewrites != rw2 {
+    tm_mark(16)
     ir_opt_const_fold()
+    tm_mark(17)
     ir_opt_dce()
 }
 uint64 rw3 = ir_opt_rewrites
+tm_mark(20)
 ir_opt_recognize_lea_bis()
-if ir_opt_rewrites != rw3 { ir_opt_dce() }
+if ir_opt_rewrites != rw3 { tm_mark(17); ir_opt_dce() }
 if target_arch == 1 {
     uint64 rw3a = ir_opt_rewrites
+    tm_mark(20)
     ir_compute_use_count()
     ir_opt_fuse_lea_mem()
-    if ir_opt_rewrites != rw3a { ir_opt_dce() }
+    if ir_opt_rewrites != rw3a { tm_mark(17); ir_opt_dce() }
 }
 uint64 rw4 = ir_opt_rewrites
+tm_mark(20)
 ir_compute_use_count()
 ir_opt_recognize_ffma()
-if ir_opt_rewrites != rw4 { ir_opt_dce() }"""),
+if ir_opt_rewrites != rw4 { tm_mark(17); ir_opt_dce() }"""),
 }
 LABEL_OF = {"dce_head": "the start of ir_opt_dce (table fill, table locals)",
             "dce_mark": "ir_opt_is_side_effect (DCE mark loop)",
@@ -32724,6 +32734,78 @@ case $hd_parsed in
     *) FAIL=$((FAIL + 1)); echo "FAIL: parsed_flags_are_documented (${hd_parsed#BAD })" ;;
 esac
 
+# 2c. --timings prints per-phase compile times on stderr and changes nothing
+#     else. Every tm_* call (codegen.kr) returns at its first test when the
+#     flag is off, and with it on the only writes are the report's, to fd 2.
+#     The row compiles each case once with and once without the flag: an
+#     x86_64 and an arm64 executable, --emit=obj, --emit=asm and --emit=ir
+#     (each of the last three returns from compile() early, so each reports
+#     on its own way out) and the default fat binary. It needs: both exit 0,
+#     the same output bytes, the same stdout once the "(X ms)" timer is
+#     masked, no stderr without the flag, and with it the header, all 23
+#     phase names, the total line, and in the fat build one slice line per
+#     slice plus compress+wrap. A misspelt --timingsx must be refused, so
+#     the flag is not accepted by a prefix match.
+TOTAL=$((TOTAL + 1))
+TM_D=$(mktemp -d "$SUITE_TMP/krc_tm.XXXXXX")
+TM_WHY=""
+printf 'fn sq(uint64 x) -> uint64 { return x * x }\nfn main() -> uint64 {\n    uint64 s = 0\n    uint64 i = 0\n    while i < 10 { s = s + sq(i); i = i + 1 }\n    return s - 285\n}\n' > "$TM_D/t.kr"
+TM_PHASES="import lex parse semantic infer typecheck inline dce ir-lower ir-opt-misc ra-misc codegen-emit emit-finalize write other ir-legalize64 opt-constfold opt-dce opt-cse opt-licm opt-peephole ra-liveness ra-color"
+TM_SLICES="linux-x64 linux-arm64 win-x64 win-arm64 macos-x64 macos-arm64 android-x64 android-arm64 compress[+]wrap"
+for tm_leg in exe arm64 obj asm ir fat; do
+    case $tm_leg in
+        exe) tm_args="--arch=x86_64" ;;
+        arm64) tm_args="--arch=arm64" ;;
+        obj) tm_args="--arch=x86_64 --emit=obj" ;;
+        asm) tm_args="--arch=x86_64 --emit=asm" ;;
+        ir)  tm_args="--arch=x86_64 --emit=ir" ;;
+        fat) tm_args="" ;;
+    esac
+    # $KRC (make test's build/krc-test wrapper) and KRC_FLAGS both add
+    # --arch=, which would make the fat leg single-target, so that leg runs
+    # the raw compiler with no flags, as the other fat rows do.
+    tm_k=$KRC; tm_kf=$KRC_FLAGS
+    [ $tm_leg = fat ] && { tm_k=$KRC_RAW_CC; tm_kf=""; }
+    for tm_on in 0 1; do
+        tm_flag=""; [ $tm_on = 1 ] && tm_flag="--timings"
+        # shellcheck disable=SC2086
+        # The same -o path both times: stdout names it.
+        $tm_k $tm_kf $tm_flag $tm_args "$TM_D/t.kr" -o "$TM_D/out" \
+            > "$TM_D/so$tm_on" 2> "$TM_D/se$tm_on"
+        echo $? > "$TM_D/rc$tm_on"
+        mv "$TM_D/out" "$TM_D/o$tm_on" 2>/dev/null
+        sed -i 's/([0-9.]* ms)/(X ms)/' "$TM_D/so$tm_on"
+    done
+    if [ "$(cat "$TM_D/rc0")" != 0 ] || [ "$(cat "$TM_D/rc1")" != 0 ]; then
+        TM_WHY="$tm_leg: exit $(cat "$TM_D/rc0") without, $(cat "$TM_D/rc1") with --timings"; break
+    fi
+    if ! cmp -s "$TM_D/o0" "$TM_D/o1"; then TM_WHY="$tm_leg: the output differs with --timings"; break; fi
+    if ! cmp -s "$TM_D/so0" "$TM_D/so1"; then TM_WHY="$tm_leg: stdout differs with --timings"; break; fi
+    if [ -s "$TM_D/se0" ]; then TM_WHY="$tm_leg: stderr without --timings: $(head -c 200 "$TM_D/se0")"; break; fi
+    grep -qx 'timings (ms, % of total):' "$TM_D/se1" || { TM_WHY="$tm_leg: no report header on stderr"; break; }
+    grep -qE '^  total [0-9]+ ms$' "$TM_D/se1" || { TM_WHY="$tm_leg: no total line"; break; }
+    for tm_p in $TM_PHASES; do
+        grep -qE "^  $tm_p [0-9]+\.[0-9]{2} ms [0-9]+\.[0-9]%\$" "$TM_D/se1" || { TM_WHY="$tm_leg: phase $tm_p missing"; break; }
+    done
+    [ -n "$TM_WHY" ] && break
+    if [ $tm_leg = fat ]; then
+        for tm_s in $TM_SLICES; do
+            grep -qE "^timings slice $tm_s done [0-9]+ ms\$" "$TM_D/se1" || { TM_WHY="fat: slice line $tm_s missing"; break; }
+        done
+        [ -n "$TM_WHY" ] && break
+    elif grep -q '^timings slice' "$TM_D/se1"; then
+        TM_WHY="$tm_leg: a slice line outside a fat build"; break
+    fi
+done
+if [ -z "$TM_WHY" ]; then
+    if $KRC $KRC_FLAGS --timingsx --arch=x86_64 "$TM_D/t.kr" -o "$TM_D/ox" >/dev/null 2>&1; then
+        TM_WHY="--timingsx was accepted"
+    fi
+fi
+rm -rf "$TM_D"
+if [ -z "$TM_WHY" ]; then PASS=$((PASS + 1)); echo "  timings_flag_stderr_only: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: timings_flag_stderr_only ($TM_WHY)"; fi
+
 # 3. The x86_64 --stack-top bounds: stated in both texts, enforced by the
 #    compiler, one row per claim.
 #
@@ -34880,8 +34962,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5576 and arm64 through the one at
-# src/main.kr:5591 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5587 and arm64 through the one at
+# src/main.kr:5602 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -34919,7 +35001,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9976) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10102) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

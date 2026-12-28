@@ -2439,7 +2439,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     // set instruction on core LX6 — the only compare is the fused compare-
     // and-branch — so materialise a 0/1 boolean via a local branch. The IR
     // feeds the boolean vreg into IR_BR_COND (src1) exactly as riscv does
-    // (rv_resolve_src at ir_riscv.kr:3074), so this backend mirrors riscv's
+    // (rv_resolve_src at ir_riscv.kr:3078), so this backend mirrors riscv's
     // "materialise 0/1, then branch on it" shape rather than fusing.
     //
     // Sequence (all displacements tiny + fixed, never relaxed):
@@ -2596,7 +2596,7 @@ fn ir_emit_xtensa_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:98/13591, mirror of ir_riscv.kr:2186-2237): dest =
+    // Semantics (ir.kr:98/13592, mirror of ir_riscv.kr:2186-2237): dest =
     // (memcmp(src1, src2, imm) == 0) ? 1 : 0. src1/src2 = pointers, imm = a
     // COMPILE-TIME byte count (not a vreg — struct_total_size() folded in at
     // the one emit site, ir.kr:2466). Assume-equal result preset AFTER the
@@ -3040,14 +3040,17 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     // a naked body would clobber the unsaved a0 via call0 __xt_pcbase.
     xt_cur_is_naked = is_naked
 
+    tm_mark(8)
     // 1. Lower AST to IR
     ir_lower_function(fn_node)
 
+    tm_mark(9)
     // 1a. Optimise
     if ir_opt_level > 0 {
         ir_optimize()
     }
 
+    tm_mark(10)
     // 2. Liveness + per-vreg use counts (the latter feeds ir_cmp_fuse_code,
     //    which proves a compare's boolean is single-use before the terminator
     //    fuses it into a compare-branch).
@@ -3088,8 +3091,9 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
         ir_spill_count = ir_vreg_next - 1
     }
 
+    tm_mark(11)
     // 4a. Outgoing-argument overflow reserve — sized to THIS function.
-    //     Port of ir_aarch64.kr:3765-3828 (a64_ovf_slots). Scan the lowered +
+    //     Port of ir_aarch64.kr:3772-3835 (a64_ovf_slots). Scan the lowered +
     //     optimised IR for IR_ARG(51) whose imm selects the overflow path:
     //     imm < XT_NUM_ARG_REGS is a register arg (a2..a7) and imm >= 100 is a
     //     direct physical AR (ASM I/O constraints) — only 6..99 reaches the
@@ -3097,7 +3101,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
     //     A function with no such arg (every leaf, and every caller passing
     //     <= 6 args) now reserves ZERO bytes instead of the historical 64.
     //
-    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3826: an IR_ASM_BLOCK body
+    //     ASM ESCAPE HATCH, mirroring ir_aarch64.kr:3833: an IR_ASM_BLOCK body
     //     is opaque to this scan and can store outgoing stack args itself, so
     //     an asm-containing function keeps at least the full historical 64-byte
     //     reserve. (aarch64 assigns its 128 flat; here it is a floor, so an asm
@@ -3168,7 +3172,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
         mc = mc + 1
     }
     // Scratchpad sits between the stack-array region and the callee-saved
-    // block, exactly mirroring ir_riscv.kr:2919-2926 — every downstream
+    // block, exactly mirroring ir_riscv.kr:2923-2930 — every downstream
     // offset (cs_base, saved-reg loops, a0 slot, total_frame) is derived
     // FROM ir_xt_scratch_off, so it shifts automatically with the frame.
     // XT_SCRATCH_SIZE=32 is a multiple of 4, so 16-byte alignment of
@@ -3417,7 +3421,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
 
     // 9. Emit basic blocks. IR_RET/IR_RET_VOID are non-terminators here (like
     //    riscv) — emitted in the insn loop. IR_BR/IR_BR_COND terminators emit
-    //    a placeholder branch + a fixup record (mirror of ir_riscv.kr:3044);
+    //    a placeholder branch + a fixup record (mirror of ir_riscv.kr:3048);
     //    displacements are resolved after relaxation (step 9a) so the layout
     //    is final. Conditional branches are BNEZ on the compare's 0/1 boolean
     //    (src1) — the non-fused shape riscv uses.
@@ -3691,7 +3695,7 @@ fn resolve_addr_fixups_xtensa(uint64 str_start, uint64 data_start) {
 // bytes), so fn_lookup — which byte-compares via tok_text_eq (length-first)
 // against the bare fn identifier ("dbl" = 3 bytes) — NEVER matches. Strip
 // the quotes and byte-scan fn_table directly. Ported from
-// resolve_fnaddr_fixups_riscv (ir_riscv.kr:3371). NO xt_remap: fn_table code
+// resolve_fnaddr_fixups_riscv (ir_riscv.kr:3375). NO xt_remap: fn_table code
 // offsets are final (code_start never moves — H1). Returns the named
 // function's code offset; loud-fails if undefined. Shared by the lx60
 // resolver above and the esp32 resolver below (pure extraction — the math

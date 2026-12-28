@@ -175,7 +175,7 @@ fn rv_vreg_is_float(uint64 vreg) -> uint64 {
 static uint64 RV_OVERFLOW_RESERVE = 64
 
 // Fixed scratchpad slice in every non-@naked frame, mirroring arm64's
-// 32-byte scratchpad (ir_a64_scratch_off, ir_aarch64.kr:18/3914). Ops that
+// 32-byte scratchpad (ir_a64_scratch_off, ir_aarch64.kr:18/3921). Ops that
 // need a small hand-addressed byte buffer (e.g. FMT_UINT's reversed-digit
 // staging area — a 32-bit uint is at most 10 decimal digits) use this
 // instead of stealing a stack-array slot. 32 bytes comfortably covers 10
@@ -991,7 +991,7 @@ fn rv_emit_pcrel_pair(uint64 rd, uint64 table_sel, uint64 payload) {
 // ---------------------------------------------------------------------------
 // Inline assembly (IR_ASM_BLOCK, op 96)
 //
-// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:15067). Like it,
+// asm_emit_rv is the riscv twin of asm_emit_a64 (codegen.kr:15193). Like it,
 // this is NOT a general assembler — it is a raw-hex-word passthrough plus a
 // small fixed intrinsic/CSR table. Accepted forms:
 //   1. "0xXXXXXXXX"       -> one 32-bit word, emitted verbatim (escape hatch).
@@ -1131,7 +1131,7 @@ fn asm_emit_rv(uint64 str_tok) {
     slen = asm_cur_sl                        // trailing blanks trimmed once
 
     // ----- Raw hex word: "0xXXXXXXXX" -> one 32-bit word (LE). Primary
-    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:15076). -----
+    //       escape hatch; identical scan to asm_emit_a64 (codegen.kr:15202). -----
     uint64 fc = 0
     unsafe { *(sptr as uint8) -> fc }
     if fc == 48 && slen >= 4 {
@@ -1582,7 +1582,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
-    // ir.kr:11759). There is no `subi` in RV32I: SUB_IMM negates and uses
+    // ir.kr:11760). There is no `subi` in RV32I: SUB_IMM negates and uses
     // addi. An immediate outside −2048..2047 (or a SUB_IMM of −2048,
     // whose negation +2048 doesn't fit) is materialized into t5 with
     // rv_li and emitted as the R-type — never truncated. The li masks to
@@ -1715,7 +1715,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // offsets are folded into a prior ADD by the IR lowering, so the
     // address is entirely in src1. Width can arrive in imm OR src2 (struct
     // field loads reuse the src2 slot the same way the x86/arm64 backends
-    // read it — ir_aarch64.kr:1695, ir.kr:12320); the float-backstop block
+    // read it — ir_aarch64.kr:1695, ir.kr:12321); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
     // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
     // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
@@ -2184,7 +2184,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:98/13591): dest = (memcmp(src1, src2, imm) == 0) ? 1
+    // Semantics (ir.kr:98/13592): dest = (memcmp(src1, src2, imm) == 0) ? 1
     // : 0. src1/src2 = pointers, imm = a COMPILE-TIME byte count (not a
     // vreg — struct_total_size() folded in at the one emit site,
     // ir.kr:2466). Mirrors ir_aarch64.kr:2576-2614: assume-equal result
@@ -2239,7 +2239,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_MEMCPY (72): byte copy loop -----
     // Semantics (ir.kr:82, emit sites e.g. ir.kr:3286): dest = returned dst
     // pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
-    // (not a literal — confirmed against both x86 (ir.kr:12695-12696) and
+    // (not a literal — confirmed against both x86 (ir.kr:12696-12697) and
     // arm64 (ir_aarch64.kr:2212-2221) twins' identical comment/resolution:
     // "len vreg in imm" / "Resolve len from imm (stored as vreg index)").
     // Mirrors ir_aarch64.kr:2213-2249: a0=dst(cur), a1=src(cur), a2=len,
@@ -2300,7 +2300,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // Semantics (ir.kr:86, emit sites e.g. ir.kr:3298): dest = returned dst
     // pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same "len vreg in imm" convention as MEMCPY above —
-    // confirmed against x86 ir.kr:12939-12944 and the arm64 twin's identical
+    // confirmed against x86 ir.kr:12940-12945 and the arm64 twin's identical
     // ir_aarch64.kr:2384-2391 resolution). Mirrors ir_aarch64.kr:2384-2413:
     // a0=dst(cur), a1=val, a2=len, count-tested at the TOP of the loop
     // (CBZ x2,done before the first STRB) so a zero-length call is a
@@ -2352,7 +2352,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_FMT_UINT (74): format uint to buffer -----
     // Semantics (ir.kr:3309-3318, "fmt_uint(buf, val) -> IR_FMT_UINT"):
     // dest = digit count, src1 = output buffer pointer, src2 = value.
-    // Confirmed identical on both existing twins: x86 ir.kr:12775-12853
+    // Confirmed identical on both existing twins: x86 ir.kr:12776-12854
     // ("IR_FMT_UINT: buf in src1, val in src2" ... "rax = digit count
     // (return value)") and arm64 ir_aarch64.kr:2275-2333 ("format uint to
     // buffer" ... "Return digit count (x6)"). Mirrors arm64's two-pass
@@ -2857,14 +2857,17 @@ fn ir_riscv_gen(uint64 fn_node) {
     // (step 8a) and then discarded.
     rv_noc_count = 0
 
+    tm_mark(8)
     // 1. Lower AST to IR
     ir_lower_function(fn_node)
 
+    tm_mark(9)
     // 1a. Optimize
     if ir_opt_level > 0 {
         ir_optimize()
     }
 
+    tm_mark(10)
     // 2. Compute liveness
     ir_compute_liveness()
 
@@ -2881,12 +2884,13 @@ fn ir_riscv_gen(uint64 fn_node) {
     // 4. Compute spill count
     ir_spill_count = rv_number_spills()
 
+    tm_mark(11)
     // 4a. Snapshot the function's var map for DWARF (if -g)
     ir_snapshot_debug_vars()
 
     // 5. Compute frame size — 4-byte slots (RV32), 16-byte aligned SP
     //    (RISC-V psABI). Layout from SP upward (mirror of arm64's
-    //    ir_aarch64.kr:3872-3881 with 4-byte slots):
+    //    ir_aarch64.kr:3879-3888 with 4-byte slots):
     //      [SP + 0 .. RV_OVERFLOW_RESERVE) — outgoing calls' args 9+
     //      [spill slots ...]               — spilled vregs (4 bytes each)
     //      [stack arrays ...]              — compile-time-sized local arrays
@@ -3064,7 +3068,7 @@ fn ir_riscv_gen(uint64 fn_node) {
                 // IR_BR_COND: cond boolean vreg in src1, TRUE-target block
                 // id in imm, FALSE target = this block's succ0 (fall-through
                 // elided when == bi+1). Exact mirror of arm64's CBNZ scheme
-                // (ir_aarch64.kr:4143-4220): branch-if-true via
+                // (ir_aarch64.kr:4150-4227): branch-if-true via
                 // `bne cond, x0, true_target`, then an unconditional
                 // `jal x0, false_target` only when the false edge doesn't
                 // fall through. Fixup kind is encoded in bit 31 of the
@@ -3113,7 +3117,7 @@ fn ir_riscv_gen(uint64 fn_node) {
     rv_relax_branches(fn_code_start)
 
     // 9. Patch branch fixups. Bit 31 of the recorded target field selects
-    //    the patch kind (mirror of arm64's CBNZ bit, ir_aarch64.kr:4236):
+    //    the patch kind (mirror of arm64's CBNZ bit, ir_aarch64.kr:4243):
     //    1 = conditional `bne rs1, x0, disp` (B-type, ±4 KiB via
     //    rv_b_checked — rs1 recovered from the placeholder's bits [19:15]),
     //    0 = unconditional `jal x0, disp` (J-type, ±1 MiB via rv_check_j21).
@@ -3265,7 +3269,7 @@ fn resolve_fixups_riscv() {
 //     addi  rd, rd, %lo(disp)  @ site + 4
 // with disp = (str_start + str_offset) - site, pc-relative from the auipc.
 // The +0x800 hi-rounding compensates addi's sign-extension exactly as the
-// call resolver's jalr does (ir_riscv.kr:3239-3244). Pure file-offset math —
+// call resolver's jalr does (ir_riscv.kr:3243-3248). Pure file-offset math —
 // the flat raw image maps file offset 0 to VA 0x8000_0000, so no VA needed.
 // rd is recovered from the placeholder auipc word (the resolver is handed the
 // site, not rd). Both words are fully re-encoded, never read-modify-OR.
@@ -3367,7 +3371,7 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 // bytes against an arbitrary string-literal payload. Strip the quotes and
 // byte-compare against fn_table instead — ported from
 // resolve_fnaddr_fixups_a64 (codegen_aarch64.kr:7772-7873), identical to
-// the x86 resolver (codegen.kr:18108-18172).
+// the x86 resolver (codegen.kr:18234-18298).
 fn resolve_fnaddr_fixups_riscv() {
     uint64 i = 0
     while i < fnaddr_fixup_count {

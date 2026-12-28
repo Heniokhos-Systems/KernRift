@@ -451,6 +451,132 @@ static uint64 emit_ir_mode = 1
 
 // Debug info: DWARF line table infrastructure
 static uint64 debug_info_mode = 0
+
+// --timings: per-phase compile times on stderr, default off. With the flag
+// off every tm_* call returns at its first test, so the output is the same
+// byte for byte; with it on only stderr gains the report (row
+// timings_flag_stderr_only). tm_mark(idx) closes the current phase and
+// opens idx. compile() resets and reports; compile_fat resets once, marks
+// the same phases in each of its 8 slices, prints a tm_slice line as each
+// slice ends and reports the sum of all slices at the end (main.kr). In a
+// fat compile codegen-emit also holds each slice's fixups and copy, and
+// other holds the gap from a slice's end to the next slice's parse and the
+// final compress+wrap.
+// The writes are raw: tm_report runs after the listing and dump entry
+// points have flushed bwrite's buffer, so nothing is reordered.
+// Phases (tm_name): 0 import 1 lex 2 parse 3 semantic 4 infer 5 typecheck
+// 6 inline 7 dce 8 ir-lower 9 ir-opt-misc 10 ra-misc 11 codegen-emit
+// 12 emit-finalize 13 write 14 other 15 ir-legalize64 16 opt-constfold
+// 17 opt-dce 18 opt-cse 19 opt-licm 20 opt-peephole 21 ra-liveness 22 ra-color
+static uint64 tm_on = 0
+static uint64[32] tm_acc
+static uint64 tm_cur = 14
+static uint64 tm_last = 0
+static uint64 tm_t0 = 0
+static uint64 tm_slice_last = 0
+fn tm_mark(uint64 idx) {
+    if tm_on == 0 { return }
+    uint64 now = time_ns()
+    if tm_last != 0 {
+        uint64 slot = tm_acc + tm_cur * 8
+        uint64 v = 0
+        unsafe { *(slot as uint64) -> v }
+        unsafe { *(slot as uint64) = v + (now - tm_last) }
+    }
+    tm_cur = idx
+    tm_last = now
+}
+fn tm_reset() {
+    uint64 i = 0
+    while i < 32 {
+        uint64 slot = tm_acc + i * 8
+        unsafe { *(slot as uint64) = 0 }
+        i = i + 1
+    }
+    tm_cur = 14
+    tm_last = 0
+    tm_t0 = time_ns()
+    tm_slice_last = tm_t0
+}
+fn tm_puts(uint64 s) { write(2, s, str_len(s)) }
+fn tm_putu(uint64 v) {
+    uint8[24] b
+    uint64 n = 24
+    if v == 0 { write(2, "0", 1); return }
+    while v != 0 {
+        n = n - 1
+        uint64 d = 48 + (v % 10)
+        uint8 db = d
+        uint64 bp = b + n
+        unsafe { *(bp as uint8) = db }
+        v = v / 10
+    }
+    write(2, b + n, 24 - n)
+}
+fn tm_name(uint64 idx) -> uint64 {
+    if idx == 0 { return "import" }
+    if idx == 1 { return "lex" }
+    if idx == 2 { return "parse" }
+    if idx == 3 { return "semantic" }
+    if idx == 4 { return "infer" }
+    if idx == 5 { return "typecheck" }
+    if idx == 6 { return "inline" }
+    if idx == 7 { return "dce" }
+    if idx == 8 { return "ir-lower" }
+    if idx == 9 { return "ir-opt-misc" }
+    if idx == 10 { return "ra-misc" }
+    if idx == 11 { return "codegen-emit" }
+    if idx == 12 { return "emit-finalize" }
+    if idx == 13 { return "write" }
+    if idx == 14 { return "other" }
+    if idx == 15 { return "ir-legalize64" }
+    if idx == 16 { return "opt-constfold" }
+    if idx == 17 { return "opt-dce" }
+    if idx == 18 { return "opt-cse" }
+    if idx == 19 { return "opt-licm" }
+    if idx == 20 { return "opt-peephole" }
+    if idx == 21 { return "ra-liveness" }
+    if idx == 22 { return "ra-color" }
+    return "other"
+}
+fn tm_report() {
+    if tm_on == 0 { return }
+    tm_mark(14)
+    uint64 total = time_ns() - tm_t0
+    tm_puts("timings (ms, % of total):\n")
+    uint64 i = 0
+    while i < 23 {
+        uint64 slot = tm_acc + i * 8
+        uint64 v = 0
+        unsafe { *(slot as uint64) -> v }
+        tm_puts("  ")
+        tm_puts(tm_name(i))
+        tm_puts(" ")
+        tm_putu(v / 1000000)
+        tm_puts(".")
+        uint64 hund = (v / 10000) % 100
+        if hund < 10 { tm_puts("0") }
+        tm_putu(hund)
+        tm_puts(" ms ")
+        if total != 0 { tm_putu(v * 1000 / total / 10); tm_puts("."); tm_putu((v * 1000 / total) % 10) } else { tm_puts("0.0") }
+        tm_puts("%\n")
+        i = i + 1
+    }
+    tm_puts("  total ")
+    tm_putu(total / 1000000)
+    tm_puts(" ms\n")
+}
+fn tm_slice(uint64 label) {
+    if tm_on == 0 { return }
+    tm_mark(14)
+    uint64 now = time_ns()
+    tm_puts("timings slice ")
+    tm_puts(label)
+    tm_puts(" ")
+    tm_putu((now - tm_slice_last) / 1000000)
+    tm_puts(" ms\n")
+    tm_slice_last = now
+}
 static uint64 line_table = 0
 static uint64 line_table_count = 0
 static uint64 last_recorded_line = 0
@@ -23968,7 +24094,7 @@ static uint64 import_failed = 0
 // created yet therefore got a green build and no artifact.
 //
 // Checked HERE, not in codegen_write_output: main.kr:1953 (asm listing) and
-// main.kr:6216 (esp32 image) call this directly and bypass
+// main.kr:6228 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

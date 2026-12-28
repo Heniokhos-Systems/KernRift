@@ -3184,7 +3184,7 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5556`–`5563`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5566`–`5573`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
 `uint64[64]` (`src/ir.kr:3799`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** in x86_64 hosted and image
@@ -3504,6 +3504,7 @@ krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
 krc --arch=x86_64 -g <file.kr> -o out   # DWARF (x86_64/arm64 ELF executables only)
 #   -g is refused for PE, Mach-O, Android, objects, listings, fat binaries and riscv32/xtensa until those containers get debug info
+krc --timings <file.kr>              # per-phase compile times on stderr; output unchanged
 
 # Non-compile modes
 krc --freestanding <file.kr> -o out  # no main trampoline, no auto-exit

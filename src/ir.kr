@@ -7705,6 +7705,7 @@ fn ir_lower_function(uint64 fn_node) {
         ir_defer_emit_all()
         ir_emit(IR_RET_VOID, 0, 0, 0, 0, ir_current_bb)
     }
+    tm_mark(15)
     ir_legalize_i64()
 }
 
@@ -16638,15 +16639,18 @@ fn ir_optimize() {
     if opt_clear > 65536 { opt_clear = 65536 }
     memset(ir_const_known, 0, opt_clear)
     memset(ir_w32_clean, 0, opt_clear)
+    tm_mark(16)
     ir_opt_const_fold()
+    tm_mark(17)
     ir_opt_dce()
     uint64 rw0 = ir_opt_rewrites
+    tm_mark(18)
     ir_opt_cse()
     // CSE can leave the original computation alive only to feed a COPY that
     // then produces the same dest. If nothing else references the original
     // dest, a second DCE pass cleans it up. (Skipped when CSE rewrote
     // nothing — the preceding DCE already reached fixpoint.)
-    if ir_opt_rewrites != rw0 { ir_opt_dce() }
+    if ir_opt_rewrites != rw0 { tm_mark(17); ir_opt_dce() }
     // LICM after CSE: redundant computations are already merged, so LICM
     // sees one canonical instance per invariant expression to hoist.
     // Hoisted insns get appended to the global insn array (high indices)
@@ -16656,8 +16660,9 @@ fn ir_optimize() {
     // and the interference graph is correct.
     //
     uint64 rw1 = ir_opt_rewrites
+    tm_mark(19)
     ir_opt_licm()
-    if ir_opt_rewrites != rw1 { ir_opt_dce() }
+    if ir_opt_rewrites != rw1 { tm_mark(17); ir_opt_dce() }
     // ROR pattern recognition: collapse the canonical 32-bit rotation
     // idiom (`OR(AND(SHR(x,n), 0xFFFFFFFF), AND(SHL(x, 32-n), 0xFFFFFFFF))`,
     // or its bare-SHR form) into a single IR_ROR where that is provably a
@@ -16667,12 +16672,15 @@ fn ir_optimize() {
     // second const-fold pass sees the new IR_ROR (which is w32-clean) and
     // elides any consumer `& 0xFFFFFFFF` that the first pass left in.
     uint64 rw2 = ir_opt_rewrites
+    tm_mark(20)
     ir_opt_recognize_rotate()
     // The follow-up fold+DCE only exists to clean the IR_ROR rewrite's
     // dead AND/SHR/SHL chain and elide masks over the new w32-clean ROR.
     // No rotation recognized -> nothing new to fold or kill.
     if ir_opt_rewrites != rw2 {
+        tm_mark(16)
         ir_opt_const_fold()
+        tm_mark(17)
         ir_opt_dce()
     }
     // LEA-base-index-scale: collapse `add(base, mul_imm(idx, K))` for
@@ -16680,17 +16688,19 @@ fn ir_optimize() {
     // produced IR_MUL_IMM. Cleans up array-indexing patterns that
     // matmul/sort beat the IR allocator with.
     uint64 rw3 = ir_opt_rewrites
+    tm_mark(20)
     ir_opt_recognize_lea_bis()
-    if ir_opt_rewrites != rw3 { ir_opt_dce() }
+    if ir_opt_rewrites != rw3 { tm_mark(17); ir_opt_dce() }
     // arm64 only: fold LEA_BIS's scaled address straight into consuming
     // loads/stores (register-offset addressing, `ldr Xt, [Xn, Xm, LSL #k]`).
     // Use counts feed the all-uses-matched check and the DCE above just
     // changed them, so recompute right before the pass.
     if target_arch == 1 {
         uint64 rw3a = ir_opt_rewrites
+        tm_mark(20)
         ir_compute_use_count()
         ir_opt_fuse_lea_mem()
-        if ir_opt_rewrites != rw3a { ir_opt_dce() }
+        if ir_opt_rewrites != rw3a { tm_mark(17); ir_opt_dce() }
     }
     // FMA pattern recognition: collapse `FADD(FMUL(a,b), c)` into a
     // single IR_FFMA. The current FFMA emit isn't actually a hardware
@@ -16699,9 +16709,10 @@ fn ir_optimize() {
     // 4 mov instructions per fused pair, which adds up in
     // mandelbrot's `two * x * y + y0` and similar.
     uint64 rw4 = ir_opt_rewrites
+    tm_mark(20)
     ir_compute_use_count()
     ir_opt_recognize_ffma()
-    if ir_opt_rewrites != rw4 { ir_opt_dce() }
+    if ir_opt_rewrites != rw4 { tm_mark(17); ir_opt_dce() }
 }
 
 // ---------------------------------------------------------------------------
@@ -17654,16 +17665,20 @@ fn ir_emit_x86_function(uint64 fn_node) {
         if ir_ret_kind == 95 { fn_ret_float_register(ir_fn_name_tok, 2) }
     }
 
+    tm_mark(8)
     // 1. Lower AST to IR
     ir_lower_function(fn_node)
 
+    tm_mark(9)
     // 1a. Optimize
     if ir_opt_level > 0 {
         ir_optimize()
     }
 
+    tm_mark(21)
     // 2. Compute liveness
     ir_compute_liveness()
+    tm_mark(10)
 
     // 2b. #143 option C (spec 2.5.1, 2.5.2): classify the Windows function
     // before the colour file is chosen -- an SP-fixed one (no RSP write after
@@ -17707,7 +17722,9 @@ fn ir_emit_x86_function(uint64 fn_node) {
     } else {
         ir_regalloc_init()
     }
+    tm_mark(22)
     ir_graph_color()
+    tm_mark(10)
     if is_naked != 0 { ir_x86_naked_diagnose(fn_node) }
 
     // 3b. XMM register class: f64 homes in xmm2..xmm15, a second
@@ -17727,6 +17744,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
         ir_spill_count = ir_vreg_next - 1
     }
 
+    tm_mark(11)
     // 4a. Snapshot the function's var map for DWARF (if -g)
     ir_snapshot_debug_vars()
 

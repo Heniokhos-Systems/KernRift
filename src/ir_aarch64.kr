@@ -1580,7 +1580,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // low 32 bits of src1, rotates by src2 mod 32, and zeroes the upper
     // half — bit-identical to x86's `ROR r32, cl` lowering, so the result
     // is w32-clean and downstream `& 0xFFFFFFFF` masks stay elided
-    // (const-fold relies on that, see ir.kr:15906). The hardware count is
+    // (const-fold relies on that, see ir.kr:15907). The hardware count is
     // taken mod datasize, matching the documented `src2 mod imm` contract
     // without an explicit mask (unlike riscv, which must AND with 31).
     if op == 137 {
@@ -2732,7 +2732,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 vw = dest_v
         // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt.
         // An unrecognised width takes the narrowest form, matching x86
-        // (ir.kr:13861): losing data locally beats corrupting neighbours.
+        // (ir.kr:13862): losing data locally beats corrupting neighbours.
         // Unreachable today — parser.kr:4732-4739 is the only producer and it
         // yields 1/2/4/8 only — but defensive, and cheap.
         uint64 vs_base = 0x089FFC00
@@ -3711,16 +3711,20 @@ fn ir_emit_arm64_function(uint64 fn_node) {
     // the f64 home allocator and the return sequence all branch on it.
     ir_a64_naked_fn = is_naked
 
+    tm_mark(8)
     // 1. Lower AST to IR
     ir_lower_function(fn_node)
 
+    tm_mark(9)
     // 1a. Optimize
     if ir_opt_level > 0 {
         ir_optimize()
     }
 
+    tm_mark(21)
     // 2. Compute liveness
     ir_compute_liveness()
+    tm_mark(10)
 
     // 2a. Per-vreg use counts — consumed by ir_cmp_fuse_code so the
     // CMP+B.cond fusion below only fires when the compare's boolean has
@@ -3747,7 +3751,9 @@ fn ir_emit_arm64_function(uint64 fn_node) {
     } else {
         ir_regalloc_init_arm64()
     }
+    tm_mark(22)
     ir_graph_color()
+    tm_mark(10)
     if is_naked != 0 { ir_a64_naked_diagnose(fn_node) }
 
     // 3a. Dedicated f64 colouring over d8-d15 (sets ir_a64_uses_fpr,
@@ -3762,6 +3768,7 @@ fn ir_emit_arm64_function(uint64 fn_node) {
         ir_spill_count = ir_vreg_next - 1
     }
 
+    tm_mark(11)
     // 4b. Pre-scan the (post-optimization) IR: leafness, outgoing
     // overflow-arg needs, and physical callee-saved registers written
     // directly by ASM argument constraints.

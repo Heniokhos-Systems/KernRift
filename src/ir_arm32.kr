@@ -1430,19 +1430,26 @@ fn ir_arm32_gen(uint64 fn_node) {
     uint64 is_naked = ann_flags & 2
 
     // 1. Lower AST to IR + optimize + liveness
+    tm_mark(8)
     ir_lower_function(fn_node)
+    tm_mark(9)
     if ir_opt_level > 0 { ir_optimize() }
+    tm_mark(21)
     ir_compute_liveness()
+    tm_mark(10)
 
     // 2. Register allocation (7 callee-saved GPRs: r4,r5,r6,r8,r9,r10,r11)
     uint64 saved_num_regs = IR_NUM_REGS
     IR_NUM_REGS = 7
     ir_regalloc_init_arm32()
+    tm_mark(22)
     ir_graph_color()
+    tm_mark(10)
 
     // 3. Spill count & frame sizing (8-byte aligned SP)
     ir_spill_count = 0
     if ir_vreg_next > 1 { ir_spill_count = ir_vreg_next - 1 }
+    tm_mark(11)
     ir_snapshot_debug_vars()
 
     uint64 spill_size = ir_spill_count * 4
