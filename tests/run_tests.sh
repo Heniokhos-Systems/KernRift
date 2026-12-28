@@ -6121,7 +6121,7 @@ rm -f $SUITE_TMP/sp.kr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
 
 # fat_build_section_table_order (#697 review X1): the default fat build
 # parses the source once per slice. parser_init resets the @section table
-# for every parse (as fat_pass_reset already did here; MLRift had neither),
+# for every parse (fat_pass_reset also does here; MLRift had neither),
 # and fn_section_set stops with an internal error when an entry arrives out
 # of source order, which a parse without the reset produces. 20 @section
 # functions, default fat build: must build without that error.
@@ -6137,6 +6137,34 @@ else
     fi
 fi
 rm -f $SUITE_TMP/fso.kr $SUITE_TMP/fso.out $SUITE_TMP/fso.err
+
+# fatimage_section_table_reset (#697 review Y1): --emit=fatimage calls
+# compile() once per slice (UEFI, x86_64, arm64) without fat_pass_reset, so
+# only parser_init's reset keeps each slice's @section table fresh; without
+# it fn_section_set's order check stops the build with an internal error
+# (before #697 the entries were silently duplicated). Three @section
+# functions, x86_64+arm64 bare-metal fat image: must build.
+TOTAL=$((TOTAL + 1))
+cat > $SUITE_TMP/fis.kr << 'FISEOF'
+@section(".text.s0")
+fn g0(uint64 x) -> uint64 { return x + 0 }
+@section(".text.s1")
+fn g1(uint64 x) -> uint64 { return x + 1 }
+@section(".text.s2")
+fn g2(uint64 x) -> uint64 { return x + 2 }
+fn main() {
+    uint64 v = g0(1) + g1(2) + g2(3)
+    while v != 0 { v = v - 1 }
+    while 1 { }
+}
+FISEOF
+rm -f $SUITE_TMP/fis.img
+if $KRC --arch=x86_64,arm64 --target=none --emit=fatimage $SUITE_TMP/fis.kr -o $SUITE_TMP/fis.img > $SUITE_TMP/fis.err 2>&1 && [ -s $SUITE_TMP/fis.img ] && ! grep -q "internal error" $SUITE_TMP/fis.err; then
+    PASS=$((PASS + 1)); echo "  fatimage_section_table_reset: PASS (3 @section functions, x86_64+arm64 fat image, every slice's compile parsed with a fresh table)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: fatimage_section_table_reset ($(grep -m1 "error" $SUITE_TMP/fis.err | cut -c1-140))"
+fi
+rm -f $SUITE_TMP/fis.kr $SUITE_TMP/fis.img $SUITE_TMP/fis.err
 
 # --- object writers' string tables (#697 #709 #712) ---
 # obj32_strtab_large_x86_riscv_arm (#697): the riscv32, arm32 and x86 -c

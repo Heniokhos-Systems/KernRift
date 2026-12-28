@@ -385,9 +385,10 @@ carriage return in a `@section` name (it is written on one line of the listing).
 
 **`@section` past the 1024th was dropped (#710).** The table of function sections held 1024 entries and
 ignored every later `@section` without a word, so the listing lost those functions' `.section` lines. It
-grows now. `parser_init` now resets it for every parse (the fat build's per-slice reset already did), and
-`fn_section_set` stops with an internal error if an entry arrives out of source order -- what a parse without
-the reset produces.
+grows now. `parser_init` now resets it for every parse. Only the default fat build reset it per slice before;
+`--emit=fatimage` and the fat APK build compile once per slice with no reset, so their tables held every
+`@section` function once per slice (harmless, since lookups found the first copy). `fn_section_set` now stops
+with an internal error if an entry arrives out of source order -- what a parse without the reset produces.
 
 **`--emit=so`: an import past the 256th is a hard error (#713).** The import table skipped imports past
 256 without a word. That cannot happen today (externs are capped at 256), so it is now an internal error
@@ -471,8 +472,9 @@ guards the bound, which fires on it if the 18 bytes are dropped), `asm_listing_s
 `asm_listing_section_past_1024`, `lkm_module_strings_escapes_decoded` and `lkm_module_string_nul_refused`
 (red before); `lkm_module_name_too_long_refused` gains decoded-length legs. Sources from
 `tests/helpers/obj_gen.py`, symbol names read by `tests/helpers/obj_check.py`. `fat_build_section_table_order`:
-a default fat build of 20 `@section` functions builds (red with both table resets removed). Eight new rows
-(5666 tests).
+a default fat build of 20 `@section` functions builds (red with both table resets removed);
+`fatimage_section_table_reset`: an x86_64+arm64 `--emit=fatimage` build of 3 `@section` functions builds (red
+without the `parser_init` reset). Nine new rows (5667 tests).
 
 **`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
 end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings
