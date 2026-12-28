@@ -6079,8 +6079,8 @@ printf '@section(".text.a\\x62c")\nfn h() -> uint64 { return 2 }\nfn main() { ex
 rm -f $SUITE_TMP/sx_ok.s
 if ! $KRC --emit=asm $KRC_FLAGS $SUITE_TMP/sx_ok.kr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
     SX_WHY="$SX_WHY [.text.a\\x62c: $(grep -m1 "error:" $SUITE_TMP/sx.err | cut -c1-120)]"
-elif ! grep -qxF '.section .text.abc,"ax",@progbits' $SUITE_TMP/sx_ok.s; then
-    SX_WHY="$SX_WHY [.text.a\\x62c: no '.section .text.abc,\"ax\",@progbits' line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+elif ! grep -qx '\.section \.text\.abc,"ax",[@%]progbits' $SUITE_TMP/sx_ok.s; then
+    SX_WHY="$SX_WHY [.text.a\\x62c: no '.section .text.abc,\"ax\",@progbits' (x86) or %progbits (arm64) line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
 fi
 for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
     printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "$SX_S" > $SUITE_TMP/sx_bad.kr
@@ -6108,9 +6108,9 @@ else
     if ! $KRC --emit=asm $KRC_FLAGS $SUITE_TMP/sp.kr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
         FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error:" $SUITE_TMP/sp.err | cut -c1-120))"
     else
-        SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s)
-        SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
-        if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qxF '.section .text.s1099,"ax",@progbits' $SUITE_TMP/sp.s; then
+        SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s)
+        SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+        if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qx '\.section \.text\.s1099,"ax",[@%]progbits' $SUITE_TMP/sp.s; then
             PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
         else
             FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
