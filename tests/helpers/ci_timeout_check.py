@@ -57,8 +57,12 @@ ANYKEY = re.compile(r'(?<![\w-])timeout-minutes\s*:')
 STEP = re.compile(r'^(\s*)- ')
 NAME = re.compile(r'^\s*(?:- )?name:\s*(.*?)\s*$')
 # anything that moves or drops bash's $SECONDS: `SECONDS=0`, `SECONDS+=9`, `(( SECONDS = 0 ))`, `let SECONDS=0`,
-# `unset SECONDS`, `declare/typeset/local/readonly ... SECONDS`
-RESET = re.compile(r'(?<![\w$])SECONDS\s*[-+*/%]?=(?!=)|\b(?:unset|declare|typeset|local|readonly)\b[^#]*(?<![\w$])SECONDS\b')
+# `unset SECONDS`, `declare/typeset/local/readonly ... SECONDS`, and the builtins that assign a named variable:
+# `read [opts] SECONDS`, `mapfile`/`readarray ... SECONDS`, `printf -v SECONDS`, `for SECONDS in`. Loud the other
+# way: `echo SECONDS=0` or `env SECONDS=0 cmd` (no change to this shell's SECONDS) fail too.
+RESET = re.compile(r'(?<![\w$])SECONDS\s*[-+*/%]?=(?!=)'
+                   r'|\b(?:unset|declare|typeset|local|readonly|read|mapfile|readarray)\b[^#]*(?<![\w$])SECONDS\b'
+                   r'|\bprintf\s+(?:-[^\s]*\s+)*-v\s*SECONDS\b|\bfor\s+SECONDS\b')
 WARN = re.compile(r'^if \[ "\$SECONDS" -ge ([0-9]+) \]; then echo "::warning[ :][^"]*::[^"]+"; fi$')
 
 

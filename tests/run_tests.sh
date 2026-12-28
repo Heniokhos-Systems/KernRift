@@ -6519,7 +6519,8 @@ fi
 # step renamed, release.yml's Homebrew job at 34 (its brew step is 30), a new
 # 4-space-indented workflow whose job limit is under its step's, a flow-mapping
 # job, the warning deleted, warning at 3001 s, `SECONDS=0` right before it,
-# `unset SECONDS` at the step's top, and the warning moved after the exit. A mutant whose edit did not apply fails the row too, so no leg passes
+# `unset SECONDS` and `read -r SECONDS` at the step's top, and the warning
+# moved after the exit. A mutant whose edit did not apply fails the row too, so no leg passes
 # vacuously.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then skip_row ci_timeouts_have_margin "no python3"
@@ -6557,6 +6558,7 @@ MUTANTS = [   # name, file, pattern (None: a new file), replacement, the FAIL me
     ('warn-3001', 'ci.yml', WARN, r'\g<1>\g<2>3001\3\4', ['warns at 3001 s, past (timeout-minutes 60 - 10) * 60 = 3000']),
     ('seconds-reset', 'ci.yml', WARN, r'\1SECONDS=0\1\g<2>2700\3\4', ['changes $SECONDS, so the warning no longer measures the step (SECONDS=0)']),
     ('seconds-unset', 'ci.yml', r'(\n          mkdir -p debug-kit\n)', r'\1          unset SECONDS\n', ['changes $SECONDS, so the warning no longer measures the step (unset SECONDS)']),
+    ('seconds-read', 'ci.yml', r'(\n          mkdir -p debug-kit\n)', r'\1          read -r SECONDS < /dev/null\n', ['changes $SECONDS, so the warning no longer measures the step (read -r SECONDS < /dev/null)']),
     ('warn-after-exit', 'ci.yml', WARN, r'\n          exit 0\1\g<2>2700\3\n\n      - name: Upload linux-arm64 debug log\n', ['warning is not the last command before the final `exit 0`']),
 ]
 for name, f, pat, rep, want in MUTANTS:
