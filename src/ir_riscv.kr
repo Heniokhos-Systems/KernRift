@@ -1582,7 +1582,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // ----- IR_ADD_IMM (135) / IR_SUB_IMM (136): dst = src1 ± imm -----
     // Fused by ir_optimize when src2 was a known constant (src2 field is
     // 0; the constant lives in imm — same contract as the x86 LEA path,
-    // ir.kr:11754). There is no `subi` in RV32I: SUB_IMM negates and uses
+    // ir.kr:11757). There is no `subi` in RV32I: SUB_IMM negates and uses
     // addi. An immediate outside −2048..2047 (or a SUB_IMM of −2048,
     // whose negation +2048 doesn't fit) is materialized into t5 with
     // rv_li and emitted as the R-type — never truncated. The li masks to
@@ -1662,7 +1662,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     //   GE (19/123):    slt[u] d,a,b ; xori d,d,1   (= !(a<b))
     // Signedness picks the funct3: slt (f3=2) for IR_SCMP_*, sltu (f3=3)
     // for IR_CMP_LT..GE. Equality has no signed variant anywhere in the
-    // IR — ir.kr:2518 emits IR_CMP_EQ/NE for == and != regardless of
+    // IR — ir.kr:2521 emits IR_CMP_EQ/NE for == and != regardless of
     // use_signed — so 14/15 serve both families.
     // Using d itself as the sub scratch (EQ/NE) and as the slt dest before
     // the xori is safe even when d aliases a_reg/b_reg (spilled dest → d =
@@ -1715,7 +1715,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // offsets are folded into a prior ADD by the IR lowering, so the
     // address is entirely in src1. Width can arrive in imm OR src2 (struct
     // field loads reuse the src2 slot the same way the x86/arm64 backends
-    // read it — ir_aarch64.kr:1695, ir.kr:12315); the float-backstop block
+    // read it — ir_aarch64.kr:1695, ir.kr:12318); the float-backstop block
     // above already skips the s2 fkind probe for this op for the same
     // reason. A narrow load is zero-extending (lbu/lhu) unless ir.kr marks
     // it IR_LOAD_SX (width | 0x100, #399: a declared int8/int16 value), which
@@ -1914,7 +1914,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_ARG (51): move value to argument register a0-a7 -----
     // Mirror of ir_aarch64.kr:1961. imm is the 0-based arg index
-    // (ir.kr:4377 is the site): < 8 = register arg in a0-a7 (RV32 psABI,
+    // (ir.kr:4380 is the site): < 8 = register arg in a0-a7 (RV32 psABI,
     // x10+i — same slot discipline as AAPCS64's x0-x7); >= 100 = direct
     // physical register target (ASM I/O constraints); 8..99 = overflow
     // arg (the 9th+), stored to the pre-reserved bottom-of-frame slots.
@@ -1947,7 +1947,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_CALL (50): auipc+jalr pair with callee fixup -----
     // Mirror of ir_aarch64.kr:2021 (BL #0 + fixup). src1 is the ARG COUNT
-    // (ir.kr:4381), NOT a vreg — never resolve it. imm is the callee's
+    // (ir.kr:4384), NOT a vreg — never resolve it. imm is the callee's
     // name token. The pair
     //     auipc ra, 0        (placeholder, patched to %hi)
     //     jalr  ra, 0(ra)    (placeholder, patched to %lo)
@@ -2091,7 +2091,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_STRLEN (73): byte scan loop -----
-    // Semantics (ir.kr:80/3297): dest = length, src1 = NUL-terminated string
+    // Semantics (ir.kr:83/3300): dest = length, src1 = NUL-terminated string
     // pointer. Mirrors ir_aarch64.kr:2251-2273: a0 = cur ptr, a1 = start ptr
     // (both from src1), loop scans a0 forward until a NUL byte, then
     // dest = a0 - a1. a0-a2 are free scratch (never colour-mapped, audit
@@ -2128,7 +2128,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_STR_EQ (75): byte-by-byte string compare, no flags -----
-    // Semantics (ir.kr:82/3315): dest = 1 if equal else 0, src1/src2 =
+    // Semantics (ir.kr:85/3318): dest = 1 if equal else 0, src1/src2 =
     // pointers. Mirrors ir_aarch64.kr:2335-2381 but riscv has no condition
     // flags, so the CMP+B.NE pair becomes a direct `bne`. Loop body:
     // lbu both bytes, bne -> NE (mismatch), beqz -> EQ (both hit NUL
@@ -2184,10 +2184,10 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCMP (88): fixed-length byte compare -----
-    // Semantics (ir.kr:95/13586): dest = (memcmp(src1, src2, imm) == 0) ? 1
+    // Semantics (ir.kr:98/13589): dest = (memcmp(src1, src2, imm) == 0) ? 1
     // : 0. src1/src2 = pointers, imm = a COMPILE-TIME byte count (not a
     // vreg — struct_total_size() folded in at the one emit site,
-    // ir.kr:2462). Mirrors ir_aarch64.kr:2576-2614: assume-equal result
+    // ir.kr:2465). Mirrors ir_aarch64.kr:2576-2614: assume-equal result
     // pre-set, loop counts down a byte counter, any mismatch jumps to a
     // tail that clears the result; loop-exhaustion (len==0) falls straight
     // through to DONE, leaving the assumed-equal result untouched. No
@@ -2237,9 +2237,9 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMCPY (72): byte copy loop -----
-    // Semantics (ir.kr:79, emit sites e.g. ir.kr:3282): dest = returned dst
+    // Semantics (ir.kr:82, emit sites e.g. ir.kr:3285): dest = returned dst
     // pointer, src1 = dst ptr, src2 = src ptr, imm = the COUNT VREG'S ID
-    // (not a literal — confirmed against both x86 (ir.kr:12690-12691) and
+    // (not a literal — confirmed against both x86 (ir.kr:12693-12694) and
     // arm64 (ir_aarch64.kr:2212-2221) twins' identical comment/resolution:
     // "len vreg in imm" / "Resolve len from imm (stored as vreg index)").
     // Mirrors ir_aarch64.kr:2213-2249: a0=dst(cur), a1=src(cur), a2=len,
@@ -2297,10 +2297,10 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_MEMSET (76): byte fill loop -----
-    // Semantics (ir.kr:83, emit sites e.g. ir.kr:3294): dest = returned dst
+    // Semantics (ir.kr:86, emit sites e.g. ir.kr:3297): dest = returned dst
     // pointer, src1 = dst ptr, src2 = fill-byte VALUE, imm = the COUNT
     // VREG'S ID (same "len vreg in imm" convention as MEMCPY above —
-    // confirmed against x86 ir.kr:12934-12939 and the arm64 twin's identical
+    // confirmed against x86 ir.kr:12937-12942 and the arm64 twin's identical
     // ir_aarch64.kr:2384-2391 resolution). Mirrors ir_aarch64.kr:2384-2413:
     // a0=dst(cur), a1=val, a2=len, count-tested at the TOP of the loop
     // (CBZ x2,done before the first STRB) so a zero-length call is a
@@ -2350,9 +2350,9 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_FMT_UINT (74): format uint to buffer -----
-    // Semantics (ir.kr:3305-3314, "fmt_uint(buf, val) -> IR_FMT_UINT"):
+    // Semantics (ir.kr:3308-3317, "fmt_uint(buf, val) -> IR_FMT_UINT"):
     // dest = digit count, src1 = output buffer pointer, src2 = value.
-    // Confirmed identical on both existing twins: x86 ir.kr:12770-12848
+    // Confirmed identical on both existing twins: x86 ir.kr:12773-12851
     // ("IR_FMT_UINT: buf in src1, val in src2" ... "rax = digit count
     // (return value)") and arm64 ir_aarch64.kr:2275-2333 ("format uint to
     // buffer" ... "Return digit count (x6)"). Mirrors arm64's two-pass
@@ -2427,7 +2427,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_STACK_ADDR (32): dst = address of a compile-time local array -----
     // imm = byte offset within this function's stack-array region (rel_off,
-    // assigned by ir.kr:5168). The region sits directly above the overflow
+    // assigned by ir.kr:5171). The region sits directly above the overflow
     // reserve and the spill slots, below the scratchpad — exactly matching
     // the frame layout computed in ir_riscv_gen:
     //     base_off = RV_OVERFLOW_RESERVE + ir_spill_count*4 + imm
@@ -2447,7 +2447,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     }
 
     // ----- IR_ALLOC (70): dynamic / >4 KiB local allocation -----
-    // ir.kr:5174 routes arrays larger than the 4096-byte stack threshold
+    // ir.kr:5177 routes arrays larger than the 4096-byte stack threshold
     // here. On a hosted target this lowers to an mmap/VirtualAlloc syscall;
     // in a freestanding rv32 image there is no OS to service it, so it is
     // inherently unsupportable. Fail loud rather than silently miscompile —
@@ -2526,7 +2526,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // Not in the Task 4 brief's verbatim transcription (which covers only
     // IR_ALLOC), but required for the brief's own heap.kr smoke test:
     // dealloc(ptr) lowers unconditionally to IR_DEALLOC regardless of
-    // target arch (ir.kr:2657-2669, no arch gate), and riscv had zero
+    // target arch (ir.kr:2660-2672, no arch gate), and riscv had zero
     // handling for op 71 before this — it fell through to the generic
     // rv_nyi_op catch-all at the bottom of this dispatch, so `dealloc()`
     // could never compile on riscv at all. Mirrors arm64's Linux path
@@ -2560,7 +2560,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
 
     // ----- IR_FN_ADDR (86): dst = address of a named function -----
     // imm = the STRING-LITERAL TOKEN of the quoted function name (e.g. the
-    // `"inc"` in `fn_addr("inc")` — ir.kr:3744-3768). This is NOT an
+    // `"inc"` in `fn_addr("inc")` — ir.kr:3747-3771). This is NOT an
     // interned name id and NOT the callee-name token IR_CALL's fixups use,
     // so it can't be resolved via fn_lookup(); resolve_fnaddr_fixups_riscv()
     // below strips the quotes and byte-scans fn_table, exactly like
@@ -2584,7 +2584,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
     // `OR(AND(SHR(x,n),0xFFFFFFFF), AND(SHL(x,32-n),0xFFFFFFFF))` idiom (or
     // its bare-SHR form); any n is fine here, since rv32's srl/sll take the
     // count mod 32 exactly as this sequence does (ir_rot_n_le32); imm
-    // is always 32 today, so no 64-bit case. Contract (ir.kr:159):
+    // is always 32 today, so no 64-bit case. Contract (ir.kr:162):
     //   dst = ((x >> n) | (x << (W - n))) & ((1<<W)-1),  W = 32.
     // On rv32 the `& 0xFFFFFFFF` is free (registers ARE 32-bit).
     //
@@ -2677,7 +2677,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             // silently mis-lowered as an exit.
             //
             // The code is NOT in `imm` — `imm` is 231, the exit_group syscall
-            // number (ir.kr:2612). The code arrives in a0 via IR_ARG (op 51,
+            // number (ir.kr:2615). The code arrives in a0 via IR_ARG (op 51,
             // ir_riscv.kr:1923 places arg i at RV_A0 + i), so the magic word
             // must be built at RUNTIME from a0.
             //
@@ -2704,7 +2704,7 @@ fn ir_emit_riscv_insn(uint64 ii) {
             // sub-project ledger, NOT closed by this comment.
             //
             // No spill store for dst_r == 0xFFFFFFFF: op 52 carries a dest
-            // vreg and hosted callers read it (ir.kr:2612), but this path
+            // vreg and hosted callers read it (ir.kr:2615), but this path
             // never returns, so the value is unreachable. A reader will
             // otherwise expect the op-94/95 spill idiom.
             emit_u32_le(0x01051293)    // slli t0, a0, 16
@@ -3361,7 +3361,7 @@ fn resolve_static_fixups_riscv(uint64 data_start) {
 //
 // Unlike the call resolver, the payload is NOT the callee's name token —
 // fn_addr("name") records the STRING-LITERAL token of the quoted name
-// (ir.kr:3744-3768), so fn_lookup(token) is NOT usable here: fn_table is
+// (ir.kr:3747-3771), so fn_lookup(token) is NOT usable here: fn_table is
 // keyed by the identifier token from each `fn name(...)` declaration, and
 // fn_lookup compares token IDENTITY against that table, not raw source
 // bytes against an arbitrary string-literal payload. Strip the quotes and

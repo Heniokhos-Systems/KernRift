@@ -18060,6 +18060,16 @@ static uint64 dce_table_cap = 0
 static uint64 dce_fn_map = 0
 static uint64 dce_fn_map_count = 0
 static uint64 dce_fn_map_cap = 0
+// Index over dce_fn_map by token intern ID (lexer.kr): open addressing,
+// dce_fn_hash_cap slots (a power of two, at most half full) of u32 ID
+// (0 = empty) and u32 fn_node. The first registration of an ID wins, as in
+// the scan. A name registered with intern ID 0 sets dce_fn_has_uninterned,
+// and from then on dce_lookup_fn scans, so the index can never answer
+// where the scan would have matched that entry by text.
+static uint64 dce_fn_hash_id = 0
+static uint64 dce_fn_hash_node = 0
+static uint64 dce_fn_hash_cap = 0
+static uint64 dce_fn_has_uninterned = 0
 
 // DCE enabled flag (0 = disabled, 1 = enabled)
 static uint64 dce_enabled = 0
@@ -18106,6 +18116,11 @@ fn dce_init() {
     dce_fn_map_cap = 2048
     dce_fn_map = cg_alloc(dce_fn_map_cap * 8)
     dce_fn_map_count = 0
+    dce_fn_hash_cap = 8192
+    dce_fn_hash_id = cg_alloc(dce_fn_hash_cap * 4)
+    dce_fn_hash_node = cg_alloc(dce_fn_hash_cap * 4)
+    memset(dce_fn_hash_id, 0, dce_fn_hash_cap * 4)
+    dce_fn_has_uninterned = 0
     dce_enabled = 1
     dce_keep_all = 0
     dce_hash_cap = 8192
@@ -18277,6 +18292,43 @@ fn fnaddr_is_dead(uint64 str_tok) -> uint64 {
     return dead_arm_fn(wfn)
 }
 
+fn dce_fn_hash_put(uint64 id, uint64 fn_node) {
+    if id == 0 || dce_fn_hash_cap == 0 { return }
+    uint64 mask = dce_fn_hash_cap - 1
+    uint64 slot = ((id * 2654435761) >> 16) & mask
+    while 1 == 1 {
+        uint64 cur = load32(dce_fn_hash_id + slot * 4)
+        if cur == 0 {
+            store32(dce_fn_hash_id + slot * 4, id)
+            store32(dce_fn_hash_node + slot * 4, fn_node)
+            return
+        }
+        if cur == id { return }  // first registration wins, as in the scan
+        slot = (slot + 1) & mask
+    }
+}
+
+fn dce_fn_hash_grow() {
+    uint64 old_cap = dce_fn_hash_cap
+    uint64 old_id = dce_fn_hash_id
+    uint64 old_nd = dce_fn_hash_node
+    uint64 new_cap = old_cap * 2
+    dce_fn_hash_cap = new_cap
+    dce_fn_hash_id = cg_alloc(new_cap * 4)
+    dce_fn_hash_node = cg_alloc(new_cap * 4)
+    memset(dce_fn_hash_id, 0, new_cap * 4)
+    uint64 i = 0
+    while i < old_cap {
+        uint64 id = load32(old_id + i * 4)
+        if id != 0 {
+            dce_fn_hash_put(id, load32(old_nd + i * 4))
+        }
+        i = i + 1
+    }
+    if old_id != 0 { dealloc(old_id) }
+    if old_nd != 0 { dealloc(old_nd) }
+}
+
 // Register a function in the DCE function map. Grows by doubling — this used
 // to be a hard 1024-entry wall, and the compiler's own source reached 1015 of
 // them, so it was nine functions from failing to build itself.
@@ -18286,6 +18338,9 @@ fn dce_register_fn(uint64 name_tok, uint64 fn_node) {
         dce_fn_map = grow_buf(dce_fn_map, dce_fn_map_cap * 8, dce_fn_map_cap * 16)
         dce_fn_map_cap = dce_fn_map_cap * 2
     }
+    if (dce_fn_map_count + 1) * 2 > dce_fn_hash_cap {
+        dce_fn_hash_grow()
+    }
     uint64 entry = dce_fn_map + dce_fn_map_count * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
@@ -18293,6 +18348,8 @@ fn dce_register_fn(uint64 name_tok, uint64 fn_node) {
     uint32 nd = fn_node
     unsafe { *(e4 as uint32) = nd }
     dce_fn_map_count = dce_fn_map_count + 1
+    uint64 tid = tok_intern_id_of(name_tok)
+    if tid != 0 { dce_fn_hash_put(tid, fn_node) } else { dce_fn_has_uninterned = 1 }
 }
 
 // #312 (argument twin): a struct VARIABLE passed to a SCALAR parameter
@@ -18326,6 +18383,19 @@ fn cg_clear_scalar_param_struct_flags(uint64 callee_tok, uint64 flags, uint64 ar
 // Look up function AST node by name token
 fn dce_lookup_fn(uint64 name_tok) -> uint64 {
     uint64 name_id = tok_intern_id_of(name_tok)
+    // The index answers only when it is exact: the query is interned and
+    // every registered name was (see dce_fn_has_uninterned). Otherwise the
+    // scan below, first match wins.
+    if name_id != 0 && dce_fn_has_uninterned == 0 && dce_fn_hash_cap != 0 {
+        uint64 mask = dce_fn_hash_cap - 1
+        uint64 slot = ((name_id * 2654435761) >> 16) & mask
+        while 1 == 1 {
+            uint64 cur = load32(dce_fn_hash_id + slot * 4)
+            if cur == 0 { return 0 }
+            if cur == name_id { return load32(dce_fn_hash_node + slot * 4) }
+            slot = (slot + 1) & mask
+        }
+    }
     uint64 i = 0
     while i < dce_fn_map_count {
         uint64 entry = dce_fn_map + i * 8

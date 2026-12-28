@@ -15558,9 +15558,14 @@ rm -rf "$VX_T"
 # 74/124/125/150/151/152). This row reads the source and fails loudly when the
 # code it reads moves: the exact side-effect set (WANT_SE), the exact
 # exemption set (WANT_EX), the derivation, every place either predicate is
-# named, and four windows pinned token for token -- the whole DCE mark loop,
-# the whole DCE sweep loop, the CSE loop from its `while` through the
-# invalidation block, and the whole ir_optimize body (the pass list). It also
+# named, and windows pinned token for token -- the start of ir_opt_dce, the
+# whole DCE mark loop with its fixpoint driver, the whole DCE sweep loop, the whole bodies of
+# ir_opt_luts_init (which fills DCE's 256-entry opcode tables from
+# ir_opt_is_side_effect, ir_dce_src2_is_vreg and ir_dce_imm_is_vreg, so the
+# tables are the predicates) and of those two shape predicates, the CSE loop
+# from its `while` through the invalidation block, and the whole ir_optimize
+# body (the pass list). The three tables may be named only in
+# ir_opt_luts_init and the pinned start of ir_opt_dce. It also
 # reads ir_opt_cse_is_pure and ir_licm_is_hoistable (same grammar, but their
 # blocks may return 0 or 1, first match deciding) and requires the plain
 # reads READS (#199: 30 LOAD, 73 STRLEN, 75 STR_EQ, 88 MEMCMP, 147 LOAD_BIS)
@@ -15579,8 +15584,10 @@ rm -rf "$VX_T"
 # uint8..uint64, so spacing, tabs, line breaks and comments do not matter. A
 # mention of a predicate is its name as an identifier or as a string token
 # (fn_addr("ir_opt_is_side_effect")). ir_opt_is_side_effect may be mentioned
-# only from ir_opt_dce (twice) and the first line of ir_opt_cse_invalidates,
-# and ir_opt_cse_invalidates only from ir_opt_cse.
+# only from ir_opt_dce (twice: opcodes >= 256, outside the tables),
+# ir_opt_luts_init and the first line of ir_opt_cse_invalidates, and
+# ir_opt_cse_invalidates only from ir_opt_cse; the shape predicates only from
+# ir_opt_dce and ir_opt_luts_init, and ir_opt_luts_init only from ir_opt_dce.
 #
 # What it accepts in the two predicates: an optional `uint64 x = <param>`
 # alias, then statements `if <cond> { return R }` and a final `return R`. R is
@@ -15590,7 +15597,7 @@ rm -rf "$VX_T"
 # wanted, with N below 65536. Everything else is refused by name and quoted:
 # a named constant or a call, `!=`, `<`, `>`, an `else` (so `else if` too),
 # `&&` that is not such a range, `&&` mixed with `||` without parentheses, a
-# statement after the final `return`. In the four windows nothing is
+# statement after the final `return`. In the windows nothing is
 # normalised beyond comments and the type spellings: any other token change
 # (a debug counter, a reordered statement, a renamed local) is refused, and
 # the row has to be re-pinned along with the edit.
@@ -15612,57 +15619,126 @@ WANT_EX = {30, 40, 41, 42, 43, 51, 70, 71, 73, 75, 80, 81, 82, 83, 88, 119, 131,
 # The plain memory reads (#199): IR_LOAD 30, IR_STRLEN 73, IR_STR_EQ 75,
 # IR_MEMCMP 88 and IR_LOAD_BIS 147. Neither CSE-pure nor LICM-hoistable.
 READS = {30, 73, 75, 88, 147}
-# Windows pinned token for token. Each starts at the `while` of its loop, so
-# a statement inserted at the top of the loop body is inside it: the whole
-# DCE mark loop, the whole DCE sweep loop, the CSE loop from its `while` to
+# Windows pinned token for token. A loop window starts at the loop's `while`
+# (the DCE mark window at the fixpoint driver above it, `uint64 changed = 1`,
+# so a single-round or never-ending mark phase is a change), and a statement
+# inserted at the top of a loop body is inside it: the start of ir_opt_dce
+# (the table fill and the locals the loops read), the whole DCE mark loop with
+# its driver, the whole DCE sweep loop, the whole bodies of ir_opt_luts_init,
+# ir_dce_src2_is_vreg and ir_dce_imm_is_vreg, the CSE loop from its `while` to
 # the end of the invalidation block, and the whole body of ir_optimize (the
 # pass list).
 WINDOWS = {
+ "dce_head": ("ir_opt_dce", """
+ir_opt_luts_init()
+if ir_dce_live == 0 { ir_dce_live = cg_alloc(65536) }
+uint64 dce_clear = ir_vreg_next
+if dce_clear > 65536 { dce_clear = 65536 }
+memset(ir_dce_live, 0, dce_clear)
+uint64 se_tab = ir_se_lut
+uint64 s2v_tab = ir_s2_vreg_lut
+uint64 immv_tab = ir_imm_vreg_lut
+uint64 live_buf = ir_dce_live
+uint64 insn_base = ir_insn_buf
+uint64 n_insns = ir_insn_count"""),
  "dce_mark": ("ir_opt_dce", """
-while ii > 0 {
-    ii = ii - 1
-    uint64 op = ir_insn_opcode(ii)
-    if op == 0 { continue }
-    uint64 dest = ir_insn_dest(ii)
-    uint64 s1 = ir_insn_src1(ii)
-    uint64 s2 = ir_insn_src2(ii)
-    uint64 imm = ir_insn_imm(ii)
-    uint64 keep = ir_opt_is_side_effect(op)
-    if keep == 0 && dest > 0 && dest < 65536 {
-        uint64 lp = ir_dce_live + dest
-        uint8 lv = 0
-        unsafe { *(lp as uint8) -> lv }
-        if lv != 0 { keep = 1 }
-    }
-    if keep != 0 {
-        ir_opt_dce_mark(s1, 0)
-        if op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 && (op < 140 || op > 145) {
-            ir_opt_dce_mark(s2, 0)
+uint64 changed = 1
+while changed != 0 {
+    changed = 0
+    uint64 ii = n_insns
+    while ii > 0 {
+        ii = ii - 1
+        uint64 p = insn_base + ii * 32
+        uint32 op32 = 0
+        unsafe { *(p as uint32) -> op32 }
+        uint64 op = op32
+        if op == 0 { continue }
+        uint64 keep = 0
+        if op < 256 { keep = load8(se_tab + op) } else { keep = ir_opt_is_side_effect(op) }
+        if keep == 0 {
+            uint32 d32 = 0
+            unsafe { *((p + 4) as uint32) -> d32 }
+            uint64 dest = d32
+            if dest > 0 && dest < 65536 {
+                if load8(live_buf + dest) != 0 { keep = 1 }
+            }
         }
-        if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 148 {
-            ir_opt_dce_mark(imm, 0)
+        if keep != 0 {
+            uint32 s1_32 = 0
+            unsafe { *((p + 8) as uint32) -> s1_32 }
+            uint64 s1 = s1_32
+            if s1 > 0 && s1 < 65536 {
+                if load8(live_buf + s1) == 0 { store8(live_buf + s1, 1); changed = 1 }
+            }
+            uint64 s2_used = 0
+            if op < 256 { s2_used = load8(s2v_tab + op) } else { s2_used = ir_dce_src2_is_vreg(op) }
+            if s2_used != 0 {
+                uint32 s2_32 = 0
+                unsafe { *((p + 12) as uint32) -> s2_32 }
+                uint64 s2 = s2_32
+                if s2 > 0 && s2 < 65536 {
+                    if load8(live_buf + s2) == 0 { store8(live_buf + s2, 1); changed = 1 }
+                }
+            }
+            uint64 imm_used = 0
+            if op < 256 { imm_used = load8(immv_tab + op) } else { imm_used = ir_dce_imm_is_vreg(op) }
+            if imm_used != 0 {
+                uint64 imm = 0
+                unsafe { *((p + 16) as uint64) -> imm }
+                if imm > 0 && imm < 65536 {
+                    if load8(live_buf + imm) == 0 { store8(live_buf + imm, 1); changed = 1 }
+                }
+            }
         }
     }
 }"""),
  "dce_sweep": ("ir_opt_dce", """
-while si < ir_insn_count {
-    uint64 op = ir_insn_opcode(si)
+while si < n_insns {
+    uint64 sp = insn_base + si * 32
+    uint32 sop32 = 0
+    unsafe { *(sp as uint32) -> sop32 }
+    uint64 op = sop32
     if op == 0 { si = si + 1; continue }
-    if ir_opt_is_side_effect(op) == 0 {
-        uint64 dest = ir_insn_dest(si)
+    uint64 is_se = 0
+    if op < 256 { is_se = load8(se_tab + op) } else { is_se = ir_opt_is_side_effect(op) }
+    if is_se == 0 {
+        uint32 sd32 = 0
+        unsafe { *((sp + 4) as uint32) -> sd32 }
+        uint64 dest = sd32
         uint64 is_live = 0
         if dest > 0 && dest < 65536 {
-            uint64 lp = ir_dce_live + dest
-            uint8 lv = 0
-            unsafe { *(lp as uint8) -> lv }
-            is_live = lv
+            is_live = load8(live_buf + dest)
         }
         if is_live == 0 {
-            ir_insn_set_opcode(si, 0)
+            uint32 z0 = 0
+            unsafe { *(sp as uint32) = z0 }
         }
     }
     si = si + 1
 }"""),
+ "dce_luts": ("ir_opt_luts_init", """
+if ir_se_lut != 0 { return }
+uint64 se = cg_alloc(256)
+uint64 s2v = cg_alloc(256)
+uint64 immv = cg_alloc(256)
+uint64 k = 0
+while k < 256 {
+    store8(se + k, ir_opt_is_side_effect(k))
+    store8(s2v + k, ir_dce_src2_is_vreg(k))
+    store8(immv + k, ir_dce_imm_is_vreg(k))
+    k = k + 1
+}
+ir_s2_vreg_lut = s2v
+ir_imm_vreg_lut = immv
+ir_se_lut = se"""),
+ "dce_src2": ("ir_dce_src2_is_vreg", """
+if op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 && (op < 140 || op > 145) { return 1 }
+return 0"""),
+ "dce_imm": ("ir_dce_imm_is_vreg", """
+if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 148 {
+    return 1
+}
+return 0"""),
  "cse": ("ir_opt_cse", """
 while ii < ir_insn_count {
     uint64 op = ir_insn_opcode(ii)
@@ -15720,10 +15796,18 @@ ir_compute_use_count()
 ir_opt_recognize_ffma()
 if ir_opt_rewrites != rw4 { ir_opt_dce() }"""),
 }
-LABEL_OF = {"dce_mark": "ir_opt_is_side_effect (DCE mark loop)",
+LABEL_OF = {"dce_head": "the start of ir_opt_dce (table fill, table locals)",
+            "dce_mark": "ir_opt_is_side_effect (DCE mark loop)",
             "dce_sweep": "ir_opt_is_side_effect (DCE sweep loop)",
+            "dce_luts": "ir_opt_luts_init (the DCE tables)",
+            "dce_src2": "ir_dce_src2_is_vreg (DCE src2 shape)",
+            "dce_imm": "ir_dce_imm_is_vreg (DCE imm shape)",
             "cse": "ir_opt_cse_invalidates (CSE loop)",
             "passes": "the ir_optimize pass list"}
+# How a window is matched: "whole" = the whole function body, "head" = the
+# body starts with it, anything else = found exactly once in the body.
+MODE = {"dce_head": "head", "dce_luts": "whole", "dce_src2": "whole", "dce_imm": "whole",
+        "passes": "whole"}
 ROOT = sys.argv[1]
 TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
 # u8/u16/u32/u64 are the same types as uint8..uint64; read them as one.
@@ -15968,7 +16052,14 @@ def window(label, fn, text):
     if isinstance(b, str): raise Refused(b)
     tk = b[2]
     w = toks(text)
-    if label == "passes":
+    mode = MODE.get(label)
+    if mode == "head":
+        if tk[:len(w)] != w:
+            k = next((k for k in range(min(len(tk), len(w))) if tk[k] != w[k]), min(len(tk), len(w)))
+            raise Refused("%s differs from the pinned one at token %d: `%s` (want `%s`)"
+                          % (LABEL_OF[label], k, " ".join(tk[k:k + 8]), " ".join(w[k:k + 8])))
+        return tk
+    if mode == "whole":
         if tk != w:
             k = next((k for k in range(min(len(tk), len(w))) if tk[k] != w[k]), min(len(tk), len(w)))
             raise Refused("%s differs from the pinned one at token %d: `%s` (want `%s`)"
@@ -15976,7 +16067,7 @@ def window(label, fn, text):
         return tk
     hits = [k for k in range(len(tk) - len(w) + 1) if tk[k:k + len(w)] == w]
     if len(hits) != 1:
-        raise Refused("%s: the pinned window (from the loop's `while` on) is found %d times in %s, want 1"
+        raise Refused("%s: the pinned window (from the loop's `while`, or its driver, on) is found %d times in %s, want 1"
                       % (LABEL_OF[label], len(hits), fn))
     return tk
 def refs(name):
@@ -15990,6 +16081,17 @@ def refs(name):
         for k, t in enumerate(tk):
             if t == "fn" and k + 1 < len(tk): cur = tk[k + 1]
             if (t == name and not (k > 0 and tk[k - 1] == "fn")) or t == q:
+                out.append(cur)
+    return sorted(out)
+def mentions(name):
+    # every mention of a static outside its `static <type> name` declaration,
+    # by enclosing function
+    out = []
+    for f, tk in FILES.items():
+        cur = None
+        for k, t in enumerate(tk):
+            if t == "fn" and k + 1 < len(tk): cur = tk[k + 1]
+            if (t == name or t == '"%s"' % name) and not (k > 1 and tk[k - 2] == "static"):
                 out.append(cur)
     return sorted(out)
 def check():
@@ -16012,17 +16114,30 @@ def check():
         bad = parse_first_match(name) & READS
         if bad:
             return "%s returns 1 for the plain reads %s" % (name, sorted(bad))
-    for name, want in (("ir_opt_is_side_effect", ["ir_opt_cse_invalidates", "ir_opt_dce", "ir_opt_dce"]),
+    for name, want in (("ir_opt_is_side_effect", ["ir_opt_cse_invalidates", "ir_opt_dce", "ir_opt_dce", "ir_opt_luts_init"]),
+                       ("ir_dce_src2_is_vreg", ["ir_opt_dce", "ir_opt_luts_init"]),
+                       ("ir_dce_imm_is_vreg", ["ir_opt_dce", "ir_opt_luts_init"]),
+                       ("ir_opt_luts_init", ["ir_opt_dce"]),
                        ("ir_opt_cse_invalidates", ["ir_opt_cse"])):
         got = refs(name)
         if got != want:
             return "%s is referenced from %s, want exactly %s" % (name, got, want)
+    # The three DCE tables are filled only by ir_opt_luts_init, from the
+    # predicates (window dce_luts), and read only by ir_opt_dce (window
+    # dce_head copies each into a local once): no other function names them,
+    # so none can write an entry.
+    for name, want in (("ir_se_lut", ["ir_opt_dce", "ir_opt_luts_init", "ir_opt_luts_init"]),
+                       ("ir_s2_vreg_lut", ["ir_opt_dce", "ir_opt_luts_init"]),
+                       ("ir_imm_vreg_lut", ["ir_opt_dce", "ir_opt_luts_init"])):
+        got = mentions(name)
+        if got != want:
+            return "%s is named in %s, want exactly %s" % (name, got, want)
     for label, (fn, text) in WINDOWS.items():
         tk = window(label, fn, text)
         if label == "dce_mark":
             n = tk.count("keep")
-            if n != 4:
-                return "dce_mark: `keep` appears %d times in ir_opt_dce, want 4 (all in the pinned mark loop)" % n
+            if n != 6:
+                return "dce_mark: `keep` appears %d times in ir_opt_dce, want 6 (all in the pinned mark loop)" % n
     return "ok"
 try:
     print(check())
@@ -27766,8 +27881,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5173 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5182, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5176 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5185, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
