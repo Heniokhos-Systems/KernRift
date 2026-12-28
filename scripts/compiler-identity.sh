@@ -29,18 +29,85 @@
 # .local/share/mlrift/std -> WT/std, so `import "std/..."` is WT's std).
 # Exit 0 only if no run is DIFFERENT and no build mismatches; 1 otherwise;
 # 2 usage; 3 sandbox missing or self-test failed.
-usage() { sed -n '2,31p' "$0"; exit 2; }
-[ $# -eq 5 ] || usage
-L=$1
-case $L in kr|ml) ;; *) usage ;; esac
-# absolute, symlinks kept as given (a compiler may look at its argv[0])
-WT=$(realpath -es -- "$2") && B=$(realpath -es -- "$3") && F=$(realpath -es -- "$4") || usage
-O=$(realpath -ms -- "$5")
-for o in "$O" "$(realpath -m -- "$O")"; do for w in "$WT" "$(realpath -e -- "$WT")"; do
-    case "$o/" in "$w/"*) echo "compiler-identity: OUTDIR $5 is inside WT $2" >&2; exit 2 ;; esac
-done; done
-H="$WT/tests/helpers/ror_sites.py"
+# compiler-identity.sh --check-sandbox OUTDIR -- prove the self-test fails
+#   closed: it must pass in the real sandbox and refuse each simulated leak
+#   (an ordinary file or directory from OUTDIR bound at /dev/kfd, /dev/dri,
+#   /dev/mem, /sys/bus/pci, /proc/bus/pci; the host network). No host device
+#   node or PCI sysfs path is bound, opened or stat'ed. Exit 0 if all hold.
+usage() { sed -n '2,36p' "$0"; exit 2; }
+if [ "${1-}" = --check-sandbox ]; then
+    [ $# -eq 2 ] || usage
+    MODE=check; O=$(realpath -ms -- "$2")
+else
+    [ $# -eq 5 ] || usage
+    MODE=run; L=$1
+    case $L in kr|ml) ;; *) usage ;; esac
+    # absolute, symlinks kept as given (a compiler may look at its argv[0])
+    WT=$(realpath -es -- "$2") && B=$(realpath -es -- "$3") && F=$(realpath -es -- "$4") || usage
+    O=$(realpath -ms -- "$5")
+    for o in "$O" "$(realpath -m -- "$O")"; do for w in "$WT" "$(realpath -e -- "$WT")"; do
+        case "$o/" in "$w/"*) echo "compiler-identity: OUTDIR $5 is inside WT $2" >&2; exit 2 ;; esac
+    done; done
+    H="$WT/tests/helpers/ror_sites.py"
+fi
 mkdir -p "$O/home" || exit 2
+# SBX CMD... -- runs CMD with the host's /usr and /etc read-only, OUTDIR
+# writable (and the cwd), nothing else.
+SBX=(bwrap --unshare-all --die-with-parent --new-session
+     --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64
+     --symlink usr/bin /bin --symlink usr/sbin /sbin --ro-bind /etc /etc
+     --dev /dev --proc /proc --tmpfs /proc/bus
+     --bind "$O" "$O" --chdir "$O" --setenv HOME "$O/home")
+# st_run PREFIX... -- the self-test program under the sandbox PREFIX; prints
+# what it found. It must neither see nor open /dev/kfd, /dev/dri, /dev/mem,
+# /sys/bus/pci or /proc/bus/pci, must see no interface but lo, and must open
+# /dev/null (so a sandbox that runs nothing cannot pass). It stats a path
+# before opening it, so anything visible is reported, never opened; and it
+# only ever looks inside the sandbox, whose /dev is bwrap's minimal one.
+st_run() {
+    local t="$O/selftest.sh"
+    cat > "$t" << 'EOS'
+#!/bin/sh
+for p in /dev/kfd /dev/dri /dev/mem /sys/bus/pci /proc/bus/pci/devices; do
+    if [ -e "$p" ]; then echo "SEES $p"; else ( exec 3< "$p" ) 2> /dev/null && echo "OPENED $p"; fi
+done
+tail -n +3 /proc/net/dev | grep -v '^ *lo:' | cut -d: -f1 | sed 's/^ */NET /'
+( exec 3< /dev/null ) && echo "NULL-OK"
+EOS
+    chmod +x "$t"
+    timeout -k 2 10 "$@" "$t" 2>&1
+    rm -f "$t"
+}
+self_test() { # self_test PREFIX...: 0 only if the program found nothing
+    local out
+    command -v bwrap > /dev/null || { echo "compiler-identity: no bwrap; refusing to run programs" >&2; return 1; }
+    out=$(st_run "$@")
+    [ "$out" = "NULL-OK" ] || { echo "compiler-identity: sandbox self-test failed: $(echo $out)" >&2; return 1; }
+}
+if [ $MODE = check ]; then
+    # Fakes only: ordinary files and directories under OUTDIR.
+    FK="$O/fake"; mkdir -p "$FK/dir/sub" && : > "$FK/file" && : > "$FK/dir/devices" || exit 2
+    bad=0
+    check() { # check NAME WANT PREFIX...: real must pass; a leak must be refused, naming WANT
+        local name=$1 want=$2 out rc; shift 2
+        out=$(self_test "$@" 2>&1); rc=$?
+        if [ "$name" = real ]; then
+            [ $rc -eq 0 ] && echo "  real sandbox: PASS" || { echo "  real sandbox: FAIL ($out)"; bad=1; }
+        elif [ $rc -ne 0 ] && [[ "$out" == *"$want"* ]]; then echo "  leak $name: PASS (${out#compiler-identity: })"
+        else echo "  leak $name: FAIL (rc $rc, want '$want': $out)"; bad=1; fi
+    }
+    command -v bwrap > /dev/null || { echo "compiler-identity: no bwrap" >&2; exit 3; }
+    check real "" "${SBX[@]}"
+    check /dev/kfd "SEES /dev/kfd" "${SBX[@]}" --ro-bind "$FK/file" /dev/kfd
+    check /dev/dri "SEES /dev/dri" "${SBX[@]}" --ro-bind "$FK/dir" /dev/dri
+    check /dev/mem "SEES /dev/mem" "${SBX[@]}" --ro-bind "$FK/file" /dev/mem
+    check /sys/bus/pci "SEES /sys/bus/pci" "${SBX[@]}" --ro-bind "$FK/dir" /sys/bus/pci
+    check /proc/bus/pci "SEES /proc/bus/pci/devices" "${SBX[@]}" --ro-bind "$FK/dir" /proc/bus/pci
+    check network "NET " "${SBX[@]/--unshare-all/--unshare-user}"
+    rm -rf "$FK"
+    exit $((bad ? 3 : 0))
+fi
+self_test "${SBX[@]}" || exit 3
 : > "$O/legs.txt"
 export HOME="$O/home" XDG_CONFIG_HOME="$O/home"
 if [ "$L" = ml ]; then mkdir -p "$HOME/.local/share/mlrift" && ln -sfn "$WT/std" "$HOME/.local/share/mlrift/std" || exit 2; fi
@@ -49,34 +116,6 @@ QEMU_I386=${QEMU_I386:-qemu-i386}; QEMU_RISCV32=${QEMU_RISCV32:-qemu-riscv32}
 if [ "$L" = kr ]; then EXT=kr; ARCHS="x86_64 arm64 arm32 x86 riscv32"; ROOTS=("$WT/tests" "$WT/std" "$WT/examples" "$WT/benchmarks")
 else EXT=mlr; ARCHS="x86_64 arm64 riscv32"; ROOTS=("$WT/tests" "$WT/std" "$WT/examples"); fi
 
-# SBX CMD... -- runs CMD with the host's /usr and /etc read-only, OUTDIR
-# writable (and the cwd), nothing else.
-SBX=(bwrap --unshare-all --die-with-parent --new-session
-     --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64
-     --symlink usr/bin /bin --symlink usr/sbin /sbin --ro-bind /etc /etc
-     --dev /dev --proc /proc --tmpfs /proc/bus
-     --bind "$O" "$O" --chdir "$O" --setenv HOME "$O/home")
-# The self-test: a stand-in program must neither see nor open /dev/kfd,
-# /dev/dri, /dev/mem, /sys/bus/pci or /proc/bus/pci, must see no interface but
-# lo, and must open /dev/null (so a sandbox that runs nothing cannot pass).
-self_test() {
-    local t="$O/selftest.sh" out
-    command -v bwrap > /dev/null || { echo "compiler-identity: no bwrap; refusing to run programs" >&2; return 1; }
-    cat > "$t" << 'EOS'
-#!/bin/sh
-# stat first: if the sandbox leaks, a real device is reported, never opened
-for p in /dev/kfd /dev/dri /dev/mem /sys/bus/pci /proc/bus/pci/devices; do
-    if [ -e "$p" ]; then echo "SEES $p"; else ( exec 3< "$p" ) 2> /dev/null && echo "OPENED $p"; fi
-done
-tail -n +3 /proc/net/dev | grep -v '^ *lo:' | sed 's/^/NET /'
-( exec 3< /dev/null ) && echo "NULL-OK"
-EOS
-    chmod +x "$t"
-    out=$(timeout -k 2 10 "${SBX[@]}" "$t" 2>&1)
-    rm -f "$t"
-    [ "$out" = "NULL-OK" ] || { echo "compiler-identity: sandbox self-test failed: $(echo $out)" >&2; return 1; }
-}
-self_test || exit 3
 
 # runit ARCH BIN -> "md5 rcN"
 runit() {
