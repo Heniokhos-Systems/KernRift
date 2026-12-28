@@ -326,7 +326,7 @@ function main:
 - `v0 = ret v7` — `v0` is the reserved "no destination" vreg.
 - `arg v1 [0]` — argument position in `imm`.
 - Blocks print in index order, which is *also* the emission order
-  (`src/ir.kr:17551`), but not the order the lowering created edges in: an
+  (`src/ir.kr:17659`), but not the order the lowering created edges in: an
   `if`'s join block can have a lower index than its `else` arm.
 
 ---
@@ -388,7 +388,7 @@ Notes, all verified:
   `ir_opt_const_fold` rewrites `IR_ADD`/`IR_SUB`/`IR_MUL` into them when one
   source is a known constant. 138 fires only for `target_arch == 0`
   (`src/ir.kr:15401`); 139's producer is gated to arch 0 and 1
-  (`src/ir.kr:16461`).
+  (`src/ir.kr:16463`).
 
 ### 5.2 Compares (14–19 unsigned, 120–123 signed)
 
@@ -434,7 +434,7 @@ is false; it is still present in MLRift's copy of this document.)*
 - **`IR_FFMA` is a misnomer.** It emits `mulsd` + `addsd` on x86_64
   (verified by disassembly: no `vfmadd`) and `FMUL d0` + `FADD` on arm64
   (`src/ir_aarch64.kr:3338`/`3340`). Two roundings, not one — results differ
-  from a true FMA. The source says so at `src/ir.kr:16379`: *"The current
+  from a true FMA. The source says so at `src/ir.kr:16381`: *"The current
   FFMA emit isn't actually a hardware FMA instruction — it just inlines
   mulsd+addsd back-to-back."* Its value is skipping the GPR round-trip
   between the FMUL and the FADD, not accuracy.
@@ -499,7 +499,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
   interference. Get this wrong and you get a use-after-free of a register.
   See the constant's comment, `src/ir.kr:205`–`209`.
 - **147/148 are arm64-only.** Produced solely by `ir_opt_fuse_lea_mem`, which
-  is called under `if target_arch == 1` (`src/ir.kr:16372`). Handlers exist
+  is called under `if target_arch == 1` (`src/ir.kr:16374`). Handlers exist
   only at `src/ir_aarch64.kr:1763` and `1807`.
 
 ### 5.5 Control flow (40–43, 50–52, 61, 85–87)
@@ -519,7 +519,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
 | 87 | `IR_CALL_IND` | `dest = (*src1)()` | **SE** |
 
 - **`IR_BR_COND` does not "fall through".** The false target is the block's
-  `succ0` field, read separately (`src/ir.kr:17607`). The emitter then picks
+  `succ0` field, read separately (`src/ir.kr:17715`). The emitter then picks
   one of four layout cases against the *next* block index — both-next (emit
   nothing), true-next (invert the condition, one `jcc`), false-next (`jcc`,
   no trailing `jmp`), neither (`jcc` + `jmp`). If you write a pass that
@@ -527,7 +527,7 @@ Emitted only when `target_word_size() == 4` by `ir_legalize_i64()` (which splits
   the terminator's `imm`.
 - Terminators are **not** emitted from the per-instruction dispatch on any
   backend. x86 has explicit no-op cases at `src/ir.kr:14997`/`15001` and
-  skips them in the block loop (`src/ir.kr:17569`); arm64/riscv32/xtensa have
+  skips them in the block loop (`src/ir.kr:17677`); arm64/riscv32/xtensa have
   no case at all and emit terminators in their function-level loop.
 
 ### 5.6 Multi-value returns (80–83)
@@ -767,7 +767,7 @@ anonymous `IR_SYSCALL` by accident.
 
 Readers: `ir_insn_origin_at()` (`src/ir.kr:712`), called from the op-52
 handler on all three IR backends that have one (`src/ir.kr:13076`,
-`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2760`). Each falls back to
+`src/ir_aarch64.kr:2094`, `src/ir_riscv.kr:2762`). Each falls back to
 `"an unnamed syscall lowering"` when the slot is 0 — never a guessed name.
 The table is also read by **codegen**: on Windows the op-52 dispatch copies the
 origin into `ir_win_sc_origin`, and the x86_64 and arm64 write arms read it
@@ -923,7 +923,7 @@ document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.kr:15055`, written only at
 `src/main.kr:11637`) and each backend skips the whole call
-(`src/ir.kr:17238`, `src/ir_aarch64.kr:3722`, `src/ir_riscv.kr:2863`,
+(`src/ir.kr:17346`, `src/ir_aarch64.kr:3722`, `src/ir_riscv.kr:2865`,
 `src/ir_xtensa.kr:3044`). Note the spelling: **`--O0`**, two dashes. There is
 no `-O0`, `-O1`, `--O2` — no other write to `ir_opt_level` exists.
 
@@ -945,12 +945,12 @@ the pipeline only compares deltas, so never resetting it is sound):
 | 4 | `ir_opt_dce()` | `src/ir.kr:16334` | if CSE rewrote |
 | 5 | `ir_opt_licm()` (fn `src/ir.kr:16306`) — **loops up to 8×** over `ir_opt_licm_one_pass()` (fn `src/ir.kr:16209`), stopping at fixpoint | `src/ir.kr:16344` | `ir_licm_enabled != 0` **and** `ir_loop_count != 0` |
 | 6 | `ir_opt_dce()` | `src/ir.kr:16345` | if LICM rewrote |
-| 7 | `ir_opt_recognize_rotate()` (fn `src/ir.kr:16811`) | `src/ir.kr:16353` | always |
-| 8 | `ir_opt_const_fold()` then `ir_opt_dce()` | `src/ir.kr:16358` | if rotate fired |
-| 9 | `ir_opt_recognize_lea_bis()` (fn `src/ir.kr:16453`) | `src/ir.kr:16366` | always |
-| 10 | `ir_opt_dce()` | `src/ir.kr:16367` | if it fired |
-| 11 | `ir_compute_use_count()` → `ir_opt_fuse_lea_mem()` (fn `src/ir.kr:16578`) → conditional DCE | `src/ir.kr:16374` | **`target_arch == 1` only** |
-| 12 | `ir_compute_use_count()` → `ir_opt_recognize_ffma()` (fn `src/ir.kr:16403`) → conditional DCE | `src/ir.kr:16385` | always |
+| 7 | `ir_opt_recognize_rotate()` (fn `src/ir.kr:16915`) | `src/ir.kr:16355` | always |
+| 8 | `ir_opt_const_fold()` then `ir_opt_dce()` | `src/ir.kr:16360` | if rotate fired |
+| 9 | `ir_opt_recognize_lea_bis()` (fn `src/ir.kr:16455`) | `src/ir.kr:16368` | always |
+| 10 | `ir_opt_dce()` | `src/ir.kr:16369` | if it fired |
+| 11 | `ir_compute_use_count()` → `ir_opt_fuse_lea_mem()` (fn `src/ir.kr:16580`) → conditional DCE | `src/ir.kr:16376` | **`target_arch == 1` only** |
+| 12 | `ir_compute_use_count()` → `ir_opt_recognize_ffma()` (fn `src/ir.kr:16405`) → conditional DCE | `src/ir.kr:16387` | always |
 
 So const-fold runs once or twice, DCE up to six times, LICM up to eight inner
 iterations, everything else exactly once. **There is no outer fixpoint loop
@@ -1249,22 +1249,22 @@ requires the dest to be **single-def** (`src/ir.kr:16275`; multi-def sentinel
 it excludes `IR_CONST` (rematerialising is cheaper — hoisting them cost 30%
 on sort) and `IR_STATIC_LOAD`.
 
-**`ir_opt_recognize_ffma` (`src/ir.kr:16403`)** — matches `FADD` whose `src1` or `src2`
+**`ir_opt_recognize_ffma` (`src/ir.kr:16405`)** — matches `FADD` whose `src1` or `src2`
 is defined by an `FMUL` with **exactly one use**. *Breaking invariant:*
 gated to `imm == 1` (f64) on both. `IR_FFMA`'s emitter is f64-only and has no
 float-kind slot; firing on f32 would run `mulsd`/`addsd` over f32 bit
 patterns and silently produce garbage.
 
-**`ir_opt_recognize_lea_bis` (`src/ir.kr:16453`)** — `ADD(base, MUL_IMM(idx, K))` or
+**`ir_opt_recognize_lea_bis` (`src/ir.kr:16455`)** — `ADD(base, MUL_IMM(idx, K))` or
 `ADD(base, SHL_IMM(idx, k))` → `IR_LEA_BIS`. **Does not check use counts**;
 the feeding op stays live if it has other users.
 
-**`ir_opt_fuse_lea_mem` (`src/ir.kr:16578`)** — arm64 only, **intra-block**. Commits only
+**`ir_opt_fuse_lea_mem` (`src/ir.kr:16580`)** — arm64 only, **intra-block**. Commits only
 if `matched == ir_use_count_get(dest)` with a non-saturated count. It
 maintains `ir_lea_mem_dirty` and refuses to trust a use count its own
 commits invalidated — which is why step 11 recomputes counts first.
 
-**`ir_opt_recognize_rotate` (`src/ir.kr:16811`)** — matches the canonical 32-bit rotation
+**`ir_opt_recognize_rotate` (`src/ir.kr:16915`)** — matches the canonical 32-bit rotation
 idiom through `ir_def_skip_copy` (so it sees past CSE's copy chains) and
 rewrites the `OR` in place to `IR_ROR`. The dead `AND`/`SHL`/`SHR`/`CONST`
 chain is left for the DCE at step 8.
@@ -1367,7 +1367,7 @@ fixup sequences and macOS's syscall-number register) and x18
 `IR_ASM_BLOCK` (op 96) anywhere in its body, or it is `@naked`.
 `ir_x86_fn_wide_ok` (`src/ir.kr:8274`) / `ir_a64_fn_wide_ok`
 (`src/ir_aarch64.kr:452`) test only the former; the call sites
-(`src/ir.kr:17274`, `src/ir_aarch64.kr:3742`) add `&& is_naked == 0`. The asm
+(`src/ir.kr:17382`, `src/ir_aarch64.kr:3742`) add `&& is_naked == 0`. The asm
 check must stay a **whole-body scan, not a constraint-list scan** — the
 comment at `src/ir.kr:8254` records a real case where a CPUID block wrote r13
 with no constraint naming it. `@naked` is excluded because it gets
@@ -1480,7 +1480,7 @@ it as well.
 ### Spilling
 
 **Slots are vreg-indexed, one per vreg**, not a compacted set of spilled
-values: `ir_spill_count = ir_vreg_next - 1` (`src/ir.kr:17304`,
+values: `ir_spill_count = ir_vreg_next - 1` (`src/ir.kr:17412`,
 `src/ir_aarch64.kr:3766`). The comments at `src/ir.kr:10335` and
 `src/ir_aarch64.kr:517` explain why the older `vreg - IR_NUM_REGS - 1`
 mapping was removed: it assumed a low-numbered vreg could never spill, but a
@@ -1523,7 +1523,7 @@ d-registers actually handed out, paired via `stp`/`ldp`.
 
 **x86** — `ir_x86_xmm_alloc` (`src/ir.kr:10198`), homes `xmm2..xmm15`
 (`xmm0`/`xmm1` are the float scratch pair and xmm0 is the SysV float return
-register). It is called **unconditionally** (`src/ir.kr:17296`) with an
+register). It is called **unconditionally** (`src/ir.kr:17404`) with an
 `enable` argument, so a stale map from the previous function can never leak.
 
 The decisive difference: **SysV x86-64 has no callee-saved XMM registers at

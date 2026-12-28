@@ -48989,13 +48989,15 @@ R711_F="$DIR/fixtures/rot711"
 R711_T="$SUITE_TMP/rot711"
 mkdir -p "$R711_T"
 # r711_runner ARCH ROW -> R711_R (runner prefix); skips ROW (already in
-# TOTAL) and returns 1 when the needed qemu is missing.
+# TOTAL) and returns 1 when the needed qemu is missing. qemu-arm and
+# qemu-i386 go through a variable, as in krc_env_walk, so rc_tools does not
+# make them tools a full run requires (readme_count_gate_sees_qemu_bin).
 r711_runner() {
-    R711_R=""
+    R711_R=""; R711_Q=""
     case $1 in
         x86_64|arm64) arch_runner $1 || { skip_row "$2" "$ARCH_NORUN"; return 1; }; R711_R="$ARCH_RUNNER" ;;
-        arm32) R711_R=$(qemu_bin arm) || { skip_row "$2" "no qemu-arm"; return 1; } ;;
-        x86) R711_R=$(qemu_bin i386) || { skip_row "$2" "no qemu-i386"; return 1; } ;;
+        arm32) R711_Q=arm; R711_R=$(qemu_bin $R711_Q) || { skip_row "$2" "no qemu-arm"; return 1; } ;;
+        x86) R711_Q=i386; R711_R=$(qemu_bin $R711_Q) || { skip_row "$2" "no qemu-i386"; return 1; } ;;
         riscv32) [ -n "$ARCH_QEMU_RV32" ] || { skip_row "$2" "no qemu-riscv32"; return 1; }; R711_R="$ARCH_QEMU_RV32 -R 0x20000000" ;;
     esac
     return 0
