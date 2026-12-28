@@ -578,8 +578,10 @@ jobs:
     name: Build and Test (Linux ARM64, native)
     needs: build-test
     runs-on: ubuntu-24.04-arm
-    # the step below (35) + ~1.5 min of setup before it + the upload after it
-    timeout-minutes: 45
+    # the step below (60) + the other steps (setup, artifacts, apt installs, the
+    # upload): 1.3-2.0 min measured over 52 runs, so 10 min of room (#755;
+    # tests/helpers/ci_timeout_check.py wants >= step + 5).
+    timeout-minutes: 70
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -693,14 +695,17 @@ jobs:
 
       - name: Self-compile + tests (everything to debug-kit)
         continue-on-error: true
-        # Measured from the runs' per-line log timestamps: main 9.8 min (run
-        # 40410847542); with #143 about 13.7 min (run 42521616681 was killed at
-        # the old 12 by this step's limit while running
-        # sys_stage1b_windows_calls_route_by_name, 161 s on main, with 27 rows
-        # left). The new rows add ~180 s on arm64 (pe_unwind_selfhost_* ~46 s
-        # each); rows shared with main got ~10 % slower (they compile Windows
-        # images). 35 = about 2.5x the measured time.
-        timeout-minutes: 35
+        # #755, measured over 52 runs (2026-12-21..28, main and ci/*): ubuntu-
+        # 24.04-arm hands out two CPUs. Neoverse-V3 (/proc/cpuinfo CPU part
+        # 0xd84) ran this step in 20-28 min; Neoverse-N2 (0xd49) in 30-35 min,
+        # and the old limit of 35 killed five N2 runs with no failing row
+        # (51427603173, 51548959179, 52225122342, 52256784100, 52282067016).
+        # 52225122342 attempt 1 reached its last row 1.7 min after the passing
+        # attempt 2 of the same tree did, so it needed ~36.5 min. N2 times
+        # grew ~10 min in that week (26 -> 35) as rows were added. 60 = ~1.65x
+        # the need; tests/helpers/ci_timeout_check.py pins >= 60 (row
+        # ci_timeouts_have_margin). History: 12 -> 35 for #143.
+        timeout-minutes: 60
         run: |
           set +e
           mkdir -p debug-kit

@@ -6505,6 +6505,68 @@ CQUEOF
     esac
 fi
 
+# ci_timeouts_have_margin (#755): tests/helpers/ci_timeout_check.py on the real
+# workflows -- every timeout-minutes a positive integer literal; a job's own
+# limit >= each of its steps' + 5 (else the job limit fires first and the
+# step's continue-on-error never applies); ci.yml's Linux ARM64 "Self-compile
+# + tests" step >= 60 (Neoverse-N2 runners needed ~36.5 min of the old 35).
+# Then mutants of the real workflows, each of which must fail with its own
+# message: that step back at 35, the ARM64 job at 64 (step 60 + 4), the job's
+# limit an expression, the step's limit deleted, the step renamed, and
+# release.yml's Homebrew job at 34 (its brew step is 30). A mutant whose edit
+# did not apply fails the row too, so no leg passes vacuously.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then skip_row ci_timeouts_have_margin "no python3"
+else
+    CTM_D=$(mktemp -d "$SUITE_TMP/ctm.XXXXXX")
+    CTM_O=$(python3 -B -I - "$DIR/helpers/ci_timeout_check.py" "$DIR/../.github/workflows" "$CTM_D" <<'CTMEOF' 2>&1
+import os, re, shutil, subprocess, sys
+helper, wdir, scratch = sys.argv[1:4]
+def run(d):
+    p = subprocess.run([sys.executable, '-B', '-I', helper, d], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+bad = []
+rc, out = run(wdir)
+seen = out.split()[1] if rc == 0 and out.startswith('ok ') else '?'
+if seen == '?':
+    bad.append('real workflows: rc %d: %s' % (rc, out.strip().replace('\n', ' | ')))
+ARM_STEP = r'(\n        timeout-minutes: )60(\n        run: \|\n          set \+e\n          mkdir -p debug-kit\n)'
+ARM_JOB = r'(\n    timeout-minutes: )70(\n    steps:\n      - name: Checkout\n        uses: actions/checkout@v5\n\n      - name: Download freshly built krc-linux-arm64\n)'
+MUTANTS = [
+    ('step-35', 'ci.yml', ARM_STEP, r'\g<1>35\2', 'timeout-minutes 35 < 60'),
+    ('job-64', 'ci.yml', ARM_JOB, r'\g<1>64\2', 'job build-test-linux-arm64 timeout-minutes 64 < step "Self-compile + tests (everything to debug-kit)" 60 + 5'),
+    ('job-expr', 'ci.yml', ARM_JOB, r'\1${{ inputs.t }}\2', "job build-test-linux-arm64 timeout-minutes '${{ inputs.t }}' is not a positive integer"),
+    ('step-deleted', 'ci.yml', ARM_STEP, r'\n\2', 'step "Self-compile + tests (everything to debug-kit)" has no timeout-minutes'),
+    ('step-renamed', 'ci.yml', r'(- name: )Self-compile \+ tests( \(everything to debug-kit\))', r'\1Self-build and tests\2',
+     'job build-test-linux-arm64 has 0 steps named "Self-compile + tests ...", want 1'),
+    ('brew-job-34', 'release.yml', r'(\n    timeout-minutes: )45(\n    # read-only)', r'\g<1>34\2', 'job brew-test timeout-minutes 34 < step "brew install + brew test" 30 + 5'),
+]
+for name, f, pat, rep, want in MUTANTS:
+    d = os.path.join(scratch, name)
+    shutil.copytree(wdir, d)
+    src = open(os.path.join(d, f), encoding='utf-8').read()
+    new, n = re.subn(pat, rep, src)
+    if n != 1:
+        bad.append('%s: the edit applied %d times, want 1' % (name, n))
+        continue
+    open(os.path.join(d, f), 'w', encoding='utf-8').write(new)
+    rc, out = run(d)
+    if rc != 1 or want not in out:
+        bad.append('%s: rc %d, want 1 and "%s": %s' % (name, rc, want, out.strip().replace('\n', ' | ')))
+    elif out.count('FAIL:') != 1:
+        bad.append('%s: %d FAIL lines, want only its own: %s' % (name, out.count('FAIL:'), out.strip().replace('\n', ' | ')))
+print('FAIL: ' + '; '.join(bad) if bad else
+      'PASS (%s timeouts read; ARM64 self-compile step >= 60, every job limit >= its steps + 5; %d mutants refused)'
+      % (seen, len(MUTANTS)))
+CTMEOF
+)
+    rm -rf "$CTM_D"
+    case "$CTM_O" in
+        PASS*) PASS=$((PASS + 1)); echo "  ci_timeouts_have_margin: ${CTM_O}" ;;
+        *) FAIL=$((FAIL + 1)); echo "FAIL: ci_timeouts_have_margin ($(printf '%s' "${CTM_O#FAIL: }" | tr '\n' '|' | cut -c1-600))" ;;
+    esac
+fi
+
 # --- One scratch root: rows (#250, #262) --------------------------------------
 # suite_tmp_single_root: no test script writes under a literal /tmp any more.
 # Scope by DISCOVERY, not a list: every tracked tests/**/*.sh and *.py (the
@@ -49882,15 +49944,18 @@ for _ta in x86_64 arm64; do
         TEB_WHY="$TEB_WHY $_ta: build failed ($(pl_berr));"; continue
     fi
     _td="$(llvm-objdump -d "$PL_D/teb_$_ta.exe" 2>/dev/null)"
+    # here-strings, not `printf | grep -q` (#755): CI runs the suite with SIGPIPE ignored, so printf outlived the
+    # grep that had already matched and printed "printf: write error: Broken pipe" -- the verdict was grep's, the
+    # line was noise
     if [ $_ta = x86_64 ]; then
-        printf '%s\n' "$_td" | grep -q '65 48 8b 04 25 30 00 00 00' || TEB_WHY="$TEB_WHY x86_64: no mov rax, gs:[0x30];"
+        grep -q '65 48 8b 04 25 30 00 00 00' <<< "$_td" || TEB_WHY="$TEB_WHY x86_64: no mov rax, gs:[0x30];"
         # an immediate or a displacement only: `<.text+0x1480>` jump labels must not count
-        printf '%s\n' "$_td" | grep -qE '\$0x1480\b|[[:space:],]0x1480\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1480 operand;"
-        printf '%s\n' "$_td" | grep -qE '\$0x1780\b|[[:space:],]0x1780\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1780 operand;"
+        grep -qE '\$0x1480\b|[[:space:],]0x1480\(' <<< "$_td" || TEB_WHY="$TEB_WHY x86_64: no 0x1480 operand;"
+        grep -qE '\$0x1780\b|[[:space:],]0x1780\(' <<< "$_td" || TEB_WHY="$TEB_WHY x86_64: no 0x1780 operand;"
     else
-        printf '%s\n' "$_td" | grep -q 'aa1203e0' || TEB_WHY="$TEB_WHY arm64: no mov x0, x18 (aa1203e0);"
-        printf '%s\n' "$_td" | grep -q '#0x1480' || TEB_WHY="$TEB_WHY arm64: no #0x1480;"
-        printf '%s\n' "$_td" | grep -q '#0x1780' || TEB_WHY="$TEB_WHY arm64: no #0x1780;"
+        grep -q 'aa1203e0' <<< "$_td" || TEB_WHY="$TEB_WHY arm64: no mov x0, x18 (aa1203e0);"
+        grep -q '#0x1480' <<< "$_td" || TEB_WHY="$TEB_WHY arm64: no #0x1480;"
+        grep -q '#0x1780' <<< "$_td" || TEB_WHY="$TEB_WHY arm64: no #0x1780;"
     fi
     _tc="$(python3 -B -I "$DIR/helpers/win_iat_call_count.py" --arch $_ta "$PL_D/teb_$_ta.exe" TlsGetValue 2>&1)"
     case "$_tc" in

@@ -670,6 +670,16 @@ a default fat build of 20 `@section` functions builds (red with both table reset
 `fatimage_section_table_reset`: an x86_64+arm64 `--emit=fatimage` build of 3 `@section` functions builds (red
 without the `parser_init` reset). Nine new rows (5853 tests).
 
+**Linux ARM64 CI: the suite step's limit 35 -> 60 min, the job's 45 -> 70 (#755).** `ubuntu-24.04-arm` hands
+out Neoverse-V3 and Neoverse-N2 machines; over 52 runs (2026-12-21..28) the step took 20-28 min on V3 and
+30-35 min on N2, and the old 35 cut five N2 runs off with no failing row (an N2 run of 278e87d3 needed ~36.5).
+`tests/helpers/ci_timeout_check.py` and the row `ci_timeouts_have_margin` pin it: every `timeout-minutes` an
+integer, every job's own limit at least each of its steps' + 5 (else the job limit fires first), and that step
+at least 60; six mutants of the real workflows must each fail with their own message. Also
+`threads_teb_read_disasm_615` greps the disassembly through here-strings, not `printf | grep -q`: with SIGPIPE
+ignored, as CI runs the suite, printf outlived the matching grep and logged `printf: write error: Broken pipe`
+(noise only; the verdict was grep's). One new row (5854 tests).
+
 **`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
 end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings
 after it: `]` (0x5d) read as `pop rbp`. Row `ir_x86_win_rbp_scan_stops_at_code_end`
