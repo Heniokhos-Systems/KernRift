@@ -1,0 +1,17 @@
+// #649 (--emit=lkm): a .ko lists only the externs it calls -- the module
+// loader resolves EVERY undefined symbol, so an unused one fails insmod.
+// Same layout as ext_unref.kr.
+extern fn kr_unused0() -> u64
+extern fn kr_used_a() -> u64
+extern fn kr_unused1() -> u64
+extern fn kr_used_b() -> u64
+extern fn kr_unused2() -> u64
+@module_init
+fn kr_init() -> u64 {
+    kr_used_a()
+    return 0
+}
+@module_exit
+fn kr_exit() {
+    kr_used_b()
+}

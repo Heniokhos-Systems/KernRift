@@ -1,0 +1,14 @@
+// #641: one 5 s time_sleep_ms, timed by the time_ns builtin; prints the
+// milliseconds it took. Before the fix arm32 and x86 passed x86_64's
+// nanosleep number (35), which is another call there, and the sleep returned
+// at once. The suite's time_sleep_5s_* rows also time it from outside
+// (>= 5 s, < 30 s).
+import "../../std/time.kr"
+
+fn main() {
+    u64 a = time_ns()
+    time_sleep_ms(5000)
+    u64 b = time_ns()
+    println((b - a) / 1000000)
+    exit(0)
+}

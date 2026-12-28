@@ -20,6 +20,7 @@ BEGIN {
     PRE = "([({][ \t]*|(if|while|until|!|time|timeout|command|builtin|exec|env|nice|stdbuf|nohup|setsid|[A-Za-z_][A-Za-z0-9_]*=[^ \t]*|-[^ \t]*|[0-9.]+[smhd]?|[A-Z]+[0-9]*)[ \t]+)*"
     GREPQ = "\\|[ \t]*" PRE "([^ \t|]*/)?[ef]?grep[ \t]+([^ \t|]+[ \t]+)*(-[A-Za-z0-9]*q|--quiet|--silent)"
     SET = "(^|\\(|(^|[ \t])(\\{|if|then|do|else|!|run:)[ \t])[ \t]*(set|shopt)[ \t].*pipefail"
+    SETCMD = "(^|\\(|(^|[ \t])(\\{|if|then|do|else|!|run:)[ \t])[ \t]*set[ \t]"
     CASE = "(^|[ \t;|&({])case[ \t]+([^ \t]+|\\$\\([^()]*\\))[ \t]+in([ \t]|$)"
 }
 function no_patterns(l,   out) {   # l without the patterns of case
@@ -34,12 +35,23 @@ function no_patterns(l,   out) {   # l without the patterns of case
     cases -= gsub(/(^|[ \t;])esac([ \t;)|&]|$)/, ";", l); if (cases < 0) cases = 0
     return l
 }
-function check(l,   n, i, part) {
+# s up to its set command's options: from the first `--` or `-` word after the
+# `set` that is a command (SETCMD, the anchor SET uses), the words are
+# positional parameters, so `set -- bash -eo pipefail "$1"` and
+# `set -- +o pipefail` neither turn pipefail on nor off. (#669)
+function set_opts(s,   head, rest) {
+    if (!match(s, SETCMD)) return s
+    head = substr(s, 1, RSTART + RLENGTH - 1); rest = substr(s, RSTART + RLENGTH)
+    if (match(rest, /(^|[ \t])--?([ \t]|$)/)) rest = substr(rest, 1, RSTART - 1)
+    return head rest
+}
+function check(l,   n, i, part, p) {
     l = no_patterns(l)
     gsub(/\|\||&&/, ";", l); gsub(/\|&/, "|", l); gsub(/[<>]&|&>/, ">", l); gsub(/&/, ";", l)
     n = split(l, part, ";")
     for (i = 1; i <= n; i++) {
-        if (part[i] ~ SET) on = (part[i] !~ /\+[a-z]*o[ \t]+pipefail|shopt[ \t]+-[a-z]*u/)
+        p = set_opts(part[i])
+        if (p ~ SET) on = (p !~ /\+[a-z]*o[ \t]+pipefail|shopt[ \t]+-[a-z]*u/)
         if (on && part[i] ~ GREPQ) print FILENAME ":" FNR
     }
 }

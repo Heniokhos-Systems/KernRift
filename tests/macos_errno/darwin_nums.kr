@@ -1,0 +1,353 @@
+// darwin_nums.kr -- the Darwin syscall numbers tests/data/darwin_sysnums.txt lists, run on real
+// macOS (L3 of the #620/#619/#621 design). syscall_raw only, so it does not depend on the
+// builtins it is there to check; the number of each call is the table's, with the 0x2000000
+// class bit on x86_64 (a Mach trap: 0x1000000 on x86_64, negative on arm64).
+//
+// Each line is `NAME rc=R errno=E DETAIL ok|FAIL`; rc is what syscall_raw returned (a failed
+// call returns -errno: KernRift #164), errno is -rc for a failure, else 0. Exit 42 when every
+// line is ok, 1 otherwise. On any other OS it prints that and exits 0 (nothing is called).
+//
+// The temp file and directory are darwin_nums.tmp / darwin_nums.dir in the working directory
+// (run_macos.sh runs it in a fresh one).
+//
+// mincore on an unmapped page: mincore(2) says ENOMEM; the line also accepts rc 0 with the page
+// reported not resident after a mapped-page control said resident, and prints which it saw; the
+// first passing transcript (tests/data/darwin_probe/) is the witness. The
+// forked-store line checks the same unmapping another way: a store to the unmapped page in a
+// child must kill it with SIGSEGV or SIGBUS. A raw Darwin fork returns the PARENT's pid in both
+// processes (the child is told apart by rdx / x1, which syscall_raw does not return), so the
+// child is the process whose getpid differs from the pid saved before the fork, as
+// src/runner.kr's kx_run_child does.
+
+static uint64 dn_bad = 0
+
+fn dn_nr(uint64 n) -> uint64 {
+    if get_arch_id() == 5 { return 0x2000000 | n }
+    return n
+}
+
+fn dn_mach(uint64 n) -> uint64 {
+    if get_arch_id() == 5 { return 0x1000000 | n }
+    return 0 - n
+}
+
+fn dn_put(uint64 s) {
+    write(1, s, str_len(s))
+}
+
+fn dn_put_u(uint64 v) {
+    uint64 buf = alloc(24)
+    uint64 i = 23
+    store8(buf + i, 0)
+    if v == 0 {
+        i = i - 1
+        store8(buf + i, 48)
+    }
+    while v != 0 {
+        i = i - 1
+        store8(buf + i, 48 + v % 10)
+        v = v / 10
+    }
+    write(1, buf + i, 23 - i)
+    dealloc(buf)
+}
+
+fn dn_put_i(uint64 v) {
+    if v >= 0x8000000000000000 {
+        dn_put("-")
+        dn_put_u(0 - v)
+    } else {
+        dn_put_u(v)
+    }
+}
+
+fn dn_errno(uint64 rc) -> uint64 {
+    if rc >= 0xFFFFFFFFFFFFF001 { return 0 - rc }
+    return 0
+}
+
+// One line: name, the call's result, a detail number, and the verdict.
+fn dn_line(uint64 name, uint64 rc, uint64 dname, uint64 dval, uint64 ok) {
+    dn_put(name)
+    dn_put(" rc=")
+    dn_put_i(rc)
+    dn_put(" errno=")
+    dn_put_u(dn_errno(rc))
+    if dname != 0 {
+        dn_put(" ")
+        dn_put(dname)
+        dn_put("=")
+        dn_put_i(dval)
+    }
+    if ok != 0 {
+        dn_put(" ok\n")
+    } else {
+        dn_put(" FAIL\n")
+        dn_bad = dn_bad + 1
+    }
+}
+
+// gettimeofday(tv, 0, &m): microseconds since the epoch, and m = mach_absolute_time
+fn dn_gtod(uint64 tv, uint64 m) -> uint64 {
+    store64(tv, 0)
+    store64(tv + 8, 0)
+    store64(m, 0)
+    uint64 rc = syscall_raw(dn_nr(116), tv, 0, m, 0, 0, 0)
+    if rc != 0 { return 0 }
+    return load64(tv) * 1000000 + load32(tv + 8)
+}
+
+// select(0, 0, 0, 0, &{0, usec})
+fn dn_select(uint64 usec) -> uint64 {
+    uint64 t = alloc(16)
+    store64(t, usec / 1000000)
+    store64(t + 8, usec % 1000000)
+    uint64 rc = syscall_raw(dn_nr(93), 0, 0, 0, 0, t, 0)
+    dealloc(t)
+    return rc
+}
+
+// ticks * numer / denom without overflowing: (t / d) * n + ((t % d) * n) / d
+fn dn_scale(uint64 t, uint64 n, uint64 d) -> uint64 {
+    return (t / d) * n + ((t % d) * n) / d
+}
+
+fn dn_run() {
+    uint64 tv = alloc(16)
+    uint64 m1 = alloc(8)
+    uint64 m2 = alloc(8)
+
+    // gettimeofday 116: rc 0, a plausible tv_sec, and the arg-3 copyout (#621 needs it)
+    store64(tv, 0)
+    store64(tv + 8, 0)
+    store64(m1, 0)
+    uint64 rc = syscall_raw(dn_nr(116), tv, 0, m1, 0, 0, 0)
+    uint64 sec = load64(tv)
+    uint64 ok = 0
+    if rc == 0 && sec >= 1600000000 && sec <= 4000000000 && load64(m1) != 0 { ok = 1 }
+    dn_line("gettimeofday_116", rc, "tv_sec", sec, ok)
+    dn_line("gettimeofday_116_arg3", rc, "mach_absolute_time", load64(m1), ok)
+
+    // select 93: 20 ms, at least 20 ms by gettimeofday
+    uint64 u0 = dn_gtod(tv, m1)
+    rc = dn_select(20000)
+    uint64 u1 = dn_gtod(tv, m1)
+    ok = 0
+    if rc == 0 && u0 != 0 && u1 >= u0 + 20000 { ok = 1 }
+    dn_line("select_93", rc, "elapsed_us", u1 - u0, ok)
+
+    // Mach trap 89, mach_timebase_info(&{numer, denom})
+    uint64 tb = alloc(8)
+    store64(tb, 0)
+    rc = syscall_raw(dn_mach(89), tb, 0, 0, 0, 0, 0)
+    uint64 numer = load32(tb)
+    uint64 denom = load32(tb + 4)
+    ok = 0
+    if rc == 0 && numer != 0 && denom != 0 { ok = 1 }
+    dn_line("mach_timebase_info_89", rc, "numer", numer, ok)
+    dn_line("mach_timebase_info_89_denom", rc, "denom", denom, ok)
+
+    // The tick ratio: mach_absolute_time over a 200 ms select, scaled by numer/denom, within
+    // 10% of the gettimeofday delta.
+    if ok != 0 {
+        u0 = dn_gtod(tv, m1)
+        dn_select(200000)
+        u1 = dn_gtod(tv, m2)
+        uint64 ticks = load64(m2) - load64(m1)
+        uint64 ns = dn_scale(ticks, numer, denom)
+        uint64 us = u1 - u0
+        ok = 0
+        if us >= 150000 && ns / 1000 * 10 >= us * 9 && ns / 1000 * 10 <= us * 11 { ok = 1 }
+        dn_line("mach_tick_ratio", 0, "ns_per_us", ns / us, ok)
+    } else {
+        dn_line("mach_tick_ratio", rc, 0, 0, 0)
+    }
+
+    // mmap 197 (0, 4096, RW, MAP_ANON|MAP_PRIVATE, -1, 0): page-aligned, a store reads back
+    uint64 a = syscall_raw(dn_nr(197), 0, 4096, 3, 0x1002, 0xFFFFFFFFFFFFFFFF, 0)
+    ok = 0
+    if dn_errno(a) == 0 && a != 0 && (a & 4095) == 0 {
+        store64(a, 0x6b726e756d73)
+        if load64(a) == 0x6b726e756d73 { ok = 1 }
+    }
+    dn_line("mmap_197_anon", a, "addr_low12", a & 4095, ok)
+    uint64 have_a = ok
+
+    // MAP_FIXED (0x1012) at A itself is the positive control; then at 0x66666000, which
+    // KernRift's __PAGEZERO covers (#636), the same call must fail.
+    if have_a != 0 {
+        uint64 b = syscall_raw(dn_nr(197), a, 4096, 3, 0x1012, 0xFFFFFFFFFFFFFFFF, 0)
+        ok = 0
+        if b == a { ok = 1 }
+        dn_line("mmap_197_fixed_control", b, "same_addr", ok, ok)
+        if ok != 0 {
+            uint64 c = syscall_raw(dn_nr(197), 0x66666000, 4096, 3, 0x1012, 0xFFFFFFFFFFFFFFFF, 0)
+            ok = 0
+            if dn_errno(c) != 0 { ok = 1 }
+            dn_line("mmap_197_fixed_pagezero", c, 0, 0, ok)
+        }
+
+        // Everything the next calls need is allocated FIRST: alloc() is an mmap, and the first one
+        // after the munmap gets the freed page back (the first CI run, x86_64: mincore rc=0 and the
+        // child's store did not fault, because dn_line's own buffers had been mapped at A). From the
+        // munmap to the end of the fork test nothing allocates; the lines are printed afterwards.
+        uint64 vec = alloc(8)
+        store64(vec, 0)
+        uint64 st = alloc(8)
+        store64(st, 0)
+        // positive control: A is mapped and written, so mincore says resident (MINCORE_INCORE,
+        // bit 0; XNU sets other MINCORE_* bits too, e.g. 0x80 ANONYMOUS, so only bit 0 is
+        // judged). The MAP_FIXED control above replaced A with a fresh, never-touched page --
+        // the second CI run saw resident=0 here for that reason (Linux does the same: a
+        // MAP_FIXED page is not in core until written) -- so A is written again first.
+        store64(a, 0x6b726e756d73)
+        uint64 rc_in = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
+        uint64 v_in = load8(vec)
+        uint64 in_core = v_in & 1
+        store64(vec, 0xFF)
+        uint64 me = syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0)
+        // munmap 73, then mincore 78 on the hole
+        uint64 rc_mu = syscall_raw(dn_nr(73), a, 4096, 0, 0, 0, 0)
+        uint64 rc_mc = syscall_raw(dn_nr(78), a, 4096, vec, 0, 0, 0)
+        uint64 v_mc = load8(vec)
+        // fork 2 / getpid 20 / wait4 7: a store to the unmapped page kills the child
+        uint64 f = syscall_raw(dn_nr(2), 0, 0, 0, 0, 0, 0)
+        if dn_errno(f) == 0 {
+            if syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0) != me {
+                store64(a, 1)
+                syscall_raw(dn_nr(1), 1, 0, 0, 0, 0, 0)
+            }
+        }
+        uint64 rc_w = f
+        uint64 sig = 0
+        if dn_errno(f) == 0 {
+            rc_w = syscall_raw(dn_nr(7), f, st, 0, 0, 0, 0)
+            sig = load32(st) & 0x7f
+        }
+        ok = 0
+        if rc_in == 0 && in_core == 1 { ok = 1 }
+        dn_line("mincore_78_mapped_control", rc_in, "vec0", v_in, ok)
+        ok = 0
+        if rc_mu == 0 { ok = 1 }
+        dn_line("munmap_73", rc_mu, 0, 0, ok)
+        // The hole: the mincore(2) page says ENOMEM; the line prints what XNU does and passes on
+        // ENOMEM, or on rc 0 with the page reported not resident (bit 0 of vec[0] clear) where
+        // the control above said resident -- the fork line below checks the unmapping itself
+        // either way. (The second CI run, before the control was fixed, saw rc 0, vec0 = 0x80.)
+        ok = 0
+        if dn_errno(rc_mc) == 12 { ok = 1 }
+        if rc_mc == 0 && (v_mc & 1) == 0 && in_core == 1 { ok = 1 }
+        dn_line("mincore_78_unmapped", rc_mc, "vec0", v_mc, ok)
+        ok = 0
+        if rc_w == f && (sig == 11 || sig == 10) { ok = 1 }
+        dn_line("fork_2_wait4_7_store_faults", rc_w, "signal", sig, ok)
+        // the root cause of the first run, recorded: does the next alloc get A back? (either is ok)
+        uint64 q = alloc(8)
+        uint64 same = 0
+        if (q & 0xFFFFFFFFFFFFF000) == a { same = 1 }
+        dn_line("alloc_after_munmap_reuses_page", 0, "same", same, 1)
+    }
+
+    // getpid 20 twice: equal and > 1
+    uint64 p1 = syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0)
+    uint64 p2 = syscall_raw(dn_nr(20), 0, 0, 0, 0, 0, 0)
+    ok = 0
+    if p1 == p2 && p1 > 1 && dn_errno(p1) == 0 { ok = 1 }
+    dn_line("getpid_20", p1, "again", p2, ok)
+
+    // mkdir 136 + rmdir 137
+    rc = syscall_raw(dn_nr(136), "darwin_nums.dir", 0x1c0, 0, 0, 0, 0)
+    ok = 0
+    if rc == 0 { ok = 1 }
+    dn_line("mkdir_136", rc, 0, 0, ok)
+    rc = syscall_raw(dn_nr(137), "darwin_nums.dir", 0, 0, 0, 0, 0)
+    ok = 0
+    if rc == 0 { ok = 1 }
+    dn_line("rmdir_137", rc, 0, 0, ok)
+
+    // open 5 (O_RDWR|O_CREAT, 0644) / ftruncate 201 / mmap 197 MAP_SHARED / msync 65 MS_SYNC /
+    // close 6, then re-open and read 3 the bytes back; fsync 95 and fstat64 339 on the fd
+    uint64 fd = syscall_raw(dn_nr(5), "darwin_nums.tmp", 0x202, 420, 0, 0, 0)
+    ok = 0
+    if dn_errno(fd) == 0 { ok = 1 }
+    dn_line("open_5", fd, 0, 0, ok)
+    if ok != 0 {
+        rc = syscall_raw(dn_nr(201), fd, 4096, 0, 0, 0, 0)
+        ok = 0
+        if rc == 0 { ok = 1 }
+        dn_line("ftruncate_201", rc, 0, 0, ok)
+        uint64 sm = syscall_raw(dn_nr(197), 0, 4096, 3, 1, fd, 0)
+        ok = 0
+        if dn_errno(sm) == 0 && sm != 0 { ok = 1 }
+        dn_line("mmap_197_shared", sm, 0, 0, ok)
+        if ok != 0 {
+            store64(sm, 0x31746f6e72616421)
+            rc = syscall_raw(dn_nr(65), sm, 4096, 0x10, 0, 0, 0)
+            ok = 0
+            if rc == 0 { ok = 1 }
+            dn_line("msync_65", rc, 0, 0, ok)
+            syscall_raw(dn_nr(73), sm, 4096, 0, 0, 0, 0)
+        }
+        rc = syscall_raw(dn_nr(95), fd, 0, 0, 0, 0, 0)
+        ok = 0
+        if rc == 0 { ok = 1 }
+        dn_line("fsync_95", rc, 0, 0, ok)
+        uint64 stb = alloc(256)
+        rc = syscall_raw(dn_nr(339), fd, stb, 0, 0, 0, 0)
+        ok = 0
+        if rc == 0 && load64(stb + 96) == 4096 { ok = 1 }
+        dn_line("fstat64_339", rc, "st_size", load64(stb + 96), ok)
+        rc = syscall_raw(dn_nr(6), fd, 0, 0, 0, 0, 0)
+        ok = 0
+        if rc == 0 { ok = 1 }
+        dn_line("close_6", rc, 0, 0, ok)
+        uint64 fd2 = syscall_raw(dn_nr(5), "darwin_nums.tmp", 0, 0, 0, 0, 0)
+        uint64 rb = alloc(8)
+        store64(rb, 0)
+        rc = fd2
+        if dn_errno(fd2) == 0 {
+            rc = syscall_raw(dn_nr(3), fd2, rb, 8, 0, 0, 0)
+            syscall_raw(dn_nr(6), fd2, 0, 0, 0, 0, 0)
+        }
+        ok = 0
+        if rc == 8 && load64(rb) == 0x31746f6e72616421 { ok = 1 }
+        dn_line("read_3_back_through_map", rc, 0, 0, ok)
+        rc = syscall_raw(dn_nr(10), "darwin_nums.tmp", 0, 0, 0, 0, 0)
+        ok = 0
+        if rc == 0 { ok = 1 }
+        dn_line("unlink_10", rc, 0, 0, ok)
+        rc = syscall_raw(dn_nr(5), "darwin_nums.tmp", 0, 0, 0, 0, 0)
+        ok = 0
+        if dn_errno(rc) == 2 { ok = 1 }
+        dn_line("open_5_after_unlink", rc, 0, 0, ok)
+    }
+
+    // fchflags 35 and fgetattrlist 228 on fd -1 return EBADF at once: consistent with those two
+    // calls, not proof of their identity. The attrlist is valid (bitmapcount 5, the rest 0), so
+    // only the fd matters.
+    rc = syscall_raw(dn_nr(35), 0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0, 0)
+    ok = 0
+    if dn_errno(rc) == 9 { ok = 1 }
+    dn_line("fchflags_35_badfd", rc, 0, 0, ok)
+    uint64 al = alloc(24)
+    memset(al, 0, 24)
+    store16(al, 5)
+    uint64 ab = alloc(16)
+    rc = syscall_raw(dn_nr(228), 0xFFFFFFFFFFFFFFFF, al, ab, 16, 0, 0)
+    ok = 0
+    if dn_errno(rc) == 9 { ok = 1 }
+    dn_line("fgetattrlist_228_badfd", rc, 0, 0, ok)
+}
+
+// The literal OS test prunes dn_run from every other OS's build (exit() does not end a block
+// for the IR, so an early exit would leave the Darwin numbers reachable there).
+fn main() {
+    if get_target_os() == 1 {
+        dn_run()
+        if dn_bad != 0 { exit(1) }
+        exit(42)
+    } else {
+        dn_put("darwin_nums: macOS only\n")
+        exit(0)
+    }
+}

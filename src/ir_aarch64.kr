@@ -919,11 +919,13 @@ fn a64_nyi_op(uint64 op) {
 // ---------------------------------------------------------------------------
 // The IR uses x86_64 Linux abstract syscall numbers. Map to ARM64 Linux.
 
+// Callers: IR_SYSCALL (imm 0, 1, 2, 3, 8, 231) and direct calls with 9, 11,
+// 59, 90 (set_executable, macOS too) and, Linux/Android only, 228 (time_ns).
+// A number with no entry is an internal error (#620, ir_syscall_nr_missing).
 fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
     if target_os == 1 {
-        // macOS ARM64: same numbers as macOS x86_64 (with 0x2000000 prefix removed,
-        // macOS ARM64 uses the raw Darwin numbers directly)
-        if abstract_nr == 231 { return 1 }    // exit_group -> exit(1)
+        // macOS ARM64: the raw Darwin numbers (x16), no class bit
+        if abstract_nr == 231 { return 1 }    // exit_group -> exit (1)
         if abstract_nr == 1 { return 4 }      // write -> 4
         if abstract_nr == 0 { return 3 }      // read -> 3
         if abstract_nr == 2 { return 5 }      // open -> 5
@@ -932,11 +934,8 @@ fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
         if abstract_nr == 9 { return 197 }    // mmap -> 197
         if abstract_nr == 11 { return 73 }    // munmap -> 73
         if abstract_nr == 59 { return 59 }    // execve -> 59
-        if abstract_nr == 228 { return 228 }  // clock_gettime
-        if abstract_nr == 15 { return 15 }    // chmod
-        if abstract_nr == 90 { return 15 }    // fchmod -> chmod
-        if abstract_nr == 257 { return 5 }    // openat -> open
-        return abstract_nr
+        if abstract_nr == 90 { return 15 }    // chmod (Linux 90) -> chmod (Darwin 15)
+        return ir_syscall_nr_missing("ir_a64_syscall_nr", abstract_nr)
     }
     // Linux (0) and Android (3): ARM64 Linux syscall numbers
     if abstract_nr == 231 { return A64_LINUX_EXIT_GROUP }    // exit_group (94), the whole process (#440)
@@ -949,10 +948,8 @@ fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
     if abstract_nr == 11 { return 215 }    // munmap -> 215
     if abstract_nr == 59 { return 221 }    // execve -> 221
     if abstract_nr == 228 { return 113 }   // clock_gettime -> 113
-    if abstract_nr == 15 { return 53 }     // chmod -> fchmodat (53)
-    if abstract_nr == 90 { return 53 }     // fchmod -> fchmodat (53)
-    if abstract_nr == 257 { return 56 }    // openat -> 56
-    return abstract_nr
+    if abstract_nr == 90 { return 53 }     // chmod -> fchmodat (53)
+    return ir_syscall_nr_missing("ir_a64_syscall_nr", abstract_nr)
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,7 +1580,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // low 32 bits of src1, rotates by src2 mod 32, and zeroes the upper
     // half — bit-identical to x86's `ROR r32, cl` lowering, so the result
     // is w32-clean and downstream `& 0xFFFFFFFF` masks stay elided
-    // (const-fold relies on that, see ir.kr:15646). The hardware count is
+    // (const-fold relies on that, see ir.kr:15894). The hardware count is
     // taken mod datasize, matching the documented `src2 mod imm` contract
     // without an explicit mask (unlike riscv, which must AND with 31).
     if op == 137 {
@@ -2728,15 +2725,15 @@ fn ir_emit_arm64_insn(uint64 ii) {
     if op == 94 {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 val_reg = ir_a64_resolve_src(s2_v, 10)
-        // Width is in the DEST slot (ir.kr:6319 for device fields, plus the
-        // vstore8/16/32/64 builtins at ir.kr:3048/3059/2743/2754).
+        // Width is in the DEST slot (ir.kr:6379 for device fields, plus the
+        // vstore8/16/32/64 builtins at ir.kr:3091/3102/2745/2756).
         // NOT dst_r: that is computed near the top of this function from
         // dest_v, which for op 94 is the width, not a vreg id.
         uint64 vw = dest_v
         // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt.
         // An unrecognised width takes the narrowest form, matching x86
-        // (ir.kr:13602): losing data locally beats corrupting neighbours.
-        // Unreachable today — parser.kr:4679-4686 is the only producer and it
+        // (ir.kr:13849): losing data locally beats corrupting neighbours.
+        // Unreachable today — parser.kr:4698-4705 is the only producer and it
         // yields 1/2/4/8 only — but defensive, and cheap.
         uint64 vs_base = 0x089FFC00
         if vw == 2 { vs_base = 0x489FFC00 } else if vw == 4 { vs_base = 0x889FFC00 } else if vw == 8 { vs_base = 0xC89FFC00 }
@@ -2755,8 +2752,8 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // Width is in the IMM slot (ir.kr:4703 for device fields, plus the
-        // vload8/16/32/64 builtins at ir.kr:3031/3039/2764/2772).
+        // Width is in the IMM slot (ir.kr:4763 for device fields, plus the
+        // vload8/16/32/64 builtins at ir.kr:3074/3082/2766/2774).
         uint64 lw = imm
         // LDARB / LDARH / LDAR Wt / LDAR Xt. The narrow forms zero-extend into
         // Wt, and a Wt write zeroes Xt[63:32], so the 64-bit spill below stays
@@ -3017,7 +3014,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             // macOS: chmod(path, 0755) — syscall 15
             emit_a64_mov(0, path_r)
             emit_a64_mov_imm(1, 0x1ED)
-            uint64 chmod_nr_m = ir_a64_syscall_nr(15)
+            uint64 chmod_nr_m = ir_a64_syscall_nr(90)
             emit_a64_syscall_nr(chmod_nr_m)
             emit_a64_svc("set_executable")
         } else if target_os == 4 {
@@ -3059,6 +3056,28 @@ fn ir_emit_arm64_insn(uint64 ii) {
         return
     }
 
+    // ----- IR_DARWIN_TICKS (155, #621): the hidden __kr_darwin_ticks_to_ns -----
+    // The macOS time_ns helper on x9 = ticks, w10 = numer, w11 = denom. The
+    // ticks go to x9 first (no allocatable register is x9-x11), then the
+    // packed denom << 32 | numer to x11, each spilled operand reloaded
+    // straight into its own register (R3).
+    if op == 155 {
+        uint64 dk_m = ir_a64_resolve_src(s1_v, 9)
+        if dk_m != 9 { emit_a64_mov(9, dk_m) }
+        uint64 dk_t = ir_a64_resolve_src(s2_v, 11)
+        if dk_t != 11 { emit_a64_mov(11, dk_t) }
+        emit_a64(0x2A0B03EA)                // mov w10, w11      (numer)
+        emit_a64(0xD360FD6B)                // lsr x11, x11, #32 (denom)
+        emit_a64_darwin_ticks_to_ns()
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            emit_a64_mov(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
+            ir_a64_emit_store_spill(0, dest_v)
+        }
+        return
+    }
+
     // ----- IR_TIME_NS (119): clock_gettime -> nanoseconds -----
     if op == 119 {
         if target_os == 0 || target_os == 3 {
@@ -3079,36 +3098,13 @@ fn ir_emit_arm64_insn(uint64 ii) {
             emit_a64_mul(9, 9, 11)
             emit_a64_add(0, 9, 10)
         } else if target_os == 1 {
-            // macOS arm64: gettimeofday(&tv, NULL, NULL), x16=116, svc #0x80.
-            // timeval = { tv_sec: i64, tv_usec: i32 + 4 bytes padding }. Matches the
-            // legacy codegen at src/codegen_aarch64.kr:4882. Without
-            // this, the IR path was issuing clock_gettime-as-Linux
-            // syscall 228 on Darwin, which is an invalid syscall that
-            // silently returned 0 in x0 — so every time_ns() on
-            // native arm64 macOS came back zero and the compiler's
-            // '(X.XX ms)' self-timer stayed hidden.
-            //
-            // #618: gettimeofday is (tp, tzp, uint64_t *mach_absolute_time)
-            // and XNU writes the third pointer when it is non-NULL; x2 held
-            // whatever the previous call left (iDroid's ikernel faulted on it,
-            // real XNU wrote 8 bytes there). tv_usec is an int32 followed by 4
-            // padding bytes, so it is read with a 32-bit load. The timeval is
-            // zeroed first and a failed call returns 0 (emit_a64_darwin_gtod_*).
-            emit_a64_mov_imm(0, ir_a64_scratch_off)
-            ir_a64_add_sp_reg(0, 0)
-            emit_a64_darwin_gtod_args()     // zero tv, x1 = x2 = 0, x16 = 116
-            emit_a64_svc("time_ns")
-            emit_a64_darwin_gtod_mask()     // x2 = success ? -1 : 0
-            emit_a64_mov_imm(11, ir_a64_scratch_off)
-            ir_a64_add_sp_reg(11, 11)
-            emit_a64_ldr(9, 11, 0)
-            emit_a64_ldr32(10, 11, 8)       // tv_usec: int32 (#618)
-            emit_a64_mov_imm(11, 1000000000)
-            emit_a64_mul(9, 9, 11)
-            emit_a64_mov_imm(11, 1000)
-            emit_a64_mul(10, 10, 11)
-            emit_a64_add(0, 9, 10)
-            emit_a64(0x8A020000)            // and x0, x0, x2 (#618: failure -> 0)
+            // macOS arm64 (#621): monotonic -- mach_absolute_time (written by
+            // gettimeofday's third argument) scaled by the timebase from Mach
+            // trap 89; the legacy backend emits the same sequence
+            // (emit_a64_darwin_time_ns, codegen_aarch64.kr). The 16-byte area
+            // is the scratchpad slot. Without a macOS arm here the IR path
+            // used to issue Linux's clock_gettime number, which returned 0.
+            emit_a64_darwin_time_ns(ir_a64_scratch_off)
         } else if target_os == 2 {
             // Windows arm64: QueryPerformanceFrequency(&freq),
             // QueryPerformanceCounter(&counter), then counter * 1e9 / freq

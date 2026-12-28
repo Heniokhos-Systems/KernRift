@@ -2631,17 +2631,25 @@ fn parse_stmt() -> uint64 {
         uint32 c32 = cond
         ast_set_child(node, c32)
 
+        // --asm-strict records each asm string under the arms around it, so
+        // a string an OS/arch test removes for a slice is not checked there
+        // (#639, asm_guard_push in src/codegen.kr). An `else if` is the
+        // else arm's nested If, so its chain includes this arm too.
+        asm_guard_push(cond, 0)
         uint64 then_body = parse_block()
+        asm_guard_pop()
         uint32 tb = then_body
         ast_set_data1(node, tb)
 
         if eat(63) != 0 {
             uint64 else_body = 0
+            asm_guard_push(cond, 1)
             if cur_kind() == 62 {
                 else_body = parse_stmt()
             } else {
                 else_body = parse_block()
             }
+            asm_guard_pop()
             uint32 eb = else_body
             ast_set_data2(node, eb)
         }
@@ -3947,6 +3955,17 @@ fn parse_module() -> uint64 {
                         module_info_set_description(captured_start, captured_len)
                     }
                     if is_module_name != 0 {
+                        // #698: struct module.name is char[56] (the kernel's
+                        // MODULE_NAME_LEN), so .gnu.linkonce.this_module held
+                        // the first 55 bytes while .modinfo name= held all of
+                        // them -- a module whose two names disagree.
+                        // Counts source bytes, which are the bytes written until #701 decodes the escapes.
+                        if captured_len > 55 {
+                            if ann_err_begin(str_tok) != 0 {
+                                ann_err_str("@module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)")
+                                ann_err_end()
+                            }
+                        }
                         module_info_set_name(captured_start, captured_len)
                     }
                     if is_module_register_misc_device != 0 {

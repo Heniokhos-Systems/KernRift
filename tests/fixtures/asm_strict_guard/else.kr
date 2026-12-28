@@ -1,0 +1,8 @@
+// #639 asm_strict_guard: the else arm and an else-if chain are guards too.
+fn f() -> u64 {
+    if get_arch_id() != 2 { asm { "nop" } } else { asm { "add x9, x9, #0" } }
+    if get_arch_id() == 2 { asm { "add x9, x9, #0" } }
+    else if get_arch_id() == 1 { asm { "push rbp"; "pop rbp" } }
+    return 1
+}
+fn main() { println(f()) }

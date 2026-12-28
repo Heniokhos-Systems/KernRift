@@ -1,0 +1,5 @@
+// #639 asm_strict_guard: a malformed x86_64 string in the win-x64 arm only.
+fn main() {
+    if get_arch_id() == 3 { asm { "bogus_op rax" } }
+    println(1)
+}

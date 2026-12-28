@@ -1,0 +1,17 @@
+// The --emit=ir line shapes (C5): an if/else, an if with no else, and a
+// call. The suite row ir_dump_names_both_targets_and_callee pins the
+// br_cond and call lines this prints.
+// The loop keeps nr_x from being inlined, so main keeps its call.
+fn nr_x(uint64 a) -> uint64 {
+    uint64 i = 0
+    while i < a { i = i + 1 }
+    return i
+}
+
+fn main() {
+    uint64 c = 5
+    uint64 x = 1
+    if c > 3 { x = 2 } else { x = 3 }
+    if x == 2 { x = nr_x(x) }
+    exit(x)
+}

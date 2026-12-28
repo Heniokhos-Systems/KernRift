@@ -1354,6 +1354,7 @@ fn is_builtin(uint64 tok_idx) -> uint64 {
     if sema_tok_matches(tok_idx, "get_target_os", 13) != 0 { return 1 }
     if sema_tok_matches(tok_idx, "get_arch_id", 11) != 0 { return 1 }
     if sema_tok_matches(tok_idx, "time_ns", 7) != 0 { return 1 }
+    if cg_test_darwin_ticks != 0 && sema_tok_matches(tok_idx, "__kr_darwin_ticks_to_ns", 23) != 0 { return 1 }  // #621, hidden
     if sema_tok_matches(tok_idx, "isb", 3) != 0 { return 1 }
     if sema_tok_matches(tok_idx, "dsb", 3) != 0 { return 1 }
     if sema_tok_matches(tok_idx, "dmb", 3) != 0 { return 1 }
@@ -1462,6 +1463,7 @@ fn builtin_arg_count(uint64 tok_idx) -> uint64 {
     if sema_tok_matches(tok_idx, "file_write", 10) != 0 { return 3 }
     if sema_tok_matches(tok_idx, "bit_range", 9) != 0 { return 3 }
     if sema_tok_matches(tok_idx, "atomic_cas", 10) != 0 { return 3 }
+    if sema_tok_matches(tok_idx, "__kr_darwin_ticks_to_ns", 23) != 0 { return 3 }
     // 4-arg builtins
     if sema_tok_matches(tok_idx, "bit_insert", 10) != 0 { return 4 }
     // 7-arg builtins
@@ -1475,6 +1477,7 @@ fn builtin_arg_count(uint64 tok_idx) -> uint64 {
     if sema_tok_matches(tok_idx, "dmb", 3) != 0 { return 0 }
     // Variable-arg builtins — skip checking
     if sema_tok_matches(tok_idx, "call_ptr", 8) != 0 { return 0xFFFFFFFF }
+    if sema_tok_matches(tok_idx, "call_ptr_f64", 12) != 0 { return 0xFFFFFFFF }
     if sema_tok_matches(tok_idx, "asm", 3) != 0 { return 0xFFFFFFFF }
     return 0xFFFFFFFF
 }

@@ -1,0 +1,47 @@
+// #619: std/time.kr's sleep on macOS. Before the fix time_sleep_ns passed Linux's nanosleep, 35,
+// which is fchflags on Darwin: it failed and the sleep returned at once (seen on real macOS arm64,
+// iDroid). Now it is select(0, 0, 0, 0, &timeval).
+// time_sleep_ms(200), timed two ways: by the wall clock (gettimeofday through syscall_raw, on
+// macOS) and by time_ns. Exit status: 42 correct, 21 the wall clock says it slept under 200 ms,
+// 22 time_ns says under 200 ms, 23 either says 2 s or more, 13 a raw gettimeofday failed.
+// Prints the values it judged. Built by build.sh for run_macos.sh (mac_w_sleep_*); elsewhere only
+// the time_ns half runs.
+import "../../std/time.kr"
+
+fn say(uint64 label, uint64 v) {
+    print_str(label)
+    println(v)
+}
+
+fn wall_us() -> uint64 {
+    uint64 nr = 116
+    if get_arch_id() == 5 { nr = 0x2000074 }
+    uint64 tv = alloc(16)
+    store64(tv, 0)
+    store64(tv + 8, 0)
+    if syscall_raw(nr, tv, 0, 0, 0, 0, 0) != 0 { exit(13) }
+    uint64 us = load64(tv) * 1000000 + load32(tv + 8)
+    dealloc(tv)
+    return us
+}
+
+fn main() {
+    uint64 w0 = 0
+    if get_target_os() == 1 { w0 = wall_us() }
+    uint64 m0 = time_ns()
+    time_sleep_ms(200)
+    uint64 m1 = time_ns()
+    uint64 w1 = 0
+    if get_target_os() == 1 { w1 = wall_us() }
+    uint64 dm = (m1 - m0) / 1000
+    uint64 dw = w1 - w0
+    say("dmono_us=", dm)
+    say("dwall_us=", dw)
+    if get_target_os() == 1 {
+        if w1 < w0 || dw < 200000 { exit(21) }
+        if dw >= 2000000 { exit(23) }
+    }
+    if m1 < m0 || dm < 200000 { exit(22) }
+    if dm >= 2000000 { exit(23) }
+    exit(42)
+}

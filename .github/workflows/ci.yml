@@ -29,7 +29,7 @@ jobs:
           curl --fail --location --silent --show-error \
                --retry 8 --retry-delay 5 --retry-all-errors --connect-timeout 15 \
                -o build/krc-bootstrap \
-               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
+               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.13.0/krc-linux-x86_64
           # Sanity: must be an ELF ≥ 1 MiB. If not, dump the first bytes so future
           # failures don't reduce to "Not: command not found" 40 lines later.
           SIZE=$(wc -c < build/krc-bootstrap)
@@ -42,6 +42,9 @@ jobs:
             head -c 256 build/krc-bootstrap | cat -v
             exit 1
           fi
+          # The pin's sha256 (#661), from tests/helpers/token_caps.txt: a re-uploaded
+          # asset under the same tag must not become the bootstrap unnoticed.
+          bash tests/helpers/verify_bootstrap.sh build/krc-bootstrap
           chmod +x build/krc-bootstrap
           echo "OK: krc-bootstrap is a valid ELF ($SIZE bytes)"
 
@@ -134,6 +137,15 @@ jobs:
 
       - name: No foreign-arch qemu binfmt handler (#272)
         run: bash tests/helpers/ci_binfmt_check.sh
+
+      # strace drives the #642 sleep rows (an error injected into the sleep
+      # call). On an x86_64 host those rows FAIL without it, so a failed
+      # install fails here, by name.
+      - name: Install strace (std/time.kr sleep rows)
+        timeout-minutes: 10
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends strace
+          strace -V | head -1
 
       - name: Test suite
         run: |

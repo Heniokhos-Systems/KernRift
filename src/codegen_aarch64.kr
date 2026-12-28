@@ -501,33 +501,83 @@ fn emit_a64_cset(uint64 rd, uint64 cond) {
 // under --target=none. That is INTENTIONAL and matches x86/riscv32/xtensa --
 // see emit_x86_syscall_insn (codegen.kr) for the full rationale. Inline asm is
 // the one path that bypasses every one of these guards, on purpose.
+// what == 0 (a Mach trap, #621) stays raw, as in emit_x86_syscall_insn: a
+// Mach trap returns a kern_return_t with no carry convention, so no cneg.
 fn emit_a64_svc_word(uint64 word, uint64 what) {
-    if target_os == 4 {
+    if target_os == 4 && what != 0 {
         uint64 a64svc = "SVC"
         bare_metal_trap_refused(a64svc, what)
     }
     emit_a64(word)
-    if target_os == 1 { emit_a64(0xDA803400) }              // cneg x0, x0, hs
+    if target_os == 1 && what != 0 { emit_a64(0xDA803400) } // cneg x0, x0, hs
 }
 
-// #618: the argument set-up of macOS time_ns, shared by BOTH arm64 backends.
-// Darwin's gettimeofday is (struct timeval *tp, struct timezone *tzp,
-// uint64_t *mach_absolute_time); XNU copies mach_absolute_time out to the third
-// pointer when it is non-NULL. With x0 = &tv already set: zero the 16-byte
-// timeval (a failed call leaves zeros), x1 = tzp = 0, x2 = 0, x16 = 116.
-fn emit_a64_darwin_gtod_args() {
-    emit_a64(0xA9007C1F)                    // stp xzr, xzr, [x0]
-    emit_a64(0xD2800001)                    // mov x1, #0  (tzp)
-    emit_a64(0xD2800002)                    // mov x2, #0  (mach_absolute_time)
-    emit_a64(0xD2800E90)                    // mov x16, #116 (gettimeofday)
+// #621: macOS time_ns, shared by BOTH arm64 backends. Monotonic: the
+// mach_absolute_time ticks scaled by the timebase, through two raw traps (one
+// shape on both arches; see emit_x86_darwin_time_ns in codegen.kr for the
+// steps and the failure rules). The 16-byte area is at sp + off ([+0] = mabs,
+// [+8] = { u32 numer; u32 denom }); its address is rebuilt from sp after each
+// trap, so no register is relied on across a trap. Result in x0; clobbers x1,
+// x2, x9-x13, x16.
+fn emit_a64_darwin_time_ns(uint64 off) {
+    emit_a64_darwin_area(0, off)            // x0 = &mabs
+    emit_a64(0xA9007C1F)                    // stp xzr, xzr, [x0]   (mabs = tb = 0)
+    emit_a64(0xAA0003E2)                    // mov x2, x0           (&mabs)
+    emit_a64(0xD2800000)                    // mov x0, #0           (tp)
+    emit_a64(0xD2800001)                    // mov x1, #0           (tzp)
+    emit_a64(0xD2800E90)                    // mov x16, #116        (gettimeofday)
+    emit_a64_svc_word(0xD4001001, "time_ns") // svc #0x80 (+ #164 cneg)
+    emit_a64_darwin_fail_clears_mabs(off)
+    emit_a64_darwin_area(0, off + 8)        // x0 = &tb
+    emit_a64_mach_trap(89)                  // mach_timebase_info_trap
+    emit_a64_darwin_fail_clears_mabs(off)   // leaves x10 = &mabs
+    emit_a64(0xF9400149)                    // ldr x9, [x10]        (mabs)
+    emit_a64(0xB9400D4B)                    // ldr w11, [x10, #12]  (denom)
+    emit_a64(0xB940094A)                    // ldr w10, [x10, #8]   (numer)
+    emit_a64(0x7100017F)                    // cmp w11, #0
+    emit_a64(0x1A8A03EA)                    // csel w10, wzr, w10, eq   (denom 0 -> numer 0)
+    emit_a64(0x1A9F156B)                    // csinc w11, w11, wzr, ne  (denom 0 -> 1)
+    emit_a64_darwin_ticks_to_ns()
 }
 
-// #618: right after the trap (and its #164 cneg): x2 = -1 when the call
-// succeeded (x0 == 0), else 0; time_ns ANDs its result with x2, so a failed
-// call returns 0. cneg leaves NZCV alone, so nothing sits between cmp and csetm.
-fn emit_a64_darwin_gtod_mask() {
+// #621: xr = sp + off (mov/movk xr, #off; add xr, sp, xr).
+fn emit_a64_darwin_area(uint64 r, uint64 off) {
+    emit_a64_mov_imm(r, off)
+    emit_a64(0x8B206000 | (r << 16) | (31 << 5) | r)       // add xr, sp, xr (uxtx)
+}
+
+// #621: right after a trap of emit_a64_darwin_time_ns: when it failed
+// (x0 != 0) zero mabs. Leaves x10 = &mabs.
+fn emit_a64_darwin_fail_clears_mabs(uint64 off) {
     emit_a64(0xF100001F)                    // cmp x0, #0
-    emit_a64(0xDA9F13E2)                    // csetm x2, eq
+    emit_a64(0xDA9F13E9)                    // csetm x9, eq   (-1 on success)
+    emit_a64_darwin_area(10, off)           // x10 = &mabs
+    emit_a64(0xF940014B)                    // ldr x11, [x10]
+    emit_a64(0x8A09016B)                    // and x11, x11, x9
+    emit_a64(0xF900014B)                    // str x11, [x10]
+}
+
+// #621: a Mach trap on macOS arm64: x16 = -nr, svc #0x80. Mach traps return
+// a kern_return_t in x0 with no carry convention, so no #164 cneg follows
+// (emit_a64_svc_word with what == 0).
+fn emit_a64_mach_trap(uint64 nr) {
+    emit_a64(0x92800010 | ((nr - 1) << 5))  // movn x16, #(nr - 1)  (x16 = -nr)
+    emit_a64_svc_word(0xD4001001, 0)        // svc #0x80 (raw: what == 0)
+}
+
+// #621: ticks -> ns with a register interface and no memory access (its
+// bytes are the same at every site): in x9 = ticks, w10 = numer, w11 = denom
+// (zero-extended, denom != 0); out x0 = floor(ticks * numer / denom) mod 2^64
+// as (ticks / denom) * numer + ((ticks % denom) * numer) / denom, unsigned.
+// Clobbers x12, x13. Run against a 128-bit reference through the hidden
+// __kr_darwin_ticks_to_ns builtin (tests/fixtures/darwin_ticks_to_ns.kr).
+fn emit_a64_darwin_ticks_to_ns() {
+    emit_a64(0x9ACB092C)                    // udiv x12, x9, x11        q
+    emit_a64(0x9B0BA58D)                    // msub x13, x12, x11, x9   r = ticks - q * denom
+    emit_a64(0x9B0A7DAD)                    // mul x13, x13, x10        r * numer (< 2^64)
+    emit_a64(0x9ACB09AD)                    // udiv x13, x13, x11
+    emit_a64(0x9B0A7D8C)                    // mul x12, x12, x10        q * numer
+    emit_a64(0x8B0D0180)                    // add x0, x12, x13
 }
 
 // SVC #0 (supervisor call, Linux syscall) / SVC #0x80 (macOS)
@@ -3693,7 +3743,10 @@ fn gen_expr_a64_node(uint64 node) {
         }
 
         // call_ptr(fn_ptr, args...) — indirect call through function pointer
-        if is_extern_call == 0 && tok_matches(wct, "call_ptr", 8) != 0 {
+        // call_ptr_f64: the same call; a legacy f64 function returns in d0,
+        // where a direct call reads it too (#672: it was "undefined function").
+        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || tok_matches(wct, "call_ptr_f64", 12) != 0) {
+            uint64 cp_is_f64 = tok_matches(wct, "call_ptr_f64", 12)
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
 
@@ -3754,6 +3807,9 @@ fn gen_expr_a64_node(uint64 node) {
             if cpa_special != 0 {
                 a64_cp_tok = ast_data1(node)
                 a64_call_ptr_aapcs(ptr_slot, arg_slots_base, arg_count, cpa_fk, cpa_sf)
+                // The result's kind is the call's, not the last argument's
+                // (#673): see the plain exit below.
+                expr_is_float_a64 = cp_is_f64
                 return
             }
 
@@ -3799,6 +3855,10 @@ fn gen_expr_a64_node(uint64 node) {
                 uint64 cp_add_insn = 0x91000000 | (cp_cleanup << 10) | (31 << 5) | 31
                 uw_sp_site_set("G4"); emit_a64_sp_word(cp_add_insn)
             }
+            // The result's kind is the call's: evaluating the arguments left
+            // expr_is_float_a64 set by the last one, so `call_ptr(fl, 9.5) + 1`
+            // was computed in d0 (#673).
+            expr_is_float_a64 = cp_is_f64
             return
         }
 
@@ -4856,6 +4916,32 @@ fn gen_expr_a64_node(uint64 node) {
             return
         }
 
+        // __kr_darwin_ticks_to_ns(ticks, numer, denom): the hidden #621 test
+        // builtin (--test-darwin-ticks-to-ns; see ir.kr's lowering). The
+        // macOS time_ns helper on x9 = ticks, w10 = numer, w11 = denom.
+        if is_extern_call == 0 && cg_test_darwin_ticks != 0 && tok_matches(wct, "__kr_darwin_ticks_to_ns", 23) != 0 {
+            uint64 pk0_dt = arg_park_slot(node, temp_slot_0)
+            uint64 pk1_dt = arg_park_slot(node, temp_slot_1)
+            uint32 dta1 = ast_child(node)
+            uint64 wdt1 = dta1
+            gen_expr_a64(wdt1)
+            emit_a64_store_x0(pk0_dt)
+            uint32 dta2 = ast_next(wdt1)
+            uint64 wdt2 = dta2
+            gen_expr_a64(wdt2)
+            emit_a64_store_x0(pk1_dt)
+            uint32 dta3 = ast_next(wdt2)
+            uint64 wdt3 = dta3
+            gen_expr_a64(wdt3)
+            emit_a64(0x2A0003EB)                // mov w11, w0 (denom)
+            emit_a64_load_x0(pk1_dt)
+            emit_a64(0x2A0003EA)                // mov w10, w0 (numer)
+            emit_a64_load_x0(pk0_dt)
+            emit_a64_mov(9, 0)                  // x9 = ticks
+            emit_a64_darwin_ticks_to_ns()
+            return
+        }
+
         // Linux/Android arm64: clock_gettime(CLOCK_MONOTONIC=1, &ts)
         // via syscall 113. macOS arm64: gettimeofday via x16=116.
         // Windows arm64: QueryPerformanceCounter + QueryPerformanceFrequency
@@ -4875,25 +4961,12 @@ fn gen_expr_a64_node(uint64 node) {
                 emit_a64(0x9B007D20)                   // mul x0, x9, x0
                 emit_a64(0x8B0A0000)                   // add x0, x0, x10
             } else if target_os == 1 {
-                // macOS arm64: gettimeofday(x0=&tv, x1=NULL, x2=NULL), nr in x16
-                // timeval: tv_sec(8) + tv_usec(int32, then 4 bytes padding).
-                // #618: x2 (mach_absolute_time, written when non-NULL) is
-                // zeroed, the timeval too, and a failed call returns 0.
+                // macOS arm64 (#621): monotonic, mach_absolute_time scaled by
+                // the timebase (emit_a64_darwin_time_ns). 16 bytes of stack,
+                // as before (cg_a64_builtin_area).
                 emit_a64(0xD10043FF)                   // sub sp, sp, #16
-                emit_a64(0x910003E0)                   // add x0, sp, #0 (&tv)
-                emit_a64_darwin_gtod_args()            // zero tv, x1 = x2 = 0, x16 = 116
-                emit_a64_svc_word(0xD4001001, "time_ns")                   // svc #0x80
-                emit_a64_darwin_gtod_mask()            // x2 = success ? -1 : 0
-                emit_a64_ldr(9, 31, 0)                 // x9 = tv_sec
-                emit_a64_ldr32(10, 31, 8)              // w10 = tv_usec (int32, #618)
+                emit_a64_darwin_time_ns(0)
                 emit_a64(0x910043FF)                   // add sp, sp, #16
-                emit_a64_mov_imm(0, 1000000000)        // x0 = 1e9
-                emit_a64(0x9B007D20)                   // mul x0, x9, x0
-                // x10 *= 1000 to convert usec→nsec: movz x11, #1000; mul x10, x10, x11
-                emit_a64_mov_imm(11, 1000)             // x11 = 1000
-                emit_a64(0x9B0B7D4A)                   // mul x10, x10, x11
-                emit_a64(0x8B0A0000)                   // add x0, x0, x10
-                emit_a64(0x8A020000)                   // and x0, x0, x2 (#618: failure -> 0)
             } else if target_os == 2 {
                 // Windows arm64: QueryPerformanceFrequency(&freq) and
                 // QueryPerformanceCounter(&counter) through the IAT,

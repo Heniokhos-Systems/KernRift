@@ -1,0 +1,4 @@
+.rela.text 0x12 R_X86_64_PLT32 kr_used_a|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.text 0x3D R_X86_64_PLT32 kr_used_b|Undefined (0x0)|0|Global (0x1) 0xFFFFFFFFFFFFFFFC
+.rela.gnu.linkonce.this_module 0x138 R_X86_64_64 init_module|.text (0x1)|0|Global (0x1) 0x0
+.rela.gnu.linkonce.this_module 0x4A8 R_X86_64_64 cleanup_module|.text (0x1)|43|Global (0x1) 0x0

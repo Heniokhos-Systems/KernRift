@@ -2,7 +2,8 @@
 """win_builtin_set_check.py <src dir> -- #143 (A19d review finding 2).
 
 The legacy pre-scan decides "builtin or named call" with cg_win_is_builtin's
-name list (src/codegen.kr); the emitters decide it in gen_expr /
+name list (src/codegen.kr), plus any test-flag-gated name tested ahead of
+it; the emitters decide it in gen_expr /
 gen_expr_a64 by `tok_matches(wct, "<name>", n)`. A builtin missing from the
 list is pre-scanned as a named call (fail-safe, but a builtin whose area
 exceeds a call area then stops the build); a name on the list that no
@@ -21,6 +22,10 @@ def main():
     if not m:
         print('cg_win_is_builtin: name list not found'); return 1
     lst = set(m.group(1).split('|'))
+    # A test-flag-gated builtin is tested by name ahead of the list:
+    # `if cg_test_<flag> != 0 && tok_matches(t, "<name>", n) != 0 { return 1 }`.
+    body = re.search(r'fn cg_win_is_builtin\(.*?\n}\n', cg, re.S).group(0)
+    lst |= set(re.findall(r'if cg_test_[a-z_]+ != 0 && tok_matches\(t, "([A-Za-z_0-9]+)"', body))
     bad = 0
     for what, text in (('codegen.kr gen_expr', cg), ('codegen_aarch64.kr gen_expr_a64', a64)):
         g = set(re.findall(r'tok_matches\(wct, "([A-Za-z_0-9]+)"', text))

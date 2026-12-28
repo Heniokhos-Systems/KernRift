@@ -1,0 +1,8 @@
+// #639 asm_strict_guard: with a @builtin_override of get_arch_id the test is
+// a call, not a guard, so the arm64 string is checked in an x86_64 build.
+@builtin_override
+fn get_arch_id() -> u64 { return 2 }
+fn main() {
+    if get_arch_id() == 2 { asm { "mrs x0, tpidr_el0" } }
+    println(1)
+}

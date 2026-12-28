@@ -1,0 +1,6 @@
+// #639 asm_strict_guard: an x86_64 string in the Windows arm: live (and
+// foreign) in win-arm64, dead in every other arm64 slice.
+fn main() {
+    if get_target_os() == 2 { asm { "push rbp"; "pop rbp" } }
+    println(1)
+}
