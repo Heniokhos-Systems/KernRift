@@ -105,7 +105,7 @@ nothing to return; `0` is *not* distinguishable from a stored zero.
 | [`std/net.kr`](#stdnetkr--networking) | TCP/UDP sockets on Linux, Android and Windows (delegates to `sys.kr`) |
 | [`std/sha256.kr`](#stdsha256kr--sha-256) | SHA-256 over a buffer, incremental context, hex digest |
 | [`std/string.kr`](#stdstringkr--strings) | The big one: search, slicing, case, split/join, UTF-8, string builder, char predicates |
-| [`std/time.kr`](#stdtimekr--time) | Monotonic clock and sleep (Linux, Android, Windows) |
+| [`std/time.kr`](#stdtimekr--time) | Monotonic clock and sleep (Linux, Android, macOS, Windows) |
 | [`std/vec.kr`](#stdveckr--dynamic-array) | Growable array of u64 |
 | [`std/widget.kr`](#stdwidgetkr--ui-widgets) | Framebuffer widget toolkit: panel, label, button, progress, textfield |
 
@@ -308,9 +308,9 @@ Error-Handling Pattern 2.
 
 | Signature | Description |
 |---|---|
-| `fn read_line(u64 max_len) -> u64` | Read one line from stdin (strips `\n`). Returns fresh string. Allocates. |
+| `fn read_line(u64 max_len) -> u64` | Read one line from stdin, without its line ending. Returns a fresh string, or `0` if it cannot allocate (also for `max_len` = `0xFFFFFFFFFFFFFFFF`, where `max_len + 1` wraps). The line ends at `\n`, at end of input, or after `max_len` bytes. A `\r` directly before the `\n` (CRLF), or at end of input, is removed; other `\r`s are kept, and bare-`\r` (old Mac) line endings are not recognised. A line longer than `max_len` stops at `max_len`; the rest of it, including its `\r\n`, is read by the next call, so a `\r` in the last stored byte is returned and the next call returns `""` for the `\n`. At end of input it returns `""`, the same as an empty line: to detect end of input, read with `file_read`, which returns 0 there. Allocates. |
 | `fn scan_str() -> u64` | `read_line(1024)`. Allocates. |
-| `fn scan_int() -> u64` | Read a line and parse as integer (optional leading whitespace and `-`). Returns 0 if no digits. |
+| `fn scan_int() -> u64` | Read a line (up to its `\n` or end of input; only its first 64 bytes: the rest of a longer line is left for the next read) and parse it as an integer (optional leading spaces/tabs and `-`). Returns 0 if no digits. A CRLF line is read through its `\n`, so the next read starts on the next line. Does not allocate. |
 | `fn print_int(u64 val)` | `println(val)`. |
 | `fn print_line(u64 s)` | `println_str(s)`. |
 | `fn print_kv(u64 key, u64 val)` | Print `key = val\n` (key is a string, val an integer). |
@@ -743,20 +743,39 @@ Each takes a byte value (0–255) and returns 0/1; non-ASCII input → 0.
 
 ## `std/time.kr` — Time
 
-Monotonic clock and sleep. Linux/Android: raw syscalls selected by
-`get_arch_id()` (macOS reaches the same arm with the same numbers —
-unassessed). Windows: the `time_ns` builtin (QueryPerformanceCounter) and
-`Sleep(ms)` — nanoseconds rounded **up** to ms, clamped to `0xFFFFFFFE`
-(`0xFFFFFFFF` is INFINITE), re-sleeping until the full time has passed;
-expect up to one timer tick (~15.6 ms) more than asked. ApexRift bare
-metal: the `time_ns` builtin, so it needs a clock supplied with
+Monotonic clock and sleep. `time_now()` is the `time_ns()` builtin on every
+target: `clock_gettime(CLOCK_MONOTONIC)` on Linux and Android,
+`mach_absolute_time` on macOS, QueryPerformanceCounter on Windows. ApexRift
+bare metal (`--target=none`) has no OS clock: supply `time_ns` with
 `@builtin_override`.
+
+A sleep lasts at least what was asked, measured on that clock: each pass
+makes one OS sleep call, then the clock decides what is left, so a sleep cut
+short by a signal sleeps the rest. The sleep call:
+
+| Target | Call |
+|---|---|
+| Linux / Android x86_64, arm64 | `nanosleep` |
+| Linux arm32, x86 | `clock_nanosleep_time64` (CLOCK_MONOTONIC); on `ENOSYS` (kernel before 5.1) or `EPERM` (a seccomp filter that does not know it) `nanosleep` |
+| Android arm32 | `clock_nanosleep` (the call bionic makes; no fallback: Android's seccomp filter kills a call it does not allow) |
+| macOS | `select` with a timeout, in microseconds rounded **up** |
+| Windows | `Sleep(ms)`: rounded **up** to ms, at most `0xFFFFFFFE` per call (`0xFFFFFFFF` is INFINITE); expect up to one timer tick (~15.6 ms) more than asked |
+| bare metal | a busy-wait on `time_ns` |
+
+Two cases end a sleep early, by design:
+
+- **A sleep that can't sleep returns early.** When the OS sleep call fails
+  with anything but `EINTR` (after the fallback above), or the bare-metal
+  clock reads 0, the sleep returns at once rather than spin. Hosted riscv32
+  has no sleep call yet (#462), so there every sleep returns at once.
+- **A failed clock gives one pass.** If `time_ns` reads 0 or goes backwards,
+  the sleep makes one full-length call and stops.
 
 | Signature | Description |
 |---|---|
-| `fn time_now() -> u64` | Monotonic time in nanoseconds (`clock_gettime(CLOCK_MONOTONIC)`; Windows: QPC) — the same clock as `time_ns()`. |
-| `fn time_sleep_ns(u64 ns)` | Sleep for at least `ns` nanoseconds (`nanosleep`; Windows `Sleep`). |
-| `fn time_sleep_ms(u64 ms)` | Sleep for `ms` milliseconds. |
+| `fn time_now() -> u64` | Monotonic time in nanoseconds; the same clock as `time_ns()`. |
+| `fn time_sleep_ns(u64 ns)` | Sleep for at least `ns` nanoseconds (see above for when it returns early). |
+| `fn time_sleep_ms(u64 ms)` | Sleep for `ms` milliseconds. A count whose nanoseconds do not fit in 64 bits sleeps `2^64-1` ns. |
 | `fn time_elapsed(u64 start) -> u64` | Nanoseconds since a `time_now()` value. |
 
 ---

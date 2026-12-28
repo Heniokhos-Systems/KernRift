@@ -1,0 +1,13 @@
+// #670/#690/#696: a struct that reaches an integer or type parameter or result of an
+// inlined call is left as it is (no IntCoerce): passed on to a struct parameter it
+// still arrives as the struct (64-bit targets; want "9 9").
+struct P { u64 a  u64 b }
+fn fst<T>(T x) -> u64 { return x }
+fn rs(P p) -> u64 { return p }
+@export fn takes(P q) -> u64 { return q.b }
+fn main() {
+    P p = P { 5, 9 }
+    println(takes(fst(p)))
+    println(takes(rs(p)))
+    exit(0)
+}

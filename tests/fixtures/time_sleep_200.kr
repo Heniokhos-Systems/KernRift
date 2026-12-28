@@ -1,0 +1,14 @@
+// #619 / #642: one 200 ms time_sleep_ms, timed by the time_ns builtin; prints
+// the milliseconds it took. The suite's time_sleep_strace_* rows run it under
+// strace with an error injected into the sleep call (EINTR; ENOSYS / EPERM on
+// clock_nanosleep_time64, then nanosleep; ENOSYS on both; EINVAL) and check
+// the calls made and the time.
+import "../../std/time.kr"
+
+fn main() {
+    u64 a = time_ns()
+    time_sleep_ms(200)
+    u64 b = time_ns()
+    println((b - a) / 1000000)
+    exit(0)
+}

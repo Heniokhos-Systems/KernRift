@@ -1,0 +1,39 @@
+// #670: a caller that stores through an index (`arr[i] = v`, `arr[i] += v`) or a
+// field (`p.a = v`) still wraps an Ident argument. inline_ident_class's statement
+// walk did not know those statement kinds (37 and 36), so every Ident argument in
+// such a caller was left as it was: the int64 -1 made `x >> 32` an arithmetic
+// shift. Each line prints the inlined call, then a recursive twin (never
+// inlined). Want "4294967295 4294967295" on all three lines, every target and
+// back end.
+struct P { u64 a }
+fn shr_u(u64 x) -> u64 { return x >> 32 }
+fn shr_ur(u64 x, u64 d) -> u64 { if d > 0 { return shr_ur(x, d - 1) } return x >> 32 }
+fn idx(i64 a) {
+    u64[2] arr
+    arr[0] = 1
+    print(shr_u(a))
+    print(" ")
+    println(shr_ur(a, arr[0]))
+}
+fn idx_op(i64 a) {
+    u64[2] arr
+    arr[0] = 0
+    arr[0] += 1
+    print(shr_u(a))
+    print(" ")
+    println(shr_ur(a, arr[0]))
+}
+fn fld(i64 a) {
+    P p
+    p.a = 2
+    print(shr_u(a))
+    print(" ")
+    println(shr_ur(a, p.a))
+}
+fn main() {
+    i64 m1 = 0 - 1
+    idx(m1)
+    idx_op(m1)
+    fld(m1)
+    exit(0)
+}

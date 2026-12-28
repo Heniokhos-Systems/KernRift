@@ -1,0 +1,63 @@
+# tests/macos_errno/darwin_nums.kr on real macOS: run_macos.sh x86_64, job "macOS x86_64", step "#164: errno convention and krc std imports"
+# GitHub Actions run 51704561526 (branch ci/kmacos-darwin-pins-kr at 39f4464c = fix-kmacos 283f0725 + ci-only trigger);
+# runner image macos-26 (runs-on: macos-26-intel), version 20261215.0952.1. Copied from the job log, the job/step/timestamp prefix dropped.
+--- darwin_nums x86_64 ir (rc=42):
+    gettimeofday_116 rc=0 errno=0 tv_sec=1798163458 ok
+    gettimeofday_116_arg3 rc=0 errno=0 mach_absolute_time=162420850879 ok
+    select_93 rc=0 errno=0 elapsed_us=26235 ok
+    mach_timebase_info_89 rc=0 errno=0 numer=1 ok
+    mach_timebase_info_89_denom rc=0 errno=0 denom=1 ok
+    mach_tick_ratio rc=0 errno=0 ns_per_us=999 ok
+    mmap_197_anon rc=4295000064 errno=0 addr_low12=0 ok
+    mmap_197_fixed_control rc=4295000064 errno=0 same_addr=1 ok
+    mmap_197_fixed_pagezero rc=-12 errno=12 ok
+    mincore_78_mapped_control rc=0 errno=0 vec0=135 ok
+    munmap_73 rc=0 errno=0 ok
+    mincore_78_unmapped rc=0 errno=0 vec0=128 ok
+    fork_2_wait4_7_store_faults rc=2079 errno=0 signal=11 ok
+    alloc_after_munmap_reuses_page rc=0 errno=0 same=1 ok
+    getpid_20 rc=2066 errno=0 again=2066 ok
+    mkdir_136 rc=0 errno=0 ok
+    rmdir_137 rc=0 errno=0 ok
+    open_5 rc=3 errno=0 ok
+    ftruncate_201 rc=0 errno=0 ok
+    mmap_197_shared rc=4295012352 errno=0 ok
+    msync_65 rc=0 errno=0 ok
+    fsync_95 rc=0 errno=0 ok
+    fstat64_339 rc=0 errno=0 st_size=4096 ok
+    close_6 rc=0 errno=0 ok
+    read_3_back_through_map rc=8 errno=0 ok
+    unlink_10 rc=0 errno=0 ok
+    open_5_after_unlink rc=-2 errno=2 ok
+    fchflags_35_badfd rc=-9 errno=9 ok
+    fgetattrlist_228_badfd rc=-9 errno=9 ok
+--- darwin_nums x86_64 legacy (rc=42):
+    gettimeofday_116 rc=0 errno=0 tv_sec=1798163458 ok
+    gettimeofday_116_arg3 rc=0 errno=0 mach_absolute_time=162768667463 ok
+    select_93 rc=0 errno=0 elapsed_us=20770 ok
+    mach_timebase_info_89 rc=0 errno=0 numer=1 ok
+    mach_timebase_info_89_denom rc=0 errno=0 denom=1 ok
+    mach_tick_ratio rc=0 errno=0 ns_per_us=999 ok
+    mmap_197_anon rc=4295008256 errno=0 addr_low12=0 ok
+    mmap_197_fixed_control rc=4295008256 errno=0 same_addr=1 ok
+    mmap_197_fixed_pagezero rc=-12 errno=12 ok
+    mincore_78_mapped_control rc=0 errno=0 vec0=135 ok
+    munmap_73 rc=0 errno=0 ok
+    mincore_78_unmapped rc=0 errno=0 vec0=128 ok
+    fork_2_wait4_7_store_faults rc=2089 errno=0 signal=11 ok
+    alloc_after_munmap_reuses_page rc=0 errno=0 same=1 ok
+    getpid_20 rc=2088 errno=0 again=2088 ok
+    mkdir_136 rc=0 errno=0 ok
+    rmdir_137 rc=0 errno=0 ok
+    open_5 rc=3 errno=0 ok
+    ftruncate_201 rc=0 errno=0 ok
+    mmap_197_shared rc=4295020544 errno=0 ok
+    msync_65 rc=0 errno=0 ok
+    fsync_95 rc=0 errno=0 ok
+    fstat64_339 rc=0 errno=0 st_size=4096 ok
+    close_6 rc=0 errno=0 ok
+    read_3_back_through_map rc=8 errno=0 ok
+    unlink_10 rc=0 errno=0 ok
+    open_5_after_unlink rc=-2 errno=2 ok
+    fchflags_35_badfd rc=-9 errno=9 ok
+    fgetattrlist_228_badfd rc=-9 errno=9 ok

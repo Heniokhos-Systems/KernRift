@@ -42,21 +42,39 @@ fn append_file(u64 path, u64 content) {
     write_file(path, new_content)
 }
 
-// Read a line from stdin (up to max_len bytes)
-// Returns allocated string
+// Read a line from stdin (up to max_len bytes), without its line ending.
+// Returns an allocated string, or 0 if it could not allocate (or max_len + 1
+// wraps, max_len = 0xFFFFFFFFFFFFFFFF) (#645).
+// The line ends at LF, at end of input, or after max_len bytes. A CR directly
+// before the LF, or at end of input, is removed (CRLF input); other CRs are
+// kept; bare-CR line endings are not recognised (#655). If the line was cut at
+// max_len, the rest of it (including its CR/LF) is read by the next call, so a
+// CR in the last stored byte is returned and the next call returns "" for the
+// LF. At end of input it returns "", the same as an empty line: read with
+// file_read (0 at end of file) to tell them apart.
+// file_read's result is checked: before #637 it was not, and at end of input
+// the previous byte was appended again up to max_len.
 fn read_line(u64 max_len) -> u64 {
+    if max_len == 0xFFFFFFFFFFFFFFFF { return 0 }
     u64 buf = alloc(max_len + 1)
+    if buf == 0 { return 0 }
     u64 i = 0
     u8[1] byte_buf
+    u64 ended = 0
     while i < max_len {
-        file_read(0, byte_buf, 1)
+        u64 rn = file_read(0, byte_buf, 1)
+        if is_errno(rn) != 0 { ended = 1; break }
+        if rn == 0 { ended = 1; break }
         u64 ch = byte_buf[0]
-        if ch == 10 { break }
+        if ch == 10 { ended = 1; break }
         if ch == 0 { break }
         u64 p = buf + i
         u8 cb = ch
         store8(p, cb)
         i = i + 1
+    }
+    if ended != 0 && i > 0 {
+        if load8(buf + i - 1) == 13 { i = i - 1 }
     }
     u64 tp = buf + i
     u8 z = 0
@@ -92,46 +110,43 @@ fn print_indent(u64 n) {
 }
 
 // Read an integer from stdin (reads one line, parses as int)
-// Handles optional leading whitespace and negative sign
+// Handles optional leading whitespace and negative sign. The line is read up to
+// its LF (or end of input), so a CRLF line leaves nothing behind for the next
+// read (#655): the CR is stored and ends the digits. The buffer is on the
+// stack: no allocation to fail or leak (#644). file_read's result is checked
+// (#637).
 fn scan_int() -> u64 {
-    u64 buf = alloc(65)
+    u8[65] buf
     u64 i = 0
     u8[1] byte_buf
     while i < 64 {
-        file_read(0, byte_buf, 1)
+        u64 rn = file_read(0, byte_buf, 1)
+        if is_errno(rn) != 0 { break }
+        if rn == 0 { break }
         u64 ch = byte_buf[0]
         if ch == 10 { break }
-        if ch == 13 { break }
         if ch == 0 { break }
-        u64 p = buf + i
         u8 cb = ch
-        store8(p, cb)
+        buf[i] = cb
         i = i + 1
     }
-    u64 tp = buf + i
-    u8 z = 0
-    store8(tp, z)
+    buf[i] = 0
     // Parse integer
     u64 result = 0
     u64 pos = 0
     u64 neg = 0
-    u64 p2 = buf
-    u64 c = 0
-    c = load8(p2)
+    u64 c = buf[0]
     // Skip leading whitespace
     while c == 32 || c == 9 {
         pos = pos + 1
-        p2 = buf + pos
-        c = load8(p2)
+        c = buf[pos]
     }
     if c == 45 { neg = 1; pos = pos + 1 }
-    p2 = buf + pos
-    c = load8(p2)
+    c = buf[pos]
     while c >= 48 && c <= 57 {
         result = result * 10 + c - 48
         pos = pos + 1
-        p2 = buf + pos
-        c = load8(p2)
+        c = buf[pos]
     }
     if neg != 0 { return 0 - result }
     return result

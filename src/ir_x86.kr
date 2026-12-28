@@ -190,21 +190,17 @@ fn x86_emit_addr_fixup(uint64 rd, uint64 table_sel, uint64 payload) {
     }
 }
 
+// The only caller is IR_SYSCALL (ir_x86.kr, imm 0, 1, 2, 3, 8, 231). The
+// entries for 60, 9, 11, 59, 228, 15 and 257 had no caller and are gone
+// (#620); a number with no entry is an internal error.
 fn ir_x86_32_syscall_nr(uint64 abstract_nr) -> uint64 {
     if abstract_nr == 231 { return X86_LINUX_EXIT_GROUP } // exit_group (252)
-    if abstract_nr == 60  { return 1 }                    // exit
     if abstract_nr == 0   { return 3 }                    // read
     if abstract_nr == 1   { return 4 }                    // write
     if abstract_nr == 2   { return 5 }                    // open
     if abstract_nr == 3   { return 6 }                    // close
     if abstract_nr == 8   { return 19 }                   // lseek
-    if abstract_nr == 9   { return 192 }                  // mmap2
-    if abstract_nr == 11  { return 91 }                   // munmap
-    if abstract_nr == 59  { return 11 }                   // execve
-    if abstract_nr == 228 { return 265 }                  // clock_gettime
-    if abstract_nr == 15  { return 15 }                   // chmod
-    if abstract_nr == 257 { return 295 }                  // openat
-    return abstract_nr
+    return ir_syscall_nr_missing("ir_x86_32_syscall_nr", abstract_nr)
 }
 
 fn x86_32_asm_match(uint64 p, uint64 end, uint64 lit, uint64 lit_len) -> uint64 {

@@ -1,0 +1,33 @@
+// #619 / #642: the two decisions of std/time.kr's sleep loop, tested directly.
+// _kr_time_sleep_next(ns, start, now) -> the next chunk, or 0 = stop;
+// _kr_time_sleep_status(rc) -> 0 = slept or interrupted, 1 = no sleep available.
+// Prints one line per case: 9 decision cases (the second now < start case has
+// ns = 2^64-1, where the wrapped el = now - start is below ns: without the
+// guard it would sleep on), then 10 status cases (each
+// negative rc written as its u64 two's complement). The large values check
+// that nothing is cut to 32 bits on the 32-bit targets. The suite's
+// time_sleep_next_* rows compare every line.
+import "../../std/time.kr"
+
+fn main() {
+    println(_kr_time_sleep_next(10, 0, 5))                                      // start 0 -> 0
+    println(_kr_time_sleep_next(10, 5, 0))                                      // now 0 -> 0
+    println(_kr_time_sleep_next(10, 9, 8))                                      // now < start -> 0
+    println(_kr_time_sleep_next(0xFFFFFFFFFFFFFFFF, 10, 5))                     // now < start, ns huge -> 0
+    println(_kr_time_sleep_next(10, 5, 15))                                     // el = ns -> 0
+    println(_kr_time_sleep_next(10, 5, 99))                                     // el > ns -> 0
+    println(_kr_time_sleep_next(10, 5, 8))                                      // el < ns -> 7
+    println(_kr_time_sleep_next(0xFFFFFFFFFFFFFFFF, 1, 0x8000000000000000))     // -> 2^64-1 - (2^63-1)
+    println(_kr_time_sleep_next(100, 0xFFFFFFFFFFFFFFCE, 0xFFFFFFFFFFFFFFF6))   // start near 2^64 -> 60
+    println(_kr_time_sleep_status(0))                                           // 0 -> 0
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFFC))                          // -EINTR -> 0
+    println(_kr_time_sleep_status(4))                                           // +EINTR (ML macOS) -> 0
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFDA))                          // -ENOSYS -> 1
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFFF))                          // -EPERM -> 1
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFF2))                          // -EFAULT -> 1
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFF7))                          // -EBADF -> 1
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFEA))                          // -EINVAL -> 1
+    println(_kr_time_sleep_status(0xFFFFFFFFFFFFFFFF))                          // 2^64-1 -> 1
+    println(_kr_time_sleep_status(1))                                           // 1 -> 1
+    exit(0)
+}

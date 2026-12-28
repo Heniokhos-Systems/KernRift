@@ -1,0 +1,20 @@
+// #670: a loop variable or a `let` through a type parameter and a `-> u64` result
+// takes the call's types: the result wrap used to require a provable scalar and
+// declined a loop variable (its signedness is not provable, #687), so the inlined
+// `fst(i)` stayed signed. Each line prints the inlined call, then a recursive twin
+// (never inlined). Want "1 1 0 0" twice, then "1 1" (IR back ends; under --legacy
+// the loop runs zero iterations, #687).
+static uint64[2] ga
+fn fst<T>(T x) -> u64 { return x }
+fn fst_r<T>(T x, u64 d) -> u64 { if d > 0 { return fst_r(x, d - 1) } return x }
+fn idu(u64 x) -> u64 { return x }
+fn main() {
+    int64 lo = 0 - 2
+    for i in lo..0 {
+        print(fst(i) >> 63) print(" ") print(fst_r(i, 1) >> 63) print(" ")
+        print(fst(i) < 5) print(" ") print(fst_r(i, 1) < 5) println("")
+    }
+    let w = 0 - 3
+    print(fst(w) >> 63) print(" ") print(fst_r(w, 1) >> 63) println("")
+    exit(0)
+}

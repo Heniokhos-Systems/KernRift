@@ -118,6 +118,10 @@ jobs:
           ./build/krc2 --arch=x86_64 --emit=pe /tmp/fileio.kr -o /tmp/test-bins/win-x64-fileio.exe
           ./build/krc2 --arch=arm64 --emit=pe /tmp/fileio.kr -o /tmp/test-bins/win-arm-fileio.exe
 
+          # std/time.kr on Windows ARM64 (#619/#642 bundle): time_basic. IR only: --legacy
+          # refuses std/time.kr on Windows (it does not prune the syscall_raw OS arms).
+          ./build/krc2 --arch=arm64 --emit=pe tests/fixtures/time_basic.kr -o /tmp/test-bins/win-arm-time_basic.exe
+
           # macOS file I/O tests
           ./build/krc2 --arch=x86_64 --emit=macho /tmp/fileio.kr -o /tmp/test-bins/macos-x64-fileio
           ./build/krc2 --arch=arm64 --emit=macho /tmp/fileio.kr -o /tmp/test-bins/macos-arm-fileio
@@ -173,8 +177,8 @@ jobs:
           done
           cp $F/c_macos.c $F/abi_*.h $F/abi_main_macos.c $O/src/
 
-          # #164: the errno probes, the script that runs them and the stdlib
-          # (the macOS jobs have no checkout)
+          # #164: the errno probes (with #620's darwin_nums.kr and #619's time_basic.kr), the
+          # script that runs them and the stdlib (the macOS jobs have no checkout)
           bash tests/macos_errno/build.sh build/krc2 /tmp/test-bins/macos-errno
           cp tests/macos_errno/run_macos.sh /tmp/test-bins/macos-errno/
           cp -r std /tmp/test-bins/macos-errno/std
@@ -519,6 +523,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash bins/macos-errno/run_macos.sh bins arm64
 
+      # #620: the x86_64 probes again under Rosetta (darwin_nums.kr's tick-ratio line settles
+      # whether mach_absolute_time and mach_timebase_info agree there).
+      - name: "#620: x86_64 probes under Rosetta"
+        if: ${{ !cancelled() }}
+        run: bash bins/macos-errno/run_macos.sh bins x86_64-rosetta
+
   test-windows-x64:
     name: Windows x86_64
     needs: build
@@ -723,6 +733,21 @@ jobs:
             Write-Host "FAIL: file I/O (expected 8, got $($r.ExitCode))"
             exit 1
           }
+
+      - name: std/time.kr sleeps on Windows ARM64 (time_basic)
+        shell: pwsh
+        run: |
+          # tests/fixtures/time_basic.kr prints OK and exits 0 only after time_now is
+          # monotonic and time_sleep_ms(20) / time_sleep_ns(1500000) slept at least as
+          # long as asked by time_ns (each failed check exits with its own code first).
+          $ErrorActionPreference = 'Continue'
+          $bin = "bins\win-arm-time_basic.exe"
+          if (-not (Test-Path $bin)) { Write-Host "FAIL: time_basic_windows_arm64 ($bin missing)"; exit 1 }
+          $out = (& $bin 2>&1 | Out-String).Trim()
+          $rc = $LASTEXITCODE
+          if ($rc -eq 0 -and $out -eq 'OK') { Write-Host "PASS: time_basic_windows_arm64 (rc=0, OK)"; exit 0 }
+          Write-Host "FAIL: time_basic_windows_arm64 (rc=$rc, stdout '$out'; want OK and rc 0)"
+          exit 1
 
       - name: Smoke suite (Windows ARM64 native)
         shell: pwsh

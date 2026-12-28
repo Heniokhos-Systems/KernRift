@@ -1,0 +1,17 @@
+// #683: an inlined call's result carries no bool/char print hint, like the call's.
+fn show(u64 x) -> u64 { return x }
+fn showr(u64 x, u64 d) -> u64 { if d > 0 { return showr(x, d - 1) } return x }
+fn pb(bool x) -> bool { return x }
+fn pbr(bool x, u64 d) -> bool { if d > 0 { return pbr(x, d - 1) } return x }
+fn pc(char x) -> char { return x }
+fn pcr(char x, u64 d) -> char { if d > 0 { return pcr(x, d - 1) } return x }
+fn main() {
+    bool t = true
+    char c = 'A'
+    print(show(t)) print(" ") print(showr(t, 1)) println("")
+    print(show(c)) print(" ") print(showr(c, 1)) println("")
+    print(pb(t)) print(" ") print(pbr(t, 1)) println("")
+    print(pc(66)) print(" ") print(pcr(66, 1)) println("")
+    print(show('B')) print(" ") print(showr('B', 1)) println("")
+    exit(0)
+}

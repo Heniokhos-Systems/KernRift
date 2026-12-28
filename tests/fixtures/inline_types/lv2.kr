@@ -1,0 +1,16 @@
+// #670: a loop variable passed to a type parameter is wrapped like any scalar: the
+// type-parameter wrap used to require provable signedness and declined it, so
+// `sh(i)` shifted the signed -1 (18446744073709551615 where the call gives 1).
+// Prints the inlined call, its recursive twin, then the same through a u64
+// parameter. Want "1 1 1 1" (IR back ends; --legacy runs zero iterations, #687).
+fn sh<T>(T x) -> u64 { return x >> 63 }
+fn sh_r<T>(T x, u64 d) -> u64 { if d > 0 { return sh_r(x, d - 1) } return x >> 63 }
+fn shu(u64 x) -> u64 { return x >> 63 }
+fn shu_r(u64 x, u64 d) -> u64 { if d > 0 { return shu_r(x, d - 1) } return x >> 63 }
+fn main() {
+    int64 lo = 0 - 1
+    for i in lo..0 {
+        print(sh(i)) print(" ") print(sh_r(i, 1)) print(" ") print(shu(i)) print(" ") print(shu_r(i, 1)) println("")
+    }
+    exit(0)
+}

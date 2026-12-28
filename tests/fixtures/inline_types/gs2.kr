@@ -1,0 +1,13 @@
+// #670/#690: a struct passed to a type parameter. A struct literal or a call is not
+// an effect-free argument, so none of these four sites is inlined (main keeps 6 calls).
+struct P { u64 a  u64 b }
+fn mk() -> P { return P { 5, 9 } }
+fn fst<T>(T x) -> u64 { return x }
+fn fstr<T>(T x, u64 d) -> u64 { if d > 0 { return fstr(x, d - 1) } return x }
+fn main() {
+    println(fst(P { 5, 9 }))
+    println(fstr(P { 5, 9 }, 1))
+    println(fst(mk()))
+    println(fstr(mk(), 1))
+    exit(0)
+}

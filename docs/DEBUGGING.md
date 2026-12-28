@@ -372,7 +372,7 @@ function main:
     v1 = const 6
     v2 = copy v1
     arg v2 [0]
-    v3 = call @26
+    v3 = call @26 square
     ...
 ```
 

@@ -1,0 +1,7 @@
+// #639 asm_strict_guard: one function, an x86_64 arm and an arm64 arm.
+fn f() -> u64 {
+    if get_arch_id() == 1 { asm { "nop" } }
+    if get_arch_id() == 2 { asm { "add x9, x9, #0" } }
+    return 1
+}
+fn main() { println(f()) }

@@ -2,6 +2,8 @@
 # An inlined call gives the result of the same call made for real (#451). Every case below is
 # written twice, `i_N` (inlined) and `c_N`, an @export twin of the same body (never inlined), over a
 # table of parameter types, result types, bodies and argument shapes. x86, arm32 and riscv32.
+# `T` is a type parameter (#670): one unsigned word through the call, so the inlined copy narrows
+# and zero-extends a 64-bit, signed or float argument the same way; its twin is @export generic.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,7 +30,7 @@ emu() { case "$1" in x86) echo "$QEMU_I386" ;; arm32) echo "$QEMU_ARM" ;; riscv3
 python3 -I - "$ROOT" "$TMP" <<'PYGEN'
 import sys
 root, tmp = sys.argv[1:]
-PARAM = "uint8 uint16 uint32 uint64 int8 int16 int32 int64 bool Wide Wide2 Word Sint Swide".split()
+PARAM = "uint8 uint16 uint32 uint64 int8 int16 int32 int64 bool Wide Wide2 Word Sint Swide T".split()
 RES = ["uint32", "uint64", "uint8", "bool", "Wide", "Word", "Swide"]
 # Each parameter once; `rot` is the three-statement shape the inliner takes as well, `rotu` the same with
 # uint32 locals.
@@ -53,7 +55,8 @@ FLOAT = [("f64", ["f64", "Real", "Real2"], "2.0", [("fd", "fe"), ("fe", "fd"), (
 FBODY = {"fid": "a", "fadd": "a + b", "fsub": "a - b", "fmul": "a * LIT"}
 FCMP = {"flt": "a < b", "fgt": "a > LIT", "fneg": "a < ZERO", "fsum": "a + b > LIT"}
 
-cases = [(p, r, b) for b in BODY for p in PARAM for r in RES]
+# (`rot` declares its locals with the parameter's type, which a type parameter cannot name yet.)
+cases = [(p, r, b) for b in BODY for p in PARAM for r in RES if not (p == "T" and b == "rot")]
 for base, names, lit, args in FLOAT:
     cases += [(p, r, b) for b in FBODY for p in names for r in names]
     cases += [(p, r, b) for b in FCMP for p in names for r in ("uint32", "uint64", "bool")]
@@ -68,7 +71,8 @@ def fn(prefix, n, p, r, b):
     rot = b in ("rot", "rotu")
     two = rot or "b" in BODY[b].replace("0b", "")
     sig = f"{p} a, {p} b" if two else f"{p} a"
-    head = ("@export " if prefix == "c" else "") + f"fn {prefix}_{n}({sig}){ret} "
+    gen = "<T>" if p == "T" else ""
+    head = ("@export " if prefix == "c" else "") + f"fn {prefix}_{n}{gen}({sig}){ret} "
     if rot:
         t = p if b == "rot" else "uint32"
         return head + f"{{\n    {t} lo = (a >> b) & 0xFFFFFFFF\n    {t} hi = (a << (32 - b)) & 0xFFFFFFFF\n" \

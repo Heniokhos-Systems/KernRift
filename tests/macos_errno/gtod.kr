@@ -8,8 +8,12 @@
 //   z            the same with write(9999, s, 11): arg 3 = 0xb, the address iDroid faulted on.
 //   r            gettimeofday through syscall_raw with arg 3 = 0, to see what the kernel (or an
 //                emulator) itself returns.
-// Exit status: 42 correct, 11 implausible time (incl. 0), 12 sentinel overwritten,
-// 13 the raw call returned non-zero. Prints the values it judged.
+// On macOS time_ns is monotonic since #621 (mach_absolute_time ticks x timebase), so the checks are
+// t0 != 0, t0 <= t1 <= t2, and over a 200 ms select() sleep the time_ns delta within 10% of the
+// wall-clock delta (gettimeofday through syscall_raw).
+// Exit status: 42 correct, 11 implausible time (0, or going backwards), 12 sentinel overwritten,
+// 13 a raw gettimeofday returned non-zero, 14 the sleep was shorter than 150 ms of wall time,
+// 15 the time_ns delta is 10% or more off the wall delta. Prints the values it judged.
 //
 // The write and the first time_ns() are in ONE basic block, so arg 3 at the gettimeofday trap is
 // what the write was given (tests/helpers/macho_time_ns.py's sentinel_arg3 checks the image).
@@ -71,14 +75,41 @@ fn main() {
     say("sentinel0=", load64(s))
     say("sentinel1=", load64(s + 8))
     if load64(s) != sent || load64(s + 8) != sent { exit(12) }
+    if t0 == 0 || t1 < t0 || t2 < t1 { exit(11) }
     if get_target_os() == 1 {
-        if t0 < 1600000000000000000 || t0 > 4000000000000000000 { exit(11) }
-        if t2 < 1600000000000000000 || t2 > 4000000000000000000 { exit(11) }
-        uint64 d = 0
-        if t2 >= t0 { d = t2 - t0 } else { d = t0 - t2 }
-        if d >= 10000000000 { exit(11) }
-    } else {
-        if t0 == 0 || t1 < t0 || t2 < t1 { exit(11) }
+        uint64 gnr = 116
+        uint64 snr = 93
+        if get_arch_id() == 5 {
+            gnr = 0x2000074
+            snr = 0x200005D
+        }
+        uint64 wv = alloc(16)
+        store64(wv, 0)
+        store64(wv + 8, 0)
+        if syscall_raw(gnr, wv, 0, 0, 0, 0, 0) != 0 { exit(13) }
+        uint64 w0 = load64(wv) * 1000000 + load32(wv + 8)
+        uint64 m0 = time_ns()
+        uint64 tmo = alloc(16)
+        store64(tmo, 0)
+        store64(tmo + 8, 200000)
+        uint64 src = syscall_raw(snr, 0, 0, 0, 0, tmo, 0)
+        uint64 m1 = time_ns()
+        store64(wv, 0)
+        store64(wv + 8, 0)
+        if syscall_raw(gnr, wv, 0, 0, 0, 0, 0) != 0 { exit(13) }
+        uint64 w1 = load64(wv) * 1000000 + load32(wv + 8)
+        say("select rc=", src)
+        say("m0=", m0)
+        say("m1=", m1)
+        if m0 == 0 || m1 < m0 { exit(11) }
+        uint64 dm = (m1 - m0) / 1000
+        uint64 dw = w1 - w0
+        say("dmono_us=", dm)
+        say("dwall_us=", dw)
+        if w1 < w0 || dw < 150000 { exit(14) }
+        uint64 off = 0
+        if dm >= dw { off = dm - dw } else { off = dw - dm }
+        if off * 10 >= dw { exit(15) }
     }
     exit(42)
 }

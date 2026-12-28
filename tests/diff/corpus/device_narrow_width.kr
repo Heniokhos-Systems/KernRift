@@ -15,6 +15,17 @@
 // no Windows equivalent, so on target_os 2 it prints
 // "device access not supported on Windows" and exits 0 BEFORE touching the
 // device (the Windows slice builds and exits cleanly; it never faults).
+//
+// macOS: no mapping at 0x66666000 is possible there at all -- KernRift's
+// __PAGEZERO covers 0..4 GiB and XNU keeps every map above it -- so on
+// target_os 1 it prints "device access not supported on macOS (__PAGEZERO
+// covers the fixed address)" and exits 0, also before the device (#636).
+//
+// The mmap numbers are 64-bit Linux's (x86_64 9; arm64, also Android arm64,
+// 222) with Linux's flags (MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS = 0x32): this
+// program is for 64-bit Linux and Android only. The 32-bit targets would need
+// mmap2 and are not built here; hosted riscv32 reports get_arch_id() 1 (#462),
+// so it would take the x86_64 number.
 device Fake at 0x66666000 {
     Data   at 0x00 : u32
     Status at 0x04 : u8
@@ -26,13 +37,17 @@ fn main() {
         println_str("device access not supported on Windows")
         exit(0)
     }
+    if get_target_os() == 1 {
+        println_str("device access not supported on macOS (__PAGEZERO covers the fixed address)")
+        exit(0)
+    }
     u64 nr = 9
     u64 aid = get_arch_id()
     if aid == 2 { nr = 222 }
-    if aid == 4 { nr = 222 }
-    if aid == 6 { nr = 222 }
     if aid == 7 { nr = 222 }
-    if get_target_os() != 2 { syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0) }
+    if get_target_os() != 2 {
+        if get_target_os() != 1 { syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0) }
+    }
 
     // Store side: the u8 write at 0x04 must not reach Other at 0x08.
     Fake.Other = 99

@@ -1,0 +1,10 @@
+// #670 (F4): asmout_x86_64.kr for arm64. Want "1 1".
+fn neg(i64 x) -> u64 { return x < 0 }
+fn negr(i64 x, u64 d) -> u64 { if d > 0 { return negr(x, d - 1) } return x < 0 }
+fn main() {
+    i64 m = 0 - 1
+    i64 v = 0
+    asm { "mov x0, x9" } in(m -> x9) out(x0 -> v)
+    print(neg(v)) print(" ") print(negr(v, 1)) println("")
+    exit(0)
+}

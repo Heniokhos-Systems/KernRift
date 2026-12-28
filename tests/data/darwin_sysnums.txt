@@ -1,0 +1,76 @@
+# Darwin syscall numbers KernRift's compiler, std, runner and tests rely on (#620 #636 #650 #619 #621).
+# Read by tests/helpers/macho_trap_numbers.py (the traps the compiler emits) and
+# tests/helpers/ir_syscall_raw_nums.py (the numbers syscall_raw is handed, from the IR).
+#
+#   NAME NUMBER KIND USED-BY PINNED-BY
+#
+# KIND     bsd    a BSD syscall: x86_64 passes 0x2000000 | NUMBER, arm64 NUMBER in x16
+#          mach   a Mach trap: x86_64 0x1000000 | NUMBER, arm64 -NUMBER
+#          flag / errno: a value, listed for the probe; neither helper checks these
+# USED-BY  compiler = a builtin's trap; otherwise the .kr file whose code computes the number
+#          (src/runner.kr kx_nr, src/format_apk.kr apk_nr, std/alloc.kr, the tutorial's pager.kr,
+#          tests/macos_errno/gtod.kr and darwin_nums.kr, the real-macOS probe)
+# PINNED-BY where the number is witnessed: probe:L<n>@<run>[:<word>,...] = line n of the
+#          darwin_nums.kr transcripts in tests/data/darwin_probe/ (macOS CI run <run>; only the
+#          transcripts whose name has one of the words), checked by tests/helpers/darwin_probe_check.py;
+#          or none (not called by the probe; the compiler's traps are pinned by macho_trap_numbers.py)
+# Seen in run 51704561526 and kept here as facts, not pins: mach_timebase_info is 125/3 on
+# macos-26-arm64 and 1/1 on Intel and under Rosetta; MAP_FIXED over __PAGEZERO fails EINVAL (22) on
+# arm64 and ENOMEM (12) on Intel and Rosetta; mincore on an unmapped page returns 0 with vec[0] =
+# 0x80 (MINCORE_ANONYMOUS, not MINCORE_INCORE) on all three, not ENOMEM.
+#
+# allow FUNCTION unresolved|N[,N] REASON   a site the check accepts anyway (N as the dump prints it)
+# floor ARCH N                             the resolved syscall_raw sites must be at least N
+# trap ARCH N[,N] REASON                  a trap number written by inline asm that macho_trap_numbers.py
+#                                          accepts anyway (none in KernRift)
+exit                  1   bsd   compiler,darwin_nums.kr                                  probe:L4@51704561526
+fork                  2   bsd   runner.kr,darwin_nums.kr                                 probe:L17@51704561526
+read                  3   bsd   compiler,darwin_nums.kr                                  probe:L29@51704561526
+write                 4   bsd   compiler,runner.kr                                       none
+open                  5   bsd   compiler,runner.kr,format_apk.kr,pager.kr,darwin_nums.kr probe:L22@51704561526
+close                 6   bsd   compiler,runner.kr,pager.kr,darwin_nums.kr               probe:L28@51704561526
+wait4                 7   bsd   runner.kr,darwin_nums.kr                                 probe:L17@51704561526
+unlink               10   bsd   runner.kr,format_apk.kr,darwin_nums.kr                   probe:L30@51704561526
+chmod                15   bsd   compiler                                                 none
+getpid               20   bsd   runner.kr,darwin_nums.kr                                 probe:L19@51704561526
+fchflags             35   bsd   darwin_nums.kr                                           probe:L32@51704561526
+kill                 37   bsd   runner.kr                                                none
+sigaction            46   bsd   runner.kr                                                none
+sigprocmask          48   bsd   runner.kr                                                none
+execve               59   bsd   compiler                                                 none
+msync                65   bsd   pager.kr,darwin_nums.kr                                  probe:L25@51704561526
+munmap               73   bsd   compiler,darwin_nums.kr                                  probe:L15@51704561526
+mprotect             74   bsd   alloc.kr                                                 none
+mincore              78   bsd   darwin_nums.kr                                           probe:L16@51704561526
+fcntl                92   bsd   runner.kr,format_apk.kr                                  none
+select               93   bsd   format_apk.kr,gtod.kr,time.kr,darwin_nums.kr             probe:L7@51704561526
+fsync                95   bsd   format_apk.kr,darwin_nums.kr                             probe:L26@51704561526
+gettimeofday        116   bsd   compiler,gtod.kr,darwin_nums.kr                          probe:L5@51704561526
+fchmod              124   bsd   runner.kr                                                none
+mkdir               136   bsd   format_apk.kr,darwin_nums.kr                             probe:L20@51704561526
+rmdir               137   bsd   darwin_nums.kr                                           probe:L21@51704561526
+mmap                197   bsd   compiler,pager.kr,darwin_nums.kr                         probe:L11@51704561526
+lseek               199   bsd   compiler                                                 none
+ftruncate           201   bsd   pager.kr,darwin_nums.kr                                  probe:L23@51704561526
+fgetattrlist        228   bsd   darwin_nums.kr                                           probe:L33@51704561526
+fstat64             339   bsd   format_apk.kr,darwin_nums.kr                             probe:L27@51704561526
+mach_timebase_info   89   mach  compiler,darwin_nums.kr                                  probe:L8@51704561526
+MAP_SHARED          0x1   flag  pager.kr,darwin_nums.kr                                  probe:L24@51704561526
+MAP_PRIVATE         0x2   flag  compiler,darwin_nums.kr                                  probe:L11@51704561526
+MAP_FIXED          0x10   flag  darwin_nums.kr                                           probe:L12@51704561526
+MAP_ANON         0x1000   flag  compiler,darwin_nums.kr                                  probe:L11@51704561526
+O_RDWR|O_CREAT    0x202   flag  pager.kr,darwin_nums.kr                                  probe:L22@51704561526
+MS_SYNC            0x10   flag  pager.kr,darwin_nums.kr                                  probe:L25@51704561526
+ENOENT                2   errno darwin_nums.kr                                           probe:L31@51704561526
+EBADF                 9   errno darwin_nums.kr                                           probe:L32@51704561526
+ENOMEM               12   errno darwin_nums.kr                                           probe:L13@51704561526:intel,rosetta
+
+# Linux numbers in code that never runs on macOS:
+allow guard_alloc 9,10,222,226 krc's KRC_TEST__GUARD_ARENAS hook (src/main.kr); guard_hook_init turns it on only under Linux
+allow guard_free 11,215 the same hook
+allow stk_fault 13,39,62,129,134,172 the out-of-stack handler (src/main.kr); stk_guard_init installs it only on Linux and Android
+# Known wrong, each with its own fix:
+allow save_proposal_override 83 BUG #662: src/living.kr passes Linux x86_64 mkdir (83) on macOS too; Darwin's mkdir is 136
+
+floor x86_64 75
+floor arm64 75
