@@ -4113,6 +4113,13 @@ fn fn_section_init() {
 @export
 fn fn_section_set(uint64 name_tok, uint64 name_ptr, uint64 name_len) {
     fn_section_init()
+    // One parse adds entries in source order, so each name token is past the
+    // last one's; one that is not means a parse ran without parser_init's
+    // reset and the table would hold every @section once per parse.
+    if fn_section_count > 0 && name_tok <= load32(fn_section_table + (fn_section_count - 1) * 16) {
+        c1_w("internal error: @section table: a function's entry was added twice (fn_section_count not reset before a re-parse)\n")
+        fatal_exit()
+    }
     if fn_section_count >= fn_section_cap {
         fn_section_table = grow_buf(fn_section_table, fn_section_cap * 16, fn_section_cap * 32)
         fn_section_cap = fn_section_cap * 2

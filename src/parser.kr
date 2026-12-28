@@ -1226,6 +1226,7 @@ fn parser_init(uint64 tokens, uint64 count_val) {
     p_err_reported = 0
     p_last_err_pos = 0xFFFFFFFF
     p_fence_end = 0
+    fn_section_count = 0  // each parse adds every @section function once (#697 review X1)
     p_alias_types()
     p_wide_aliases()
 }
