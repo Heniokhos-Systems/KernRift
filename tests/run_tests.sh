@@ -10997,7 +10997,13 @@ if e < 0 or bad: print('no save/reload of ' + ' '.join(bad or ['(no epilogue)'])
 print('rbp and r13 stored before the block, reloaded from the same slots before add rsp')
 LCSPY
 )
-    if [ $? = 0 ]; then lcs_ok asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; else lcs_bad asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; fi
+    LCS_RC=$?
+    # #692: the module also passes lkm_check.py (struct module, st_name and
+    # the rest of the structural rules), so this source is covered too.
+    if [ $LCS_RC = 0 ] && ! LCS_K=$(python3 "$DIR/helpers/lkm_check.py" $LCS_D/lkm.ko basic 2>&1); then
+        LCS_RC=1; LCS_O="lkm_check: $(tail -1 <<< "$LCS_K")"
+    fi
+    if [ $LCS_RC = 0 ]; then lcs_ok asm_legacy_lkm_callee_saved_x86_64 "$LCS_O; lkm_check OK"; else lcs_bad asm_legacy_lkm_callee_saved_x86_64 "$LCS_O"; fi
 fi
 # asm_legacy_callee_saved_listing_arm64_<os>: macOS and Android --legacy
 # listings: leaf f1 naming x21 saves/restores it; leaf f2 writing x30 keeps
@@ -14506,20 +14512,447 @@ rm -rf "$TC_HD"
 
 # 10. cap_headroom_pin_matches_workflows: the pin recorded in
 # tests/helpers/token_caps.txt is the release every workflow bootstraps from.
+# The set is found by search (#661): every .github/workflows/*.yml or *.yaml that names
+# releases/download/vX/krc-linux-x86_64, and ci, cross-platform, release and
+# macos-verify must be among them, so a deleted URL still fails. Each has one
+# such URL, on the pin's tag. Four mutants (a copy of the workflows with one
+# change each) must fail: macos-verify left on another tag, a fifth workflow
+# on another tag (as .yml and as .yaml), release.yml's URL deleted.
 TOTAL=$((TOTAL + 1))
+tc_pin_wf() {   # WORKFLOW-DIR PIN-FILE -> the reasons on stdout (empty = pass)
+    local PT WHY F N V B
+    PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$2" 2> /dev/null | head -1 | awk '{print $2}')
+    WHY=""
+    [ -n "$PT" ] || WHY="$2 has no bootstrap_pin line"
+    for B in ci cross-platform release macos-verify; do
+        grep -qE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$1/$B.yml" 2> /dev/null \
+            || WHY="$WHY [$B.yml: no bootstrap download URL; it must bootstrap from the pin]"
+    done
+    for F in "$1"/*.yml "$1"/*.yaml; do
+        [ -f "$F" ] || continue
+        N=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | sort -u | grep -c .)
+        [ "$N" = 0 ] && continue
+        V=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$F" | grep -oE 'v[0-9.]+' | head -1)
+        if [ "$N" != 1 ]; then WHY="$WHY [${F##*/}: want one bootstrap download URL, found $N]"
+        elif [ -n "$PT" ] && [ "$V" != "$PT" ]; then WHY="$WHY [${F##*/} bootstraps from $V, token_caps.txt says $PT]"; fi
+    done
+    printf '%s' "$WHY"
+}
 TC_PF="$DIR/helpers/token_caps.txt"
-TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | awk '{print $2}')
-TC_WHY=""
-[ -n "$TC_PT" ] || TC_WHY="tests/helpers/token_caps.txt has no bootstrap_pin line"
-for TC_WF in ci.yml cross-platform.yml release.yml; do
-    TC_WT=$(grep -oE 'releases/download/v[0-9.]+/krc-linux-x86_64' "$DIR/../.github/workflows/$TC_WF" 2> /dev/null | sort -u)
-    TC_WN=$(printf '%s\n' "$TC_WT" | grep -c .)
-    TC_WV=$(printf '%s' "$TC_WT" | grep -oE 'v[0-9.]+' | head -1)
-    if [ "$TC_WN" != 1 ]; then TC_WHY="$TC_WHY [$TC_WF: want one bootstrap download URL, found $TC_WN]"
-    elif [ -n "$TC_PT" ] && [ "$TC_WV" != "$TC_PT" ]; then TC_WHY="$TC_WHY [$TC_WF bootstraps from $TC_WV, token_caps.txt says $TC_PT]"; fi
-done
-if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT)"
+TC_PT=$(grep -oE '^bootstrap_pin v[0-9.]+' "$TC_PF" 2> /dev/null | head -1 | awk '{print $2}')
+TC_WHY=$(tc_pin_wf "$DIR/../.github/workflows" "$TC_PF")
+TC_MD="$TC_D/pinwf"
+tc_pin_mutant() {   # LEG-NAME, then a shell snippet run in the mutant copy's directory
+    rm -rf "$TC_MD"; mkdir -p "$TC_MD" && cp "$DIR/../.github/workflows/"*.y*ml "$TC_MD/" \
+        || { TC_WHY="$TC_WHY [mutant $1: could not copy the workflows]"; return; }
+    ( cd "$TC_MD" && eval "$2" ) || { TC_WHY="$TC_WHY [mutant $1: could not apply it]"; return; }
+    [ -n "$(tc_pin_wf "$TC_MD" "$TC_PF")" ] || TC_WHY="$TC_WHY [mutant $1 passed the check]"
+}
+tc_pin_mutant macos-verify-lags 'sed -i -E "s#releases/download/v[0-9.]+/krc-linux-x86_64#releases/download/v0.0.1/krc-linux-x86_64#" macos-verify.yml'
+tc_pin_mutant fifth-workflow 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yml'
+tc_pin_mutant fifth-workflow-yaml 'printf "jobs:\n  x:\n    steps:\n      - run: curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n" > extra.yaml'
+tc_pin_mutant release-url-deleted 'sed -i -E "/releases\/download\/v[0-9.]+\/krc-linux-x86_64/d" release.yml'
+rm -rf "$TC_MD"
+if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  cap_headroom_pin_matches_workflows: PASS ($TC_PT; 4 mutants fail)"
 else FAIL=$((FAIL + 1)); echo "FAIL: cap_headroom_pin_matches_workflows ($TC_WHY)"; fi
+
+# 10b. bootstrap_download_sha_verified (#661): every workflow that downloads the
+# bootstrap compiler checks it against the pin's sha256 before using it.
+# Static leg: in each .github/workflows/*.yml and *.yaml that names
+# releases/download/vX/krc-linux-x86_64 (ci, cross-platform, release and
+# macos-verify required), the step holding the download runs, after the curl,
+# `tests/helpers/verify_bootstrap.sh PATH` as a bare command on a line of its
+# own, PATH being the curl's -o, and unconditionally: at the curl's
+# indentation, inside no if/for/while/until/case/select, not the tail of a
+# continued line. Between the curl and the check PATH is only inspected
+# (`wc -c <`, `head -c N`): not run, copied or chmod-ed. No `set +e` between
+# them, no `continue-on-error` that is not false on the step or its job, and
+# the step's shell (its own, else the job's or the workflow's `defaults`, else
+# bash) stops at a failed command: bare bash or sh (GitHub adds -e), or a
+# bash/sh template with -e. Mutants of the real workflows must each fail: the
+# call commented out, `|| true`, `|| :`, continue-on-error on the step and on
+# the job, the check on another file, the check moved after the first use,
+# cp and chmod moved above it, an `if false` wrapper, a continued line,
+# workflow and job `defaults` shell `bash {0}`, a step `shell: pwsh`, and a
+# new .yaml workflow without the check. Controls that must pass: a step
+# `shell: bash`, a step `shell: sh`, workflow defaults `bash -eo pipefail {0}`.
+# Behavioural leg (fixtures; the row is skipped without sha256sum): the helper
+# passes the file whose sha the pin records, and fails, naming what it
+# refused, a copy with one byte changed, a malformed sha, a missing FILE, a
+# missing pin file, a pin file with no pin line and (not as root) a file it
+# cannot read; unset KR_CAP_PIN_FILE it reads the token_caps.txt next to
+# itself, not a decoy in the current directory. Replay leg (review C6; the
+# static rules can't see every way to defuse a shell line): each download
+# step is run for real, in its effective shell, in a scratch directory with
+# shims for curl (a 1 MiB file that passes the ELF/size check but not the
+# fixture pin's sha), xxd and make; no network, no krc. It must exit non-zero
+# with the helper's FAIL line last; the environment says GitHub Actions
+# (GITHUB_ACTIONS, CI, RUNNER_OS, RUNNER_ARCH), so a step that behaves
+# differently on a runner is replayed as it runs there. Nine replay mutants
+# must not pass: `set +e` at the top, `set +e` at the top only when
+# GITHUB_ACTIONS is set, `set +o errexit`, `( check ) || true`,
+# `{ check } || true`, the check in an uncalled function, in a heredoc,
+# `exit 0` before it, and a `head -c` copy run before it.
+TOTAL=$((TOTAL + 1))
+cat > "$TC_D/bdsv.py" <<'PY'
+import glob, os, re, sys
+URL = re.compile(r'releases/download/v[0-9.]+/krc-linux-x86_64')
+CALL = re.compile(r'^\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+(\S+)\s*$')
+STEP = re.compile(r'^(\s*)- (?:name|uses|run):')
+JOB = re.compile(r'^  [A-Za-z0-9_-]+:\s*$')
+SHELL = re.compile(r'^\s*(?:- )?shell:\s*(.*?)\s*$')
+REQ = ['ci.yml', 'cross-platform.yml', 'release.yml', 'macos-verify.yml']
+OPEN = {'if', 'for', 'while', 'until', 'case', 'select'}
+CLOSE = {'fi', 'done', 'esac'}
+def ind(l):
+    return len(l) - len(l.lstrip())
+def code(l):
+    return l.strip() and not l.lstrip().startswith('#')
+def step_of(L, u):   # (start, end) of the step holding line u
+    s = u
+    while s >= 0 and not STEP.match(L[s]):
+        s -= 1
+    if s < 0:
+        return None
+    e = s + 1
+    while e < len(L) and not (L[e].strip() and ind(L[e]) <= ind(L[s])):
+        e += 1
+    return s, e
+def shell_ok(v):   # GitHub runs bare bash as bash -eo pipefail, bare sh as sh -e; a template needs its own -e
+    v = v.strip().strip('"\'')
+    if v in ('bash', 'sh'):
+        return True
+    w = v.split()
+    return len(w) > 1 and w[0] in ('bash', 'sh') and any(re.match(r'^-[a-z]*e[a-z]*$', x) for x in w[1:])
+def depth(lines):   # shell compound commands left open by these lines
+    d = 0
+    for l in lines:
+        if not code(l):
+            continue
+        for t in re.split(r'[\s;()&|]+', l.split(' #')[0]):
+            if t in OPEN:
+                d += 1
+            elif t in CLOSE:
+                d -= 1
+    return d
+def run_body(L, s, e):   # the step's `run: |` block, dedented (or its one-line run:)
+    for i in range(s, e):
+        m = re.match(r'^\s*(?:- )?run:\s*(.*?)\s*$', L[i])
+        if m:
+            if m.group(1) not in ('|', '|-', '>', '>-'):
+                return m.group(1) + '\n'
+            body = L[i + 1:e]
+            n = next((ind(l) for l in body if l.strip()), 0)
+            k = next((j for j, l in enumerate(body) if l.strip() and ind(l) < n), len(body))
+            return '\n'.join(l[n:] for l in body[:k]).rstrip() + '\n'
+    return ''
+INSPECT = re.compile(r'(?:wc -c <|head -c \d+)\s+([^\s)|;]+)')
+STEPS = []   # (name, run body, effective shell) of each download step check() looked at
+def check(name, text):
+    bad = []
+    L = text.split('\n')
+    urls = [i for i, l in enumerate(L) if URL.search(l) and code(l)]
+    if not urls and name in REQ:
+        bad.append(name + ': no bootstrap download')
+    jobs_at = next((i for i, l in enumerate(L) if re.match(r'^jobs:', l)), len(L))
+    wf_shell = [(i, SHELL.match(L[i]).group(1)) for i in range(jobs_at) if SHELL.match(L[i]) and code(L[i])]
+    for u in urls:
+        se = step_of(L, u)
+        if not se:
+            bad.append('%s:%d: the download is in no step' % (name, u + 1))
+            continue
+        s, e = se
+        c = u
+        while c > s and L[c - 1].rstrip().endswith('\\'):
+            c -= 1
+        k, cmd = c, ''
+        while k < e:
+            cmd += ' ' + L[k].rstrip().rstrip('\\')
+            if not L[k].rstrip().endswith('\\'):
+                break
+            k += 1
+        m = re.search(r'\s(?:-o|--output)\s+(\S+)', cmd)
+        if not m:
+            bad.append('%s:%d: the download has no -o PATH' % (name, u + 1))
+            continue
+        out = m.group(1)
+        calls = [i for i in range(k + 1, e) if 'verify_bootstrap.sh' in L[i] and code(L[i])]
+        good = [i for i in calls if CALL.match(L[i]) and CALL.match(L[i]).group(1) == out]
+        if not good:
+            if not calls:
+                bad.append('%s:%d: the step never runs tests/helpers/verify_bootstrap.sh on %s' % (name, u + 1, out))
+            for i in calls:
+                mm = CALL.match(L[i])
+                if not mm:
+                    bad.append('%s:%d: the check is not a bare command on its own line: %s' % (name, i + 1, L[i].strip()))
+                else:
+                    bad.append('%s:%d: the check runs on %s, the download went to %s' % (name, i + 1, mm.group(1), out))
+            continue
+        g = good[0]
+        # Unconditional: at the curl's indentation, no compound command open around it, not the tail of a continued line.
+        if ind(L[g]) != ind(L[c]) or depth(L[k + 1:g]) != 0 or re.search(r'(\\|&&|\|\||\|)\s*$', L[g - 1]):
+            bad.append('%s:%d: the check is not run unconditionally (inside a compound command or a continued line)' % (name, g + 1))
+        # Check before use: between the download and the check, the file is only inspected (wc -c <, head -c N).
+        for i in range(k + 1, g):
+            if not code(L[i]) or out not in L[i]:
+                continue
+            rest = L[i]
+            for mm in INSPECT.finditer(L[i]):
+                if mm.group(1) == out:
+                    rest = rest.replace(mm.group(0), '')
+            if out in rest:
+                bad.append('%s:%d: %s is used before the check at line %d: %s' % (name, i + 1, out, g + 1, L[i].strip()))
+        if any(re.match(r'^\s*set\s+\+e\b', L[i]) for i in range(k + 1, g)):
+            bad.append('%s: set +e before the check at line %d' % (name, g + 1))
+        j = s
+        while j >= 0 and not JOB.match(L[j]):
+            j -= 1
+        hdr = []   # the job's own keys, up to its steps:
+        for i in range(max(j, 0), s):
+            if re.match(r'^\s*steps:', L[i]):
+                break
+            hdr.append(i)
+        for i in hdr + list(range(s, e)):
+            mm = re.match(r'^\s*(?:- )?continue-on-error:\s*(\S+)', L[i])
+            if mm and mm.group(1) != 'false':
+                bad.append('%s:%d: continue-on-error: %s lets a failed check pass' % (name, i + 1, mm.group(1)))
+        # The shell the step runs in: its own shell:, else the job's defaults, else the workflow's, else bash.
+        sh = [(i, SHELL.match(L[i]).group(1)) for i in range(s, e) if SHELL.match(L[i]) and code(L[i])] \
+            or [(i, SHELL.match(L[i]).group(1)) for i in hdr if SHELL.match(L[i]) and code(L[i])] or wf_shell
+        for i, v in sh[:1]:
+            if not shell_ok(v):
+                bad.append('%s:%d: the step runs under shell %s, which does not stop at a failed command (-e)' % (name, i + 1, v))
+        STEPS.append((name, run_body(L, s, e), sh[0][1] if sh else 'bash'))
+    return bad
+wf = {os.path.basename(p): open(p, encoding='utf-8').read()
+      for p in sorted(glob.glob(sys.argv[1] + '/*.yml') + glob.glob(sys.argv[1] + '/*.yaml'))}
+bad = []
+for r in REQ:
+    if r not in wf:
+        bad.append(r + ' is missing')
+for n, t in wf.items():
+    bad += check(n, t)
+# The mutants, each a change to one real workflow (or a new one).
+CL = r'^(\s*)((?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+\S+)\s*$'
+def sub1(t, pat, rep):
+    t2, n = re.subn(pat, rep, t, count=1, flags=re.M)
+    return t2 if n else None
+def dl_step(t):
+    L = t.split('\n')
+    u = next((i for i, l in enumerate(L) if URL.search(l) and code(l)), None)
+    return L, (step_of(L, u) if u is not None else None), u
+def step_line(t, dl):   # a line (relative indent) after the download step's first line
+    L, se, u = dl_step(t)
+    if not se:
+        return None
+    L.insert(se[0] + 1, ' ' * (ind(L[se[0]]) + 2) + dl)
+    return '\n'.join(L)
+def job_lines(t, dls):   # lines right under the download step's job key
+    L, se, u = dl_step(t)
+    j = u
+    while j is not None and j >= 0 and not JOB.match(L[j]):
+        j -= 1
+    if u is None or j < 0:
+        return None
+    L[j + 1:j + 1] = ['    ' + x for x in dls]
+    return '\n'.join(L)
+def move_call_after(t, pat):   # the check line moved to just after the first line matching pat
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    if g is None:
+        return None
+    line = L.pop(g)
+    a = next((i for i in range(g, len(L)) if re.search(pat, L[i])), None)
+    if a is None:
+        return None
+    L.insert(a + 1, line)
+    return '\n'.join(L)
+def move_before_call(t, pat):   # the first line after the check matching pat moved to just above it
+    L = t.split('\n')
+    g = next((i for i, l in enumerate(L) if re.match(CL, l)), None)
+    a = next((i for i in range(g + 1, len(L)) if re.search(pat, L[i])), None) if g is not None else None
+    if a is None:
+        return None
+    L.insert(g, L.pop(a))
+    return '\n'.join(L)
+NEW = 'jobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          curl -o k https://github.com/Heniokhos-Systems/KernRift/releases/download/v0.0.1/krc-linux-x86_64\n'
+mut = [
+    ('call-commented-out', 'ci.yml', lambda t: sub1(t, CL, r'\1# \2')),
+    ('or-true', 'ci.yml', lambda t: sub1(t, CL, r'\1\2 || true')),
+    ('or-colon', 'release.yml', lambda t: sub1(t, CL, r'\1\2 || :')),
+    ('step-continue-on-error', 'cross-platform.yml', lambda t: step_line(t, 'continue-on-error: true')),
+    ('job-continue-on-error', 'release.yml', lambda t: job_lines(t, ['continue-on-error: true'])),
+    ('other-file', 'macos-verify.yml', lambda t: sub1(t, r'^(\s*(?:bash\s+)?(?:\./)?tests/helpers/verify_bootstrap\.sh\s+)\S+\s*$', r'\1build/krc2')),
+    ('check-after-first-use', 'release.yml', lambda t: move_call_after(t, r'^\s*\./build/krc-bootstrap\s')),
+    ('cp-before-check', 'macos-verify.yml', lambda t: move_before_call(t, r'^\s*cp build/krc-bootstrap ')),
+    ('chmod-before-check', 'ci.yml', lambda t: move_before_call(t, r'^\s*chmod \+x build/krc-bootstrap')),
+    ('if-false-wrapper', 'ci.yml', lambda t: sub1(t, CL, r'\1if false; then\n\1\2\n\1fi')),
+    ('continued-line', 'cross-platform.yml', lambda t: sub1(t, CL, r'\1false &&  \\\n\1\2')),
+    ('workflow-defaults-shell-no-e', 'ci.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash {0}\njobs:')),
+    ('job-defaults-shell-no-e', 'cross-platform.yml', lambda t: job_lines(t, ['defaults:', '  run:', '    shell: bash {0}'])),
+    ('step-shell-pwsh', 'release.yml', lambda t: step_line(t, 'shell: pwsh')),
+    ('new-yaml-workflow-unchecked', 'extra.yaml', lambda t: NEW),
+]
+for leg, f, fn in mut:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('mutant %s: could not apply it to %s' % (leg, f))
+    elif not check(f, t2):
+        bad.append('mutant %s of %s passed the check' % (leg, f))
+# Changes that must still pass: GitHub's bare `shell: bash` / `shell: sh` and a template with -e all stop on failure.
+ok = [
+    ('step-shell-bash', 'ci.yml', lambda t: step_line(t, 'shell: bash')),
+    ('step-shell-sh', 'release.yml', lambda t: step_line(t, 'shell: sh')),
+    ('workflow-defaults-shell-template-e', 'cross-platform.yml', lambda t: sub1(t, r'^jobs:', 'defaults:\n  run:\n    shell: bash -eo pipefail {0}\njobs:')),
+]
+for leg, f, fn in ok:
+    t2 = fn(wf.get(f, ''))
+    if t2 is None:
+        bad.append('control %s: could not apply it to %s' % (leg, f))
+    else:
+        r = check(f, t2)
+        if r:
+            bad.append('control %s of %s failed the check: %s' % (leg, f, r[0]))
+# The replay leg's inputs (#661, review C6): each real download step, and the same steps with an edit that
+# disables the check without the static rules seeing it. run_tests.sh runs every one with a curl shim serving
+# a file the fixture pin does not record: the real ones must stop at the helper's FAIL line, the edited ones
+# must not. Written as <out>/<kind>.<n>.sh plus .shell (the effective shell) and .name.
+if len(sys.argv) > 2:
+    out = sys.argv[2]
+    STEPS.clear()
+    for n, t in wf.items():
+        check(n, t)
+    real = list(STEPS)
+    def call_wrap(t, before, after):   # lines around the check line, at its indentation
+        def rep(m):
+            return ''.join(m.group(1) + x + '\n' for x in before) + m.group(1) + m.group(2) + ''.join('\n' + m.group(1) + x for x in after)
+        t2, k = re.subn(CL, rep, t, count=1, flags=re.M)
+        return t2 if k else None
+    def first_run_line(t, x):   # x as the first line of the download step's run block
+        L, se, u = dl_step(t)
+        if not se:
+            return None
+        r = next((i for i in range(*se) if re.match(r'^\s*(?:- )?run:\s*\|', L[i])), None)
+        if r is None:
+            return None
+        L.insert(r + 1, ' ' * ind(L[r + 1]) + x)
+        return '\n'.join(L)
+    rmut = [
+        ('set-e-off-at-top', 'release.yml', lambda t: first_run_line(t, 'set +e')),
+        ('errexit-off', 'ci.yml', lambda t: call_wrap(t, ['set +o errexit'], [])),
+        ('subshell-or-true', 'cross-platform.yml', lambda t: call_wrap(t, ['('], [') || true'])),
+        ('group-or-true', 'ci.yml', lambda t: call_wrap(t, ['{'], ['} || true'])),
+        ('uncalled-function', 'macos-verify.yml', lambda t: call_wrap(t, ['vb() {'], ['}'])),
+        ('heredoc', 'release.yml', lambda t: call_wrap(t, ["cat > /dev/null <<'XX'"], ['XX'])),
+        ('exit-0-before', 'ci.yml', lambda t: call_wrap(t, ['exit 0'], [])),
+        ('head-copy-run-before', 'release.yml', lambda t: call_wrap(t, ['head -c 99999999 build/krc-bootstrap > build/krc2; ./build/krc2 --version'], [])),
+        ('set-e-off-only-on-ci', 'cross-platform.yml', lambda t: first_run_line(t, '[ -n "${GITHUB_ACTIONS:-}" ] && set +e || :')),
+    ]
+    muts = []
+    for leg, f, fn in rmut:
+        t2 = fn(wf.get(f, ''))
+        STEPS.clear()
+        if t2 is not None:
+            check(f, t2)
+        if t2 is None or not STEPS:
+            print('replay mutant %s: could not apply it to %s' % (leg, f))
+            sys.exit(0)
+        muts.append((leg, STEPS[0][1], STEPS[0][2]))
+    for kind, rows in (('real', [(n, b, sh) for n, b, sh in real]), ('mut', muts)):
+        for i, (n, b, sh) in enumerate(rows):
+            open('%s/%s.%d.sh' % (out, kind, i), 'w').write(b)
+            open('%s/%s.%d.shell' % (out, kind, i), 'w').write(sh.strip().strip('"\'') + '\n')
+            open('%s/%s.%d.name' % (out, kind, i), 'w').write(n + '\n')
+print('; '.join(bad)[:2000])
+PY
+TC_WHY=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows)
+TC_N=static
+if [ -z "$TC_WHY" ] && ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row bootstrap_download_sha_verified "the behavioural leg needs sha256sum; the static leg passed"
+else
+    if [ -z "$TC_WHY" ]; then
+        TC_N="static + 15 mutants + 3 controls, behavioural 8 legs, replay of every download step + 9 mutants"
+        TC_VB="$DIR/helpers/verify_bootstrap.sh"; TC_VD="$TC_D/vb"
+        rm -rf "$TC_VD"; mkdir -p "$TC_VD/own" "$TC_VD/cwd"
+        printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc"
+        printf 'BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$TC_VD/krc1"
+        TC_VS=$(sha256sum "$TC_VD/krc" | cut -c1-64); TC_VS1=$(sha256sum "$TC_VD/krc1" | cut -c1-64)
+        tc_vpin() { printf 'bootstrap_pin vtest sha256 %s tokens 1 nodes 1 margin_tokens 0 margin_nodes 0\n' "$1" > "$2"; }
+        tc_vpin "$TC_VS" "$TC_VD/caps.txt"
+        tc_vpin 0123abc "$TC_VD/badsha.txt"
+        printf '# no pin here\n' > "$TC_VD/nopin.txt"
+        tc_vb() {   # WANT-RC WANT-GREP(-F) LEG PINFILE FILE
+            TC_O=$(KR_CAP_PIN_FILE="$4" timeout 30 bash "$TC_VB" "$5" 2>&1); TC_R=$?
+            if [ "$TC_R" != "$1" ] || ! printf '%s\n' "$TC_O" | grep -qF -- "$2"; then
+                TC_WHY="$TC_WHY [helper $3: rc $TC_R want $1, output lacks '$2': $TC_O]"
+            fi
+        }
+        tc_vb 0 "OK: verify_bootstrap: $TC_VD/krc" pin-matches "$TC_VD/caps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VS1" one-byte-changed "$TC_VD/caps.txt" "$TC_VD/krc1"
+        printf '%s\n' "$TC_O" | grep -qF "$TC_VS" || TC_WHY="$TC_WHY [helper one-byte-changed: the refusal does not name the recorded sha]"
+        tc_vb 1 "$TC_VD/badsha.txt" malformed-sha "$TC_VD/badsha.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/none" missing-file "$TC_VD/caps.txt" "$TC_VD/none"
+        tc_vb 1 "$TC_VD/nocaps.txt" missing-pin-file "$TC_VD/nocaps.txt" "$TC_VD/krc"
+        tc_vb 1 "$TC_VD/nopin.txt" no-pin-line "$TC_VD/nopin.txt" "$TC_VD/krc"
+        if [ "$(id -u)" != 0 ]; then   # root reads a mode-000 file anyway
+            cp "$TC_VD/krc" "$TC_VD/krc0"; chmod 000 "$TC_VD/krc0"
+            tc_vb 1 "could not hash $TC_VD/krc0" unreadable-file "$TC_VD/caps.txt" "$TC_VD/krc0"
+            chmod 600 "$TC_VD/krc0"
+        else TC_N="${TC_N/8 legs,/7 legs (unreadable-file not as root),}"; fi
+        # The default pin file is the token_caps.txt next to the helper: a copy
+        # of the helper beside the fixture pin, run from a directory holding a
+        # decoy tests/helpers/token_caps.txt (and token_caps.txt) with another sha.
+        cp "$TC_VB" "$TC_VD/own/verify_bootstrap.sh"; cp "$TC_VD/caps.txt" "$TC_VD/own/token_caps.txt"
+        mkdir -p "$TC_VD/cwd/tests/helpers"
+        tc_vpin "$TC_VS1" "$TC_VD/cwd/token_caps.txt"; cp "$TC_VD/cwd/token_caps.txt" "$TC_VD/cwd/tests/helpers/token_caps.txt"
+        TC_O=$(cd "$TC_VD/cwd" && env -u KR_CAP_PIN_FILE timeout 30 bash ../own/verify_bootstrap.sh ../krc 2>&1); TC_R=$?
+        [ "$TC_R" = 0 ] || TC_WHY="$TC_WHY [helper own-dir-pin-file: rc $TC_R want 0 (did it read the cwd's decoy?): $TC_O]"
+        # Replay leg (review C6): every download step, run for real in a scratch
+        # directory with shims for curl (serves a 1 MiB file that passes the ELF/
+        # size check but whose sha256 the fixture pin does not record), xxd and
+        # make (marks that it was reached). No network, no krc. The real steps
+        # must fail, with the helper's FAIL line as the last thing printed; each
+        # replay mutant (the check disabled in a way the static rules miss) must
+        # not.
+        TC_RP="$TC_VD/rp"; mkdir -p "$TC_RP/in" "$TC_RP/bin"
+        { printf '\177ELF'; head -c 1048572 /dev/zero; } > "$TC_RP/served"
+        printf '#!/bin/sh\nO=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { O=$2; shift; }; shift; done\n[ -n "$O" ] && cp "%s" "$O"\n' "$TC_RP/served" > "$TC_RP/bin/curl"
+        printf '#!/bin/sh\nod -An -tx1 | tr -d " \\n"\necho\n' > "$TC_RP/bin/xxd"
+        printf '#!/bin/sh\necho "replay: make reached"\n' > "$TC_RP/bin/make"
+        chmod +x "$TC_RP/bin/curl" "$TC_RP/bin/xxd" "$TC_RP/bin/make"
+        TC_O=$(cd "$DIR/.." && python3 -I "$TC_D/bdsv.py" .github/workflows "$TC_RP/in" 2>&1)
+        printf '%s' "$TC_O" | grep -q 'could not apply' && TC_WHY="$TC_WHY [$TC_O]"
+        tc_replay() {   # STEP-FILE-STEM -> 0 when the step stopped at the helper's FAIL line
+            local W="$TC_RP/w"; rm -rf "$W"; mkdir -p "$W/tests/helpers"
+            cp "$TC_VB" "$W/tests/helpers/verify_bootstrap.sh"; tc_vpin "$TC_VS" "$W/tests/helpers/token_caps.txt"
+            local SH; SH=$(cat "$1.shell")
+            case "$SH" in
+                bash) set -- "${TC_BASH_E[@]}" "$1.sh" ;;   # GitHub's bare `shell: bash`
+                sh) set -- sh -e "$1.sh" ;;
+                *) set -- ${SH//\{0\}/$1.sh} ;;
+            esac
+            TC_RO=$(cd "$W" && env PATH="$TC_RP/bin:$PATH" HOME="$W" GITHUB_ACTIONS=true CI=true RUNNER_OS=Linux RUNNER_ARCH=X64 \
+                    timeout 30 "$@" 2>&1); TC_RR=$?
+            [ "$TC_RR" != 0 ] && printf '%s\n' "$TC_RO" | grep -v '^[[:space:]]*$' | tail -1 | grep -q '^FAIL: verify_bootstrap:'
+        }
+        TC_BASH_E=(bash --noprofile --norc -eo pipefail)
+        TC_RN=0; TC_MN=0
+        for TC_F in "$TC_RP/in"/real.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_RN=$((TC_RN + 1))
+            tc_replay "${TC_F%.sh}" || TC_WHY="$TC_WHY [replay $(cat "${TC_F%.sh}.name"): rc $TC_RR, want the step to stop at the helper's FAIL line; last lines: $(printf '%s' "$TC_RO" | tail -3 | tr '\n' '|')]"
+        done
+        for TC_F in "$TC_RP/in"/mut.*.sh; do
+            [ -f "$TC_F" ] || continue; TC_MN=$((TC_MN + 1))
+            tc_replay "${TC_F%.sh}" && TC_WHY="$TC_WHY [replay mutant $(cat "${TC_F%.sh}.name") ($TC_F) stopped at the helper's FAIL line: the replay leg cannot see it]"
+        done
+        [ "$TC_RN" -ge 4 ] || TC_WHY="$TC_WHY [replay: $TC_RN download steps replayed, want 4+]"
+        [ "$TC_MN" = 9 ] || TC_WHY="$TC_WHY [replay: $TC_MN mutants, want 9]"
+        rm -rf "$TC_VD"
+    fi
+    if [ -z "$TC_WHY" ]; then PASS=$((PASS + 1)); echo "  bootstrap_download_sha_verified: PASS ($TC_N)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: bootstrap_download_sha_verified ($TC_WHY)"; fi
+fi
+rm -f "$TC_D/bdsv.py"
 
 # 11. make_check_runs_every_step (#373), static leg: `check` no longer has
 # `test` as a prerequisite, runs its steps in one shell with set +e, takes
@@ -16073,7 +16506,7 @@ rm -f "$DIR/../idtflt_in_$$.kr" "$DIR/../idtflt_tmp_$$.kr" "$SUITE_TMP/idtflt_$$
 #
 # THE ASSERTION THAT CARRIES THIS ROW IS `cs=`, not the custom marker. A
 # retarget that worked but handed the handler a frame at the wrong offset would
-# still print MINE, so the handler reads [rsp+0x118] and the test demands the
+# still print MINE, so the handler reads [rsp+0x120] and the test demands the
 # LIVE code selector -- which is 0x8 under multiboot and 0x18 from the reset
 # vector. A hardcoded offset that happens to be right for one image form fails
 # the other, and reading the neighbouring slots gives RIP (0x1xxxxx) or RFLAGS
@@ -16111,10 +16544,10 @@ fn idthk_common() {
     u64 err = 0
     u64 rip = 0
     u64 cs = 0
-    asm { "mov rax, [rsp+0x100]" } out(rax -> vec)
-    asm { "mov rax, [rsp+0x108]" } out(rax -> err)
-    asm { "mov rax, [rsp+0x110]" } out(rax -> rip)
-    asm { "mov rax, [rsp+0x118]" } out(rax -> cs)
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    asm { "mov rax, [rsp+0x110]" } out(rax -> err)
+    asm { "mov rax, [rsp+0x118]" } out(rax -> rip)
+    asm { "mov rax, [rsp+0x120]" } out(rax -> cs)
     idthk_report(vec, err, rip, cs)
 }
 fn main() -> uint32 {
@@ -16200,6 +16633,316 @@ else
     fi
 fi
 rm -f "$DIR/../idthk_in_$$.kr" "$DIR/../idthk_tmp_$$.kr" "$SUITE_TMP/idthk_$$.log"
+
+# idt_stub_alignment (#160 row U9, KernRift #607): the stubs must enter the
+# common handler at RSP = 0 (mod 16), so that the handler's plain `call` enters
+# a non-naked KernRift function at RSP = 8 (mod 16), as the ABI requires (#160's
+# UEFI register saves use movaps and fault otherwise). hk_check reads its BODY
+# RSP: its prologue (six pushes, it holds asm, plus a parity-padded frame)
+# moves RSP by 8 mod 16, so the body is at 0 mod 16 exactly when it was entered
+# at 8 mod 16. Before #607 the stub's `sub rsp, 0x100` left the handler at 8
+# mod 16 and this printed ALIGN BAD. The handler calls hk_check FIRST and reads
+# the frame after (reading it into registers before the call would hold a
+# value across the call), at #607's offset: the vector at [rsp+0x108].
+TOTAL=$((TOTAL + 1))
+cat > "$DIR/../idtal_tmp_$$.kr" <<'IDTALEOF'
+import "std/idt.kr"
+static u8[32] idtal_buf
+fn hk_check() {
+    u64 r = 0
+    asm { "mov rax, rsp" } out(rax -> r)
+    if (r & 15) == 0 { serial_putsn("ALIGN OK") } else {
+        u64 b = idtal_buf
+        serial_puts("ALIGN BAD ")
+        cstr_u64_hex0x(b, 32, r, 0)
+        serial_putsn(b)
+    }
+}
+@noreturn
+fn hk_report(u64 vec) {
+    u64 b = idtal_buf
+    serial_puts("MINE vec=")
+    cstr_u64_dec(b, 32, vec)
+    serial_putsn(b)
+    halt_forever()
+}
+@naked
+fn hk_common() {
+    hk_check()
+    u64 vec = 0
+    asm { "mov rax, [rsp+0x108]" } out(rax -> vec)
+    hk_report(vec)
+}
+fn main() -> uint32 {
+    serial_init()
+    idt_init()
+    idt_install_default_handlers()
+    idt_set_common_handler(fn_addr("hk_common"))
+    idt_load()
+    asm { "int3" }
+    serial_putsn("NOFAULT")
+    halt_forever()
+    return 0
+}
+IDTALEOF
+if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    skip_row idt_stub_alignment "no qemu-system-x86_64"
+else
+    idtal_k="$SUITE_TMP/idtal_k_$$.img"
+    if ! $KRC --target=none --arch=x86_64 --emit=image --load-addr=0x100000 \
+              --stack-top=0x90000 "$DIR/../idtal_tmp_$$.kr" -o "$idtal_k" >/dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: compile"
+    else
+        idt_boot_wait -kernel "$idtal_k" "$SUITE_TMP/idtal_$$.log" "MINE"
+        idtal_txt=$(tr -d '\r' < "$SUITE_TMP/idtal_$$.log" 2>/dev/null)
+        idtal_al=$(printf '%s\n' "$idtal_txt" | grep -o 'ALIGN [A-Z]*.*' | head -1)
+        idtal_mn=$(printf '%s\n' "$idtal_txt" | grep -o 'MINE .*' | head -1)
+        # ALIGN OK, then the handler's own report with the right vector (3,
+        # #BP), and neither the default reporter nor a return past the int3.
+        if [ "$idtal_al" = "ALIGN OK" ] && [ "$idtal_mn" = "MINE vec=3" ] \
+           && ! printf '%s' "$idtal_txt" | grep -q 'EXCEPTION\|NOFAULT'; then
+            PASS=$((PASS + 1)); echo "  idt_stub_alignment: PASS (the common handler's call enters KR code at RSP = 8 mod 16; vector at [rsp+0x108])"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: idt_stub_alignment: '${idtal_al:-<no ALIGN line>}' then '${idtal_mn:-<no MINE line>}' (want 'ALIGN OK' then 'MINE vec=3')"
+        fi
+        rm -f "$idtal_k"
+    fi
+fi
+rm -f "$DIR/../idtal_tmp_$$.kr" "$SUITE_TMP/idtal_$$.log"
+
+# --- #160 stage 1 (Win64/UEFI nonvolatile registers): the UEFI function finder and its controls ---
+#
+# uefi_fnchk_selftest: tests/helpers/uefi_fnchk.py finds every function of a
+# --emit=uefi image without a listing (the design note's §7.1: the entry, call
+# rel32 targets, rip-relative lea targets below the one literal pool) and says
+# which ones carry the --check-stack-align sequence and which push rsi/rdi;
+# rows U1, U6, U8 and U10 read images through it. Its selftest judges
+# synthetic images (a check missing, a stray check, a naked function with the
+# check, a call into the pool, a marker in the pool) and the shapes the note
+# measured, rebuilt from tests/fixtures/uefi_nv/ with $KRC: u8n (two marked
+# naked functions, a recursive call-only function, the "" first), its trap
+# twin (a decodable lea after the pool aiming into the entry), pe, lay with
+# its push-0 stub named, unnamed (the hole the naming rule closes) and caught
+# by its marker, and lay2.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_fnchk_selftest "needs python3 and an x86-capable objdump"
+else
+    UFC_D="$SUITE_TMP/ufc_$$"; rm -rf "$UFC_D"
+    UFC_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --selftest "$KRC" \
+            "$DIR/fixtures/uefi_nv" "$UFC_D" 2>&1); UFC_RC=$?
+    UFC_N=$(printf '%s\n' "$UFC_O" | grep -c ': ok$')
+    if [ $UFC_RC = 0 ] && [ "$UFC_N" = 19 ] && printf '%s\n' "$UFC_O" | grep -qx 'selftest: PASS'; then
+        PASS=$((PASS + 1)); echo "  uefi_fnchk_selftest: PASS ($UFC_N cases)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_fnchk_selftest: rc $UFC_RC, $UFC_N of 19 cases ok: $(printf '%s\n' "$UFC_O" | grep -v ': ok$' | head -5 | cut -c1-300 | paste -sd'|')"
+    fi
+    rm -rf "$UFC_D"
+fi
+
+# uefi_nv_image_unchanged (#160 row U5, control): --emit=image and --emit=arx
+# (emit modes 8 and 10) are not boundary contexts, so a source with every
+# boundary shape (tests/fixtures/uefi_nv/nv_ctl.kr) builds to the bytes the
+# base compiler (d107c7b9) built; tests/fixtures/uefi_nv/u5_sha256.txt pins
+# them. The pins are always the BASE compiler's output (task 1.0's BASE_KRC),
+# never this branch's: after a rebase they are regenerated from the new base's
+# BASE_KRC, or a #160 change leaking into image/arx output would be pinned.
+TOTAL=$((TOTAL + 1))
+if ! command -v sha256sum > /dev/null 2>&1; then
+    skip_row uefi_nv_image_unchanged "needs sha256sum"
+else
+    U5_WHY=""
+    for U5_K in image arx; do
+        U5_B="$SUITE_TMP/u5_$$.bin"; rm -f "$U5_B"; U5_X=""; [ $U5_K = image ] && U5_X="--load-addr=0x100000"
+        if ! $KRC --emit=$U5_K --arch=x86_64 --target=none $U5_X "$DIR/fixtures/uefi_nv/nv_ctl.kr" -o "$U5_B" > /dev/null 2>&1; then
+            U5_WHY="$U5_WHY [$U5_K: compile failed]"
+        else
+            U5_H=$(sha256sum < "$U5_B" | cut -c1-64)
+            U5_P=$(sed -n "s/^$U5_K \([0-9a-f]\{64\}\)\$/\1/p" "$DIR/fixtures/uefi_nv/u5_sha256.txt")
+            [ -n "$U5_P" ] && [ "$U5_H" = "$U5_P" ] || U5_WHY="$U5_WHY [$U5_K: sha256 $U5_H, pinned ${U5_P:-<none>}]"
+        fi
+        rm -f "$U5_B"
+    done
+    if [ -z "$U5_WHY" ]; then PASS=$((PASS + 1)); echo "  uefi_nv_image_unchanged: PASS (--emit=image and --emit=arx byte-identical to the base compiler's)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_image_unchanged:$U5_WHY"; fi
+fi
+
+# uefi_nv_naked_target (#160 row U6, control): a @naked fn_addr target in a
+# --emit=uefi image (tests/fixtures/uefi_nv/nv_naked.kr) gets no register
+# saves: uefi_fnchk.py finds it by its marker, and its bytes up to the next
+# function or the literal pool are exactly its asm body.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_naked_target "needs python3 and an x86-capable objdump"
+else
+    U6_B="$SUITE_TMP/u6_$$.efi"; rm -f "$U6_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/nv_naked.kr" -o "$U6_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: compile"
+    else
+        U6_O=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --naked-marker=004B4E --fn-bytes "$U6_B" 2>&1); U6_RC=$?
+        U6_NK=$(printf '%s\n' "$U6_O" | sed -n 's/^\(0x[0-9a-f]*\) naked .*/\1/p')
+        U6_BY=$(printf '%s\n' "$U6_O" | sed -n "s/^bytes $U6_NK //p")
+        if [ $U6_RC = 0 ] && [ -n "$U6_NK" ] && [ "$(printf '%s\n' "$U6_NK" | wc -l)" = 1 ] && [ "$U6_BY" = b806004b4e31c0c3 ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_naked_target: PASS (the naked fn_addr target at $U6_NK is its asm body, no saves)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_naked_target: rc $U6_RC, naked '${U6_NK:-<none>}', bytes '${U6_BY:-<none>}' (want b806004b4e31c0c3): $(printf '%s\n' "$U6_O" | tail -1 | cut -c1-300)"
+        fi
+    fi
+    rm -f "$U6_B"
+fi
+
+# uefi_nv_prepass_diagnostics (#160 row U7, control): the boundary pre-pass
+# adds no diagnostic of its own and moves none. An unresolved fn_addr name, a
+# non-literal fn_addr argument, an unresolved name in a constant-pruned arm and
+# one in a DCE-dead function give, under --emit=uefi and under
+# --target=linux, exactly the exit status and stderr the base compiler
+# (d107c7b9) gave: tests/fixtures/uefi_nv/u7_expected.txt.
+TOTAL=$((TOTAL + 1))
+U7_T="$SUITE_TMP/u7_$$.txt"; : > "$U7_T"
+for U7_S in unresolved nonliteral pruned dead; do
+    for U7_M in uefi linux; do
+        case $U7_M in uefi) U7_F="--emit=uefi --target=none --arch=x86_64";; *) U7_F="--target=linux --arch=x86_64";; esac
+        U7_E=$($KRC $U7_F "$DIR/fixtures/uefi_nv/u7_$U7_S.kr" -o "$SUITE_TMP/u7_$$.bin" 2>&1 > /dev/null); U7_RC=$?
+        { echo "== u7_$U7_S.kr $U7_M rc=$U7_RC"; [ -z "$U7_E" ] || printf '%s\n' "${U7_E//"$DIR/fixtures/uefi_nv/"/}"; } >> "$U7_T"
+        rm -f "$SUITE_TMP/u7_$$.bin"
+    done
+done
+if cmp -s "$U7_T" "$DIR/fixtures/uefi_nv/u7_expected.txt"; then
+    PASS=$((PASS + 1)); echo "  uefi_nv_prepass_diagnostics: PASS (8 builds: exit status and stderr as the base compiler's)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_prepass_diagnostics: differs from u7_expected.txt: $(diff "$DIR/fixtures/uefi_nv/u7_expected.txt" "$U7_T" | head -6 | paste -sd'|' | cut -c1-400)"
+fi
+rm -f "$U7_T"
+
+# uefi_nv_listing_x64 (#160 row U1): under --emit=uefi the functions a Win64
+# caller can enter -- the entry and the fn_addr targets -- keep the Microsoft
+# x64 ABI's nonvolatiles that KernRift code treats as volatile: rsi and rdi
+# (`push rsi; push rdi` after every other callee-saved push but rbp, popped in
+# mirror before the ret) and xmm6-15 (movaps to a 16-aligned save area at the
+# top of the frame right after `sub rsp`, back before `add rsp`; all ten when
+# the function calls, else the ones it uses). tests/fixtures/uefi_nv/u1.kr:
+# boundaries 0 cb, 1 rt (fn_addr behind a run-time test; its asm block makes
+# it push every callee-saved register), 5 cb7 (reads its 7th, stack,
+# argument), 7 fl (calls nothing: only its xmm homes), 8 main (the entry, reads
+# its 5th, Win64 stack, parameter); not boundaries 2 dtgt (fn_addr only in a
+# DCE-dead function), 3 handler (fn_addr only in a constant-pruned
+# `get_target_os() == 2` arm), 4 helper and 6 tw7 (cb7's twin).
+# A UEFI build has no listing, so uefi_fnchk.py finds the functions (source
+# order) and prints their frames and instructions modulo displacements
+# (--norm), and tests/helpers/uefi_u1_check.py judges them against
+# tests/fixtures/uefi_nv/u1_base_norm.txt, the base compiler's (d107c7b9; like
+# U5's pins, always regenerated from the BASE compiler, never this branch's):
+# non-boundaries equal to it; boundaries equal to it once the saves are taken
+# out, with every incoming stack-argument load moved by exactly the two pushes
+# plus the frame growth (both offset formulas: cb7's SysV-internal one and
+# main's Win64 one).
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row uefi_nv_listing_x64 "needs python3 and an x86-capable objdump"
+else
+    U1_B="$SUITE_TMP/u1_$$.efi"; rm -f "$U1_B"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$DIR/fixtures/uefi_nv/u1.kr" -o "$U1_B" > /dev/null 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: compile"
+    else
+        python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --frames --norm "$U1_B" > "$SUITE_TMP/u1_$$.txt" 2>&1
+        U1_WHY=$(python3 -I "$DIR/helpers/uefi_u1_check.py" "$DIR/fixtures/uefi_nv/u1_base_norm.txt" "$SUITE_TMP/u1_$$.txt" 2>&1)
+        if [ -z "$U1_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  uefi_nv_listing_x64: PASS (rsi/rdi and xmm6-15 kept by the entry and the four fn_addr targets; stack arguments moved by the pushes and the save area; the dead-site, pruned-arm, plain and twin functions as base)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: uefi_nv_listing_x64: $(printf '%s' "$U1_WHY" | cut -c1-2000)"
+        fi
+    fi
+    rm -f "$U1_B" "$SUITE_TMP/u1_$$.txt"
+fi
+
+# check_stack_align_flag (#160 row U8): --check-stack-align (off by default)
+# puts `test spl, 0x0F; jz +2; ud2` (40 F6 C4 0F 74 02 0F 0B) in every non-naked
+# function of x86_64 UEFI code, right after its `sub rsp` (before any xmm save)
+# or, in a function with no frame, after its last push -- so a function entered
+# with RSP off the ABI's 8 mod 16 faults with #UD at a known prologue offset.
+# (The frameless arm is placement by construction: today's IR gives every
+# function with a value a spill slot, and an asm-only function pushes an even
+# 6 or 8 registers, so every function measured has a `sub rsp`.)
+#   (i)  tests/fixtures/uefi_nv/u8n.kr built --emit=uefi without the flag has
+#        the sequence nowhere in .text;
+#   (ii) with it, tests/helpers/uefi_u8_check.py: every non-naked function
+#        (main, the fn_addr target cb, the recursive call-only walk) has the
+#        check right after its prologue and no naked one (nk_a, nk_b: found by
+#        their B8 nn 00 4B 4E markers, nk_a then doing `push 0`) has it; every
+#        check in .text belongs to a function; the pool starts at the ""; and
+#        without the check each function is the plain build's;
+#   (iii) on a build with no x86_64 UEFI code (tests/fixtures/uefi_nv/u8f.kr as
+#        --emit=image, arm64 --emit=uefi, a Linux executable, and a fat image
+#        whose UEFI path is arm64 or none) the flag changes no byte and stderr
+#        is exactly the one-line no-op warning (and empty under -w);
+#   (iv) a fat image with its default x86_64 UEFI slice: no warning, the slice
+#        (read in place: its .text sits at file offset 0x1000) has the check in
+#        all three functions, and the x86_64 multiboot and arm64 slices that
+#        follow it are byte-identical to the build without the flag.
+# Base: the flag is unknown (`error: unknown option '--check-stack-align'`),
+# which is this row's red.
+TOTAL=$((TOTAL + 1))
+if [ -z "$X86_OBJDUMP" ] || ! command -v python3 > /dev/null 2>&1; then
+    skip_row check_stack_align_flag "needs python3 and an x86-capable objdump"
+else
+    U8_D=$(mktemp -d "$SUITE_TMP/u8.XXXXXX"); U8_WHY=""
+    U8_W="warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)"
+    U8_N="$DIR/fixtures/uefi_nv/u8n.kr"; U8_F="$DIR/fixtures/uefi_nv/u8f.kr"
+    if ! $KRC --emit=uefi --arch=x86_64 --target=none "$U8_N" -o "$U8_D/p.efi" > /dev/null 2> "$U8_D/pe"; then
+        U8_WHY="$U8_WHY [(i) build: $(head -1 "$U8_D/pe" | cut -c1-160)]"
+    elif ! $KRC --emit=uefi --arch=x86_64 --target=none --check-stack-align "$U8_N" -o "$U8_D/f.efi" > /dev/null 2> "$U8_D/fe"; then
+        U8_WHY="$U8_WHY [(ii) build with the flag: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fe" ] && U8_WHY="$U8_WHY [(ii) stderr: $(head -1 "$U8_D/fe" | cut -c1-160)]"
+        U8_J=$(python3 -I "$DIR/helpers/uefi_u8_check.py" --objdump="$X86_OBJDUMP" "$U8_D/p.efi" "$U8_D/f.efi" 2>&1)
+        [ -z "$U8_J" ] || U8_WHY="$U8_WHY [$(printf '%s' "$U8_J" | cut -c1-1200)]"
+    fi
+    U8_K=0
+    while IFS='|' read -r U8_L U8_A; do
+        U8_K=$((U8_K + 1))
+        rm -f "$U8_D/a" "$U8_D/b"
+        $KRC $U8_A "$U8_F" -o "$U8_D/a" > /dev/null 2> "$U8_D/ae"; U8_RA=$?
+        $KRC $U8_A --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be"; U8_RB=$?
+        if [ $U8_RA != 0 ] || [ $U8_RB != 0 ]; then
+            U8_WHY="$U8_WHY [(iii) $U8_L: exit $U8_RA without the flag, $U8_RB with it: $(cat "$U8_D/ae" "$U8_D/be" | head -1 | cut -c1-160)]"
+        else
+            [ -s "$U8_D/ae" ] && U8_WHY="$U8_WHY [(iii) $U8_L: stderr without the flag: $(head -1 "$U8_D/ae" | cut -c1-120)]"
+            cmp -s "$U8_D/a" "$U8_D/b" || U8_WHY="$U8_WHY [(iii) $U8_L: the flag changed the output]"
+            [ "$(cat "$U8_D/be")" = "$U8_W" ] || U8_WHY="$U8_WHY [(iii) $U8_L: stderr with the flag is '$(head -2 "$U8_D/be" | paste -sd'|' | cut -c1-200)', want exactly the warning]"
+        fi
+    done <<'U8EOF'
+--emit=image|--emit=image --arch=x86_64 --target=none --load-addr=0x100000
+arm64 --emit=uefi|--emit=uefi --arch=arm64 --target=none
+linux|--target=linux --arch=x86_64
+fatimage --fat-uefi=arm64|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=arm64
+fatimage --fat-uefi=none|--emit=fatimage --arch=x86_64,arm64 --target=none --fat-uefi=none
+U8EOF
+    # -w suppresses warnings, this one too: same no-op build, stderr empty.
+    rm -f "$U8_D/b"
+    if ! $KRC --emit=image --arch=x86_64 --target=none --load-addr=0x100000 -w --check-stack-align "$U8_F" -o "$U8_D/b" > /dev/null 2> "$U8_D/be" || [ -s "$U8_D/be" ]; then
+        U8_WHY="$U8_WHY [(iii) -w: stderr '$(head -1 "$U8_D/be" | cut -c1-160)', want none]"
+    fi
+    if ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none "$U8_F" -o "$U8_D/fa" > "$U8_D/fao" 2> "$U8_D/fae" \
+       || ! $KRC --emit=fatimage --arch=x86_64,arm64 --target=none --check-stack-align "$U8_F" -o "$U8_D/fb" > "$U8_D/fbo" 2> "$U8_D/fbe"; then
+        U8_WHY="$U8_WHY [(iv) fatimage build: $(cat "$U8_D/fae" "$U8_D/fbe" 2>/dev/null | head -1 | cut -c1-160)]"
+    else
+        [ -s "$U8_D/fbe" ] && U8_WHY="$U8_WHY [(iv) stderr with the flag: $(head -1 "$U8_D/fbe" | cut -c1-160)]"
+        U8_FC=$(python3 -I "$DIR/helpers/uefi_fnchk.py" --objdump="$X86_OBJDUMP" --expect=check "$U8_D/fb" 2>&1 | tail -1)
+        case $U8_FC in *" functions=3 naked=0 check=3 "*"verdict=ok") ;; *) U8_WHY="$U8_WHY [(iv) the UEFI slice: $(printf '%s' "$U8_FC" | cut -c1-300)]" ;; esac
+        U8_MA=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fao"); U8_MB=$(sed -n 's/^  x86_64 multiboot: file=\([0-9]*\) .*/\1/p' "$U8_D/fbo")
+        if [ -z "$U8_MA" ] || [ "$U8_MA" != "$U8_MB" ]; then
+            U8_WHY="$U8_WHY [(iv) multiboot slice at '${U8_MA:-?}' without the flag, '${U8_MB:-?}' with it]"
+        elif ! cmp -s <(tail -c +$((U8_MA + 1)) "$U8_D/fa") <(tail -c +$((U8_MB + 1)) "$U8_D/fb"); then
+            U8_WHY="$U8_WHY [(iv) the slices from file offset $U8_MA on differ]"
+        fi
+    fi
+    if [ -z "$U8_WHY" ] && [ $U8_K = 5 ]; then
+        PASS=$((PASS + 1)); echo "  check_stack_align_flag: PASS (without it no check; with it the check after every non-naked prologue and in no naked function; 5 no-op builds byte-identical with exactly the warning, none under -w; the fat image's x86_64 UEFI slice checked, its other slices unchanged)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: check_stack_align_flag:$U8_WHY (no-op builds run: $U8_K of 5)"
+    fi
+    rm -rf "$U8_D"
+fi
 
 # --- std/gzip.kr: output must satisfy a REAL gunzip, not our own reader ---
 #
@@ -26158,8 +26901,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5144 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5153, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5161 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5170, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -27609,8 +28352,8 @@ XT_E_SRC="$SUITE_TMP/krc_xt_exit_$$.kr"
 printf 'fn main() { exit(42) }\n' > "$XT_E_SRC"
 # esp32 must REFUSE, with the new wording, and must exit non-zero: a
 # print-and-continue regression would still match the grep below while
-# happily emitting SIMCALL into an ESP32 image (xtensa_framecap_guard,
-# tests/run_tests.sh:16561, checks its rc the same way).
+# happily emitting SIMCALL into an ESP32 image (the row
+# xtensa_framecap_guard checks its rc the same way).
 XT_REFUSE_ERR=$($KRC --arch=xtensa --freestanding --target=esp32 "$XT_E_SRC" -o /dev/null 2>&1)
 XT_REFUSE_RC=$?
 if [ $XT_REFUSE_RC -ne 0 ] && echo "$XT_REFUSE_ERR" | grep -q "no OS to return an exit status to"; then
@@ -27669,7 +28412,7 @@ rm -f "$XT_WR_SRC"
 
 # --- std/net.kr sockaddr byte order ---
 # net_addr_ipv4 documents its `ip` argument as host order (std/net.kr header
-# comment, STDLIB.md:511) but stored it raw, so the documented 0x7F000001
+# comment, STDLIB.md:513) but stored it raw, so the documented 0x7F000001
 # resolved to 1.0.0.127 -- while sin_port two bytes earlier WAS converted via
 # net_htons, leaving one struct carrying one field in each byte order.
 #
@@ -30260,6 +31003,20 @@ ue_hex() { od -An -tx1 -j "$2" -N"$3" -v "$1" 2>/dev/null | tr -d ' \n'; }
 #        a leaf that returns a constant has no fixups to resolve, so it would
 #        pass this row with the static-fixup and call-fixup passes skipped
 #        entirely.
+#
+#        #160: ON x86_64 THE UEFI CODE IS 4 BYTES LONGER THAN THE IMAGE'S. The
+#        entry a UEFI firmware calls is a boundary function and keeps the
+#        Microsoft x64 ABI's rsi and rdi (push rsi, push rdi / pop rdi, pop
+#        rsi: 56 57 / 5F 5E); --emit=image is not a boundary context. This
+#        source's main has helper inlined, so it calls nothing and has no f64
+#        values: no xmm saves, exactly 4 bytes. So the code length the gap
+#        starts after is the image's + 4 on x86_64 (arm64: + 0). The image's
+#        code region ends in up to 7 zero bytes that align its statics; they
+#        are not code, so on x86_64 the UEFI code is the image's code up to
+#        its last non-zero byte (main's ret) + 4, and the UEFI byte right
+#        before that edge must be main's ret (C3): a delta too small leaves
+#        code bytes in the gap (text_pad_not_zero), one too large finds a zero
+#        there.
 for UA in x86_64 arm64; do
     ULOAD=0x400000
     if [ "$UA" = "arm64" ]; then ULOAD=0x40400000; fi
@@ -30284,6 +31041,11 @@ for UA in x86_64 arm64; do
         fi
         # the alignment gap inside .text, between the code and the page boundary
         up_code=$((ui_n - up_dvs))
+        if [ "$UA" = "x86_64" ]; then
+            up_ipad=$(ue_hex $SUITE_TMP/krc_ui_$$ $((up_code - 8)) 8 | sed 's/^.*[^0]\(\(00\)*\)$/\1/')
+            up_code=$((up_code - ${#up_ipad} / 2 + 4))
+            [ "$(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1)" = "c3" ] || up_bad="$up_bad code_end_not_ret(at $((up_code - 1)): $(ue_hex $SUITE_TMP/krc_ue_$$ $((4096 + up_code - 1)) 1))"
+        fi
         up_gapnz=$(dd if=$SUITE_TMP/krc_ue_$$ bs=1 skip=$((4096 + up_code)) count=$((up_tvs - up_code)) status=none 2>/dev/null | tr -d '\000' | wc -c)
         [ "$up_gapnz" = "0" ] || up_bad="$up_bad text_pad_not_zero($up_gapnz)"
         # the file-alignment tail after .data's content
@@ -30295,7 +31057,7 @@ for UA in x86_64 arm64; do
         up_bad=" one of the two builds produced no artifact"
     fi
     if [ -z "$up_bad" ]; then
-        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; statics byte-identical in .data; $((up_tvs - (ui_n - up_dvs))) B alignment gap and the tail both zero)"
+        PASS=$((PASS + 1)); echo "  uefi_payload_completeness_$UA: PASS (image payload $ui_n = $((ui_n - up_dvs)) code + $up_dvs statics; UEFI code $up_code; statics byte-identical in .data; $((up_tvs - up_code)) B alignment gap and the tail both zero)"
     else
         echo "FAIL: uefi_payload_completeness_$UA:$up_bad"; FAIL=$((FAIL + 1))
     fi
@@ -32866,8 +33628,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5570 and arm64 through the one at
-# src/main.kr:5585 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5573 and arm64 through the one at
+# src/main.kr:5588 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -32905,7 +33667,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:9490) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:9620) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
@@ -35338,6 +36100,33 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f $SUITE_TMP/krc_shadow_$$.kr $SUITE_TMP/krc_shadow_$$
+# 3. call_ptr and call_ptr_f64 (no row had either): an unannotated definition
+#    of either name is refused, and with @builtin_override the user body wins
+#    (exit 42) on x86_64 and arm64 x IR and --legacy and on arm32. Guards the
+#    legacy call_ptr_f64 dispatch (#672), which must keep the override gate.
+TOTAL=$((TOTAL + 1)); BSC_WHY=""; BSC_D=$(mktemp -d "$SUITE_TMP/bsc.XXXXXX"); bsc_q=arm; BSC_ARM="$(qemu_bin $bsc_q || true)"
+for bsc_n in call_ptr call_ptr_f64; do
+    printf 'fn %s(u64 p, u64 a) -> u64 { return 0 }\nfn main() { exit(0) }\n' $bsc_n > "$BSC_D/s.kr"
+    if krc_raw --arch=x86_64 "$BSC_D/s.kr" -o "$BSC_D/s" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n: an unannotated definition compiled]"
+    elif ! grep -q "shadows a built-in" "$BSC_D/err"; then BSC_WHY="$BSC_WHY [$bsc_n: wrong error: $(head -1 "$BSC_D/err" | cut -c1-100)]"; fi
+    printf '@builtin_override\nfn %s(u64 p, u64 a) -> u64 {\n    u64 acc = 0\n    u64 i = 0\n    while i < 3 { acc = acc + 1 i = i + 1 }\n    return acc + 39\n}\nfn tgt(u64 a) -> u64 { return 1 }\nfn main() {\n    u64 r = %s(fn_addr("tgt"), 5)\n    if r == 42 { exit(42) }\n    exit(1)\n}\n' $bsc_n $bsc_n > "$BSC_D/o.kr"
+    for bsc_l in "x86_64:" "x86_64:--legacy" "arm64:" "arm64:--legacy" "arm32:" "arm32:--legacy"; do
+        bsc_a=${bsc_l%%:*}; bsc_f=${bsc_l#*:}
+        case $bsc_a in
+            arm32) [ -n "$BSC_ARM" ] || { BSC_NR="$BSC_NR arm32"; continue; }; bsc_r=$BSC_ARM ;;
+            *) arch_runner $bsc_a || { BSC_NR="$BSC_NR $bsc_a"; continue; }; bsc_r=$ARCH_RUNNER ;;
+        esac
+        rm -f "$BSC_D/o"
+        # shellcheck disable=SC2086
+        if ! krc_raw --arch=$bsc_a $bsc_f "$BSC_D/o.kr" -o "$BSC_D/o" > "$BSC_D/err" 2>&1; then BSC_WHY="$BSC_WHY [$bsc_n $bsc_a $bsc_f: build failed]"; continue; fi
+        chmod +x "$BSC_D/o"; timeout -k 5 "$RUN_TEST_TIMEOUT" $bsc_r "$BSC_D/o" > /dev/null 2>&1; bsc_rc=$?
+        [ "$bsc_rc" = 42 ] || BSC_WHY="$BSC_WHY [$bsc_n $bsc_a ${bsc_f:-IR}: exit $bsc_rc, the built-in won]"
+    done
+done
+if [ -z "$BSC_WHY" ] && [ -n "${BSC_NR:-}" ]; then skip_row builtin_shadow_call_ptr "no runner for:$BSC_NR"
+elif [ -z "$BSC_WHY" ]; then PASS=$((PASS + 1)); echo "  builtin_shadow_call_ptr: PASS (both names refused; @builtin_override wins on 6 legs each)"
+else FAIL=$((FAIL + 1)); echo "FAIL: builtin_shadow_call_ptr$BSC_WHY"; fi
+BSC_NR=""; rm -rf "$BSC_D"
 
 # 3. Same, legacy backend (separate dispatch chain in codegen.kr).
 TOTAL=$((TOTAL + 1))
@@ -35563,6 +36352,155 @@ else
     echo "FAIL: lkm_misc_device_abi ($(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/misc.ko" misc 2>&1 | tail -1))"
 fi
 
+# lkm_structure_more_sources: the other LKM sources the suite builds --
+# lkm_kmalloc_test (kmalloc/kfree), pci_driver_smoke (misc device + PCI) and
+# tests/fixtures/s1_lkm_naked_hook.kr (an @naked hook) -- pass the same
+# structural checks, including #692's struct module / st_name rules.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_S in examples/lkm_kmalloc_test.kr:misc examples/pci_driver_smoke.kr:misc+pci tests/fixtures/s1_lkm_naked_hook.kr:misc; do
+    LKM_F=${LKM_S%%:*}; LKM_K="$LKM_DIR/$(basename "$LKM_F" .kr).ko"
+    if ! ( cd "$DIR/../$(dirname "$LKM_F")" && $KRC --arch=x86_64 --emit=lkm "$(basename "$LKM_F")" -o "$LKM_K" ) > /dev/null 2>&1; then
+        LKM_WHY="$LKM_WHY [$LKM_F: does not build]"
+    elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_K" "${LKM_S##*:}" 2>&1); then
+        LKM_WHY="$LKM_WHY [$LKM_F: $(tail -1 <<< "$LKM_O")]"
+    fi
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_structure_more_sources: PASS (lkm_kmalloc_test, pci_driver_smoke, s1_lkm_naked_hook)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_structure_more_sources ($LKM_WHY)"; fi
+
+# lkm_strtab_page_cross_x86_64 (#692): emit_elf_lkm's .strtab buffer was
+# sized for init_module/cleanup_module/__this_module only, while a misc-device
+# module also writes _lkm_miscdev/_lkm_fops/_lkm_name_str (37 bytes), a PCI
+# module _lkm_pci_drv/_lkm_pci_name (27) and kernel alloc()/dealloc()
+# __kmalloc_noprof/kfree (23); the reservation's slack is 15 + n (n = fn +
+# extern names), so the overrun was 37m + 27p + 17k + 6f - 15 - n bytes.
+# alloc(R) is mmap(R + 8) rounded to a page, so the overrun is invisible while
+# it stays inside the buffer's last page. tests/helpers/lkm_gen.py pagecross L
+# K makes R = L + 149 (16 + the names' len+2 + 41): L = 3900, 3920 (K=1, 63
+# bytes over) and 3925 (K=0, 40 over) end R 39, 19 and 14 bytes before the
+# page end, so the overrun crosses it. Where it lands depends on the mmap
+# layout, and the row checks both: under the default top-down layout the
+# mapping above is the struct module buffer (.gnu.linkonce.this_module gets
+# name bytes: lkm_check's struct module rule); under the legacy bottom-up
+# layout (`setarch -L`, run when setarch works here) it is the name-offset
+# table (sym[1..].st_name become name bytes: lkm_check's st_name rule). Red
+# before the fix in both layouts, deterministic for a given layout. On macOS
+# and Windows hosts the allocator differs and the row is a green guard only.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+LKM_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && LKM_LAYOUTS="default legacy"
+for LKM_C in "3900 1" "3920 1" "3925 0"; do
+    python3 "$DIR/helpers/lkm_gen.py" pagecross $LKM_C > "$LKM_DIR/pc.kr"
+    for LKM_L in $LKM_LAYOUTS; do
+        LKM_PFX=""; [ $LKM_L = legacy ] && LKM_PFX="setarch $(uname -m) -L"
+        rm -f "$LKM_DIR/pc.ko"
+        if ! $LKM_PFX $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/pc.kr" -o "$LKM_DIR/pc.ko" > "$LKM_DIR/pc.err" 2>&1; then
+            LKM_WHY="$LKM_WHY [L=${LKM_C% *} $LKM_L: $(grep -m1 "error:" "$LKM_DIR/pc.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/pc.ko" misc+pci 2>&1); then
+            LKM_WHY="$LKM_WHY [L=${LKM_C% *} K=${LKM_C#* } $LKM_L: $(tail -1 <<< "$LKM_O" | cut -c1-140)]"
+        fi
+    done
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_page_cross_x86_64: PASS (3 misc+PCI modules whose .strtab ends near a page boundary, layouts: $LKM_LAYOUTS)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_page_cross_x86_64 ($LKM_WHY)"; fi
+
+# lkm_strtab_min_shapes_x86_64 (#692): the smallest module of every mode --
+# misc device, PCI driver, both -- with and without alloc()/dealloc(), 12
+# builds. Each fixed name needs a size term in lkm_strtab_bytes(), and
+# emit_elf_lkm stops with an internal error when its .strtab outgrows the
+# buffer. All ten names are reserved in every mode, so a single-mode module
+# always has the other modes' terms as slack (15 + n + the unused names); only
+# misc+PCI with alloc+dealloc (n=7, nothing unused) is tight enough to miss a
+# term: without the misc names it is 15 bytes over, without the PCI names 5,
+# without __kmalloc_noprof/kfree 1. The other 11 shapes make sure every mode
+# still builds and checks. Green on the unfixed compiler too (no check,
+# overrun inside the page): lkm_strtab_page_cross_x86_64 is the red row.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_MP in "1 0:misc" "0 1:pci" "1 1:misc+pci"; do
+    for LKM_AD in "0 0" "1 0" "0 1" "1 1"; do
+        python3 "$DIR/helpers/lkm_gen.py" min ${LKM_MP%%:*} $LKM_AD > "$LKM_DIR/ms.kr"
+        rm -f "$LKM_DIR/ms.ko"
+        if ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/ms.kr" -o "$LKM_DIR/ms.ko" > "$LKM_DIR/ms.err" 2>&1; then
+            LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(grep -m1 "error:" "$LKM_DIR/ms.err" | cut -c1-140)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/ms.ko" ${LKM_MP#*:} 2>&1); then
+            LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(tail -1 <<< "$LKM_O" | cut -c1-140)]"
+        fi
+    done
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_min_shapes_x86_64: PASS (12 minimal misc/PCI/both x alloc/dealloc modules build and check)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_min_shapes_x86_64 ($LKM_WHY)"; fi
+
+# lkm_modinfo_long_strings_x86_64 (#692): .modinfo was built in a fixed
+# 1024-byte buffer with no bound; a 4100-character @module_description ran
+# past it into the saved code+data (the mapping above) and the module's .text
+# came out with runs of 'd', exit 0. The buffer is now sized from its
+# key=value parts. Builds: description of 900 (the reference), 4100 and
+# 20000 characters, author and license of 4100. Each .text must equal the
+# reference's and the whole string must reach .modinfo. Red: 4100/20000
+# description .text differs.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_D in "900 description" "4100 description" "20000 description" "4100 author" "4100 license"; do
+    LKM_T="md${LKM_D% *}${LKM_D#* }"
+    python3 "$DIR/helpers/lkm_gen.py" desc $LKM_D > "$LKM_DIR/$LKM_T.kr"
+    $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/$LKM_T.kr" -o "$LKM_DIR/$LKM_T.ko" > "$LKM_DIR/md.err" 2>&1 \
+        || LKM_WHY="$LKM_WHY [$LKM_D: $(grep -m1 "error:" "$LKM_DIR/md.err" | cut -c1-120)]"
+done
+if [ -z "$LKM_WHY" ]; then
+    LKM_WHY=$(python3 - "$LKM_DIR" <<'LKMMDPY' 2>&1
+import struct, sys
+def secs(p):
+    f = open(p, 'rb').read()
+    shoff, = struct.unpack_from('<Q', f, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', f, 0x3a)
+    sh = [struct.unpack_from('<IIQQQQIIQQ', f, shoff + i * shentsize) for i in range(shnum)]
+    so = sh[shstrndx][4]
+    return {f[so + s[0]:f.index(b'\0', so + s[0])].decode(): f[s[4]:s[4] + s[5]] for s in sh}
+base = secs(sys.argv[1] + '/md900description.ko')['.text']
+bad = []
+for d, k in ((900, 'description'), (4100, 'description'), (20000, 'description'), (4100, 'author'), (4100, 'license')):
+    s = secs('%s/md%d%s.ko' % (sys.argv[1], d, k))
+    if s['.text'] != base:
+        bad.append('%s %d: .text differs from the 900-character build (%d runs of dddddddd)' % (k, d, s['.text'].count(b'dddddddd')))
+    if b'\0' + k.encode() + b'=' + b'd' * d + b'\0' not in b'\0' + s['.modinfo']:
+        bad.append('%s %d: .modinfo lacks the whole %s=' % (k, d, k))
+print(' '.join(bad))
+LKMMDPY
+)
+    for LKM_D in 900description 4100description 20000description 4100author 4100license; do
+        LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/md$LKM_D.ko" basic 2>&1) || LKM_WHY="$LKM_WHY [$LKM_D: $(tail -1 <<< "$LKM_O")]"
+    done
+fi
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_modinfo_long_strings_x86_64: PASS (description 900/4100/20000, author 4100, license 4100: same .text, whole strings in .modinfo)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_modinfo_long_strings_x86_64 ($LKM_WHY)"; fi
+
+# lkm_module_name_too_long_refused (#698): struct module.name is char[56]
+# (MODULE_NAME_LEN), so a longer @module_name was cut to 55 bytes in
+# .gnu.linkonce.this_module but written whole to .modinfo name=. Refused now,
+# located at the string; 55 bytes still builds. Red: 56 built, exit 0.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_N in 55 56; do
+    { printf '@module_license("GPL")\n@module_name("%s")\n' "$(printf 'n%.0s' $(seq $LKM_N))"
+      printf '@module_init\nfn i() -> int32 { return 0 }\n@module_exit\nfn e() { return }\n'; } > "$LKM_DIR/nm$LKM_N.kr"
+    rm -f "$LKM_DIR/nm$LKM_N.ko"
+    $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/nm$LKM_N.kr" -o "$LKM_DIR/nm$LKM_N.ko" > "$LKM_DIR/nm.err" 2>&1; LKM_RC=$?
+    if [ $LKM_N = 55 ]; then
+        if [ $LKM_RC != 0 ]; then LKM_WHY="$LKM_WHY [55 bytes: exit $LKM_RC: $(grep -m1 "error:" "$LKM_DIR/nm.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/nm55.ko" basic 2>&1); then LKM_WHY="$LKM_WHY [55 bytes: $(tail -1 <<< "$LKM_O")]"; fi
+    else
+        LKM_WANT="$LKM_DIR/nm56.kr:2:14: error: @module_name is longer than 55 bytes: the kernel's struct module keeps a module name in 56 bytes with its NUL (MODULE_NAME_LEN)"
+        if [ $LKM_RC != 1 ] || [ -e "$LKM_DIR/nm56.ko" ] || ! grep -qxF "$LKM_WANT" "$LKM_DIR/nm.err"; then
+            LKM_WHY="$LKM_WHY [56 bytes: exit $LKM_RC, want 1, no output and '$LKM_WANT'; got: $(head -1 "$LKM_DIR/nm.err" | cut -c1-160)]"
+        fi
+    fi
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_module_name_too_long_refused: PASS (55-byte @module_name builds; 56 refused at 2:14, no output)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_module_name_too_long_refused ($LKM_WHY)"; fi
+
 # The checker must REJECT a plain relocatable object, else it proves nothing.
 TOTAL=$((TOTAL + 1))
 $KRC --arch=x86_64 --emit=obj "$DIR/../examples/hello.kr" -o "$LKM_DIR/plain.o" >/dev/null 2>&1
@@ -35573,6 +36511,131 @@ else
     PASS=$((PASS + 1))
     echo "  lkm_checker_discriminates: PASS (plain .o correctly rejected)"
 fi
+
+# --- #649: relocatable outputs list only the externs they call ---
+# Every DECLARED extern used to be written as a GLOBAL UND symbol in every
+# relocatable writer (ELF obj x86_64/arm64/Android, --emit=lkm, Mach-O, COFF,
+# i686, arm32, riscv32), called or not. ld and lld ignore such a symbol; the
+# kernel module loader does not -- it resolves every undefined symbol of a .ko,
+# so an unused extern fails insmod with "Unknown symbol" -- and ld64 is not
+# expected to either. Fixtures and goldens: tests/fixtures/ext_unref/ (legs.txt
+# lists every leg; scripts/gen-ext-unref-goldens.sh KRC writes NAME.relocs, the
+# relocation list of the base compiler's object). tests/helpers/reloc_tuples.py
+# resolves each relocation through its symbol INDEX to (name, section, value,
+# binding): a writer that drops an unused UND but keeps the old index points the
+# relocation at another symbol, and for statics (`$krs`, ELF section symbols) the
+# name alone does not show it. Each relocation list is compared with the golden
+# AND with the current compiler's build of the same program without the unused
+# externs: a difference from the second is the bug; a difference only from the
+# golden says the golden is stale.
+EU_D=$(mktemp -d "$SUITE_TMP/krc_extunref_XXXXXX"); EU_F="$DIR/fixtures/ext_unref"
+EU_RT() { python3 -B -I "$DIR/helpers/reloc_tuples.py" "$@"; }
+eu_src() { case "$1" in examples/*) echo "$DIR/../$1" ;; *) echo "$EU_F/$1" ;; esac; }
+eu_build() {   # OUT SRC FLAGS...: krc_raw FLAGS SRC -o OUT, its first error line in EU_ERR
+    local out="$1" src="$2"; shift 2
+    rm -f "$out"
+    if krc_raw "$@" "$src" -o "$out" > "$EU_D/err" 2>&1 && [ -s "$out" ]; then return 0; fi
+    EU_ERR=$(grep -m1 -i error "$EU_D/err" | cut -c1-100); [ -n "$EU_ERR" ] || EU_ERR=$(head -1 "$EU_D/err" | cut -c1-100)
+    return 1
+}
+eu_strip() {   # SRC OUT: SRC without its `extern fn kr_unused...` lines
+    grep -v '^extern fn kr_unused' "$1" > "$2"
+}
+eu_cmp() {   # LEG OBJ REFOBJ: OBJ's relocation list against REFOBJ's (the bug) and the golden (stale); sets EU_WHY
+    local leg="$1" obj="$2" ref="$3"
+    EU_RT relocs "$obj" > "$EU_D/$leg.r" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples: $(head -1 "$EU_D/$leg.r")]"; return; }
+    EU_RT relocs "$ref" > "$EU_D/$leg.rr" 2>&1 || { EU_WHY="$EU_WHY [$leg: reloc_tuples (reference): $(head -1 "$EU_D/$leg.rr")]"; return; }
+    if ! cmp -s "$EU_D/$leg.r" "$EU_D/$leg.rr"; then
+        EU_WHY="$EU_WHY [$leg: relocations differ from the same program without the unused externs: $(diff "$EU_D/$leg.rr" "$EU_D/$leg.r" | grep -m1 '^[<>]' | cut -c1-110)]"
+    elif ! cmp -s "$EU_D/$leg.r" "$EU_F/$leg.relocs"; then
+        EU_WHY="$EU_WHY [$leg: golden stale (today's output agrees with itself but not with $leg.relocs): rerun scripts/gen-ext-unref-goldens.sh <base krc>]"
+    fi
+}
+eu_leg() { awk -v n="$1" '$1 == n { $1 = ""; print substr($0, 2) }' "$EU_F/legs.txt"; }
+
+# ext_unref_symbols: every relocatable writer, on ext_unref.kr (externs
+# kr_unused0, kr_used_a, kr_unused1, kr_used_b, kr_unused2; main calls the two
+# used ones) and ext_unref_lkm.kr. The undefined symbols are exactly the two
+# called (Mach-O spells them with `_`); exactly two relocations name an extern,
+# one each, at the offsets in the golden.
+TOTAL=$((TOTAL + 1)); EU_WHY=""; EU_N=0
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row ext_unref_symbols "needs llvm-readobj"
+else
+    for leg in elf_x64 elf_a64 android_x64 android_a64 lkm_x64 macho_x64 macho_a64 coff_x64 coff_a64 i686 arm32 rv32 rv32_free; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        pre=""; case "$leg" in macho_*) pre="_" ;; esac
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "${pre}kr_used_a ${pre}kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want ${pre}kr_used_a ${pre}kr_used_b]"
+        n=$(EU_RT relocs "$EU_D/$leg.o" | grep -cE " ${pre}kr_(used|unused)")
+        [ "$n" = 2 ] || EU_WHY="$EU_WHY [$leg: $n relocations name an extern, want 2]"
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        EU_N=$((EU_N + 1))
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  ext_unref_symbols: PASS ($EU_N writers/targets: only the two called externs are undefined, each named by exactly its own call's relocation)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: ext_unref_symbols ($EU_WHY )"; fi
+fi
+
+# coff_unref_symbol_shift: in a COFF object the symbols after the extern block
+# -- the section symbols with their aux records, the statics (`$krs`, so only
+# the tuple tells them apart), the .bss symbol (#401) and the .pdata/.xdata
+# targets -- must follow the shorter block. ext_unref_coff.kr, x86_64 and
+# arm64: every relocation's tuple as in the golden and in the copy without the
+# unused externs, only the two called externs undefined, section symbols for
+# exactly .text/.pdata/.xdata/.bss (.data has none), each with exactly one aux
+# record that describes its section -- a check shown to reject a copy whose
+# .text symbol lost its aux record.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row coff_unref_symbol_shift "needs llvm-readobj"
+else
+    for leg in coffstat_x64 coffstat_a64; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/$leg.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        eu_strip "$(eu_src "$fix")" "$EU_D/${leg}_s.kr"
+        if ! eu_build "$EU_D/${leg}_s.o" "$EU_D/${leg}_s.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the stripped copy is refused: $EU_ERR]"; continue; fi
+        got=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$got" = "kr_used_a kr_used_b " ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${got% }', want kr_used_a kr_used_b]"
+        aux=$(EU_RT coffaux "$EU_D/$leg.o" 2>&1) || EU_WHY="$EU_WHY [$leg: $(printf '%s' "$aux" | head -1)]"
+        ss=$(EU_RT coffsecsyms "$EU_D/$leg.o" | tr '\n' ' ')
+        [ "$ss" = ".bss .pdata .text .xdata " ] || EU_WHY="$EU_WHY [$leg: section symbols for '${ss% }', want .bss .pdata .text .xdata]"
+        # The aux check's own mutant: the same object with .text's aux record removed must fail it.
+        if EU_RT coffdropaux "$EU_D/$leg.o" "$EU_D/${leg}_na.o" > "$EU_D/na" 2>&1; then
+            EU_RT coffaux "$EU_D/${leg}_na.o" > /dev/null 2>&1 \
+                && EU_WHY="$EU_WHY [$leg: the aux check passed a copy whose .text section symbol lost its aux record]"
+        else EU_WHY="$EU_WHY [$leg: coffdropaux: $(head -1 "$EU_D/na")]"; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  coff_unref_symbol_shift: PASS (x86_64 + arm64: statics, .bss, .pdata/.xdata and section aux records follow the shorter extern block)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: coff_unref_symbol_shift ($EU_WHY )"; fi
+fi
+
+# lkm_generated_relocs: --emit=lkm writes relocations the program never spells
+# -- misc_register/misc_deregister (misc-device mode), __pci_register_driver /
+# pci_unregister_driver (PCI-driver mode), __kmalloc_noprof/kfree for
+# alloc()/dealloc() -- and they must survive the change. Each example is built
+# as it is and with `extern fn kr_unused_lkm() -> u64` prepended: the second's
+# relocations must equal the first's (the bug) and the golden (stale), and its
+# undefined symbols must be exactly the names its relocations target (the
+# loader would fail on any other). lkm_misc_device_abi above stays as it is.
+TOTAL=$((TOTAL + 1)); EU_WHY=""
+if [ -n "$(peu_missing llvm-readobj)" ]; then skip_row lkm_generated_relocs "needs llvm-readobj"
+else
+    for leg in lkm_misc lkm_pci lkm_kmalloc; do
+        set -- $(eu_leg $leg); fix="$1"; shift
+        if ! eu_build "$EU_D/${leg}_s.o" "$(eu_src "$fix")" "$@"; then EU_WHY="$EU_WHY [$leg: refused: $EU_ERR]"; continue; fi
+        { echo 'extern fn kr_unused_lkm() -> u64'; cat "$(eu_src "$fix")"; } > "$EU_D/$leg.kr"
+        if ! eu_build "$EU_D/$leg.o" "$EU_D/$leg.kr" "$@"; then EU_WHY="$EU_WHY [$leg: the copy with an unused extern is refused: $EU_ERR]"; continue; fi
+        eu_cmp "$leg" "$EU_D/$leg.o" "$EU_D/${leg}_s.o"
+        und=$(EU_RT und "$EU_D/$leg.o" | tr '\n' ' ')
+        tgt=$(EU_RT relocs "$EU_D/$leg.o" | awk '{ split($4, t, "|"); if (t[2] ~ /^Undefined/) print t[1] }' | LC_ALL=C sort -u | tr '\n' ' ')
+        [ "$und" = "$tgt" ] || EU_WHY="$EU_WHY [$leg: undefined symbols '${und% }', but the relocations target '${tgt% }']"
+    done
+    if [ -z "$EU_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_generated_relocs: PASS (misc, PCI and kmalloc modules: generated relocations unchanged by an unused extern; undefined symbols = relocation targets)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: lkm_generated_relocs ($EU_WHY )"; fi
+fi
+rm -rf "$EU_D"
 
 # Real-world LKM drivers. These are work-in-progress PCI substrate modules for
 # MLRift (BAR mmap, IOMMU map at a caller-chosen IOVA, MSI-X/eventfd, PCI
@@ -37370,6 +38433,160 @@ else
     echo "FAIL: call_ptr_f64_oracle_can_fail (control should compile)"; FAIL=$((FAIL + 1))
 fi
 rm -f "$CPF_SRC" "$CPFN_SRC" "$CPF_BIN"
+
+# --- call_ptr_f64 on every backend; call_ptr's result kind under --legacy ----
+#
+# call_ptr_f64_32bit: on arm32, x86 and riscv32 an f64 is 64 bits wide and
+# comes back in the r0:r1 / edx:eax / a0:a1 pair, exactly as from a direct
+# call (ret2). The call_ptr_f64 lowering read only the low register and took
+# the high half from a vreg nothing wrote, so every result was garbage (0.0
+# for half(9.0)). --legacy is the same compile on these three (IR-only
+# backends), checked by cmp. call_ptr_f64_legacy (#672): the builtin was
+# "undefined function" under --legacy on x86_64 and arm64; legacy keeps a
+# float result in xmm0/d0 and flags it, so the bare call is used in `*`, `>`
+# and as an argument, not only through an f64 variable; win-arm64 --legacy
+# builds. The Windows x86_64 IR and --legacy legs of this row and the next are
+# rows of their own (*_windows_wine), run under Wine or natively.
+# call_ptr_legacy_float_arg_int_result (#673): legacy left the float flag of
+# call_ptr's LAST argument standing, so an integer result read as a float
+# (`call_ptr(fl, 9.5) + 1` was 4194761 on x86_64 and 1 on arm64).
+# call_ptr_f64_xtensa_refused (#674): xtensa has no f64, and call_ptr_f64
+# compiled there silently. Every program's exit code is a bitmask of the
+# checks that failed; 0 is a pass (bit 8: the bare result as an argument of a
+# direct call and of call_ptr_f64, and returned from an f64 function). The integer parameters are u32: through
+# call_ptr a small literal takes one argument slot on a 32-bit target, so a
+# u64 parameter would read the next argument's slot (#671, open).
+CPW_D=$(mktemp -d "$SUITE_TMP/cpw.XXXXXX")
+cat > "$CPW_D/f64.kr" <<'KREOF'
+fn c0() -> f64 { return 7.5 }
+fn half(f64 x) -> f64 { return x * 0.5 }
+fn mixf(u32 n, f64 a) -> f64 { return int_to_f64(n) + a }
+fn many(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h, u32 i, f64 x) -> f64 {
+    return int_to_f64(a + b + c + d + e + f + g + h + i) + x
+}
+fn twice(f64 x) -> f64 { return x + x }
+fn via(u64 p) -> f64 { return call_ptr_f64(p, 9.0) }
+fn main() {
+    u64 bad = 0
+    u64 ph = fn_addr("half")
+    f64 v = call_ptr_f64(ph, 9.0)
+    if v != half(9.0) { bad = bad | 1 }
+    if call_ptr_f64(ph, 9.0) * 2.0 != 9.0 { bad = bad | 2 }
+    u64 gt = 0
+    if call_ptr_f64(ph, 9.0) > 4.25 { gt = 1 }
+    if gt == 0 { bad = bad | 4 }
+    if twice(call_ptr_f64(ph, 9.0)) != 9.0 { bad = bad | 8 }
+    if call_ptr_f64(ph, call_ptr_f64(ph, 18.0)) != 4.5 { bad = bad | 8 }
+    if via(ph) != 4.5 { bad = bad | 8 }
+    if call_ptr_f64(fn_addr("mixf"), 10, 1.5) != 11.5 { bad = bad | 16 }
+    if call_ptr_f64(fn_addr("c0")) != c0() { bad = bad | 32 }
+    if call_ptr_f64(fn_addr("many"), 1, 2, 3, 4, 5, 6, 7, 8, 9, 0.5) != 45.5 { bad = bad | 64 }
+    f64 acc = 0.0
+    u64 i = 0
+    while i < 20 {
+        acc = acc + call_ptr_f64(ph, 3.0)
+        i = i + 1
+    }
+    if acc != 30.0 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+cat > "$CPW_D/k673.kr" <<'KREOF'
+fn fl(f64 x) -> u64 { return f64_to_int(x) }
+fn two(u64 a, f64 x) -> u64 { return a + f64_to_int(x) }
+fn idu(u64 x) -> u64 { return x }
+fn main() {
+    u64 bad = 0
+    u64 pf = fn_addr("fl")
+    u64 pt = fn_addr("two")
+    if call_ptr(pf, 9.5) + 1 != 10 { bad = bad | 1 }
+    if call_ptr(pt, 3, 2.5) * 2 != 10 { bad = bad | 2 }
+    if call_ptr(pt, 3, 2.5) / 5 != 1 { bad = bad | 4 }
+    if call_ptr(pf, 9.5) < 8 { bad = bad | 8 }
+    if idu(call_ptr(pf, 9.5)) != 9 { bad = bad | 16 }
+    u64 b = call_ptr(pt, 3, 2.5) * 2
+    if b != 10 { bad = bad | 32 }
+    u64 c = call_ptr(pt, 3, 2.5) / 5
+    if c != 1 { bad = bad | 64 }
+    u64 d = call_ptr(pf, 9.5) + 1
+    if d != 10 { bad = bad | 128 }
+    exit(bad)
+}
+KREOF
+printf 'fn main() {\n    u32 p = 0\n    u32 r = call_ptr_f64(p)\n    store32(0x3FFB0000, r)\n}\n' > "$CPW_D/xt.kr"
+cpw_q=arm; CPW_ARM="$(qemu_bin $cpw_q || true)"; cpw_q=i386; CPW_I386="$(qemu_bin $cpw_q || true)"   # a variable argument: not a tool the README gate waits for (rc_tools)
+# cpw_leg NAME ARCH RUNNER SRC FLAGS...: build, run, append " [NAME: why]" to CPW_WHY unless it exits 0.
+cpw_leg() {
+    local n=$1 a=$2 r=$3 s=$4 rc t0; shift 4
+    rm -f "$CPW_D/b"
+    if ! krc_raw --arch=$a "$@" "$CPW_D/$s.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1 || [ ! -s "$CPW_D/b" ]; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    chmod +x "$CPW_D/b"; t0=$SECONDS; timeout -k 5 "$RUN_TEST_TIMEOUT" $r "$CPW_D/b" > /dev/null 2>&1; rc=$?
+    if rb_timed_out "$rc" "$t0"; then CPW_WHY="$CPW_WHY [$n: TIMEOUT]"
+    elif [ "$rc" != 0 ]; then CPW_WHY="$CPW_WHY [$n: bitmask $rc]"; fi
+}
+cpw_row() {   # ROW TEXT: PASS or FAIL on CPW_WHY
+    if [ -z "$CPW_WHY" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($2)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$CPW_WHY"; fi
+}
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+if [ -z "$CPW_ARM" ] || [ -z "$ARCH_QEMU_RV32" ] || { [ -z "$CPW_I386" ] && [ "$(uname -m)" != x86_64 ]; }; then
+    skip_row call_ptr_f64_32bit "needs qemu-arm, qemu-riscv32 and qemu-i386 (or an x86_64 host)"
+else
+    for cpw_a in arm32 x86 riscv32; do
+        case $cpw_a in arm32) cpw_r=$CPW_ARM ;; x86) cpw_r=$CPW_I386 ;; riscv32) cpw_r="$ARCH_QEMU_RV32 -R 0x20000000" ;; esac
+        cpw_leg "$cpw_a IR" $cpw_a "$cpw_r" f64; cp "$CPW_D/b" "$CPW_D/b.ir" 2> /dev/null
+        cpw_leg "$cpw_a --legacy" $cpw_a "$cpw_r" f64 --legacy
+        cmp -s "$CPW_D/b" "$CPW_D/b.ir" || CPW_WHY="$CPW_WHY [$cpw_a: --legacy is not the IR compile]"
+    done
+    cpw_row call_ptr_f64_32bit "arm32, x86, riscv32 x IR and --legacy: bare result in * > and as an argument, mixed and 10 args, a loop"
+fi
+CPW_W=$(wine_path)
+[ -z "$CPW_W" ] || [ -n "$WINE_BOX_WHY" ] || wine_prefix_new CPW > /dev/null   # the group's Wine prefix (#535), outside any row timeout
+# cpw_pe NAME SRC FLAGS...: the x86_64 PE under Wine (or the native harness KR_WINE names)
+cpw_pe() {
+    local n=$1 s=$2 rc; shift 2
+    rm -f "$CPW_D/b.exe"
+    if ! krc_raw --arch=x86_64 --target=windows "$@" "$CPW_D/$s.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1; then
+        CPW_WHY="$CPW_WHY [$n: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"; return
+    fi
+    WINEPREFIX="$(wine_prefix_cur CPW)" WINEDEBUG=-all timeout 60 "$CPW_W" "$CPW_D/b.exe" > /dev/null 2>&1; rc=$?
+    [ "$rc" = 0 ] || CPW_WHY="$CPW_WHY [$n: bitmask $rc]"
+}
+# SRC:LINUX_ROW:WINDOWS_ROW -- the Windows legs are their own row, so the
+# native Windows run (tests/windows/native_corpus.lst) carries them.
+for cpw_s in f64:call_ptr_f64_legacy:call_ptr_f64_legacy_windows_wine k673:call_ptr_legacy_float_arg_int_result:call_ptr_legacy_float_arg_int_result_windows_wine; do
+    cpw_src=${cpw_s%%:*}; cpw_n=${cpw_s#*:}; cpw_wn=${cpw_n#*:}; cpw_n=${cpw_n%%:*}
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if ! arch_runner x86_64 || ! arch_runner arm64; then skip_row "$cpw_n" "$ARCH_NORUN"
+    else
+        for cpw_a in x86_64 arm64; do
+            arch_runner $cpw_a
+            cpw_leg "$cpw_a IR" $cpw_a "$ARCH_RUNNER" $cpw_src
+            cpw_leg "$cpw_a --legacy" $cpw_a "$ARCH_RUNNER" $cpw_src --legacy
+        done
+        krc_raw --arch=arm64 --target=windows --legacy "$CPW_D/$cpw_src.kr" -o "$CPW_D/b.exe" > "$CPW_D/err" 2>&1 || CPW_WHY="$CPW_WHY [win-arm64 --legacy: build failed: $(grep -m1 error "$CPW_D/err" | cut -c1-100)]"
+        cpw_row "$cpw_n" "x86_64 and arm64 x IR and --legacy; win-arm64 --legacy builds"
+    fi
+    TOTAL=$((TOTAL + 1)); CPW_WHY=""
+    if [ -z "$CPW_W" ]; then wine_na "$cpw_wn"; continue; fi
+    if [ -n "$WINE_BOX_WHY" ]; then wine_box_skip "$cpw_wn"; continue; fi
+    cpw_pe "windows x86_64 IR" $cpw_src
+    cpw_pe "windows x86_64 --legacy" $cpw_src --legacy
+    cpw_row "$cpw_wn" "Windows x86_64 IR and --legacy"
+done
+wine_prefix_done CPW
+TOTAL=$((TOTAL + 1)); CPW_WHY=""
+for cpw_f in --freestanding "--freestanding --target=esp32" "--freestanding --legacy"; do
+    rm -f "$CPW_D/b"
+    # shellcheck disable=SC2086
+    if krc_raw --arch=xtensa $cpw_f "$CPW_D/xt.kr" -o "$CPW_D/b" > "$CPW_D/err" 2>&1; then CPW_WHY="$CPW_WHY [$cpw_f: compiled]"
+    elif ! grep -q "xt.kr:3:.*call_ptr_f64.*xtensa" "$CPW_D/err"; then CPW_WHY="$CPW_WHY [$cpw_f: wrong refusal: $(head -1 "$CPW_D/err" | cut -c1-120)]"
+    elif [ -e "$CPW_D/b" ]; then CPW_WHY="$CPW_WHY [$cpw_f: refused but left an output file]"; fi
+done
+cpw_row call_ptr_f64_xtensa_refused "--freestanding, --target=esp32 and --freestanding --legacy refuse it at xt.kr:3"
+rm -rf "$CPW_D"
 
 echo ""
 echo "--- float literal return kinds ---"
@@ -40717,6 +41934,54 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: asm_strict_catches_foreign_asm_both_ways ($strict_note)"
 fi
 rm -rf "$A64A_D"
+
+# asm_strict_guard (#639): --asm-strict checks an asm string only in the slices that keep it. A string inside
+# the arm of a literal get_arch_id() / get_target_os() test (`==` / `!=`, else arms, else-if chains, nested
+# tests: const_os_cond's rule, the one the IR backend prunes by) is checked in the first wanted slice, in fat
+# order, where that arm is live, and the slice note names that slice; a string dead in every wanted slice is
+# not checked. Not guards, so still checked everywhere: a value through a variable, a test of a
+# @builtin_override'd get_arch_id, unguarded asm. Fixtures in tests/fixtures/asm_strict_guard/. IR only
+# (--legacy / --emit=obj legs: S2e part B). Built with krc_raw: $KRC carries --arch=x86_64, which turns the
+# default fat build into a single x86_64 one and is refused beside --targets=.
+TOTAL=$((TOTAL + 1))
+ASG_D="$SUITE_TMP/krc_asg_$$"; mkdir -p "$ASG_D"; ASG_F="$DIR/fixtures/asm_strict_guard"; ASG_WHY=""
+asg_builds() {   # FIXTURE ARGS...: --asm-strict ARGS FIXTURE must build
+    local f="$1"; shift
+    rm -f "$ASG_D/o"
+    krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1 \
+        || ASG_WHY="$ASG_WHY [$f $*: refused: $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+}
+asg_refused() {   # FIXTURE TEXT SLICE ARGS...: refused, the error naming TEXT and (SLICE non-empty) the slice note SLICE
+    local f="$1" text="$2" sl="$3"; shift 3
+    rm -f "$ASG_D/o"
+    if krc_raw --asm-strict "$@" "$ASG_F/$f.kr" -o "$ASG_D/o" > "$ASG_D/err" 2>&1; then
+        ASG_WHY="$ASG_WHY [$f $*: built; want '$text' refused]"; return
+    fi
+    grep -qF "$text" "$ASG_D/err" || ASG_WHY="$ASG_WHY [$f $*: no '$text': $(grep -m1 error "$ASG_D/err" | cut -c1-120)]"
+    if [ -n "$sl" ]; then
+        grep -qF "note: the error above is in the $sl slice" "$ASG_D/err" \
+            || ASG_WHY="$ASG_WHY [$f $*: not labelled $sl: $(grep -m1 '^note' "$ASG_D/err" | cut -c1-80)]"
+    fi
+}
+asg_builds thr                                                                   # std's per-arch arms, every slice
+asg_builds d
+asg_refused id3 "unrecognized asm instruction 'bogus_op rax'" win-x64 --targets=linux-x64,win-x64
+asg_builds id3 --targets=linux-x64
+asg_refused os2 "unrecognized asm instruction 'push rbp'" win-arm64 --targets=linux-arm64,win-arm64
+asg_builds os2 --targets=linux-arm64,mac-arm64
+asg_refused var "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_refused unguarded "unrecognized asm instruction 'push rbp'" "" --arch=arm64
+asg_builds else
+asg_builds nested
+asg_builds nested --targets=win-x64
+asg_refused nested_bad "unrecognized asm instruction 'bogus_op x0'" win-arm64
+asg_builds ne --targets=linux-x64,linux-arm64
+asg_refused ne "unrecognized asm instruction 'push rbp'" android-arm64 --targets=linux-arm64,android-arm64
+asg_refused override "unrecognized asm instruction 'mrs x0, tpidr_el0'" "" --arch=x86_64
+asg_builds override_none --arch=x86_64
+if [ -z "$ASG_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_strict_guard: PASS (16 legs: guarded strings checked only where live, labelled by that slice; non-guards checked everywhere)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_strict_guard ($ASG_WHY )"; fi
+rm -rf "$ASG_D"
 
 # --- arm64 inline-asm I/O constraints ----------------------------------------
 #
@@ -44550,6 +45815,31 @@ else
     if [ "$PEU_RC" = 0 ]; then pe_row_ok ir_x86_win_no_rbp_colour "$(tail -1 <<< "$PEU_OUT")"
     else pe_row_bad ir_x86_win_no_rbp_colour "$(head -2 <<< "$PEU_OUT" | tr '\n' '|')$(tail -1 <<< "$PEU_OUT")"; fi
 fi
+# ir_x86_win_rbp_scan_stops_at_code_end: the scanner above ends the last
+# function at the listing's `; uw-code-end` marker. In
+# tests/fixtures/win_rbp_code_end.kr the last function (fib) is SP-fixed and
+# main's string "]]]]]]]]" (0x5d = `pop rbp`) follows the code in the
+# --emit=asm listing; read as code, it is "fib+0x57: writes rbp (pop rbp) in
+# an SP-fixed function that did not push it" (red before 427b3aa7). Control:
+# the same listing without the marker line must still be refused, so the
+# marker is what makes the difference.
+PEU_MISS=$(peu_missing python3); [ -n "$X86_OBJDUMP" ] || PEU_MISS="${PEU_MISS:+$PEU_MISS and }an x86-64 objdump (objdump with i386:x86-64, or x86_64-linux-gnu-objdump)"
+if [ -n "$PEU_MISS" ]; then
+    pe_row_skip ir_x86_win_rbp_scan_stops_at_code_end "needs $PEU_MISS"
+elif ! $T10_KRC --arch=x86_64 --target=windows --emit=asm "$DIR/fixtures/win_rbp_code_end.kr" -o "$T10_D/peu_ce.asm" > "$T10_D/peu_ce.log" 2>&1; then
+    pe_row_bad ir_x86_win_rbp_scan_stops_at_code_end "listing build: $(grep -m1 "error:" "$T10_D/peu_ce.log" | cut -c1-120)"
+else
+    PEU_WHY=""
+    grep -q '^; uw-code-end ' "$T10_D/peu_ce.asm" || PEU_WHY="the listing has no uw-code-end line"
+    PEU_O=$(PEU_X86_OBJDUMP="$X86_OBJDUMP" python3 "$DIR/helpers/x86_win_rbp_scan.py" "$T10_D/peu_ce.asm" --want-sp-fixed=fib 2>&1) \
+        || PEU_WHY="$PEU_WHY scan: $(head -2 <<< "$PEU_O" | tr '\n' '|')"
+    grep -v '^; uw-code-end ' "$T10_D/peu_ce.asm" > "$T10_D/peu_ce_nm.asm"
+    PEU_O2=$(PEU_X86_OBJDUMP="$X86_OBJDUMP" python3 "$DIR/helpers/x86_win_rbp_scan.py" "$T10_D/peu_ce_nm.asm" --want-sp-fixed=fib 2>&1) \
+        && PEU_WHY="$PEU_WHY control: the listing without its marker passed too (the string bytes are no longer read as code: the fixture lost its point)"
+    if [ -z "$PEU_WHY" ]; then pe_row_ok ir_x86_win_rbp_scan_stops_at_code_end "$(tail -1 <<< "$PEU_O"); without the marker: $(head -1 <<< "$PEU_O2" | cut -c1-80)"
+    else pe_row_bad ir_x86_win_rbp_scan_stops_at_code_end "$PEU_WHY"; fi
+    rm -f "$T10_D/peu_ce.asm" "$T10_D/peu_ce_nm.asm"
+fi
 # Option C, x86_64 IR (#143 A19c; ruling Q12, spec 2.5.2): in
 # tests/fixtures/win_rbp_colour.kr `hp` and `outer` keep six values live
 # across a call, so as SP-fixed functions they allocate rbp: `push rbp`
@@ -47985,6 +49275,69 @@ if pl_mut threads_win_self_no_tlsset_mutant_red_wine notls std/thread.kr '    if
     if [ "$PL_RC" = 4 ]; then t10_ok threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: status 4 (a worker's thr_self is not its handle)"
     else t10_bad threads_win_self_no_tlsset_mutant_red_wine "the entry without TlsSetValue: $(pl_why), want status 4"; fi
 fi
+# #615 rows: thr_self reads the TLS slot from the TEB (_kr_thr_win_tls_get), not through TlsGetValue, which sets the
+# last error to 0. lasterr: CloseHandle(0) fails with ERROR_INVALID_HANDLE (6; probed on Wine, and checked natively),
+# thr_self, GetLastError still 6. Its mutant puts the TlsGetValue call back (status 5). expansion: 64 TLS indices
+# taken first, so KR's index is >= 64 and thr_self reads TlsExpansionSlots (TEB +0x1780); the program exits 6 when
+# the index is < 64, so the row cannot pass on the TlsSlots path. Its mutants are the likely mistakes: no split at
+# 64 (TlsSlots read for every index), no `- 64`, and the expansion path answering the main TCB.
+pl_run threads_win_self_lasterr_wine w32_self_lasterr 42 'lasterr=6' 20 \
+    "CloseHandle(0) set the last error to 6; thr_self left it at 6"
+if pl_mut threads_win_self_lasterr_tlsget_mutant_red_wine tlsget std/thread.kr 'r = _kr_thr_win_tls_get(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' 'r = _kr_w32_TlsGetValue(_kr_thr_win_idx_dec(_kr_thr_win_idx()))' w32_self_lasterr 20; then
+    if [ "$PL_RC" = 5 ]; then t10_ok threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: status 5 (the last error became 0), which threads_win_self_lasterr_wine rejects"
+    else t10_bad threads_win_self_lasterr_tlsget_mutant_red_wine "thr_self through TlsGetValue: $(pl_why), want status 5"; fi
+fi
+# Status 42 is reached only after `expansion=ok`; the line required here is the index, so a run whose index is
+# below 64 (exit 6) or missing fails twice over.
+pl_run threads_win_self_expansion_wine w32_self_expansion 42 'idx=(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})' 20 \
+    "64 TLS indices taken first: KR's index >= 64; thr_self = the main TCB in main and each worker's handle"
+# pl_exp_mut ROW NAME OLD NEW TEXT: an expansion mutant; any status but 42 is the red it must give.
+pl_exp_mut() {
+    if pl_mut "$1" "$2" std/thread.kr "$3" "$4" w32_self_expansion 20; then
+        if [ "$PL_RC" != 42 ]; then t10_ok "$1" "$5: $(pl_why), which threads_win_self_expansion_wine rejects"
+        else t10_bad "$1" "$5: still status 42 ($(pl_why))"; fi
+    fi
+}
+pl_exp_mut threads_win_self_expansion_nosplit_mutant_red_wine nosplit 'if idx < 64 { return load64(teb + 0x1480 + idx * 8) }' 'if idx < 2000 { return load64(teb + 0x1480 + idx * 8) }' "no split at 64: TlsSlots read for every index"
+pl_exp_mut threads_win_self_expansion_nominus64_mutant_red_wine nominus64 'return load64(e + (idx - 64) * 8)' 'return load64(e + idx * 8)' "the expansion slot read without - 64"
+pl_exp_mut threads_win_self_expansion_tcb_mutant_red_wine tcb 'return load64(e + (idx - 64) * 8)' 'return (_kr_thr_main_blk + 63) & 0xFFFFFFFFFFFFFFC0' "the expansion path answering the main TCB"
+# The TEB read's shape on both arches (#615; arm64 has no Windows runner, so this is its only coverage -- the
+# arm64 path is never executed). A PE image has no function symbols, so the whole .text is read: x64
+# `mov rax, gs:[0x30]` (65 48 8b 04 25 30 00 00 00) and the 0x1480 / 0x1780 offsets; arm64 `mov x0, x18`
+# (aa1203e0) and #0x1480 / #0x1780; and on both, no call through TlsGetValue's IAT slot (thr_self was its only
+# caller), decoded by tests/helpers/win_iat_call_count.py.
+TOTAL=$((TOTAL + 1))
+TEB_WHY=""; TEB_NOTE=""
+if ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row threads_teb_read_disasm_615 "llvm-objdump not installed (the row disassembles both arches' .text)"
+else
+for _ta in x86_64 arm64; do
+    rm -f "$PL_D/teb_$_ta.exe"
+    if ! krc_raw --arch=$_ta --target=windows --emit=pe "$DIR/threads/w32_self.kr" -o "$PL_D/teb_$_ta.exe" > "$PL_D/err" 2>&1; then
+        TEB_WHY="$TEB_WHY $_ta: build failed ($(pl_berr));"; continue
+    fi
+    _td="$(llvm-objdump -d "$PL_D/teb_$_ta.exe" 2>/dev/null)"
+    if [ $_ta = x86_64 ]; then
+        printf '%s\n' "$_td" | grep -q '65 48 8b 04 25 30 00 00 00' || TEB_WHY="$TEB_WHY x86_64: no mov rax, gs:[0x30];"
+        # an immediate or a displacement only: `<.text+0x1480>` jump labels must not count
+        printf '%s\n' "$_td" | grep -qE '\$0x1480\b|[[:space:],]0x1480\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1480 operand;"
+        printf '%s\n' "$_td" | grep -qE '\$0x1780\b|[[:space:],]0x1780\(' || TEB_WHY="$TEB_WHY x86_64: no 0x1780 operand;"
+    else
+        printf '%s\n' "$_td" | grep -q 'aa1203e0' || TEB_WHY="$TEB_WHY arm64: no mov x0, x18 (aa1203e0);"
+        printf '%s\n' "$_td" | grep -q '#0x1480' || TEB_WHY="$TEB_WHY arm64: no #0x1480;"
+        printf '%s\n' "$_td" | grep -q '#0x1780' || TEB_WHY="$TEB_WHY arm64: no #0x1780;"
+    fi
+    _tc="$(python3 -B -I "$DIR/helpers/win_iat_call_count.py" --arch $_ta "$PL_D/teb_$_ta.exe" TlsGetValue 2>&1)"
+    case "$_tc" in
+        "imported=0 calls=0") TEB_NOTE="$TEB_NOTE $_ta: TlsGetValue not imported;" ;;
+        "imported=1 calls=0") ;;
+        *) TEB_WHY="$TEB_WHY $_ta: TlsGetValue still called ($_tc);" ;;
+    esac
+    rm -f "$PL_D/teb_$_ta.exe"
+done
+if [ -z "$TEB_WHY" ]; then PASS=$((PASS + 1)); echo "  threads_teb_read_disasm_615: PASS (x64 gs:[0x30], arm64 x18, +0x1480/+0x1780, no TlsGetValue call;${TEB_NOTE:- TlsGetValue imported but uncalled})"
+else FAIL=$((FAIL + 1)); echo "FAIL: threads_teb_read_disasm_615 ($TEB_WHY )"; fi
+fi
 # Rows 17-18: no TLS index (all taken first) -> provider W stays off, every answer is today's no-provider one, and
 # the encoded index reads 0 (a declared guard: green before provider W too). Its proof: thr_init storing the raw
 # TlsAlloc result (0xFFFFFFFF, not 0) turns the provider on, and thr_spawn starts a thread.
@@ -48269,7 +49622,7 @@ done
 PL_ALLOW="thr_init thr_spawn thr_join thr_exit thr_yield thr_self thr_cpu_count thr_park thr_wake _kr_thr_alloc _kr_thr_dealloc _kr_thr_now
 thr_set_affinity thr_get_affinity thr_current_cpu thr_spawn_on thr_affinity_status thread_pool_init _kr_thr_win_lasterr _kr_thr_win_glpi
 _kr_thr_win_alloc _kr_thr_win_free _kr_thr_topo_init _kr_thr_win_set_affinity _kr_thr_win_get_affinity _kr_thr_win_current_cpu
-_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target
+_kr_thr_win_start _kr_thr_win_entry _kr_thr_spawn_w _kr_thr_join_w _kr_thr_park_w _kr_thr_wake_w _kr_thr_win_target _kr_thr_win_tls_get
 _kr_fib_start fib_create _kr_fib_go fib_free _kr_fib_win_start _kr_thr_cpuid thr_core_count thr_core_mask thr_core_type thr_hybrid"
 pl_shape_row() {   # STD-DIR -> PL_AW (a), PL_BW (b): empty when they hold
     python3 -I - "$1" "$PL_ALLOW" <<'PLPY'

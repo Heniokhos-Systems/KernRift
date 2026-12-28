@@ -1,0 +1,16 @@
+// #160 U6 control (uefi_nv_naked_target): a @naked fn_addr target in a --emit=uefi image gets no saves; its bytes
+// are exactly its asm body (the marker B8 06 00 4B 4E, then xor eax, eax and ret).
+static uint64 nk_sink = 0
+@naked
+fn nk_target() {
+    asm {
+        "0xB8 0x06 0x00 0x4B 0x4E";
+        "0x31 0xC0";
+        "0xC3";
+    }
+}
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    nk_sink = str_len("") + fn_addr("nk_target")
+    nk_sink = nk_sink + str_len("u6")
+    return 0
+}

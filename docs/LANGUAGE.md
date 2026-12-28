@@ -1685,8 +1685,13 @@ it found them:
   (`--target=none`), `rbp`, `x29` and `x18` are ordinary registers for this
   rule;
 - the callee-saved SIMD registers: arm64 `d8`–`d15` (`v8`–`v15`), and on
-  Windows x64 `xmm6`–`xmm15`. The constraint language names integer
-  registers only, so `clobbers(v8)` is an error and cannot ask for a save;
+  Windows x64 and in x86_64 UEFI code (`--emit=uefi`, the UEFI slice of
+  `--emit=fatimage`) `xmm6`–`xmm15`. The constraint language names integer
+  registers only, so `clobbers(v8)` is an error and cannot ask for a save. In
+  UEFI code a function firmware can enter saves all ten around its body when
+  it holds an `asm` block (*Nonvolatile registers* in the UEFI applications
+  section), but a write to one is still undefined behaviour: the compiler may
+  be keeping a live value in it across the block;
 - on Windows x64, `rsi` and `rdi` unless the block names them (then the
   function saves them). KernRift's own code does not otherwise preserve them
   for a C caller (#160).
@@ -2169,8 +2174,8 @@ signed_le(a, b)    signed_ge(a, b)
 | Function | Description |
 |---|---|
 | `fn_addr("name")` | Get the address of a named function. **The name is a string literal**, resolved at link time — `fn_addr(name)` with a bare identifier is refused, because the resolver strips the quotes it expects and would otherwise look up a name two characters shorter than the one you wrote. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. |
-| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`. The result comes back in the float return register, which `call_ptr` does not read. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. A struct argument is passed by value, exactly as in a direct call. The target must return a scalar: `call_ptr` cannot know its target's return type, so a struct-returning target is undefined. On a 32-bit target a `uint64`/`int64` argument takes two argument slots, and the result of an I/O builtin or `syscall_raw` is one: for a `uint32` parameter, store it in a `uint32` first. **Current 32-bit behaviour (arm32, x86, riscv32, xtensa; see #657/#671, which will replace this):** the result is the low 32 bits of what the target returns, so a target returning `uint64`/`int64` loses its high half (0x100000005 comes back as 5; on a 64-bit target the whole value comes back). An argument takes the width of its static type, not of the target's parameter: a `uint64`/`int64` variable or expression takes two slots, a `uint32`/`int32` one, and an integer literal takes two slots only when its value does not fit in 32 bits. So `call_ptr(p, 7)` to a `uint64` parameter fills one slot, the target reads garbage in the high half, and every later argument is read from the wrong slot; pass a `uint64` variable instead. On arm32 a two-slot argument starts at an even slot. |
+| `call_ptr_f64(addr, ...)` | As `call_ptr`, for a callee returning `f64`: the result is an `f64`, so arithmetic and comparisons on it are float operations. KernRift returns an `f64` as its bit pattern in the integer return register (`rax`, `x0`), or the register pair on a 32-bit target (`r0:r1` on arm32, `edx:eax` on x86, `a0:a1` on riscv32), and that is what `call_ptr_f64` reads; under `--legacy` (x86_64, arm64), where a function returns an `f64` in `xmm0`/`d0`, it reads that. Calling C code: on x86_64 and arm64 the IR backend passes `f64` arguments in integer registers too (`rdi`.., `x0`..), while C passes and returns `double` in `xmm0`../`d0`..; only `--legacy`, which uses the float registers as C does, matches C there, for the arguments and the result. On the 32-bit targets KernRift matches soft-float C only: arm32 `gnueabi` (`r0:r1` pairs) and riscv32 `ilp32` (`a0:a1`). Hard-float C -- arm32 `gnueabihf` (`d0`..) and riscv32 `ilp32d` (`fa0`..) -- does not match, and on x86 a C function returns `double` in `st(0)` (its stack arguments do match). Refused on xtensa, which has no `f64`. |
 
 Example — passing a comparator to a generic sort-ish loop:
 
@@ -2463,7 +2468,8 @@ matters, and a combination that would silently drop one of them is an error
   an `--emit=` or `-c` (or `-g`). A `--targets=` build compiles only the
   slices it lists — a program whose inline asm is arm64-only builds with an
   arm64-only list — and when a slice fails, a `note:` line after the error
-  names it; `--asm-strict` checks each listed architecture.
+  names it; `--asm-strict` checks each listed architecture, each asm string
+  for the first listed slice whose compile-time OS/arch tests keep it.
 * **`-g` writes DWARF only into an x86_64 or arm64 ELF executable** — hosted
   Linux, `--freestanding`, the ELF carrier, `--target=none`. It is refused for
   PE, Mach-O and Android PIE (by `--emit=` or by `--target=`), objects (`-c`,
@@ -3170,12 +3176,74 @@ none of which exist here.
 UART directly and return; none of them calls a boot service. Two things this
 paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
-(`src/main.kr:5551`–`5557`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
+(`src/main.kr:5553`–`5560`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3783`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
-into a seven-parameter callee returns **127** on x86_64, on arm64 and on the
-legacy backend — every argument arrives (measured on this tree). Calling a
-boot service from KernRift code is still not shown working here.
+`uint64[64]` (`src/ir.kr:3788`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+into a seven-parameter callee returns **127** in x86_64 hosted and image
+builds, on arm64 and on the legacy backend — every argument arrives (measured
+on this tree). **Not under `--emit=uefi` x86_64 (#601):** there every
+`call_ptr` is lowered as a firmware call (Microsoft x64: `rcx rdx r8 r9`,
+32 bytes of shadow space, then the stack), a call to a KernRift function
+included, while every KernRift function except the entry reads its parameters
+from `rdi rsi rdx rcx r8 r9`. So a `call_ptr` with arguments into KernRift code
+— and a firmware callback into a KernRift function, such as
+`EFI_EVENT_NOTIFY(Event, Context)` — passes wrong arguments; until #601 is
+fixed, hand a UEFI callback its data through a static. KernRift's own std makes
+such calls in a UEFI build: `std/fiber.kr` (a fiber body's argument),
+`std/sync.kr`'s `once`, the `std/thread.kr` pool and `std/pci_core.kr`'s
+enumeration callback. Calling a boot service from KernRift code is still not
+shown working here; runtime services are —
+`examples/uefi/amd_df_syncflood.kr` calls `GetVariable` and `SetVariable`,
+and `tests/gates/df_syncflood_ovmf.sh` boots it under OVMF.
+
+**Nonvolatile registers (#160).** UEFI uses the Microsoft x64 ABI, which makes
+`rbx`, `rbp`, `rdi`, `rsi`, `r12`–`r15` and `xmm6`–`xmm15` nonvolatile. In
+x86_64 UEFI code — an `--emit=uefi --arch=x86_64` build, or the x86_64 UEFI
+slice of `--emit=fatimage` — every non-naked function firmware can enter
+preserves all of them: the entry function and every `fn_addr` target (every
+callback you can hand the firmware). Such a function pushes `rsi` and `rdi`
+with its other saved registers, and saves `xmm6`–`xmm15` with `movaps` in an
+area at the top of its frame: all ten when it calls anything or contains an
+`asm` block, otherwise the ones it uses. Calls between KernRift functions keep
+KernRift's own convention, in which `rsi`, `rdi` and every `xmm` register are
+scratch, so no other function pays for this. A `@naked` function saves
+nothing. Boot gate L13 checks it under OVMF: an in-image thunk calls the entry
+and three `fn_addr` targets as firmware would and compares all eighteen
+registers (rows U2, U3).
+
+**Stack alignment, and `--check-stack-align` (off by default).** In a
+`--emit=uefi` build, and on Windows, a KernRift function must be entered as a
+Microsoft x64 callee: RSP ≡ 8 (mod 16) at its first instruction. Code KernRift
+generates always does this. Hand-written assembly that calls or jumps into a
+KernRift function — an interrupt stub, a trampoline, a SYSCALL entry — must
+too; an `fn_addr` target reached from such code is the common case. Breaking
+the rule makes the callee's register save fault (#GP), and a firmware call made
+from a misaligned frame can fault inside the firmware. `std/idt.kr`'s stubs
+comply. To audit your own entry code, build with `--check-stack-align`: every
+function then checks RSP on entry and executes `ud2` (#UD) at the first
+function entered misaligned. If that function is reached from an exception
+handler, the #UD re-enters the same handler and the machine hangs or resets
+without output; audit handler paths with the handler's own entry check (e.g. a
+serial print before the call) or under a debugger.
+
+A `jmp` into a KernRift function (a runtime-built stub, a kexec-style handoff)
+must leave RSP ≡ 8, as if a `call` had pushed a return address. The fault the
+rule prevents need not be in the function entered off the ABI: every frame
+below it is off by 8 as well, and the first function down that path that saves
+`xmm` registers takes the #GP at its first `movaps`. Precisely, the flag acts on
+x86_64 UEFI code — an `--emit=uefi --arch=x86_64` build, or the x86_64 UEFI
+slice of `--emit=fatimage`: every non-naked function then starts its body with
+`test spl, 0x0F; jz +2; ud2` (`40 F6 C4 0F 74 02 0F 0B`), right after its
+`sub rsp` (or, in a function with no frame, right after its last push) and
+before anything it saves there, so the #UD is raised inside the first KernRift
+function entered off the ABI instead of somewhere below it (#160). Boot gate
+L13 boots both outcomes (row U4′): entered at RSP ≡ 0, a function that saves
+`xmm` registers faults with #GP at its `movaps`, and with the flag with #UD at
+its `ud2`. A fat image's other slices are unchanged and unchecked. On Windows
+the flag does nothing yet — the `movaps` saves the rule protects arrive there
+with #160's second stage; on any build with no x86_64 UEFI code the flag
+changes nothing and the compiler prints one warning saying so (none under
+`-w`).
 
 **Also deliberately absent:** `--emit=uefi` for riscv32 or xtensa (neither has
 a PE `Machine` value here, and both already own a raw boot path through
@@ -3423,7 +3491,7 @@ krc --coalesce <file.kr>             # ...and its explicit positive form (the de
 krc --no-check-types <file.kr>       # disable the type checker (default on)
 krc --check-types <file.kr>          # ...and its explicit positive form (the default)
 krc -w <file.kr>                     # suppress warnings (errors are unaffected)
-krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones
+krc --asm-strict <file.kr>           # arch-check every asm block, even unreachable ones (not arms an OS/arch test removes)
 krc --O0 <file.kr>                   # disable the IR optimizer (CF/DCE/CSE/LICM)
 krc --debug <file.kr>                # runtime safety checks (bounds, null, some div-by-zero)
 krc --arch=x86_64 -g <file.kr> -o out   # DWARF (x86_64/arm64 ELF executables only)
@@ -3492,6 +3560,25 @@ the target architecture. It answers "does this program contain assembly for a
 machine it is not being built for" before that first call rather than after, and
 it is meant for CI rather than for the default path — turning it on will reject
 the `std/vga_text.kr` pattern above, which is legitimate.
+
+The one exception is code the compiler itself removes for the target: an `if`
+arm whose condition is a literal `==` / `!=` test of `get_target_os()` or
+`get_arch_id()` that is false for the target (or, for an `else` arm, true) is
+not that target's code, and the backend drops it — so `--asm-strict` does not
+check it either. Nested tests and `else if` chains count; a test of a variable,
+a ternary, or a `@builtin_override`'d `get_arch_id` does not, and both of its
+arms are checked. A fat build checks each string for the first wanted slice, in
+fat order (Linux, Windows, macOS, Android), that keeps it, and an error carries
+that slice's `note:`; a string no wanted slice keeps is not checked.
+
+```kr
+fn teb() -> u64 {
+    u64 t = 0
+    if get_arch_id() == 3 { asm { "mov rax, gs:[0x30]" } out(rax -> t) }  // win-x64 only
+    if get_arch_id() == 4 { asm { "mov x0, x18" } out(x0 -> t) }          // win-arm64 only
+    return t
+}
+```
 
 When the text looks like the other architecture's assembly, the error says so
 outright instead of reporting an unknown mnemonic.
@@ -3872,6 +3959,17 @@ The compiler emits relocations in the native format of each target:
 | macOS ARM64   | Mach-O  | `ARM64_RELOC_BRANCH26`    |
 | Windows x64   | COFF    | `IMAGE_REL_AMD64_REL32`   |
 | Windows ARM64 | COFF    | `IMAGE_REL_ARM64_BRANCH26`|
+
+**Only the externs the object calls are in it.** Every relocatable output
+(`-c` / `--emit=obj` for ELF, Mach-O and COFF, the i686, arm32 and riscv32
+objects, and `--emit=lkm`) lists an `extern fn` as an undefined symbol only
+when a relocation names it -- a call in the program, or for `--emit=lkm` a call
+in a generated module body (`misc_register`/`misc_deregister`,
+`__pci_register_driver`/`pci_unregister_driver`). An extern that is declared
+but never called is left out (#649): `ld` and `lld` ignore one, but the kernel
+module loader resolves every undefined symbol of a `.ko` and refuses to load
+it over a name the kernel does not export, and `ld64` is not expected to
+accept one either.
 
 **Windows executables need no linker for the built-in import table.** On a
 Windows build that produces an executable (`--target=windows --emit=pe`, and

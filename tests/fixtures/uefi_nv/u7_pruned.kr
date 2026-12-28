@@ -1,0 +1,7 @@
+// #160 U7 control (uefi_nv_prepass_diagnostics): an unresolved fn_addr in a constant-pruned arm compiles (the pre-pass prunes
+// the arm as codegen does and does not resolve the name); same rule as u7_unresolved.kr.
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    u64 p = 0
+    if get_target_os() == 2 { p = fn_addr("nope") }
+    return p
+}

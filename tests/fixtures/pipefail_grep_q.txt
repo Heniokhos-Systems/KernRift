@@ -110,6 +110,24 @@ true; set -euo pipefail
 a | grep -q x               # REPORT
 set +euo pipefail
 a | grep -q x
+f() { set -- bash -eo pipefail "$1"; }
+a | grep -q x
+set -- -o pipefail
+a | grep -q x
+set - -o pipefail
+a | grep -q x
+set -e -- -o pipefail
+a | grep -q x
+echo set -- x; set -- -o pipefail
+a | grep -q x
+echo set -- x | { set -o pipefail; }
+a | grep -q x               # REPORT
+set +o pipefail
+set -o pipefail -- a b
+a | grep -q x               # REPORT
+set -- +o pipefail
+a | grep -q x               # REPORT
+set +o pipefail
 [ a = b ] && set -o pipefail
 a | grep -q x               # REPORT
 shopt -uo pipefail

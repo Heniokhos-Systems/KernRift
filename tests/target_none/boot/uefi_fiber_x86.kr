@@ -1,0 +1,36 @@
+// #160 U10 app (tests/target_none/boot_gate.sh leg L13, check U10_uefi_fiber_check_stack_align): a UEFI application
+// on std/fiber.kr, built WITH --check-stack-align, so every non-naked KernRift function it runs -- the fiber body,
+// _kr_fib_entry entered through the naked ctx_tramp, fib_exit -- tests its entry alignment. The gate requires every
+// marker (FIB BODY RAN, FIB BODY RESUMED, FIB RC 7, FIB DONE), never just the absence of a #UD, and judges the image
+// in the flag's own terms with tests/helpers/uefi_u10_check.py. The app prints the naked ctx_tramp and ctx_switch,
+// and body, as offsets from main (the entry, so AddressOfEntryPoint + offset is their RVA) for that judge. No argument value
+// is asserted: under --emit=uefi _kr_fib_entry's call_ptr does not deliver it (#601).
+import "../std/uart_16550.kr"
+import "../std/fiber.kr"
+static u64[2048] fib_stack
+static uint64 fib_arg_seen = 0
+fn body(u64 a) -> u64 {
+    fib_arg_seen = a
+    println_str("FIB BODY RAN")
+    fib_yield()
+    println_str("FIB BODY RESUMED")
+    return 7
+}
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    uart16550_init()
+    println_str("FIB START")
+    u64 f = fib_create(fn_addr("body"), 0x1234, fib_stack, 16384)
+    fib_run()
+    print_str("FIB RC ")
+    print(fib_rc(f))
+    println_str("")
+    print_str("FIB OFFSETS ")
+    print(fn_addr("ctx_tramp") - fn_addr("main"))
+    print_str(" ")
+    print(fn_addr("ctx_switch") - fn_addr("main"))
+    print_str(" ")
+    print(fn_addr("body") - fn_addr("main"))
+    println_str("")
+    println_str("FIB DONE")
+    return 0
+}

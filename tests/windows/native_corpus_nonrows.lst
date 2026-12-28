@@ -69,6 +69,7 @@ win_import_fnaddr
 win_import_prefix
 win_import_unguarded
 win_legacy_out
+win_rbp_code_end
 win_rbp_colour
 win_sp_sites
 win_syscall_raw
@@ -236,3 +237,7 @@ darwin_ticks_to_ns
 io637_wine
 mac_darwin_nums_ir
 mac_darwin_nums_legacy
+
+# #615: the TEB-read helper named in a comment, and its IAT call counter (tests/helpers/win_iat_call_count.py)
+_kr_thr_win_tls_get
+win_iat_call_count

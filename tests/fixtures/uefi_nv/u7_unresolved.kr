@@ -1,0 +1,6 @@
+// #160 U7 control (uefi_nv_prepass_diagnostics): an unresolved fn_addr name. Its diagnostic and exit status are those of the base
+// compiler under --emit=uefi and --target=linux (u7_expected.txt): the boundary pre-pass adds no message of its own.
+fn main(uint64 image_handle, uint64 system_table) -> uint64 {
+    u64 p = fn_addr("nope")
+    return p
+}

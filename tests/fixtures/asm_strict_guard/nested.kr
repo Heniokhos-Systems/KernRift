@@ -1,0 +1,5 @@
+// #639 asm_strict_guard: an OS test around an arch test (win-arm64 only).
+fn main() {
+    if get_target_os() == 2 { if get_arch_id() == 4 { asm { "mov x0, x18" } } }
+    println(1)
+}

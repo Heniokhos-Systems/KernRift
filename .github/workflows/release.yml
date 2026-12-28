@@ -23,7 +23,7 @@ jobs:
           curl --fail --location --silent --show-error \
                --retry 8 --retry-delay 5 --retry-all-errors --connect-timeout 15 \
                -o build/krc-bootstrap \
-               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.11.0/krc-linux-x86_64
+               https://github.com/Heniokhos-Systems/KernRift/releases/download/v2.13.0/krc-linux-x86_64
           SIZE=$(wc -c < build/krc-bootstrap)
           MAGIC=$(head -c 4 build/krc-bootstrap | xxd -p)
           if [ "$MAGIC" != "7f454c46" ] || [ "$SIZE" -lt 1048576 ]; then
@@ -31,6 +31,9 @@ jobs:
             head -c 256 build/krc-bootstrap | cat -v
             exit 1
           fi
+          # The pin's sha256 (#661), from tests/helpers/token_caps.txt: a re-uploaded
+          # asset under the same tag must not become the bootstrap unnoticed.
+          bash tests/helpers/verify_bootstrap.sh build/krc-bootstrap
           chmod +x build/krc-bootstrap
           # Concatenate sources via the Makefile target (single source of
           # truth for SRCS) so this never drifts — a missing file here, e.g.

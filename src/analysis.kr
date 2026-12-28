@@ -1477,6 +1477,7 @@ fn builtin_arg_count(uint64 tok_idx) -> uint64 {
     if sema_tok_matches(tok_idx, "dmb", 3) != 0 { return 0 }
     // Variable-arg builtins — skip checking
     if sema_tok_matches(tok_idx, "call_ptr", 8) != 0 { return 0xFFFFFFFF }
+    if sema_tok_matches(tok_idx, "call_ptr_f64", 12) != 0 { return 0xFFFFFFFF }
     if sema_tok_matches(tok_idx, "asm", 3) != 0 { return 0xFFFFFFFF }
     return 0xFFFFFFFF
 }

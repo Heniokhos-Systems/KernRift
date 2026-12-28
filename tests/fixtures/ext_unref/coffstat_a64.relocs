@@ -1,0 +1,12 @@
+.text 0xF0 IMAGE_REL_ARM64_BRANCH26 kr_used_a|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.text 0xF8 IMAGE_REL_ARM64_BRANCH26 kr_used_b|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.text 0x44 IMAGE_REL_ARM64_PAGEBASE_REL21 $krs|.bss (5)|0|Static (0x3) -
+.text 0x48 IMAGE_REL_ARM64_PAGEOFFSET_12L $krs|.bss (5)|0|Static (0x3) -
+.text 0x64 IMAGE_REL_ARM64_PAGEBASE_REL21 $krs|.bss (5)|0|Static (0x3) -
+.text 0x68 IMAGE_REL_ARM64_PAGEOFFSET_12L $krs|.bss (5)|0|Static (0x3) -
+.text 0x98 IMAGE_REL_ARM64_PAGEBASE_REL21 $krs|.data (4)|0|Static (0x3) -
+.text 0x9C IMAGE_REL_ARM64_PAGEOFFSET_12L $krs|.data (4)|0|Static (0x3) -
+.pdata 0x0 IMAGE_REL_ARM64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x4 IMAGE_REL_ARM64_ADDR32NB .xdata|.xdata (3)|0|Static (0x3) -
+.pdata 0x8 IMAGE_REL_ARM64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0xC IMAGE_REL_ARM64_ADDR32NB .xdata|.xdata (3)|0|Static (0x3) -

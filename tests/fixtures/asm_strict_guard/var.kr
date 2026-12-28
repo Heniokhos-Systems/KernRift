@@ -1,0 +1,7 @@
+// #639 asm_strict_guard: through a variable the test is not a guard, so the
+// x86_64 string is checked in every slice.
+fn main() {
+    u64 a = get_arch_id()
+    if a == 2 { asm { "push rbp"; "pop rbp" } }
+    println(1)
+}
