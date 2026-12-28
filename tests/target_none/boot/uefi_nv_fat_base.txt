@@ -1,0 +1,8 @@
+# #160 U3 (boot_gate.sh L13, U3_uefi_nv_runtime_fatimage): tests/target_none/boot/uefi_nv_x86.kr built
+# --emit=fatimage --arch=x86_64,arm64 --target=none by the BASE compiler (d107c7b9, build/krc2 sha256 fdee770a...):
+# fatimg_align_up(uefi_len, 4096), where its x86_64 multiboot slice starts, and the sha256 of that slice and of the
+# arm64 slice. Always regenerated from the base compiler (task 1.0's BASE_KRC), never the #160 branch's: after a
+# rebase, from the new base's BASE_KRC; after a change to uefi_nv_x86.kr that moves the slices, with that reason.
+uefi_aligned 16384
+multiboot 73275999127d42aee20a430cf36f4eb57f63dfa51acb264a763f9cef60944a01
+arm64 3cd685d0dc9cc40811996abc903392535fcf0e5308c0e225758a8c28ced1b1fa

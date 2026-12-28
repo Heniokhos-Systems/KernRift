@@ -39,6 +39,7 @@ fn emit_program_header_x86(uint64 text_size) {
 // Elf32 relocatable (.o) writer for i386 (EM_386 = 3).
 // Relocations use SHT_REL (8-byte Elf32_Rel) with R_386_PC32 (2).
 fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
+    ext_sym_map(0)   // only the externs a relocation names get a symbol (#649)
     uint64 blob_len = out_len
     uint64 blob = cg_alloc(blob_len + 16)
     memcpy(blob, out_buf, blob_len)
@@ -76,6 +77,7 @@ fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
         ext_name_offsets = cg_alloc(extern_fn_count * 8)
         uint64 ei = 0
         while ei < extern_fn_count {
+            if ext_sym_used(ei) == 0 { ei = ei + 1  continue }   // #649
             uint64 xe = extern_fn_table + ei * 8
             uint32 xtok = 0
             unsafe { *(xe as uint32) -> xtok }
@@ -91,7 +93,7 @@ fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
         }
     }
 
-    uint64 sym_count = 1 + fn_count + extern_fn_count
+    uint64 sym_count = 1 + fn_count + ext_ref_count
     uint64 symtab_size = sym_count * 16
     uint64 rel_size = extern_call_count * 8
     uint64 shnum = 7
@@ -163,6 +165,7 @@ fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
     }
     uint64 xi = 0
     while xi < extern_fn_count {
+        if ext_sym_used(xi) == 0 { xi = xi + 1  continue }   // #649
         emit_u32_le(load64(ext_name_offsets + xi * 8))
         emit_u32_le(0)
         emit_u32_le(0)
@@ -202,7 +205,7 @@ fn emit_elf_relocatable_x86(uint64 text_len, uint64 data_len) {
             uint32 eidx = 0
             unsafe { *(re as uint32) -> roff }
             unsafe { *((re + 4) as uint32) -> eidx }
-            uint64 sym_idx = 1 + fn_count + eidx
+            uint64 sym_idx = 1 + fn_count + ext_sym_slot(eidx)
             emit_u32_le(roff)
             emit_u32_le((sym_idx << 8) | 2) // R_386_PC32 = 2
             ri = ri + 1

@@ -3601,7 +3601,7 @@ fn ir_xtensa_gen(uint64 fn_node, uint64 xt_entry_node) {
 // resolve_fixups/resolve_fixups_a64/resolve_fixups_riscv).
 //
 // IR_CALL recorded [call0_site:u32, callee_name_token:u32] entries in the
-// shared fixup_table (codegen.kr:184). fn_register(name, code_start) recorded
+// shared fixup_table (codegen.kr:188). fn_register(name, code_start) recorded
 // each function's entry offset (past its literal pool), so fn_lookup(token)
 // yields the callee's code offset. Each call site is a single
 //     call0 <target>        @ site  (24-bit)

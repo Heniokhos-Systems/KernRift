@@ -130,7 +130,32 @@ base's. i386 Windows (id 15): behaviour and import table unchanged; the folded a
 carry the provider: `pool_hello.kr` 38400 -> 51712 bytes (x64) and 38912 -> 51712 (arm64),
 `stress_mutex.kr` +12800 / +12288, `w32_fiber.kr` +512 / +512.
 
+### Fixed — compiler
+
+**`--asm-strict` skips asm that a compile-time OS/arch test removes for the slice (#639).** It checked
+every asm string against every architecture of the build, including one inside `if get_arch_id() ==
+3 { ... }`, which the backend drops for every other target: `std/thread.kr`'s Windows TEB read (#615)
+failed every Linux `--asm-strict` build. A string is now checked for the first wanted slice, in fat
+order, whose `if` arms around it survive — the rule the IR prunes by (a literal `==` / `!=` on
+`get_target_os()` / `get_arch_id()`, `else` arms and `else if` chains included) — and an error names
+that slice. A test of a variable, a ternary, or a `@builtin_override`'d `get_arch_id` is not a guard:
+both arms are still checked. A string no wanted slice keeps is not checked.
+
+**Relocatable outputs list only the externs they call (#649).** Every declared `extern fn` was
+written as a global undefined symbol by every relocatable writer -- ELF `--emit=obj` (x86_64, arm64,
+Android), `--emit=lkm`, Mach-O, COFF, and the i686, arm32 and riscv32 objects -- called or not. `ld`
+and `lld` ignore such a symbol, but the kernel module loader resolves every undefined symbol of a
+`.ko`, so a module that declared an extern it never called failed to load ("Unknown symbol"). Only
+externs a relocation names are written now (for `--emit=lkm` that includes the ones its generated
+misc-device and PCI-driver bodies call), with compact symbol indices; every other symbol is
+unchanged, and so is every relocation's target.
+
 ### Fixed — standard library
+
+**`thr_self` on Windows leaves the last error alone (#615).** It read the thread's handle through
+`TlsGetValue`, which sets the calling thread's last error to 0, so `GetLastError` after `thr_self`
+read 0. It now reads the TLS slot straight from the TEB (`gs:[0x30]` on x64, `x18` on arm64;
+TlsSlots at +0x1480, TlsExpansionSlots at +0x1780), with no API call. The import table is unchanged.
 
 **`std/thread.kr` builds for i386 Windows (#556).** A program that queries core types, affinity
 or the CPU count did not build for `--arch=x86 --target=windows` (i386 PE32): the Windows arms
@@ -179,6 +204,44 @@ call; before this, x86_64 accepted any alignment and the entry function started 
 check runs after the range and payload checks, so those keep their messages; the lowest accepted
 values above the page-table bands are now `0x4010` (stub) and `0x7010` (reset vector).
 
+### Fixed — UEFI applications (x86_64)
+
+**The UEFI entry and callbacks preserve the firmware's nonvolatile registers (#600, #160 stage 1).**
+UEFI uses the Microsoft x64 ABI, where `rsi`, `rdi` and `xmm6`-`xmm15` are nonvolatile; KernRift's
+own convention treats them as scratch, so an `--emit=uefi --arch=x86_64` entry function (and any
+`fn_addr` target firmware calls back) returned to the firmware with them changed. Measured under
+OVMF on the previous compiler: every one of four entered functions came back with `rsi` and `rdi`
+changed, three of them with `xmm6`-`xmm10` or `xmm6`-`xmm8` as well. In x86_64 UEFI code (an
+`--emit=uefi` build and the x86_64 UEFI slice of `--emit=fatimage`) the entry function and every
+non-naked `fn_addr` target now push `rsi`/`rdi` with their other saved registers and save
+`xmm6`-`xmm15` with `movaps` at the top of their frame (all ten when they call anything or hold an
+`asm` block, else the ones they use). Calls between KernRift functions are unchanged, and so is
+every other output: Windows, hosted and every other bare-metal image are byte-identical to the
+previous compiler's (a fat image's other slices too, unless the larger UEFI slice pushes them past a
+4 KiB boundary). Because the saves are aligned `movaps`, code that enters a KernRift function
+off the ABI (RSP not 8 mod 16) now faults with #GP at the first such save instead of running on;
+`std/idt.kr`'s stubs were fixed for this (#607, below), and LANGUAGE.md states the alignment rule.
+
+### Added — UEFI applications (x86_64)
+
+**`--check-stack-align` (off by default, #160).** In x86_64 UEFI code every non-naked function
+starts its body with `test spl, 0x0F; jz +2; ud2`, so a function entered off the ABI stops with
+#UD inside itself instead of faulting later below it -- for auditing hand-written entry code
+(interrupt stubs, trampolines). On any output with no x86_64 UEFI code the flag changes nothing and
+the compiler prints one warning (none under `-w`).
+
+### Changed — standard library (breaking: custom exception handlers)
+
+**`std/idt.kr`: the exception stubs enter the common handler at RSP ≡ 0 (mod 16), and the frame
+moved 8 bytes up (#607).** The stubs subtracted `0x100`, which left the handler at RSP ≡ 8, so the
+handler's plain `call` entered `idt_report` (or your handler's callee) at RSP ≡ 0 -- off the x86-64
+ABI, which wants 8 mod 16 at every function entry, and fatal once a callee saves `xmm` registers
+with `movaps` (#160). The stub now subtracts `0x108` (still 16 bytes long), so the handler's `call`
+enters its callee at 8 mod 16. **Custom `idt_set_common_handler` handlers must add 8 to every
+`[rsp+0x1xx]` offset:** vector `[rsp+0x108]`, error code `+0x110`, RIP `+0x118`, CS `+0x120`,
+RFLAGS `+0x128`, RSP `+0x130`, SS `+0x138`. Row `idt_stub_alignment` pins it (a handler's callee
+reads its own RSP); `idt_common_handler_hook` reads the moved frame.
+
 ### Fixed — tools
 
 **The x86_64 `--emit=asm` listing decodes REX.W `mov` with REX.B or REX.X** (a base, index or
@@ -220,7 +283,28 @@ forms; `pause`, `mfence`, `lfence`, `sfence`, `rdtsc`, `rdrand`, `syscall`, `sys
 `mov <reg>, cs`, the `gs:` and `[rsp+d]` moves and the rest were accepted but undocumented. A row
 now checks the list against the assembler through a declared manifest.
 
+**LANGUAGE.md's UEFI section: nonvolatile registers, the stack-alignment contract, and `call_ptr`
+under `--emit=uefi` (#160, #601).** It said `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)` returns 127 "on
+x86_64"; under `--emit=uefi` every `call_ptr` is lowered as a firmware call while a KernRift callee
+reads `rdi rsi rdx rcx r8 r9`, so a `call_ptr` with arguments into KernRift code, and a firmware
+callback into a KernRift function, passes wrong arguments there (#601, unfixed; KernRift's own
+`std/fiber.kr`, `std/sync.kr`, `std/thread.kr` pool and `std/pci_core.kr` callback make such calls in
+a UEFI build). §14 adds x86_64 UEFI code to the `xmm6`-`xmm15` inline-asm rule.
+
 ### Tests / infrastructure
+
+**Boot gate L13 and the DF sync-flood gate (#160).** Seven OVMF rows bring the boot gate to 96
+checks: U2 (an in-image thunk calls the entry and three `fn_addr` targets as firmware would and
+compares `rbx rbp rsi rdi r12`-`r15` and `xmm6`-`xmm15`), plain and with `--check-stack-align`; L7's
+sentinel built with the flag; U3 (the same app through `--emit=fatimage`, its multiboot and arm64
+slices pinned to the previous compiler's bytes); U4′ (a function entered at RSP ≡ 0 faults with #GP
+at its `movaps`, with the flag #UD at its `ud2`), plain and with the flag; U10 (`std/fiber.kr` under
+the flag). `tests/gates/df_syncflood_ovmf.sh` boots `examples/uefi/amd_df_syncflood.kr`'s
+not-found, found and write branches against a seeded OVMF variable store
+(`tests/fixtures/uefi_seed_amdsetup.kr`), with and without the flag. Suite rows:
+`uefi_nv_listing_x64` (U1: the boundaries' saves, read from the image by `tests/helpers/uefi_fnchk.py`,
+whose own `uefi_fnchk_selftest` pins it), `uefi_nv_image_unchanged`, `uefi_nv_naked_target` and
+`uefi_nv_prepass_diagnostics` (U5-U7 controls) and `check_stack_align_flag` (U8).
 
 **Boot gate L10's x86 SMP subject works without x2APIC; its waits are time-bounded (#617).**
 On the Linux ARM64 CI job (ubuntu-24.04-arm, QEMU 8.2.2) both L10 x86 rows printed no HEAPSMP line.
@@ -280,6 +364,24 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 the six are kernel32 imports.
 
 ### Fixed
+
+**`--emit=lkm`: two heap overflows in the .ko writer (#692).** The `.strtab` buffer was sized for
+`init_module`, `cleanup_module` and `__this_module` only, while a misc-device module also writes
+`_lkm_miscdev` / `_lkm_fops` / `_lkm_name_str`, a PCI module `_lkm_pci_drv` / `_lkm_pci_name`, and a module
+calling `alloc()` / `dealloc()` `__kmalloc_noprof` / `kfree` (up to 87 bytes past the reservation's slack). The
+`.modinfo` buffer was a fixed 1024 bytes for user strings of any length: a 4100-character
+`@module_description` wrote into the module's `.text`, exit 0. On Linux each buffer is its own page-rounded
+mapping, so an overrun inside the last page changed nothing; one that crossed it rewrote the neighbouring
+buffer: the struct module in `.gnu.linkonce.this_module` (or, under the bottom-up mmap layout, the symbol
+name offsets) and the saved code. Both buffers are now sized from what is written into them, every name and
+key=value included, and the writer stops with an internal error if either is ever outgrown. Output is
+byte-identical for every module that did not overflow. The vermagic scratch buffer also gets room for its
+36-byte suffix. The strtab sizing for the misc and PCI names and the `x86_win_rbp_scan.py` fix below are
+the user's (kr-fatpar 427b3aa7).
+
+**`@module_name` longer than 55 bytes is refused (#698).** `struct module.name` is `char[56]`, so the
+name was cut to 55 bytes there but written whole to `.modinfo` `name=`. It is now an error located at the
+string.
 
 **macOS `time_ns()` passes gettimeofday's third argument (#618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
 *mach_absolute_time)` and XNU writes the third pointer when it is non-NULL. Every macOS `time_ns()` -- IR and
@@ -370,6 +472,39 @@ that mentions pipefail as turning it on, so `set -- bash -eo pipefail "$1"`, whi
 parameters, made every later `| grep -q` a hit; and with pipefail on, `set -- +o pipefail` turned it off. From the
 first `--` or `-` word after the `set` that is a command, the words are now ignored. New fixture cases: five that
 must not be reported and three that must (one of them a `set` inside an `echo` argument, before the real one).
+
+**LKM rows for #692 / #698 and a stricter `lkm_check.py`.** `tests/helpers/lkm_check.py` now requires
+`.gnu.linkonce.this_module` to be zero except `name[56]`, that name to equal `.modinfo` `name=`, and every
+`st_name` to index a NUL-terminated name inside `.strtab`; the asm callee-saved LKM row and the new
+`lkm_structure_more_sources` (lkm_kmalloc_test, pci_driver_smoke, s1_lkm_naked_hook) run it too. New rows:
+`lkm_strtab_page_cross_x86_64` (three misc+PCI modules whose `.strtab` ends near a page boundary, under the
+default and the `setarch -L` layouts; red before), `lkm_strtab_min_shapes_x86_64` (the 12 smallest
+misc/PCI/both x alloc/dealloc modules), `lkm_modinfo_long_strings_x86_64` (4100/20000-character description,
+4100 author and license: same `.text`, whole strings in `.modinfo`; red before) and
+`lkm_module_name_too_long_refused` (red before). Sources from `tests/helpers/lkm_gen.py`.
+
+**`x86_win_rbp_scan.py` ends the last function at the listing's `; uw-code-end` (427b3aa7).** It ran to the
+end of the listing's bytes, so in an `--emit=asm` listing an SP-fixed last function took in the strings
+after it: `]` (0x5d) read as `pop rbp`. Row `ir_x86_win_rbp_scan_stops_at_code_end`
+(tests/fixtures/win_rbp_code_end.kr; red before) with a no-marker control. Six new rows (5658 tests with #661's).
+
+**CI bootstraps from v2.13.0, and checks the download's sha256 (#661).** `make check`'s cap_headroom step was red
+on main: the pinned v2.11.0 compiler, whose token cap is 524,288, saw 517,186 tokens of build/krc.kr (98.6 %, over
+the 95 % alarm), and its recorded node margin was stale (8, not 6). The pin is now v2.13.0 (caps 2,097,152; 24.7 %,
+margin 0 / 0) in ci.yml, cross-platform.yml, release.yml, macos-verify.yml and tests/helpers/token_caps.txt. From
+v2.13.0 both bootstrap paths reach the same fixed point as before: `--legacy` then IR (ci, cross-platform, release)
+and macos-verify's single IR compile, which from v2.11.0 did not. Every one of those workflows now runs the new
+`tests/helpers/verify_bootstrap.sh` on the file it downloaded, against the sha256 recorded in token_caps.txt, so an
+asset re-uploaded under the same tag can't become the bootstrap unnoticed. macos-verify's download gets ci.yml's
+retries and ELF check. Row `cap_headroom_pin_matches_workflows` now finds the bootstrapping workflows by search,
+`.yml` and `.yaml` (macos-verify was not checked), with four mutants. New row `bootstrap_download_sha_verified`
+(5652 tests) requires each one to run the check on the downloaded file as a bare, unconditional command before
+anything runs, copies or chmods it, under a shell that stops on failure, with fifteen mutants and three controls,
+and runs the helper on fixtures: one changed byte, a malformed sha, a missing or unreadable file, a missing pin
+file and a pin file with no pin line each fail. It also replays every download step for real, in a
+GitHub-Actions-like environment, with a curl shim serving a file of the wrong sha: each must stop at the helper's
+FAIL line, and nine edits that defuse the check (`set +e`, `( … ) || true`, `exit 0` before it, …) must not. The
+`@export`s in src/format_apk.kr that only v2.11.0 needed stay for now (#666).
 
 **`pe_helpers_bounded_on_malformed` no longer fails at random in CI (#616).** The GitHub runner starts the suite
 with SIGPIPE ignored. A writer whose reader has exited then prints `tr: write error: Broken pipe` instead of dying.

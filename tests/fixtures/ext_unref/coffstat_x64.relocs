@@ -1,0 +1,11 @@
+.text 0xDC IMAGE_REL_AMD64_REL32 kr_used_a|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.text 0xEE IMAGE_REL_AMD64_REL32 kr_used_b|IMAGE_SYM_UNDEFINED (0)|0|External (0x2) -
+.text 0x51 IMAGE_REL_AMD64_REL32 $krs|.bss (5)|0|Static (0x3) -
+.text 0x66 IMAGE_REL_AMD64_REL32 $krs|.bss (5)|0|Static (0x3) -
+.text 0x8F IMAGE_REL_AMD64_REL32 $krs|.data (4)|0|Static (0x3) -
+.pdata 0x0 IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x4 IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x8 IMAGE_REL_AMD64_ADDR32NB .xdata|.xdata (3)|0|Static (0x3) -
+.pdata 0xC IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x10 IMAGE_REL_AMD64_ADDR32NB .text|.text (1)|0|Static (0x3) -
+.pdata 0x14 IMAGE_REL_AMD64_ADDR32NB .xdata|.xdata (3)|0|Static (0x3) -

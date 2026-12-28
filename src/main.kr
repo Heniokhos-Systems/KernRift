@@ -4837,8 +4837,9 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // --asm-strict only: arch-check every asm block, reachable or not. See the
     // asm_strict declaration for why this is not the default. After the error
     // gate above, so a file that does not parse reports that rather than a pile
-    // of consequential asm complaints.
-    if asm_strict != 0 { asm_check_module() }
+    // of consequential asm complaints. An arm a compile-time OS/arch test
+    // removes for this target is skipped (#639): the backend drops it too.
+    if asm_strict != 0 { asm_check_module(0) }
 
     // Function inlining: substitute pure single-expression callees at
     // every call site. Runs before DCE; for translation-unit emit modes
@@ -4946,6 +4947,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         }
     }
     dce_scan(root)
+    bnd_prepass(root, emit_ir_mode)   // #160: boundary functions, before any is generated
 
     // Refuse an unresolved `extern fn` that reachable code actually calls
     // when this build's emit mode produces a directly-executable artifact
@@ -5554,6 +5556,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if uefi_entry_node != 0 {
             cg_uefi_entry_tok = ast_data1(uefi_entry_node)
         }
+        bnd_check_uefi_entry(uefi_entry_node)   // #160: the pre-pass marked this same entry
     }
 
     // Generate code for each function (skip dead functions via DCE)
@@ -5604,7 +5607,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:16222 / codegen_aarch64.kr:6928).
+                    // early-return, codegen.kr:16491 / codegen_aarch64.kr:6928).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -7994,35 +7997,23 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     // check ran only on the single-build path. It is per ARCHITECTURE, so it
     // runs once for each architecture that has a wanted slice, x86_64 then
     // arm64 (fat order), against the first pass's parse, before any backend
-    // -- where the single build runs it -- and its errors carry the note of
-    // the first wanted slice of that architecture in fat order: the build
-    // would have failed in that slice first.
+    // -- where the single build runs it. Each string is checked for the
+    // first wanted slice in fat order that KEEPS it -- an arm a compile-time
+    // OS/arch test removes for a slice is not that slice's code (#639) --
+    // and its errors carry that slice's note: the build would have failed in
+    // that slice first. A string no wanted slice keeps is not checked.
     if asm_strict != 0 {
         uint64 as_a = 0
         while as_a < 2 {
-            uint64 as_os = 0xFF
-            uint64 as_lab = 0
-            if fat_slice_wanted(3, as_a) != 0 { as_os = 3 }
-            if fat_slice_wanted(1, as_a) != 0 { as_os = 1 }
-            if fat_slice_wanted(2, as_a) != 0 { as_os = 2 }
-            if fat_slice_wanted(0, as_a) != 0 { as_os = 0 }
-            if as_os != 0xFF {
-                if as_a == 0 {
-                    as_lab = "linux-x64"
-                    if as_os == 2 { as_lab = "win-x64" }
-                    if as_os == 1 { as_lab = "mac-x64" }
-                    if as_os == 3 { as_lab = "android-x64" }
-                } else {
-                    as_lab = "linux-arm64"
-                    if as_os == 2 { as_lab = "win-arm64" }
-                    if as_os == 1 { as_lab = "mac-arm64" }
-                    if as_os == 3 { as_lab = "android-arm64" }
-                }
+            uint64 as_mask = 0
+            uint64 as_os = 0
+            while as_os < 4 {
+                if fat_slice_wanted(as_os, as_a) != 0 { as_mask = as_mask | (1 << as_os) }
+                as_os = as_os + 1
+            }
+            if as_mask != 0 {
                 set_target_arch(as_a)
-                target_os = as_os
-                fat_slice_label = as_lab
-                asm_check_module()
-                fat_slice_label = 0
+                asm_check_module(as_mask)
             }
             as_a = as_a + 1
         }
@@ -8049,6 +8040,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         // Dead code elimination
         dce_init()
         dce_scan(root)
+        bnd_prepass(root, emit_ir_mode)   // #160: boundary functions, before any is generated
 
         // Every compile_fat slice is a directly-executable artifact (ELF/
         // Mach-O/PE/Android; fat mode has no --emit=obj/asm/ir/lkm variant), so
@@ -8155,6 +8147,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root2)
         dce_init()
         dce_scan(root2)
+        bnd_prepass(root2, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         emit_elf_header_a64()
@@ -8241,6 +8234,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root3)
         dce_init()
         dce_scan(root3)
+        bnd_prepass(root3, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         uint64 header3 = emit_pe_headers_x64(0)
@@ -8319,6 +8313,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root4)
         dce_init()
         dce_scan(root4)
+        bnd_prepass(root4, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         uint64 header4 = emit_pe_headers_a64(0)
@@ -8392,6 +8387,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root5)
         dce_init()
         dce_scan(root5)
+        bnd_prepass(root5, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         uint64 header5 = emit_macho_headers_x64(0)
@@ -8470,6 +8466,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root6)
         dce_init()
         dce_scan(root6)
+        bnd_prepass(root6, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         uint64 header6 = emit_macho_headers_a64(0)
@@ -8582,6 +8579,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root8)
         dce_init()
         dce_scan(root8)
+        bnd_prepass(root8, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         emit_elf_header_android_x86_64()
@@ -8678,6 +8676,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         inline_pass(root7)
         dce_init()
         dce_scan(root7)
+        bnd_prepass(root7, emit_ir_mode)   // #160: boundary functions, before any is generated
         refuse_unresolved_externs(1)  // see the compile_fat comment above
 
         emit_elf_header_android_a64()
@@ -9121,6 +9120,12 @@ static uint64 check_types_enabled = 1
 // arrives only when somebody first calls into it -- possibly on hardware,
 // possibly as silence. Turning this on in CI answers "does this program contain
 // asm for a machine it is not being built for" ahead of that moment.
+//
+// EXCEPT in an arm a compile-time OS/arch test removes for that slice (#639):
+// `if get_arch_id() == 3 { asm { ... } }` is not code of any other target --
+// the IR and DCE drop it by the same predicate, const_os_cond -- so it is not
+// checked there. A test the compiler cannot decide (a variable, a ternary, a
+// @builtin_override) leaves both arms checked, as before.
 static uint64 asm_strict = 0
 
 // Living compiler CLI options
@@ -11545,6 +11550,8 @@ fn main() {
                 write(1, h_sl, str_len(h_sl))
                 uint64 h_fu = "  --fat-uefi=<arch>|none   which architecture of a fat image gets the PE/UEFI boot path; exactly one can, because a PE's COFF header carries one Machine value (default: x86_64, or arm64 if x86_64 came from --slice=, or none if both did; the build prints which)\n"
                 write(1, h_fu, str_len(h_fu))
+                uint64 h_csa = "  --check-stack-align       x86_64 UEFI code (--emit=uefi, the x86_64 UEFI slice of --emit=fatimage): every non-naked function tests RSP on entry and executes ud2 (#UD) if a caller entered it off the ABI's alignment (#160); a fat image's other slices are unchanged and unchecked; any other output: no effect, and a warning says so\n"
+                write(1, h_csa, str_len(h_csa))
                 uint64 h_pa = "  --load-addr=<arch>:<addr>, --stack-top=<arch>:<addr>\n                            per-slice forms of the two flags above, for --emit=fatimage only -- the load address is where the WHOLE FILE lands for that architecture, and each slice's own address is that base plus its offset in the file. Defaults: x86_64 load 0x400000 / stack 0x3f0000 (the classic multiboot address, with the stack below the image and clear of the trampoline's page tables at 0x1000-0x4000); arm64 load 0x40000000 / stack 0x40800000 (QEMU virt RAM base, stack 8 MiB in)\n"
                 write(1, h_pa, str_len(h_pa))
                 uint64 h_arx = "  --emit=arx               ARX container: a program ApexRift loads from its own filesystem and enters (bare metal, HOSTED; needs --target=none and --arch=x86_64|arm64; takes no --load-addr/--stack-top -- the loader chooses the address at run time and supplies the stack; arm64 containers declare align 4096 because the loader must place them page-congruently for ADRP)\n"
@@ -11581,7 +11588,7 @@ fn main() {
                 write(1, "  --check-types             type checker (default on)\n", 54)
                 uint64 wmsg_w = "  -w                        suppress warnings (errors unaffected)\n"
                 write(1, wmsg_w, 66)
-                uint64 wmsg_asmst = "  --asm-strict              arch-check every asm block, even unreachable ones\n"
+                uint64 wmsg_asmst = "  --asm-strict              arch-check every asm block, even unreachable ones (not arms an OS/arch test removes)\n"
                 write(1, wmsg_asmst, str_len(wmsg_asmst))
                 uint64 wmsg_5200 = "  --no-check-types          disable type checker\n"
                 write(1, wmsg_5200, str_len(wmsg_5200))
@@ -11627,6 +11634,8 @@ fn main() {
                 ir_set_coalesce(0)
             } else if str_eq_full(arg, "--coalesce") != 0 {
                 ir_set_coalesce(1)
+            } else if str_eq_full(arg, "--check-stack-align") != 0 {
+                ir_csa_flag = 1                   // #160: the alignment check (ir.kr, end)
             } else if str_eq_full(arg, "-w") != 0 {
                 // Suppress warnings.
                 diag_set_no_warnings(1)
@@ -13252,6 +13261,7 @@ fn main() {
     // --targets= was given, or none of --arch=, --emit=/-c or a hosted
     // --target= was. The fat-path refusals (riscv32/xtensa, --target=none)
     // and R8 ran above.
+    csa_noop_warn(cli_is_fat, emit_mode, arch)   // #160: --check-stack-align with no x86_64 UEFI code
     if cli_is_fat != 0 {
         compile_fat(input_path, output_path)
     } else if emit_mode == 11 {
@@ -13312,4 +13322,16 @@ fn compile_fat_apk(uint64 input_path, uint64 output_path) {
 fn write_a64_xzr(uint64 fd, uint64 reg) {
     if reg == 31 { write(fd, "xzr", 3)  return }
     write_a64_xreg(fd, reg)
+}
+
+// #160: --check-stack-align applies to x86_64 UEFI code only (stage 1): an
+// --emit=uefi --arch=x86_64 build, or a fat image whose UEFI slice is x86_64
+// (fat_uefi_arch is resolved by now; its other slices stay unchecked). Any
+// other build gets the flag as a no-op, said once (not under -w).
+fn csa_noop_warn(uint64 is_fat, uint64 em, uint64 a) {
+    if ir_csa_flag == 0 || diag_no_warnings != 0 { return }   // -w: no warnings
+    if is_fat == 0 && em == 9 && a == 0 { return }
+    if is_fat == 0 && em == 11 && fat_uefi_arch == 0 { return }
+    uint64 m = "warning: --check-stack-align has no effect for this output (it applies to x86_64 UEFI code: --emit=uefi, and the x86_64 UEFI slice of --emit=fatimage)\n"
+    write(2, m, str_len(m))
 }

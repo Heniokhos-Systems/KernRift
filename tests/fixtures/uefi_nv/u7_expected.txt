@@ -1,0 +1,16 @@
+== u7_unresolved.kr uefi rc=1
+error: fn_addr: undefined function 'nope'
+== u7_unresolved.kr linux rc=1
+error: fn_addr: undefined function 'nope'
+== u7_nonliteral.kr uefi rc=1
+u7_nonliteral.kr:5:21: error: fn_addr() takes the function name as a STRING LITERAL, not a bare identifier -- write fn_addr("name")
+     5 |     u64 p = fn_addr(x)
+       |                     ^
+== u7_nonliteral.kr linux rc=1
+u7_nonliteral.kr:5:21: error: fn_addr() takes the function name as a STRING LITERAL, not a bare identifier -- write fn_addr("name")
+     5 |     u64 p = fn_addr(x)
+       |                     ^
+== u7_pruned.kr uefi rc=0
+== u7_pruned.kr linux rc=0
+== u7_dead.kr uefi rc=0
+== u7_dead.kr linux rc=0
