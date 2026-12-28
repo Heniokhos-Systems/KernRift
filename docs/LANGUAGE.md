@@ -3186,7 +3186,7 @@ paragraph used to name as blockers are gone. The x86_64 entry function now
 receives `ImageHandle` in rcx and `SystemTable` in rdx under the Win64 ABI
 (`src/main.kr:5553`–`5560`; arm64's AAPCS64 already matches UEFI). And `call_ptr`
 no longer drops every argument past the sixth: its argument array is
-`uint64[64]` (`src/ir.kr:3788`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
+`uint64[64]` (`src/ir.kr:3795`), and `call_ptr(p, 1, 2, 4, 8, 16, 32, 64)`
 into a seven-parameter callee returns **127** in x86_64 hosted and image
 builds, on arm64 and on the legacy backend — every argument arrives (measured
 on this tree). **Not under `--emit=uefi` x86_64 (#601):** there every

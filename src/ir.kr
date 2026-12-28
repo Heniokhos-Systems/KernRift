@@ -1218,6 +1218,7 @@ fn ir_var_hash(uint64 name_tok) -> uint64 {
 // this name (by text) in the current generation, or the first
 // empty-for-this-generation slot along the probe chain.
 fn ir_var_find_slot(uint64 name_tok) -> uint64 {
+    uint64 name_id = tok_intern_id_of(name_tok)
     uint64 h = ir_var_hash(name_tok)
     uint32 cur_gen = ir_var_gen
     while 1 == 1 {
@@ -1229,7 +1230,13 @@ fn ir_var_find_slot(uint64 name_tok) -> uint64 {
         uint32 nt = 0
         unsafe { *(s4 as uint32) -> nt }
         uint64 wnt = nt
-        if tok_text_eq(wnt, name_tok) != 0 { return slot }
+        uint64 wid = 0
+        if name_id != 0 && wnt < tok_count { wid = load32(tok_intern_ids + wnt * 4) }
+        uint64 hit = 0
+        if name_id != 0 && wid != 0 {
+            if wid == name_id { hit = 1 }
+        } else if tok_text_eq(wnt, name_tok) != 0 { hit = 1 }
+        if hit != 0 { return slot }
         h = (h + 1) & 4095
     }
     return 0

@@ -2703,6 +2703,7 @@ fn parse_stmt() -> uint64 {
         uint64 lp8 = lp + 8
         uint32 one_len = 1
         unsafe { *(lp8 as uint32) = one_len }
+        tok_intern_clear(loop_tok)   // text rewritten: ID no longer describes it
         // Build: While(IntLit(1)) -- the condition is the literal itself.
         // No Compare: a Compare's data1 is an operator TOKEN INDEX, and this
         // desugar has no operator token to point at (#247).
@@ -2865,6 +2866,12 @@ fn parse_stmt() -> uint64 {
         uint64 in_p8 = in_p + 8
         uint32 one_len = 1
         unsafe { *(in_p8 as uint32) = one_len }
+        // Text rewritten (for/dot tokens): interned IDs no longer describe
+        // them. The dots were never interned (punctuation); clearing is
+        // uniform so the invariant is "mutated token => ID 0".
+        tok_intern_clear(for_tok)
+        tok_intern_clear(dot_tok)
+        tok_intern_clear(dot2_tok)
 
         // Build desugared AST: Block containing VarDecl + While
         uint64 outer_block = ast_alloc(AstKind.Block)

@@ -156,6 +156,166 @@ static uint64 KRC_TOKEN_CAP = 2097152
 static uint64 lang_profile = 0
 
 // ---------------------------------------------------------------------------
+// Identifier interning
+//
+// Every Ident/keyword token gets an interned ID in a parallel u32 array
+// (the 16-byte token record has no spare field, and its stride is baked
+// into every reader). The ID is (index of the first token with that exact
+// text) + 1, so ID equality is exactly text equality -- kind is NOT part
+// of the key, matching tok_text_eq's byte-compare semantics (a `byte`
+// identifier rewritten to KwUint8 by the alias pass still equals another
+// `byte`). 0 means "not interned": literals, punctuation, EOF, synthetic
+// tokens at/after tok_count (the xtensa spare slot), and tokens whose
+// text the parser rewrote (loop/for desugars clear the ID; clearing is
+// monotone, so fat-slice snapshot/restore of source+tokens stays correct
+// -- a cleared ID just falls back to byte compare on later slices).
+// tok_text_eq / sema_tok_text_eq / sema_tok_matches_tok compare IDs when
+// both are nonzero and fall back to the byte compare otherwise, so every
+// existing call site keeps its exact semantics.
+//
+// The table is reset by lexer_init (memset + used=0) and rebuilt during
+// lexing; the ID array is allocated once at token capacity and every
+// emitted token writes its slot, so no stale ID is reachable below
+// tok_count. Fat sequential lexes once and reuses IDs across slices;
+// --jobs children are separate processes and intern independently (IDs
+// never leave the process, so slice bytes cannot depend on them).
+static uint64 tok_intern_ids = 0    // u32 per token slot, 0 = not interned
+static uint64 tok_intern_ids_cap = 0
+static uint64 tok_intern_tbl = 0    // slots of [rep_tok+1 u32, hash32 u32]
+static uint64 tok_intern_cap = 0
+static uint64 tok_intern_used = 0   // distinct texts
+
+// First min(len,8) source bytes as a little-endian word, excess zeroed.
+// The masked load64 may read past the token (never past src_len: the
+// byte-assembled path covers a token ending at the buffer end) and the
+// mask makes both paths produce the identical word for the same text.
+fn tok_intern_word(uint64 start, uint64 len) -> uint64 {
+    if len == 0 { return 0 }
+    if start + 8 <= src_len {
+        uint64 w = load64(src_ptr + start)
+        if len < 8 { w = w & ((1 << (len * 8)) - 1) }
+        return w
+    }
+    uint64 w2 = 0
+    uint64 i = len
+    while i > 0 {
+        i = i - 1
+        w2 = (w2 << 8) | load8(src_ptr + start + i)
+    }
+    return w2
+}
+
+// O(1) hash: short names hash their whole word, long names their first
+// and last 8 bytes plus length. Collisions are resolved by a full text
+// compare on probe, so this only needs distribution, not uniqueness.
+fn tok_intern_hash(uint64 start, uint64 len) -> uint64 {
+    uint64 h = 0
+    if len <= 8 {
+        h = tok_intern_word(start, len) ^ (len * 0x9E3779B97F4A7C15)
+    } else {
+        h = load64(src_ptr + start) ^ (load64(src_ptr + start + len - 8) * 0x9E3779B97F4A7C15) ^ (len * 0xC2B2AE3D27D4EB4F)
+    }
+    h = h * 0xBF58476D1CE4E5B9
+    h = h ^ (h >> 31)
+    return h & 0xFFFFFFFF
+}
+
+// Does source[start..start+len] equal representative token rep's text?
+fn tok_intern_text_eq(uint64 start, uint64 len, uint64 rep) -> uint64 {
+    uint64 rstart = load32(tok_buf + rep * 16 + 4)
+    uint64 rlen = load32(tok_buf + rep * 16 + 8)
+    if rlen != len { return 0 }
+    if len <= 8 {
+        if tok_intern_word(start, len) == tok_intern_word(rstart, len) { return 1 }
+        return 0
+    }
+    uint64 i = 0
+    while i + 8 <= len {
+        if load64(src_ptr + start + i) != load64(src_ptr + rstart + i) { return 0 }
+        i = i + 8
+    }
+    if i < len {
+        if load64(src_ptr + start + len - 8) != load64(src_ptr + rstart + len - 8) { return 0 }
+    }
+    return 1
+}
+
+fn tok_intern_grow() {
+    uint64 ncap = tok_intern_cap * 2
+    if ncap == 0 { ncap = 16384 }
+    uint64 ntbl = cg_alloc(ncap * 8)
+    memset(ntbl, 0, ncap * 8)
+    uint64 nmask = ncap - 1
+    uint64 i = 0
+    while i < tok_intern_cap {
+        uint64 rep = load32(tok_intern_tbl + i * 8)
+        if rep != 0 {
+            uint64 h = load32(tok_intern_tbl + i * 8 + 4)
+            uint64 slot = h & nmask
+            while load32(ntbl + slot * 8) != 0 { slot = (slot + 1) & nmask }
+            store32(ntbl + slot * 8, rep)
+            store32(ntbl + slot * 8 + 4, h)
+        }
+        i = i + 1
+    }
+    if tok_intern_tbl != 0 { dealloc(tok_intern_tbl) }
+    tok_intern_tbl = ntbl
+    tok_intern_cap = ncap
+}
+
+// Intern source[start..start+len] for the token about to be emitted at
+// index idx; returns its ID (first-occurrence index + 1).
+fn tok_intern_lookup(uint64 start, uint64 len, uint64 idx) -> uint64 {
+    if (tok_intern_used + 1) * 2 > tok_intern_cap { tok_intern_grow() }
+    uint64 h = tok_intern_hash(start, len)
+    uint64 mask = tok_intern_cap - 1
+    uint64 slot = h & mask
+    while 1 == 1 {
+        uint64 rep = load32(tok_intern_tbl + slot * 8)
+        if rep == 0 {
+            store32(tok_intern_tbl + slot * 8, idx + 1)
+            store32(tok_intern_tbl + slot * 8 + 4, h)
+            tok_intern_used = tok_intern_used + 1
+            return idx + 1
+        }
+        if load32(tok_intern_tbl + slot * 8 + 4) == h {
+            if tok_intern_text_eq(start, len, rep - 1) != 0 { return rep }
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
+fn tok_intern_reset(uint64 capacity) {
+    tok_intern_used = 0
+    if tok_intern_tbl != 0 { memset(tok_intern_tbl, 0, tok_intern_cap * 8) }
+    if tok_intern_ids == 0 || tok_intern_ids_cap < capacity + 1 {
+        if tok_intern_ids != 0 { dealloc(tok_intern_ids) }
+        tok_intern_ids = cg_alloc((capacity + 1) * 4)
+        tok_intern_ids_cap = capacity + 1
+    }
+}
+
+// The parser rewrites a token's text (loop/for desugars): its interned
+// ID no longer describes it, so clear it and let eq fall back to bytes.
+// The interned ID of a token, or 0 when it has none (not interned, or
+// at/after the lexed count -- synthetic/stale slots). One call per
+// lookup; the per-entry compare in migrated scan loops loads
+// tok_intern_ids directly.
+fn tok_intern_id_of(uint64 idx) -> uint64 {
+    if tok_intern_ids != 0 && idx < tok_count {
+        return load32(tok_intern_ids + idx * 4)
+    }
+    return 0
+}
+
+fn tok_intern_clear(uint64 idx) {
+    if tok_intern_ids != 0 && idx < tok_intern_ids_cap {
+        store32(tok_intern_ids + idx * 4, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Lexer API
 // ---------------------------------------------------------------------------
 
@@ -169,6 +329,7 @@ fn lexer_init(uint64 source, uint64 length, uint64 tokens, uint64 capacity) {
     tok_count = 0
     tok_capacity = capacity
     lang_profile = 0
+    tok_intern_reset(capacity)
 }
 
 // `#lang <profile>` -- an optional directive on the FIRST line of a file.
@@ -571,6 +732,13 @@ fn emit_token(uint64 kind, uint64 start, uint64 len, uint64 tok_line) {
     // Write line (4 bytes LE)
     uint64 a3 = buf + base + 12
     unsafe { *(a3 as uint32) = tok_line }
+    // Intern Ident/keyword text (see tok_intern_ids above); every token
+    // writes its slot so a reused buffer never exposes a stale ID.
+    uint64 intern_id = 0
+    if kind == 1 || (kind >= 60 && kind <= 103) {
+        intern_id = tok_intern_lookup(start, len, tok_count)
+    }
+    store32(tok_intern_ids + tok_count * 4, intern_id)
     tok_count = tok_count + 1
 }
 

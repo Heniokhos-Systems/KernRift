@@ -638,6 +638,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_table_cap = 1024
     fn_table = cg_alloc_or_die(fn_table_cap * 8, "a compiler table")
     fn_count = 0
+    fn_lookup_reset()
     export_fn_table = cg_alloc_or_die(4096 * 8, "a compiler table")
     export_fn_count = 0
     fixup_table = cg_alloc_or_die(32768 * 8, "a compiler table")
@@ -723,6 +724,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_ret_signed_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_float_count = 0
     fn_i64_sig_count = 0
+    fn_i64_sig_reset()
     fn_ret_struct_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_struct_count = 0
     line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
@@ -1715,14 +1717,39 @@ fn int_literal_too_big(uint64 tok_idx) {
     fatal_exit()
 }
 
-// Compare two token texts for equality
+// Compare two token texts for equality. Hot path (measured: the single
+// hottest function in self-compile, ~12-19% of samples): interned-ID
+// compare when both tokens are interned Ident/keyword tokens (lexer.kr
+// tok_intern_ids; ID equality is text equality, kind not in the key),
+// else direct field loads, identity fast path, and 8-byte word compare.
+// Semantics unchanged in all paths: length equality, then byte equality.
+// The tok_count bound keeps synthetic tokens at/after the lexed count
+// (xtensa spare slot) and stale slots from a previous lex out of the ID
+// array; a 0 ID (literal/punctuation/parser-rewritten token) falls back.
 fn tok_text_eq(uint64 tok_a, uint64 tok_b) -> uint64 {
-    uint64 la = tok_text_len(tok_a)
-    uint64 lb = tok_text_len(tok_b)
+    if tok_a == tok_b { return 1 }
+    if tok_intern_ids != 0 && tok_a < tok_count && tok_b < tok_count {
+        uint64 ia = load32(tok_intern_ids + tok_a * 4)
+        if ia != 0 {
+            uint64 ib = load32(tok_intern_ids + tok_b * 4)
+            if ib != 0 {
+                if ia == ib { return 1 }
+                return 0
+            }
+        }
+    }
+    uint64 la = load32(cg_tokens + tok_a * 16 + 8)
+    uint64 lb = load32(cg_tokens + tok_b * 16 + 8)
     if la != lb { return 0 }
+    uint64 pa = cg_source + load32(cg_tokens + tok_a * 16 + 4)
+    uint64 pb = cg_source + load32(cg_tokens + tok_b * 16 + 4)
     uint64 i = 0
+    while i + 8 <= la {
+        if load64(pa + i) != load64(pb + i) { return 0 }
+        i = i + 8
+    }
     while i < la {
-        if tok_source_byte(tok_a, i) != tok_source_byte(tok_b, i) { return 0 }
+        if load8(pa + i) != load8(pb + i) { return 0 }
         i = i + 1
     }
     return 1
@@ -3099,21 +3126,16 @@ fn static_kind_of(uint64 name_tok) -> uint64 {
 // if not found or if the static isn't a float type.
 @export
 fn static_fkind_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 ep = static_fkinds + i * 4
-            uint32 fk = 0
-            unsafe { *(ep as uint32) -> fk }
-            return fk
-        }
-        i = i + 1
-    }
-    return 0
+    // Via the static hash index (first-wins on duplicates, exactly the
+    // old linear scan's first match; static_init_of/static_kind_of
+    // already resolve this way). The scan was 5.0M tok_text_eq calls in
+    // self-compile (an instrumented count).
+    uint64 wi = static_index_of(name_tok)
+    if wi == 0xFFFFFFFF { return 0 }
+    uint64 ep = static_fkinds + wi * 4
+    uint32 fk = 0
+    unsafe { *(ep as uint32) -> fk }
+    return fk
 }
 
 // Device table helpers: device_register returns the new device index.
@@ -3314,40 +3336,24 @@ fn static_set_elem_size_last(uint64 elem_size) {
 // the name isn't a static array.
 @export
 fn static_elem_size_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored = 0
-        unsafe { *(entry as uint32) -> stored }
-        uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 es = static_elem_sizes + i * 4
-            uint32 sz = 0
-            unsafe { *(es as uint32) -> sz }
-            return sz
-        }
-        i = i + 1
-    }
-    return 1
+    uint64 wi = static_index_of(name_tok)
+    if wi == 0xFFFFFFFF { return 1 }
+    uint64 es = static_elem_sizes + wi * 4
+    uint32 sz = 0
+    unsafe { *(es as uint32) -> sz }
+    return sz
 }
 
 // Return byte size if name_tok refers to a static array, 0 if scalar, 0xFFFFFFFF if not found
 fn static_array_size_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 ae = static_array_sizes + i * 4
-            uint32 sz = 0
-            unsafe { *(ae as uint32) -> sz }
-            return sz
-        }
-        i = i + 1
-    }
-    return 0xFFFFFFFF
+    // Via the static hash index, as static_fkind_of above (8.3M
+    // tok_text_eq calls in self-compile before this).
+    uint64 wi = static_index_of(name_tok)
+    if wi == 0xFFFFFFFF { return 0xFFFFFFFF }
+    uint64 ae = static_array_sizes + wi * 4
+    uint32 sz = 0
+    unsafe { *(ae as uint32) -> sz }
+    return sz
 }
 
 // Hash index over static_table, built lazily so every registration path
@@ -4043,6 +4049,39 @@ fn emit_static_data() {
 // functions could be compiled at all. Both readers (fn_lookup,
 // find_main_offset) re-read the fn_table base per iteration and neither
 // registers while iterating, so growth here is safe.
+// Generation-stamped O(1) direct index over tok_intern_ids for fn_lookup.
+// Preserves exact first-match semantics of the linear scan; falls back to
+// linear scan only if an uninterned token (intern_id == 0) is queried or
+// was ever registered in this pass.
+static uint64 fn_idx_gen = 0
+static uint64 fn_idx_cap = 0
+static uint64 fn_idx_stamp = 0   // uint32[fn_idx_cap]
+static uint64 fn_idx_off = 0     // uint32[fn_idx_cap]
+static uint64 fn_has_uninterned = 0
+
+fn fn_lookup_reset() {
+    fn_idx_gen = fn_idx_gen + 1
+    if fn_idx_gen == 0 || fn_idx_gen >= 0xFFFFFFFF {
+        fn_idx_gen = 1
+        if fn_idx_stamp != 0 { memset(fn_idx_stamp, 0, fn_idx_cap * 4) }
+    }
+    fn_has_uninterned = 0
+}
+
+fn fn_idx_grow(uint64 need) {
+    uint64 new_cap = fn_idx_cap
+    if new_cap == 0 { new_cap = 65536 }
+    while new_cap <= need { new_cap = new_cap * 2 }
+    if fn_idx_stamp == 0 {
+        fn_idx_stamp = cg_alloc_or_die(new_cap * 4, "fn_idx_stamp")
+        fn_idx_off = cg_alloc_or_die(new_cap * 4, "fn_idx_off")
+    } else {
+        fn_idx_stamp = grow_buf(fn_idx_stamp, fn_idx_cap * 4, new_cap * 4)
+        fn_idx_off = grow_buf(fn_idx_off, fn_idx_cap * 4, new_cap * 4)
+    }
+    fn_idx_cap = new_cap
+}
+
 fn fn_register(uint64 name_tok, uint64 code_offset) {
     // #143 unwind recorder: a function begins here (a no-op unless
     // target_os == 2; naked functions are re-marked by their emitter).
@@ -4063,6 +4102,17 @@ fn fn_register(uint64 name_tok, uint64 code_offset) {
     uint32 co = code_offset
     unsafe { *(e4 as uint32) = co }
     fn_count = fn_count + 1
+    uint64 nid = tok_intern_id_of(name_tok)
+    if nid != 0 {
+        if nid >= fn_idx_cap { fn_idx_grow(nid) }
+        if fn_idx_gen == 0 { fn_idx_gen = 1 }
+        if load32(fn_idx_stamp + nid * 4) != fn_idx_gen {
+            store32(fn_idx_stamp + nid * 4, fn_idx_gen)
+            store32(fn_idx_off + nid * 4, code_offset)
+        }
+    } else {
+        fn_has_uninterned = 1
+    }
 }
 
 // Record an @export-annotated function's name token, once it is known to
@@ -4326,6 +4376,17 @@ fn module_info_set_pci_remove_fn(uint64 tok) { module_info_pci_remove_fn_v = tok
 @export fn module_info_pci_remove_fn() -> uint64 { return module_info_pci_remove_fn_v }
 
 fn fn_lookup(uint64 name_tok) -> uint64 {
+    // The index answers only when it is exact: the query is interned and no
+    // name registered in this pass was uninterned (an uninterned earlier
+    // entry with the same text would be the linear scan's first match).
+    // Known uninterned registration: xt_setup_pcbase_tok (ir_xtensa.kr).
+    uint64 name_id = tok_intern_id_of(name_tok)
+    if name_id != 0 && fn_has_uninterned == 0 {
+        if name_id < fn_idx_cap && fn_idx_gen != 0 && load32(fn_idx_stamp + name_id * 4) == fn_idx_gen {
+            return load32(fn_idx_off + name_id * 4)
+        }
+        return 0xFFFFFFFF
+    }
     uint64 i = 0
     while i < fn_count {
         uint64 entry = fn_table + i * 8
@@ -4446,13 +4507,20 @@ fn builtin_override_tok_of(uint64 name, uint64 name_len) -> uint64 {
 // Return the extern index for a given name_tok, or 0xFFFFFFFF if not extern.
 @export
 fn extern_fn_lookup(uint64 name_tok) -> uint64 {
+    uint64 name_id = tok_intern_id_of(name_tok)
     uint64 i = 0
     while i < extern_fn_count {
         uint64 entry = extern_fn_table + i * 8
         uint32 stored_tok = 0
         unsafe { *(entry as uint32) -> stored_tok }
         uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 { return i }
+        uint64 wid = 0
+        if name_id != 0 && ws < tok_count { wid = load32(tok_intern_ids + ws * 4) }
+        uint64 hit = 0
+        if name_id != 0 && wid != 0 {
+            if wid == name_id { hit = 1 }
+        } else if tok_text_eq(ws, name_tok) != 0 { hit = 1 }
+        if hit != 0 { return i }
         i = i + 1
     }
     return 0xFFFFFFFF
@@ -5125,6 +5193,36 @@ fn fn_ret_signed_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// Generation-stamped O(1) direct index over tok_intern_ids for 32-bit i64 sigs.
+static uint64 fn_i64_idx_gen = 0
+static uint64 fn_i64_idx_cap = 0
+static uint64 fn_i64_idx_stamp = 0   // uint32[fn_i64_idx_cap]
+static uint64 fn_i64_idx_slot = 0    // uint32[fn_i64_idx_cap] -> index in fn_i64_sig_table
+static uint64 fn_i64_has_uninterned = 0
+
+fn fn_i64_sig_reset() {
+    fn_i64_idx_gen = fn_i64_idx_gen + 1
+    if fn_i64_idx_gen == 0 || fn_i64_idx_gen >= 0xFFFFFFFF {
+        fn_i64_idx_gen = 1
+        if fn_i64_idx_stamp != 0 { memset(fn_i64_idx_stamp, 0, fn_i64_idx_cap * 4) }
+    }
+    fn_i64_has_uninterned = 0
+}
+
+fn fn_i64_idx_grow(uint64 need) {
+    uint64 new_cap = fn_i64_idx_cap
+    if new_cap == 0 { new_cap = 65536 }
+    while new_cap <= need { new_cap = new_cap * 2 }
+    if fn_i64_idx_stamp == 0 {
+        fn_i64_idx_stamp = cg_alloc_or_die(new_cap * 4, "fn_i64_idx_stamp")
+        fn_i64_idx_slot = cg_alloc_or_die(new_cap * 4, "fn_i64_idx_slot")
+    } else {
+        fn_i64_idx_stamp = grow_buf(fn_i64_idx_stamp, fn_i64_idx_cap * 4, new_cap * 4)
+        fn_i64_idx_slot = grow_buf(fn_i64_idx_slot, fn_i64_idx_cap * 4, new_cap * 4)
+    }
+    fn_i64_idx_cap = new_cap
+}
+
 // Register a function's 64-bit integer param bitmask + return flag (32-bit targets only).
 fn fn_i64_sig_register(uint64 name_tok, uint64 param_mask, uint64 ret_is_i64) {
     if target_word_size() != 4 { return }
@@ -5133,17 +5231,39 @@ fn fn_i64_sig_register(uint64 name_tok, uint64 param_mask, uint64 ret_is_i64) {
         fn_i64_sig_table = cg_alloc(4096 * 16)
     }
     if fn_i64_sig_count >= 4096 { return }
-    uint64 entry = fn_i64_sig_table + fn_i64_sig_count * 16
+    uint64 slot = fn_i64_sig_count
+    uint64 entry = fn_i64_sig_table + slot * 16
     uint32 nt = name_tok
     uint32 ri = ret_is_i64
     unsafe { *(entry as uint32) = nt }
     unsafe { *((entry + 4) as uint32) = ri }
     unsafe { *((entry + 8) as uint64) = param_mask }
     fn_i64_sig_count = fn_i64_sig_count + 1
+    uint64 nid = tok_intern_id_of(name_tok)
+    if nid != 0 {
+        if nid >= fn_i64_idx_cap { fn_i64_idx_grow(nid) }
+        if fn_i64_idx_gen == 0 { fn_i64_idx_gen = 1 }
+        if load32(fn_i64_idx_stamp + nid * 4) != fn_i64_idx_gen {
+            store32(fn_i64_idx_stamp + nid * 4, fn_i64_idx_gen)
+            store32(fn_i64_idx_slot + nid * 4, slot)
+        }
+    } else {
+        fn_i64_has_uninterned = 1
+    }
 }
 
 fn fn_ret_i64_lookup(uint64 name_tok) -> uint64 {
     if fn_i64_sig_count == 0 { return 0 }
+    uint64 nid = tok_intern_id_of(name_tok)
+    if nid != 0 && fn_i64_has_uninterned == 0 {
+        if nid < fn_i64_idx_cap && fn_i64_idx_gen != 0 && load32(fn_i64_idx_stamp + nid * 4) == fn_i64_idx_gen {
+            uint64 slot = load32(fn_i64_idx_slot + nid * 4)
+            uint32 ri = 0
+            unsafe { *((fn_i64_sig_table + slot * 16 + 4) as uint32) -> ri }
+            return ri
+        }
+        return 0
+    }
     uint64 i = 0
     while i < fn_i64_sig_count {
         uint64 entry = fn_i64_sig_table + i * 16
@@ -5162,6 +5282,16 @@ fn fn_ret_i64_lookup(uint64 name_tok) -> uint64 {
 
 fn fn_param_i64_mask_lookup(uint64 name_tok) -> uint64 {
     if fn_i64_sig_count == 0 { return 0 }
+    uint64 nid = tok_intern_id_of(name_tok)
+    if nid != 0 && fn_i64_has_uninterned == 0 {
+        if nid < fn_i64_idx_cap && fn_i64_idx_gen != 0 && load32(fn_i64_idx_stamp + nid * 4) == fn_i64_idx_gen {
+            uint64 slot = load32(fn_i64_idx_slot + nid * 4)
+            uint64 pm = 0
+            unsafe { *((fn_i64_sig_table + slot * 16 + 8) as uint64) -> pm }
+            return pm
+        }
+        return 0
+    }
     uint64 i = 0
     while i < fn_i64_sig_count {
         uint64 entry = fn_i64_sig_table + i * 16
@@ -18195,13 +18325,20 @@ fn cg_clear_scalar_param_struct_flags(uint64 callee_tok, uint64 flags, uint64 ar
 
 // Look up function AST node by name token
 fn dce_lookup_fn(uint64 name_tok) -> uint64 {
+    uint64 name_id = tok_intern_id_of(name_tok)
     uint64 i = 0
     while i < dce_fn_map_count {
         uint64 entry = dce_fn_map + i * 8
         uint32 stored = 0
         unsafe { *(entry as uint32) -> stored }
         uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
+        uint64 wid = 0
+        if name_id != 0 && ws < tok_count { wid = load32(tok_intern_ids + ws * 4) }
+        uint64 hit = 0
+        if name_id != 0 && wid != 0 {
+            if wid == name_id { hit = 1 }
+        } else if tok_text_eq(ws, name_tok) != 0 { hit = 1 }
+        if hit != 0 {
             uint64 e4 = entry + 4
             uint32 nd = 0
             unsafe { *(e4 as uint32) -> nd }
