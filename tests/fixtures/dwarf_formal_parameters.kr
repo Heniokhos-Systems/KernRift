@@ -1,0 +1,22 @@
+// #797: parameters are DW_TAG_formal_parameter, in order, before the
+// locals; a local is DW_TAG_variable. tests/run_tests.sh dwarf_formal_parameters.
+fn f8(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) -> u64 {
+    u64 s = a + c + e + g + h
+    return s - 25 + b - b + d - d + f - f
+}
+fn gen<T>(T x, u64 y) -> u64 {
+    u64 z = y + 1
+    return z
+}
+fn shadow(u64 a) -> u64 {
+    u64 b = a + 1
+    if b > 3 {
+        u64 a2 = b
+        return a2
+    }
+    return b
+}
+fn main() -> u64 {
+    u64 k = f8(1, 2, 3, 4, 5, 6, 7, 9) + gen(3, 4) + shadow(1)
+    return k - 7
+}

@@ -26098,6 +26098,71 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_desugar_lines ($DL_WHY)"; fi
 fi
 
+# --- dwarf_formal_parameters (#797) -------------------------------------------
+# The footer had one variable abbrev, DW_TAG_variable, for every local AND
+# parameter, so gdb's `info args` said "No arguments." and listed the
+# parameters under `info locals`; docs/DEBUGGING.md promised
+# DW_TAG_formal_parameter. Now each subprogram's children are its parameters
+# first, in declaration order, as DW_TAG_formal_parameter, then its other
+# variables as DW_TAG_variable. On x86_64 and arm64, IR and --legacy, in
+# tests/fixtures/dwarf_formal_parameters.kr: the formal parameters of f8,
+# gen<T> and shadow are "a b c d e f g h", "x y" and "a", main has none;
+# every formal_parameter precedes the function's first variable; f8's s,
+# gen's z and shadow's b are variables, and no variable has a parameter's
+# name (shadow's a2 is not a). --verify passes. With gdb, `info args` at
+# `break f8` lists a = 1 ... h = 9 on the host-arch IR build.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_formal_parameters "no llvm-dwarfdump"
+else
+    FP_D=$(mktemp -d "$SUITE_TMP/krc_fp.XXXXXX")
+    FP_WHY=""
+    for fp_a in x86_64 arm64; do
+        for fp_l in "" --legacy; do
+            fp_o="$FP_D/o.$fp_a$fp_l"
+            if ! "$KRC_RAW_CC" --arch=$fp_a $fp_l -g "$DIR/fixtures/dwarf_formal_parameters.kr" -o "$fp_o" > /dev/null 2>&1; then FP_WHY="$fp_a$fp_l: compile failed"; break 2; fi
+            # One "function kind name" line per child DIE (P = formal
+            # parameter, V = variable), in DIE order.
+            fp_d=$(llvm-dwarfdump --debug-info "$fp_o" 2>&1 | awk '
+                /DW_TAG_subprogram/ { t = "S"; next }
+                /DW_TAG_formal_parameter/ { t = "P"; next }
+                /DW_TAG_variable/ { t = "V"; next }
+                /DW_TAG_/ { t = ""; next }
+                /DW_AT_name/ && t != "" { n = $2; gsub(/[()"]/, "", n); if (t == "S") fn = n; else print fn, t, n; t = "" }')
+            for fp_f in f8:"a b c d e f g h" gen:"x y" shadow:"a" main:""; do
+                fp_fn=${fp_f%%:*}; fp_want=${fp_f#*:}
+                fp_got=$(printf '%s\n' "$fp_d" | awk -v f="$fp_fn" '$1 == f && $2 == "P" {printf "%s%s", s, $3; s=" "}')
+                if [ "$fp_got" != "$fp_want" ]; then FP_WHY="$fp_a$fp_l: $fp_fn's formal parameters '$fp_got', want '$fp_want'"; break 3; fi
+            done
+            fp_bad=$(printf '%s\n' "$fp_d" | awk '
+                $2 == "V" { seenv[$1] = 1; v[$1 " " $3] = 1 }
+                $2 == "P" { if (seenv[$1]) print $1 ": parameter " $3 " after a variable"; p[$1 " " $3] = 1 }
+                END { for (k in v) if (k in p) print k " is both" }')
+            for fp_v in "f8 s" "gen z" "shadow b"; do
+                printf '%s\n' "$fp_d" | grep -qx "${fp_v% *} V ${fp_v#* }" || fp_bad="$fp_bad ${fp_v} is not a variable"
+            done
+            if [ -n "$fp_bad" ]; then FP_WHY="$fp_a$fp_l: $fp_bad"; break 2; fi
+            if ! llvm-dwarfdump --verify "$fp_o" 2>&1 | grep -q '^No errors\.'; then FP_WHY="$fp_a$fp_l: llvm-dwarfdump --verify fails"; break 2; fi
+        done
+    done
+    # The gdb leg runs the program. Where gdb may not trace (a seccomp
+    # profile, Yama ptrace_scope=3) it never reaches the breakpoint: that
+    # leg alone is skipped, with the reason, instead of failing the row.
+    fp_gnote=""
+    if [ -z "$FP_WHY" ] && command -v gdb > /dev/null 2>&1; then
+        fp_gout=$(timeout -k 5 "$RUN_TEST_TIMEOUT" gdb -nx -batch -iex 'set debuginfod enabled off' -ex 'break f8' -ex run -ex 'info args' "$FP_D/o.$RUN_ARCH" 2>&1)
+        if ! printf '%s\n' "$fp_gout" | grep -q '^Breakpoint 1, ' && printf '%s\n' "$fp_gout" | grep -qiE "ptrace|Operation not permitted|Couldn't get registers"; then
+            fp_gnote="; gdb leg skipped: $( { printf '%s\n' "$fp_gout" | grep -iE "ptrace|Couldn't get registers"; printf '%s\n' "$fp_gout" | grep -i "Operation not permitted"; } | head -1)"
+        else
+            fp_g=$(printf '%s\n' "$fp_gout" | grep -E '^[a-h] = ' | tr '\n' ' ')
+            if [ "$fp_g" != "a = 1 b = 2 c = 3 d = 4 e = 5 f = 6 g = 7 h = 9 " ]; then FP_WHY="gdb $RUN_ARCH: info args '$fp_g'"; fi
+        fi
+    fi
+    rm -rf "$FP_D"
+    if [ -z "$FP_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_formal_parameters: PASS (x86_64 and arm64, IR and --legacy$fp_gnote)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_formal_parameters ($FP_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
