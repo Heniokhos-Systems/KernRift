@@ -580,9 +580,7 @@ fn tm_slice(uint64 label) {
 static uint64 line_table = 0
 static uint64 line_table_count = 0
 static uint64 last_recorded_line = 0
-static uint64 current_file_id = 0
-static uint64 debug_file_table = 0
-static uint64 debug_file_count = 0
+static uint64 last_recorded_file = 0
 
 // Debug var table — persists across functions. Each 16-byte entry:
 //   [0..4)   fn_idx (u32) into fn_table
@@ -936,8 +934,6 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_ret_struct_count = 0
     line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
     line_table_count = 0
-    debug_file_table = cg_alloc_or_die(256 * 8, "a compiler table")
-    debug_file_count = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,36 +1607,86 @@ fn patch_u64(uint64 offset, uint64 val) {
 // at the first real statement on 'break <fn>'.
 static uint64 line_prologue_pending = 0
 
+// Which file and line a token is on, for -g (#118). Imports are
+// concatenated into import_buf (import_append) and a token's line
+// (tok_line_at) counts from the start of that buffer, so every line after
+// the first import carried the imports' line counts and every row named the
+// primary file. A token's file is the srcmap entry its byte offset falls in;
+// its line in that file is the buffer line less the line the file starts on
+// (srcmap_line0, set by lexer_run), plus 1. DWARF file numbers: 0 and 1 are
+// the primary file (the LAST srcmap entry: import_process appends a file
+// after everything it imports), and srcmap entry i < count - 1 is file i + 2.
+// dbg_tok_at() sets dbg_tok_file and dbg_tok_line.
+static uint64 dbg_tok_file = 1
+static uint64 dbg_tok_line = 0
+static uint64 dbg_sm_hit = 0
+
+fn dbg_sm_off(uint64 i) -> uint64 {
+    uint64 e = srcmap_table + i * 16
+    uint64 v = 0
+    unsafe { *(e as uint64) -> v }
+    return v
+}
+
+fn dbg_tok_at(uint64 tok_idx) {
+    dbg_tok_file = 1
+    dbg_tok_line = tok_line_at(tok_idx)
+    if srcmap_count == 0 || cg_source != import_buf { return }
+    uint64 off = tok_start_at(tok_idx)
+    // Rows come in source order mostly, so the last entry hit is tried
+    // first; otherwise a binary search for the last entry starting at or
+    // before off (entry 0 starts at 0).
+    uint64 si = dbg_sm_hit
+    if si >= srcmap_count || dbg_sm_off(si) > off || (si + 1 < srcmap_count && dbg_sm_off(si + 1) <= off) {
+        uint64 lo = 0
+        uint64 hi = srcmap_count
+        while hi - lo > 1 {
+            uint64 mid = (lo + hi) / 2
+            if dbg_sm_off(mid) <= off { lo = mid } else { hi = mid }
+        }
+        si = lo
+        dbg_sm_hit = si
+    }
+    uint64 l0p = srcmap_line0 + si * 8
+    uint64 l0 = 0
+    unsafe { *(l0p as uint64) -> l0 }
+    dbg_tok_line = dbg_tok_line - l0 + 1
+    if si + 1 != srcmap_count { dbg_tok_file = si + 2 }
+}
+
 fn line_table_record(uint64 tok_idx) {
     if debug_info_mode == 0 { return }
     if tok_idx == 0 { return }
-    uint64 line = tok_line_at(tok_idx)
-    if line == last_recorded_line && line_table_count > 0 { return }
+    dbg_tok_at(tok_idx)
+    uint64 line = dbg_tok_line
+    uint64 file = dbg_tok_file
+    if line == last_recorded_line && file == last_recorded_file && line_table_count > 0 { return }
     if line_table_count >= 65536 { return }
     // Entry layout (16 bytes):
     //   [0..4)   code offset (u32)
-    //   [4..6)   file id (u16)
-    //   [6..8)   line (u16)
-    //   [8..9)   flags (bit 0 = prologue_end)
-    //   [9..16)  reserved
+    //   [4..8)   DWARF file number (u32, #118)
+    //   [8..10)  line in that file (u16)
+    //   [12..13) flags (bit 0 = prologue_end)
+    //   others   reserved
     uint64 entry = line_table + line_table_count * 16
     uint32 off = out_len
     unsafe { *(entry as uint32) = off }
     uint64 e4 = entry + 4
-    uint16 fid = current_file_id
-    unsafe { *(e4 as uint16) = fid }
-    uint64 e6 = entry + 6
-    uint16 ln = line
-    unsafe { *(e6 as uint16) = ln }
+    uint32 fid = file
+    unsafe { *(e4 as uint32) = fid }
     uint64 e8 = entry + 8
+    uint16 ln = line
+    unsafe { *(e8 as uint16) = ln }
+    uint64 e12 = entry + 12
     uint8 fl = 0
     if line_prologue_pending != 0 {
         fl = 1
         line_prologue_pending = 0
     }
-    unsafe { *(e8 as uint8) = fl }
+    unsafe { *(e12 as uint8) = fl }
     line_table_count = line_table_count + 1
     last_recorded_line = line
+    last_recorded_file = file
 }
 
 // Record a function's entry address and arm the prologue_end flag for
@@ -19206,27 +19252,12 @@ fn emit_program_header(uint64 text_size) {
 fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     if debug_info_mode == 0 { return }
 
-    // Extract just the basename from input_path (strip directory
-    // prefix), and compute the directory string. GDB loads the source
-    // by joining comp_dir + '/' + name, so we point comp_dir at "."
-    // and give name the path portion as-is — users running gdb in
-    // the source directory get working source display.
+    // Every file is named by its path as krc opened it: the input path as
+    // given on the command line, an import as import_resolve built it
+    // (relative to its importer's directory). comp_dir is ".", so gdb run
+    // where krc ran finds each one (#118; the primary used to be named by
+    // its basename alone, which only worked from its own directory).
     uint64 in_len = str_len(input_path)
-    uint64 last_slash = 0xFFFFFFFFFFFFFFFF
-    uint64 psi = 0
-    while psi < in_len {
-        uint64 sp = input_path + psi
-        uint64 ch = 0
-        unsafe { *(sp as uint8) -> ch }
-        if ch == 47 { last_slash = psi }
-        psi = psi + 1
-    }
-    uint64 name_start = 0
-    uint64 name_len = in_len
-    if last_slash != 0xFFFFFFFFFFFFFFFF {
-        name_start = last_slash + 1
-        name_len = in_len - name_start
-    }
 
     // === 1. Emit .debug_line section ===
     uint64 debug_line_off = out_len
@@ -19260,19 +19291,29 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     // entry 1 the same file again (#693b): the line program's file register
     // starts at 1 and DW_AT_decl_file says 1, so with entry 0 alone every
     // row named a file that did not exist (readelf: "file index 1 >= number
-    // of files 1"). GCC writes the same pair.
+    // of files 1"). GCC writes the same pair. Entries 2.. are the imported
+    // files in srcmap order (#118; dbg_tok_at numbers them the same way):
+    // every srcmap entry but the last, which is the primary.
+    uint64 fn_imports = 0
+    if srcmap_count > 0 && cg_source == import_buf { fn_imports = srcmap_count - 1 }
     emit_byte(2)              // file_name_entry_format_count
     emit_uleb128(1)           // DW_LNCT_path
     emit_uleb128(8)           // DW_FORM_string
     emit_uleb128(2)           // DW_LNCT_directory_index
     emit_uleb128(15)          // DW_FORM_udata
-    emit_uleb128(2)           // file_names_count = 2
-    // Each entry: real input basename + directory 0
+    emit_uleb128(2 + fn_imports)  // file_names_count
+    // Each entry: the path + directory 0
     uint64 fn_rep = 0
-    while fn_rep < 2 {
+    while fn_rep < 2 + fn_imports {
+        uint64 fn_path = input_path
+        if fn_rep >= 2 {
+            uint64 fn_sme = srcmap_table + (fn_rep - 2) * 16 + 8
+            unsafe { *(fn_sme as uint64) -> fn_path }
+        }
+        uint64 fn_len = str_len(fn_path)
         uint64 fn_bi = 0
-        while fn_bi < name_len {
-            uint64 sp = input_path + name_start + fn_bi
+        while fn_bi < fn_len {
+            uint64 sp = fn_path + fn_bi
             uint64 cb = 0
             unsafe { *(sp as uint8) -> cb }
             uint8 b = cb
@@ -19297,6 +19338,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
 
     // Encode line table entries as line number program
     uint64 prev_line = 1
+    uint64 prev_file = 1
     uint64 prev_pc = text_start
     uint64 li = 0
     while li < line_table_count {
@@ -19304,15 +19346,26 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         uint32 code_off = 0
         unsafe { *(le as uint32) -> code_off }
         uint64 wco = code_off
-        uint64 le6 = le + 6
+        uint64 le4 = le + 4
+        uint32 file_num = 0
+        unsafe { *(le4 as uint32) -> file_num }
+        uint64 wfile = file_num
+        uint64 le8 = le + 8
         uint16 line_num = 0
-        unsafe { *(le6 as uint16) -> line_num }
+        unsafe { *(le8 as uint16) -> line_num }
         uint64 wln = line_num
         if wln == 0 { li = li + 1; continue }
-        uint64 le8 = le + 8
+        uint64 le12 = le + 12
         uint8 fl = 0
-        unsafe { *(le8 as uint8) -> fl }
+        unsafe { *(le12 as uint8) -> fl }
         uint64 wfl = fl
+
+        // A row in another file than the last one: DW_LNS_set_file (#118).
+        if wfile != prev_file {
+            emit_byte(4)      // DW_LNS_set_file
+            emit_uleb128(wfile)
+            prev_file = wfile
+        }
 
         uint64 pc_delta = wco - prev_pc
         // line_delta (signed): for subtraction that might go negative
@@ -19376,7 +19429,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     emit_uleb128(0x2e)                  // DW_TAG_subprogram
     emit_byte(1)                        // DW_CHILDREN_yes (has variable DIEs)
     emit_uleb128(0x03); emit_uleb128(0x0E)   // DW_AT_name / DW_FORM_strp
-    emit_uleb128(0x3a); emit_uleb128(0x0B)   // DW_AT_decl_file / DW_FORM_data1
+    emit_uleb128(0x3a); emit_uleb128(0x0F)   // DW_AT_decl_file / DW_FORM_udata (#118)
     emit_uleb128(0x3b); emit_uleb128(0x05)   // DW_AT_decl_line / DW_FORM_data2
     emit_uleb128(0x11); emit_uleb128(0x01)   // DW_AT_low_pc / DW_FORM_addr
     emit_uleb128(0x12); emit_uleb128(0x07)   // DW_AT_high_pc / DW_FORM_data8
@@ -19411,8 +19464,8 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     emit_byte(0)                              // offset 0 = empty string
     uint64 ds_src_off = out_len - debug_str_off
     uint64 ds_bi = 0
-    while ds_bi < name_len {
-        uint64 sp = input_path + name_start + ds_bi
+    while ds_bi < in_len {
+        uint64 sp = input_path + ds_bi
         uint64 cb = 0
         unsafe { *(sp as uint8) -> cb }
         uint8 b = cb
@@ -19609,10 +19662,11 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         uint32 fn_tok_i = 0
         unsafe { *(fe as uint32) -> fn_tok_i }
         uint64 wfti = fn_tok_i
-        uint64 decl_line = tok_line_at(wfti)
+        dbg_tok_at(wfti)                      // the function's own file and line (#118)
+        uint64 decl_line = dbg_tok_line
         emit_uleb128(2)                       // abbrev code 2
         emit_u32_le(name_off_val)             // DW_AT_name
-        emit_byte(1)                          // DW_AT_decl_file = 1 (matches line program file 1)
+        emit_uleb128(dbg_tok_file)            // DW_AT_decl_file (line program file number)
         emit_u16_le(decl_line)                // DW_AT_decl_line
         emit_u64_le(0x400000 + wfo)           // DW_AT_low_pc
         emit_u64_le(fn_end - wfo)             // DW_AT_high_pc (size)
@@ -24104,8 +24158,8 @@ static uint64 import_failed = 0
 // produced NO FILE. A release script that writes into a dist/ it has not
 // created yet therefore got a green build and no artifact.
 //
-// Checked HERE, not in codegen_write_output: main.kr:1953 (asm listing) and
-// main.kr:6228 (esp32 image) call this directly and bypass
+// Checked HERE, not in codegen_write_output: main.kr:1962 (asm listing) and
+// main.kr:6237 (esp32 image) call this directly and bypass
 // codegen_write_output entirely. This is the one choke point every output
 // path shares, so a new writer cannot forget it.
 fn open_output_or_die(uint64 output_path) -> uint64 {

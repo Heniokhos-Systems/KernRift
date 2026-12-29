@@ -132,6 +132,10 @@ static uint64 import_seen_cap = 0
 static uint64 srcmap_table = 0
 static uint64 srcmap_count = 0
 static uint64 srcmap_cap = 0
+// srcmap_line0[i] (u64): the buffer line on which srcmap entry i starts, as
+// lexer_run counted it. A token's line counts from the start of import_buf;
+// less this, plus 1, it is the line in its own file (-g, #118).
+static uint64 srcmap_line0 = 0
 
 fn import_init() {
     import_failed = 0
@@ -143,6 +147,7 @@ fn import_init() {
     import_seen_count = 0
     srcmap_cap = 1024
     srcmap_table = cg_alloc(srcmap_cap * 16)
+    srcmap_line0 = cg_alloc(srcmap_cap * 8)
     srcmap_count = 0
 }
 
@@ -191,6 +196,7 @@ fn import_mark_seen(uint64 path) {
 fn import_append(uint64 src, uint64 len, uint64 file_path) {
     if srcmap_count >= srcmap_cap {
         srcmap_table = grow_buf(srcmap_table, srcmap_cap * 16, srcmap_cap * 32)
+        srcmap_line0 = grow_buf(srcmap_line0, srcmap_cap * 8, srcmap_cap * 16)
         srcmap_cap = srcmap_cap * 2
     }
     uint64 need = import_buf_len + len + 1
@@ -205,6 +211,9 @@ fn import_append(uint64 src, uint64 len, uint64 file_path) {
     unsafe { *(sm_entry as uint64) = sm_off }
     uint64 sm_fp = sm_entry + 8
     unsafe { *(sm_fp as uint64) = file_path }
+    uint64 sm_l0 = srcmap_line0 + srcmap_count * 8
+    uint64 sm_one = 1
+    unsafe { *(sm_l0 as uint64) = sm_one }
     srcmap_count = srcmap_count + 1
     uint64 i = 0
     while i < len {
@@ -5621,7 +5630,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:17044 / codegen_aarch64.kr:7005).
+                    // early-return, codegen.kr:17090 / codegen_aarch64.kr:7005).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -7806,7 +7815,7 @@ fn fat_pass_reset(uint64 os) {
     fn_ret_struct_count = 0
     line_table_count = 0
     last_recorded_line = 0
-    debug_file_count = 0
+    last_recorded_file = 0
     diag_count = 0
     diag_error_count = 0
     diag_warn_count = 0

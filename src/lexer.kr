@@ -501,6 +501,9 @@ fn lexer_run() -> uint64 {
             // after everything it imports), so it alone sets the profile.
             uint64 top_file = 0
             if si + 1 == srcmap_count { top_file = 1 }
+            // The line this file starts on, for -g's per-file lines (#118).
+            uint64 l0p = srcmap_line0 + si * 8
+            unsafe { *(l0p as uint64) = line }
             lexer_file_start(top_file)
             while pos < src_len {
                 skip_whitespace_and_comments()

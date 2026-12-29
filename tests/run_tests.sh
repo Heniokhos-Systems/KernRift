@@ -25827,6 +25827,92 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_sleb128_negative_advance ($SL_WHY)"; fi
 fi
 
+# --- dwarf_per_file_lines (#118) --------------------------------------------
+# Imports are concatenated into one buffer ahead of the importing file, and
+# -g took every line from that buffer: each row and DW_AT_decl_line after the
+# first import was off by the imported files' line counts, and each named the
+# primary file (time_basic.kr's main, on its line 12, said 513). Now a row
+# and a subprogram carry their own file and their line in it. On x86_64 and
+# arm64, each output passing llvm-dwarfdump --verify and readelf's decoded
+# line dump with no complaint:
+#  - tests/fixtures/time_basic.kr: main is time_basic.kr line 12, time_now
+#    std/time.kr at its `fn time_now` line;
+#  - m.kr importing b.kr: the file table is exactly m.kr, m.kr, b.kr; the
+#    rows (file:line, in order) are exactly b.kr 3-8 and 10, then m.kr 4-6;
+#    bsum is on line 3 of b.kr, main on line 4 of m.kr; the host-arch
+#    program exits 0;
+#  - a.kr importing b.kr and sub/c.kr (no final newline), which imports
+#    ../b.kr: b.kr is listed once (a.kr, a.kr, b.kr, sub/c.kr); csum is on
+#    line 2 of sub/c.kr, bsum on line 3 of b.kr, main on line 4 of a.kr, and
+#    a.kr's rows are exactly lines 4-6 (it comes after sub/c.kr).
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1; then
+    skip_row dwarf_per_file_lines "no llvm-dwarfdump or readelf"
+else
+    PF_D=$(mktemp -d "$SUITE_TMP/krc_pf.XXXXXX")
+    PF_WHY=""
+    mkdir -p "$PF_D/sub"
+    printf '// b.kr: one function\n\nfn bsum(u64 n) -> u64 {\n    u64 s = 0\n    u64 i = 0\n    while i < n {\n        s = s + i\n        i = i + 1\n    }\n    return s\n}\n' > "$PF_D/b.kr"
+    printf 'import "b.kr"\n\n// m.kr\nfn main() -> u64 {\n    u64 r = bsum(4)\n    return r - 6\n}\n' > "$PF_D/m.kr"
+    # sub/c.kr ends without a newline: import_append's separator ends its
+    # last line instead of adding a blank one.
+    printf 'import "../b.kr"\nfn csum(u64 n) -> u64 {\n    u64 s = 0\n    while n > 0 {\n        s = s + bsum(n)\n        n = n - 1\n    }\n    return s\n}' > "$PF_D/sub/c.kr"
+    printf 'import "b.kr"\nimport "sub/c.kr"\n\nfn main() -> u64 {\n    u64 r = bsum(4) + csum(3)\n    return r - 10\n}\n' > "$PF_D/a.kr"
+    PF_TN=$(grep -n '^fn time_now' "$DIR/../std/time.kr" | head -1 | cut -d: -f1)
+    # "file|line" of subprogram $2's DW_AT_decl_file / DW_AT_decl_line in $1.
+    pf_decl() {
+        llvm-dwarfdump --debug-info "$1" 2>&1 | grep -A2 "DW_AT_name.*(\"$2\")" \
+            | sed -n 's/.*DW_AT_decl_file.*("\(.*\)")/\1/p; s/.*DW_AT_decl_line.*(\([0-9]*\))/\1/p' | paste -sd'|'
+    }
+    # The checks every output gets; sets PF_WHY.
+    pf_clean() {
+        pf_dl=$(readelf --debug-dump=decodedline "$1" 2>&1)
+        if printf '%s\n' "$pf_dl" | grep -qE 'readelf: (Warning|Error)|<corrupt>'; then
+            PF_WHY="$2: readelf: $(printf '%s\n' "$pf_dl" | grep -E 'readelf: (Warning|Error)|<corrupt>' | head -1)"; return 1; fi
+        pf_vf=$(llvm-dwarfdump --verify "$1" 2>&1); pf_vrc=$?
+        if [ $pf_vrc != 0 ] || ! printf '%s\n' "$pf_vf" | grep -q '^No errors\.'; then
+            PF_WHY="$2: llvm-dwarfdump --verify rc=$pf_vrc: $(printf '%s\n' "$pf_vf" | grep -iE 'error' | head -1)"; return 1; fi
+        return 0
+    }
+    pf_files() { llvm-dwarfdump --debug-line "$1" 2>&1 | grep -A1 -E '^file_names\[ *[0-9]+\]:' | sed -n 's/.*name: "\(.*\)"/\1/p' | paste -sd' '; }
+    for pf_a in x86_64 arm64; do
+        pf_o="$PF_D/tb.$pf_a"
+        if ! "$KRC_RAW_CC" --arch=$pf_a -g "$DIR/fixtures/time_basic.kr" -o "$pf_o" > /dev/null 2>&1; then PF_WHY="time_basic $pf_a: compile failed"; break; fi
+        pf_clean "$pf_o" "time_basic $pf_a" || break
+        pf_m=$(pf_decl "$pf_o" main); pf_t=$(pf_decl "$pf_o" time_now)
+        case $pf_m in */fixtures/time_basic.kr\|12) ;; *) PF_WHY="time_basic $pf_a: main at '$pf_m', want time_basic.kr line 12"; break ;; esac
+        case $pf_t in */std/time.kr\|$PF_TN) ;; *) PF_WHY="time_basic $pf_a: time_now at '$pf_t', want std/time.kr line $PF_TN"; break ;; esac
+        pf_o="$PF_D/m.$pf_a"
+        if ! ( cd "$PF_D" && "$KRC_RAW_CC" --arch=$pf_a -g m.kr -o "$pf_o" > /dev/null 2>&1 ); then PF_WHY="m.kr $pf_a: compile failed"; break; fi
+        pf_clean "$pf_o" "m.kr $pf_a" || break
+        pf_f=$(pf_files "$pf_o")
+        [ "$pf_f" = "m.kr m.kr b.kr" ] || { PF_WHY="m.kr $pf_a: file table '$pf_f', want 'm.kr m.kr b.kr'"; break; }
+        pf_r=$(llvm-dwarfdump --debug-line "$pf_o" 2>&1 | awk '/^0x0000/{printf "%s%s:%s", s, $4, $2; s=" "}')
+        # The last row is the end_sequence, on the last row's line.
+        [ "$pf_r" = "2:3 2:4 2:5 2:6 2:7 2:8 2:10 1:4 1:5 1:6 1:6" ] || { PF_WHY="m.kr $pf_a: rows '$pf_r'"; break; }
+        pf_b=$(pf_decl "$pf_o" bsum); pf_m=$(pf_decl "$pf_o" main)
+        [ "$pf_b/$pf_m" = "./b.kr|3/./m.kr|4" ] || { PF_WHY="m.kr $pf_a: bsum at '$pf_b', main at '$pf_m'"; break; }
+        if [ $pf_a = "$RUN_ARCH" ]; then
+            chmod +x "$pf_o"; timeout -k 5 "$RUN_TEST_TIMEOUT" "$pf_o" > /dev/null 2>&1; pf_rc=$?
+            [ $pf_rc = 0 ] || { PF_WHY="m.kr $pf_a: the program exited $pf_rc"; break; }
+        fi
+        pf_o="$PF_D/a.$pf_a"
+        if ! ( cd "$PF_D" && "$KRC_RAW_CC" --arch=$pf_a -g a.kr -o "$pf_o" > /dev/null 2>&1 ); then PF_WHY="a.kr $pf_a: compile failed"; break; fi
+        pf_clean "$pf_o" "a.kr $pf_a" || break
+        pf_f=$(pf_files "$pf_o")
+        [ "$pf_f" = "a.kr a.kr b.kr sub/c.kr" ] || { PF_WHY="a.kr $pf_a: file table '$pf_f', want 'a.kr a.kr b.kr sub/c.kr'"; break; }
+        pf_c=$(pf_decl "$pf_o" csum); pf_b=$(pf_decl "$pf_o" bsum); pf_m=$(pf_decl "$pf_o" main)
+        [ "$pf_c/$pf_b/$pf_m" = "./sub/c.kr|2/./b.kr|3/./a.kr|4" ] || { PF_WHY="a.kr $pf_a: csum at '$pf_c', bsum at '$pf_b', main at '$pf_m'"; break; }
+        # a.kr follows sub/c.kr in the buffer, so its lines are the ones a
+        # miscounted separator after a file with no final newline would move.
+        pf_r=$(llvm-dwarfdump --debug-line "$pf_o" 2>&1 | awk '/^0x0000/ && $4 == 1 {printf "%s%s", s, $2; s=" "}')
+        [ "$pf_r" = "4 5 6 6" ] || { PF_WHY="a.kr $pf_a: a.kr's rows '$pf_r', want '4 5 6 6'"; break; }
+    done
+    rm -rf "$PF_D"
+    if [ -z "$PF_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_per_file_lines: PASS (time_basic, 2 and 3 files, x86_64 and arm64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_per_file_lines ($PF_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -35081,8 +35167,8 @@ done
 # validation under --target=none (asserted by t6_legacy_tnone_* above).
 # --emit=obj is: it reaches the SAME src/codegen.kr and
 # src/codegen_aarch64.kr dispatch on both arches -- x86_64 through the
-# `emit_mode != 3` guard at src/main.kr:5587 and arm64 through the one at
-# src/main.kr:5602 -- so retargeting these assertions onto it keeps every legacy
+# `emit_mode != 3` guard at src/main.kr:5596 and arm64 through the one at
+# src/main.kr:5611 -- so retargeting these assertions onto it keeps every legacy
 # bare-metal guard live and tested rather than turning them into unreachable
 # code with no coverage. That is also why --emit=obj is ALLOWED on bare metal
 # and --legacy is not: dropping both would have deleted this block.
@@ -35120,7 +35206,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10105) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10151) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
