@@ -340,6 +340,13 @@ overlapped in every boot either way. A barrier that misses the 6 s ARRIVE deadli
 
 ### Added
 
+**`krc --timings`: per-phase compile times on stderr.** A table of 23 phases (import, lex, parse, semantic,
+infer, typecheck, inline, dce, IR lowering and each optimizer pass, liveness, colouring, emit, write) in ms and
+% of the total, then the total. A fat build adds one line per slice and one for compress+wrap; `--emit=fatimage`
+and the fat APK print one report per slice. Output files and stdout are unchanged byte for byte, and without the
+flag nothing changes at all. Row `timings_flag_stderr_only` (six build kinds with and without the flag, a
+misspelt `--timingsx` refused) and a step on each macOS runner; checked natively on Windows x86_64.
+
 **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.kr` under
 `tests/`, `std/`, `examples/` and `benchmarks/` with two compilers on each Linux target. Each pair whose bytes
 differ is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network,
@@ -374,6 +381,30 @@ Every PE image therefore changes byte for byte against an older compiler's, with
 .idata page, and every IAT reference in the code -- a kernel32 reference moves +48 bytes (the IAT region starts
 6 slots later), a ws2_32 / bcrypt reference +96 (those slots also shift by 6). `--minimal-imports` is unaffected:
 the six are kernel32 imports.
+
+### Changed — compiler performance (output unchanged)
+
+Five changes from the kr-fatpar branch, re-derived on main. None changes any output: each was checked against
+the previous main over 745 files x 12 targets x {executable, `--emit=asm`, `--emit=ir`} (26820 builds) plus the
+compiler's own listings, a fat self-compile and 40 fat builds, with 0 differences in exit status, output,
+stdout or stderr. Self-compile of `build/krc.kr`, best of 5, previous main -> now, both measured in one session
+on the same box: x86_64 1.02 s -> 0.52 s (`--legacy` 0.87 s -> 0.33 s), arm64 1.03 s -> 0.52 s, fat 6.62 s ->
+3.39 s, `--emit=asm` 6.60 s -> 0.62 s; max RSS 62.9 -> 75.9 MB single-target, 110 -> 163 MB fat (+49%, most of
+it the arena), 185 -> 44 MB for `--legacy`.
+
+- **Interned tokens and O(1) function lookup.** Identifier tokens are interned, so name compares are integer
+  compares, and function lookup is a hash, not a scan.
+- **IR dead-code elimination by table.** DCE reads three 256-entry opcode tables built from the predicates
+  (side effect, src2 is a vreg, imm is a vreg) instead of calling them per instruction, and its function map
+  is a hash.
+- **Buffered listings and IR dumps.** `--emit=asm` and `--emit=ir` write through one 64 KiB buffer
+  (`bwrite`), flushed before any raw write, before exit and before a file is closed (row
+  `bwrite_no_raw_write_reachable`; listing order row `asm_listing_order`).
+- **Buffered diagnostics.** The diagnostic report goes through the same buffer, flushed when each report
+  entry point returns: a self-compile's warnings used to take about 2000 writes to stderr, now one.
+- **An arena for small compiler allocations.** `cg_alloc` serves requests up to 1 MiB from 16 MiB slabs;
+  `cg_dealloc` leaves arena blocks in place. The slab registry doubles from 1 entry, so a fat self-compile's 4
+  slabs grow it twice (rows `cg_dealloc_is_the_only_dealloc`, `cg_arena_registry_grows`).
 
 ### Fixed
 
@@ -641,6 +672,11 @@ corpus), `call_ptr_f64_xtensa_refused` and `builtin_shadow_call_ptr` (both names
 x86_64 oracle at -O1, --O0 and --no-coalesce.
 
 ### Tests / infrastructure
+
+**`cse_invalidate_set_pinned` strips `//` comments only (#782).** It also blanked everything from a `/*` to the
+next `*/`, but KernRift has no block comments, so an edit placed between the two in a pinned window was hidden
+from the pin. An in-row mutant (a `/* ... // */` pair around a changed line in `ir_opt_dce`) must now be refused.
+The perf changes above add five rows (5871 tests).
 
 **`no_grep_q_under_pipefail` ignores `set --` and `set -` argument lists (#669).** The scanner took any `set` line
 that mentions pipefail as turning it on, so `set -- bash -eo pipefail "$1"`, which only sets the positional
