@@ -1672,7 +1672,10 @@ fn emit_sleb128(uint64 val) {
     uint64 v = val
     while more != 0 {
         uint8 b = v & 0x7F
-        v = v >> 7
+        // Arithmetic shift (#693a): a negative value (a backward line
+        // advance) must keep its sign bits, or the loop runs until v is 0
+        // and emits a 10-byte LEB of a huge positive number.
+        v = (v >> 7) | ((0 - (v >> 63)) << 57)
         if (b & 0x40) != 0 {
             if v == 0xFFFFFFFFFFFFFFFF { more = 0 }
         } else {

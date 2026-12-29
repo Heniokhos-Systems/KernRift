@@ -25708,6 +25708,64 @@ rm -f "$REPO_ROOT/test_tmp_$$.kr" $SUITE_TMP/krc_g_$$ $SUITE_TMP/krc_nog_$$
 
 fi  # end x86_64 + readelf gate
 
+# --- dwarf_sleb128_negative_advance (#693a) ---------------------------------
+# A -g line program steps back whenever a later-emitted row has a lower line
+# (tests/fixtures/dwarf_negative_advance.kr: the kept else-branch). The
+# advance is a signed LEB128 and emit_sleb128 used a logical shift, so a
+# negative advance ran until the value was 0: a 10-byte LEB of a huge
+# positive number, which readelf rejects ("LEB value is too large") and
+# llvm-dwarfdump stops at ("sleb128 too big for int64"), losing the rest of
+# the table. Two cases, each on x86_64 and arm64: the fixture (one-byte
+# advance, -4, on x86_64; arm64 takes that step by a special opcode) and a
+# generated function whose else-branch holds 200 statements (a two-byte
+# advance, -203 = 0xb5 0x7e, on both). Each must decode with no error or
+# warning in either tool, show the exact backward advance, decode
+# to the exact line list, and the leg for the host (RUN_ARCH) must run to
+# exit 0. The raw compiler is used so the --arch of each leg is the only one.
+# The fixture's list starts 4 16 12: the row after entry carries an
+# out-of-line block's line (#788); re-pin it when #788 lands.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1; then
+    skip_row dwarf_sleb128_negative_advance "no llvm-dwarfdump or readelf"
+else
+    SL_D=$(mktemp -d "$SUITE_TMP/krc_sl.XXXXXX")
+    SL_WHY=""
+    {
+        printf 'fn sl(u64 rem) -> u64 {\n    if get_target_os() == 2 {\n        return 7\n    } else {\n        u64 us = rem / 1000\n'
+        sl_i=0; while [ $sl_i -lt 200 ]; do printf '        us = us + %d\n' $((sl_i % 7)); sl_i=$((sl_i + 1)); done
+        printf '        u64[2] tv\n        store64(tv, us)\n        return load64(tv) & 0\n    }\n}\nfn main() -> u64 {\n    return sl(5)\n}\n'
+    } > "$SL_D/big.kr"
+    SL_BIG_LINES="1 208 $(seq -s ' ' 5 206) 208 211 212 212"
+    for sl_case in fix big; do
+        if [ $sl_case = fix ]; then sl_src="$DIR/fixtures/dwarf_negative_advance.kr"; sl_adv="-4 to 12"; sl_want="4 16 12 13 14 16 19 20 20"
+        else sl_src="$SL_D/big.kr"; sl_adv="-203 to 5"; sl_want="$SL_BIG_LINES"; fi
+        for sl_a in x86_64 arm64; do
+            sl_o="$SL_D/$sl_case.$sl_a"
+            if ! "$KRC_RAW_CC" --arch=$sl_a -g "$sl_src" -o "$sl_o" > /dev/null 2>&1; then SL_WHY="$sl_case $sl_a: compile failed"; break 2; fi
+            sl_raw=$(readelf --debug-dump=rawline "$sl_o" 2>&1)
+            if printf '%s\n' "$sl_raw" | grep -qiE 'too large|error|warning'; then
+                SL_WHY="$sl_case $sl_a: readelf: $(printf '%s\n' "$sl_raw" | grep -iE 'too large|error|warning' | head -1)"; break 2; fi
+            # arm64's shorter code steps back from 16 to 12 by a special
+            # opcode (no LEB), so the fixture's -4 advance is x86_64's.
+            if [ $sl_case = big ] || [ $sl_a = x86_64 ]; then
+                case $sl_raw in *"Advance Line by $sl_adv"*) ;; *) SL_WHY="$sl_case $sl_a: no 'Advance Line by $sl_adv'"; break 2 ;; esac
+            fi
+            sl_dd=$(llvm-dwarfdump --debug-line "$sl_o" 2>&1)
+            if printf '%s\n' "$sl_dd" | grep -qiE 'warning|error'; then
+                SL_WHY="$sl_case $sl_a: llvm-dwarfdump: $(printf '%s\n' "$sl_dd" | grep -iE 'warning|error' | head -1)"; break 2; fi
+            sl_got=$(printf '%s\n' "$sl_dd" | awk '/^0x0000/{printf "%s%s", s, $2; s=" "}')
+            [ "$sl_got" = "$sl_want" ] || { SL_WHY="$sl_case $sl_a: lines '$(printf '%s' "$sl_got" | cut -c1-60)...' want '$(printf '%s' "$sl_want" | cut -c1-60)...'"; break 2; }
+            if [ $sl_a = "$RUN_ARCH" ]; then
+                chmod +x "$sl_o"; timeout -k 5 "$RUN_TEST_TIMEOUT" "$sl_o" > /dev/null 2>&1; sl_rc=$?
+                [ $sl_rc = 0 ] || { SL_WHY="$sl_case $sl_a: the program exited $sl_rc"; break 2; }
+            fi
+        done
+    done
+    rm -rf "$SL_D"
+    if [ -z "$SL_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_sleb128_negative_advance: PASS (-4 and -203, x86_64 and arm64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_sleb128_negative_advance ($SL_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -35001,7 +35059,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10102) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10105) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
