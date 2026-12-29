@@ -25785,6 +25785,8 @@ fi
 # exit 0. The raw compiler is used so the --arch of each leg is the only one.
 # The fixture's list starts 4 5 16 12: the entry, the body-entry row on the
 # first statement (#788), then the out-of-line return block laid out next.
+# The store64 call statements (fixture line 15, big.kr line 207) have rows
+# of their own (#799).
 TOTAL=$((TOTAL + 1))
 if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1; then
     skip_row dwarf_sleb128_negative_advance "no llvm-dwarfdump or readelf"
@@ -25796,9 +25798,9 @@ else
         sl_i=0; while [ $sl_i -lt 200 ]; do printf '        us = us + %d\n' $((sl_i % 7)); sl_i=$((sl_i + 1)); done
         printf '        u64[2] tv\n        store64(tv, us)\n        return load64(tv) & 0\n    }\n}\nfn main() -> u64 {\n    return sl(5)\n}\n'
     } > "$SL_D/big.kr"
-    SL_BIG_LINES="1 2 208 $(seq -s ' ' 5 206) 208 211 212 212"
+    SL_BIG_LINES="1 2 208 $(seq -s ' ' 5 208) 211 212 212"
     for sl_case in fix big; do
-        if [ $sl_case = fix ]; then sl_src="$DIR/fixtures/dwarf_negative_advance.kr"; sl_adv="-4 to 12"; sl_want="4 5 16 12 13 14 16 19 20 20"
+        if [ $sl_case = fix ]; then sl_src="$DIR/fixtures/dwarf_negative_advance.kr"; sl_adv="-4 to 12"; sl_want="4 5 16 12 13 14 15 16 19 20 20"
         else sl_src="$SL_D/big.kr"; sl_adv="-203 to 5"; sl_want="$SL_BIG_LINES"; fi
         for sl_a in x86_64 arm64; do
             sl_o="$SL_D/$sl_case.$sl_a"
@@ -26161,6 +26163,53 @@ else
     rm -rf "$FP_D"
     if [ -z "$FP_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_formal_parameters: PASS (x86_64 and arm64, IR and --legacy$fp_gnote)"
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_formal_parameters ($FP_WHY)"; fi
+fi
+
+# --- dwarf_call_statement_lines (#799) ----------------------------------------
+# An expression statement (a bare call) had no tok and no data1, so the IR
+# lowering gave it no line: in the program below main's rows on x86_64 and
+# arm64 IR were "4 5* 5" -- nothing for lines 6-9 -- so `break FILE:7`
+# could not resolve and the calls' code counted as line 5. Show's prologue_end
+# went to line 1 for the same reason (its body is one call). Now an
+# ExprStmt's tok is its first token. On x86_64 and arm64, IR and --legacy,
+# the rows are "1 2* 4 5* 6 7 8 9 9" (* = prologue_end; the last row is the
+# end of the sequence), lines 6-9 at strictly increasing addresses. With gdb,
+# `break cs.kr:7` on the host-arch IR build stops on line 7.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_call_statement_lines "no llvm-dwarfdump"
+else
+    CS_D=$(mktemp -d "$SUITE_TMP/krc_cs.XXXXXX")
+    CS_WHY=""
+    printf 'fn show(u64 x) {\n    println(x)\n}\nfn main() {\n    u64 a = 7\n    print(a)\n    show(a)\n    print_str("x\\n")\n    exit(0)\n}\n' > "$CS_D/cs.kr"
+    for cs_a in x86_64 arm64; do
+        for cs_l in "" --legacy; do
+            cs_o="$CS_D/o.$cs_a$cs_l"
+            if ! "$KRC_RAW_CC" --arch=$cs_a $cs_l -g "$CS_D/cs.kr" -o "$cs_o" > /dev/null 2>&1; then CS_WHY="$cs_a$cs_l: compile failed"; break 2; fi
+            cs_t=$(llvm-dwarfdump --debug-line "$cs_o" 2>&1 | awk '/^0x0000/{ print $1, $2 ($0 ~ /prologue_end/ ? "*" : "") }')
+            cs_got=$(printf '%s\n' "$cs_t" | awk '{printf "%s%s", s, $2; s=" "}')
+            # lines 6-9: one row each, addresses strictly increasing (16 hex
+            # digits each, so string order is address order)
+            cs_inc=$(printf '%s\n' "$cs_t" | awk '$2 ~ /^[6-9]$/ && !seen[$2]++ { if (p != "" && $1 <= p) bad = 1; p = $1; n++ } END { print (n == 4 && !bad) ? "ok" : "no" }')
+            if [ "$cs_got" != "1 2* 4 5* 6 7 8 9 9" ] || [ "$cs_inc" != ok ]; then
+                CS_WHY="$cs_a$cs_l: rows '$cs_got' (want '1 2* 4 5* 6 7 8 9 9'), lines 6-9 increasing: $cs_inc"; break 2; fi
+        done
+    done
+    # As in dwarf_formal_parameters, the gdb leg alone is skipped where gdb
+    # may not trace the program.
+    cs_gnote=""
+    if [ -z "$CS_WHY" ] && command -v gdb > /dev/null 2>&1; then
+        cs_gout=$(cd "$CS_D" && timeout -k 5 "$RUN_TEST_TIMEOUT" gdb -nx -batch -iex 'set debuginfod enabled off' -ex 'break cs.kr:7' -ex run "./o.$RUN_ARCH" 2>&1)
+        cs_g=$(printf '%s\n' "$cs_gout" | grep '^Breakpoint 1, ')
+        if [ -z "$cs_g" ] && printf '%s\n' "$cs_gout" | grep -qiE "ptrace|Operation not permitted|Couldn't get registers"; then
+            cs_gnote="; gdb leg skipped: $( { printf '%s\n' "$cs_gout" | grep -iE "ptrace|Couldn't get registers"; printf '%s\n' "$cs_gout" | grep -i "Operation not permitted"; } | head -1)"
+        else
+            case $cs_g in *"cs.kr:7") ;; *) CS_WHY="gdb $RUN_ARCH: '$cs_g', want a stop at cs.kr:7" ;; esac
+        fi
+    fi
+    rm -rf "$CS_D"
+    if [ -z "$CS_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_call_statement_lines: PASS (x86_64 and arm64, IR and --legacy$cs_gnote)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_call_statement_lines ($CS_WHY)"; fi
 fi
 
 # --- IR backend test ---
@@ -48309,12 +48358,15 @@ peu_ref() {
         PEU_WHY="$PEU_WHY $f[$*]:message '$(grep -m1 -E 'error|warning:' "$PEU_RD/$f.se" | cut -c1-90)';"
     fi
 }
-PEU_NK="nkb.kr:2:4: error: @naked function 'nk' passes call arguments here, which can move the stack pointer (IR op 51); on Windows a naked function's unwind record describes no frame, so its body may not move RSP/SP or write the frame pointer (#143)."
+# The location is the call statement on line 3 (#799: an expression
+# statement has a line token now; before, the IR had none for it and the
+# error fell back to the function's name, 2:4).
+PEU_NK="nkb.kr:3:5: error: @naked function 'nk' passes call arguments here, which can move the stack pointer (IR op 51); on Windows a naked function's unwind record describes no frame, so its body may not move RSP/SP or write the frame pointer (#143)."
 peu_ref 1 "$PEU_NK" nkb --arch=x86_64 --target=windows --emit=pe
 peu_ref 1 "$PEU_NK" nkb --targets=win-x64
 # arm64 wording (phase-2 review Nit 7): arguments do not move SP there; a
 # call overwrites x30
-PEU_NKA="nkb.kr:2:4: error: @naked function 'nk' sets up a call here, and a call overwrites x30, the link register holding its return address (IR op 51); on Windows a naked function's unwind record describes no frame, so its body may not move SP, write x29 or overwrite x30 (#143)."
+PEU_NKA="nkb.kr:3:5: error: @naked function 'nk' sets up a call here, and a call overwrites x30, the link register holding its return address (IR op 51); on Windows a naked function's unwind record describes no frame, so its body may not move SP, write x29 or overwrite x30 (#143)."
 peu_ref 1 "$PEU_NKA" nkb --targets=win-arm64
 peu_ref 1 "$PEU_NKA" nkb --arch=arm64 --target=windows --emit=pe
 peu_ref 0 - nkb --targets=linux-x64

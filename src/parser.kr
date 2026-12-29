@@ -3382,6 +3382,7 @@ fn parse_stmt() -> uint64 {
     }
 
     // Expression statement (assignment or bare call)
+    uint64 es_tok = p_tok_pos
     uint64 expr = parse_expr()
 
     // Check for assignment: expr = value (or arr[i] = value)
@@ -3508,10 +3509,17 @@ fn parse_stmt() -> uint64 {
         return node
     }
 
-    // Bare expression statement
+    // Bare expression statement. Its tok is the statement's first token
+    // (#799): ExprStmt has no data1, so without one the IR lowering gave a
+    // call statement no line -- `f(x)` on its own line got no row, so a
+    // file:line breakpoint there could not resolve and its code was
+    // attributed to the statement before. (The legacy backend's gen_expr
+    // records the Call's own token.)
     uint64 node = ast_alloc(AstKind.ExprStmt)
     uint32 e32 = expr
     ast_set_child(node, e32)
+    uint32 es32 = es_tok
+    ast_set_tok(node, es32)
     return node
 }
 
