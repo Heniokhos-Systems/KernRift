@@ -26311,6 +26311,71 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_line_over_65535 ($LO_WHY)"; fi
 fi
 
+# --- dwarf_line_table_grows (#354) --------------------------------------------
+# The line table held 65536 rows and dropped every later one, so the last
+# functions of a large -g program had no rows: in the generated program
+# below (700 functions of 100 statements, 72104 lines) the table ended at
+# line 66184, and r699 (lines 71299-71400) and main had none; krc.kr's own
+# -g build stopped about 0x12000 bytes short of its last function. The table
+# doubles now. On x86_64 and arm64, IR and --legacy: more than 70000 rows,
+# one on each of r699's 100 statement lines (71300-71399), main's last
+# statement (72103) has one, and --verify passes. And krc.kr -g (x86_64 and
+# arm64) has a row at the address of its highest-addressed function (its
+# row count, about 68000 today, is printed: it is krc.kr's size, not the
+# compiler's behaviour).
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row dwarf_line_table_grows "no llvm-dwarfdump or llvm-objdump"
+else
+    LG_D=$(mktemp -d "$SUITE_TMP/krc_lg.XXXXXX")
+    LG_WHY=""
+    {
+        lg_f=0
+        while [ $lg_f -lt 700 ]; do
+            printf 'fn r%d(u64 p) -> u64 {\n    u64 a = p\n' $lg_f
+            lg_k=0; while [ $lg_k -lt 98 ]; do printf '    a = a * 3 + %d\n' $lg_k; lg_k=$((lg_k + 1)); done
+            printf '    return a\n}\n'
+            lg_f=$((lg_f + 1))
+        done
+        printf 'fn main() -> u64 {\n    u64 s = 0\n'
+        lg_f=0; while [ $lg_f -lt 700 ]; do printf '    s = s + r%d(s)\n' $lg_f; lg_f=$((lg_f + 1)); done
+        printf '    return s & 0\n}\n'
+    } > "$LG_D/lg.kr"
+    for lg_a in x86_64 arm64; do
+        for lg_l in "" --legacy; do
+            lg_o="$LG_D/o.$lg_a$lg_l"
+            if ! "$KRC_RAW_CC" --arch=$lg_a $lg_l -g "$LG_D/lg.kr" -o "$lg_o" > /dev/null 2>&1; then LG_WHY="$lg_a$lg_l: compile failed"; break 2; fi
+            lg_r=$(llvm-dwarfdump --debug-line "$lg_o" 2>&1 | awk '/^0x0000/ { print $2 }')
+            lg_n=$(printf '%s\n' "$lg_r" | wc -l)
+            lg_own=$(printf '%s\n' "$lg_r" | awk '$1 >= 71300 && $1 <= 71399 && !seen[$1]++' | wc -l)
+            lg_last=$(printf '%s\n' "$lg_r" | grep -cx 72103)
+            if [ "$lg_n" -le 70000 ] || [ "$lg_own" != 100 ] || [ "$lg_last" = 0 ]; then
+                LG_WHY="$lg_a$lg_l: $lg_n rows (want > 70000), $lg_own of r699's 100 lines, last row line $(printf '%s\n' "$lg_r" | tail -1)"; break 2; fi
+            if ! llvm-dwarfdump --verify "$lg_o" 2>&1 | grep -q '^No errors\.'; then LG_WHY="$lg_a$lg_l: llvm-dwarfdump --verify fails"; break 2; fi
+        done
+    done
+    lg_info=""
+    if [ -z "$LG_WHY" ] && [ ! -f "$DIR/../build/krc.kr" ]; then
+        LG_WHY="build/krc.kr missing -- run make build/krc.kr"
+    elif [ -z "$LG_WHY" ]; then
+        for lg_a in x86_64 arm64; do
+            lg_o="$LG_D/krc.$lg_a"
+            if ! "$KRC_RAW_CC" --arch=$lg_a -g "$DIR/../build/krc.kr" -o "$lg_o" > /dev/null 2>&1; then LG_WHY="krc.kr $lg_a: compile failed"; break; fi
+            # The row count is the size of krc.kr, not a property of the
+            # compiler: printed, not asserted (the generated program above
+            # pins the > 65536 case).
+            lg_n=$(llvm-dwarfdump --debug-line "$lg_o" 2>&1 | grep -c '^0x0000')
+            lg_info="$lg_info, krc.kr $lg_a $lg_n rows"
+            lg_top=$(llvm-objdump -t "$lg_o" 2>&1 | awk '$3 == "F" && $4 == ".text" { print $1 }' | sort | tail -1)
+            lg_hit=$(llvm-dwarfdump --debug-line "$lg_o" 2>&1 | awk -v a="0x$lg_top" '/^0x0000/ && $1 == a' | wc -l)
+            if [ "$lg_hit" = 0 ]; then LG_WHY="krc.kr $lg_a: no row at its last function 0x$lg_top ($lg_n rows)"; break; fi
+        done
+    fi
+    rm -rf "$LG_D"
+    if [ -z "$LG_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_line_table_grows: PASS (generated and krc.kr, x86_64 and arm64$lg_info)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_line_table_grows ($LG_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -35604,7 +35669,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10194) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10201) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

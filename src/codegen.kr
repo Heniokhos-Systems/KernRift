@@ -578,6 +578,7 @@ fn tm_slice(uint64 label) {
     tm_slice_last = now
 }
 static uint64 line_table = 0
+static uint64 line_table_cap = 0      // entries; doubles in line_table_record (#354)
 static uint64 line_table_count = 0
 static uint64 last_recorded_line = 0
 static uint64 last_recorded_file = 0
@@ -938,7 +939,8 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     fn_i64_sig_reset()
     fn_ret_struct_table = cg_alloc_or_die(512 * 8, "a compiler table")
     fn_ret_struct_count = 0
-    line_table = cg_alloc_or_die(65536 * 16, "a compiler table")
+    line_table_cap = 65536
+    line_table = cg_alloc_or_die(line_table_cap * 16, "a compiler table")
     line_table_count = 0
 }
 
@@ -1682,7 +1684,12 @@ fn line_table_record(uint64 tok_idx) {
         line_body_entry_tok = 0
         fl = 1
     } else if line == last_recorded_line && file == last_recorded_file && line_table_count > 0 { return }
-    if line_table_count >= 65536 { return }
+    // Grows by doubling. It stopped at 65536 rows and dropped every later
+    // one, so a large -g program's last functions had no line rows (#354).
+    if line_table_count >= line_table_cap {
+        line_table = grow_buf(line_table, line_table_cap * 16, line_table_cap * 32)
+        line_table_cap = line_table_cap * 2
+    }
     // Entry layout (16 bytes):
     //   [0..4)   code offset (u32)
     //   [4..8)   DWARF file number (u32, #118)
