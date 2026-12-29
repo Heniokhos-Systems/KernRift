@@ -26268,6 +26268,49 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_many_variables ($MV_WHY)"; fi
 fi
 
+# --- dwarf_line_over_65535 (#693c, #376) --------------------------------------
+# A line-table entry kept its line in a u16 and DW_AT_decl_line was
+# DW_FORM_data2, so a line past 65535 wrapped: in the 70007-line file below
+# late (line 70001) and main (70005) were described at lines 4465 and 4469,
+# every row of theirs likewise. The entry's line is a u32 now and decl_line
+# DW_FORM_data4. On x86_64 and arm64, IR and --legacy: the decl_lines are
+# 70001 and 70005, the rows include 70001, 70002 and 70005 and every row is
+# on a real line of the file (early, inlined, may leave rows on lines 1-3;
+# the rest are 70001-70007), --verify passes, and the host-arch build exits
+# 0. The file has no imports, so the primary file's lines are its own.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_line_over_65535 "no llvm-dwarfdump"
+else
+    LO_D=$(mktemp -d "$SUITE_TMP/krc_lo.XXXXXX")
+    LO_WHY=""
+    {
+        printf 'fn early(u64 x) -> u64 {\n    return x + 1\n}\n'
+        seq -f '// pad %g' 4 70000
+        printf 'fn late(u64 x) -> u64 {\n    u64 y = x * 3\n    return y - 6\n}\nfn main() -> u64 {\n    return late(early(1))\n}\n'
+    } > "$LO_D/lo.kr"
+    for lo_a in x86_64 arm64; do
+        for lo_l in "" --legacy; do
+            lo_o="$LO_D/o.$lo_a$lo_l"
+            if ! "$KRC_RAW_CC" --arch=$lo_a $lo_l -g "$LO_D/lo.kr" -o "$lo_o" > /dev/null 2>&1; then LO_WHY="$lo_a$lo_l: compile failed"; break 2; fi
+            lo_decl=$(llvm-dwarfdump --debug-info "$lo_o" 2>&1 | awk '/DW_AT_decl_line/ { n = $2; gsub(/[()]/, "", n); printf "%s%s", s, n; s = " " }')
+            lo_rows=$(llvm-dwarfdump --debug-line "$lo_o" 2>&1 | awk '/^0x0000/ { printf "%s%s", s, $2; s = " " }')
+            lo_bad=$(printf '%s\n' "$lo_rows" | tr ' ' '\n' | awk '!(($1 >= 1 && $1 <= 3) || ($1 >= 70001 && $1 <= 70007)) { print $1; exit }')
+            lo_has=$(printf '%s\n' "$lo_rows" | tr ' ' '\n' | awk '$1 == 70001 || $1 == 70002 || $1 == 70005 { h[$1] = 1 } END { print length(h) }')
+            if [ "$lo_decl" != "70001 70005" ] || [ -n "$lo_bad" ] || [ "$lo_has" != 3 ]; then
+                LO_WHY="$lo_a$lo_l: decl_lines '$lo_decl' (want '70001 70005'), rows '$lo_rows'"; break 2; fi
+            if ! llvm-dwarfdump --verify "$lo_o" 2>&1 | grep -q '^No errors\.'; then LO_WHY="$lo_a$lo_l: llvm-dwarfdump --verify fails"; break 2; fi
+            if [ "$lo_a" = "$RUN_ARCH" ]; then
+                chmod +x "$lo_o"; timeout -k 5 "$RUN_TEST_TIMEOUT" "$lo_o" > /dev/null 2>&1; lo_rc=$?
+                [ $lo_rc = 0 ] || { LO_WHY="$lo_a$lo_l: the program exited $lo_rc"; break 2; }
+            fi
+        done
+    done
+    rm -rf "$LO_D"
+    if [ -z "$LO_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_line_over_65535: PASS (line 70001, x86_64 and arm64, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_line_over_65535 ($LO_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"

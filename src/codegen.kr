@@ -1686,7 +1686,7 @@ fn line_table_record(uint64 tok_idx) {
     // Entry layout (16 bytes):
     //   [0..4)   code offset (u32)
     //   [4..8)   DWARF file number (u32, #118)
-    //   [8..10)  line in that file (u16)
+    //   [8..12)  line in that file (u32; a u16 wrapped past 65535, #693c)
     //   [12..13) flags (bit 0 = prologue_end)
     //   others   reserved
     uint64 entry = line_table + line_table_count * 16
@@ -1696,8 +1696,8 @@ fn line_table_record(uint64 tok_idx) {
     uint32 fid = file
     unsafe { *(e4 as uint32) = fid }
     uint64 e8 = entry + 8
-    uint16 ln = line
-    unsafe { *(e8 as uint16) = ln }
+    uint32 ln = line
+    unsafe { *(e8 as uint32) = ln }
     uint64 e12 = entry + 12
     unsafe { *(e12 as uint8) = fl }
     line_table_count = line_table_count + 1
@@ -19417,8 +19417,8 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         unsafe { *(le4 as uint32) -> file_num }
         uint64 wfile = file_num
         uint64 le8 = le + 8
-        uint16 line_num = 0
-        unsafe { *(le8 as uint16) -> line_num }
+        uint32 line_num = 0
+        unsafe { *(le8 as uint32) -> line_num }
         uint64 wln = line_num
         if wln == 0 { li = li + 1; continue }
         uint64 le12 = le + 12
@@ -19496,7 +19496,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     emit_byte(1)                        // DW_CHILDREN_yes (has variable DIEs)
     emit_uleb128(0x03); emit_uleb128(0x0E)   // DW_AT_name / DW_FORM_strp
     emit_uleb128(0x3a); emit_uleb128(0x0F)   // DW_AT_decl_file / DW_FORM_udata (#118)
-    emit_uleb128(0x3b); emit_uleb128(0x05)   // DW_AT_decl_line / DW_FORM_data2
+    emit_uleb128(0x3b); emit_uleb128(0x06)   // DW_AT_decl_line / DW_FORM_data4 (data2 wrapped past 65535, #693c)
     emit_uleb128(0x11); emit_uleb128(0x01)   // DW_AT_low_pc / DW_FORM_addr
     emit_uleb128(0x12); emit_uleb128(0x07)   // DW_AT_high_pc / DW_FORM_data8
     emit_uleb128(0x40); emit_uleb128(0x18)   // DW_AT_frame_base / DW_FORM_exprloc
@@ -19787,7 +19787,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         emit_uleb128(2)                       // abbrev code 2
         emit_u32_le(name_off_val)             // DW_AT_name
         emit_uleb128(dbg_tok_file)            // DW_AT_decl_file (line program file number)
-        emit_u16_le(decl_line)                // DW_AT_decl_line
+        emit_u32_le(decl_line)                // DW_AT_decl_line
         emit_u64_le(0x400000 + wfo)           // DW_AT_low_pc
         emit_u64_le(fn_end - wfo)             // DW_AT_high_pc (size)
         // DW_AT_frame_base exprloc: DW_OP_breg7 0  (rsp + 0) on x86_64,
