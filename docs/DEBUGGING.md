@@ -191,40 +191,80 @@ primitive types, a `DW_TAG_subprogram` per function (with `decl_file` /
 `decl_line` / `low_pc` / `high_pc`), and `DW_TAG_variable` /
 `DW_TAG_formal_parameter` entries for locals and params.
 
-A real session:
+A real session (x86_64, gdb 17.1), on this program:
 
 ```
-$ gdb ./program
-(gdb) break main
-Breakpoint 1 at 0x40008a
+import "std/io.kr"
+
+fn square(u64 n) -> u64 {
+    u64 r = n * n
+    return r
+}
+
+fn main() {
+    u64 x = 6
+    u64 y = square(x)
+    println(y)
+    exit(0)
+}
+```
+
+```
+$ krc --arch=x86_64 -g sq.kr -o sq
+$ gdb -q ./sq
+(gdb) break square
+Breakpoint 1 at 0x400083: file ./sq.kr, line 4.
+(gdb) break sq.kr:11
+Breakpoint 2 at 0x4000c2: file ./sq.kr, line 11.
 (gdb) run
-Breakpoint 1, 0x000000000040008a in main ()
-(gdb) info locals
-x = 6
-y = 6
-(gdb) stepi          # instruction-level stepping
-(gdb) x/8i $pc       # disassemble around the current point
+Breakpoint 1, square (n=6) at ./sq.kr:4
+4	    u64 r = n * n
+(gdb) bt
+#0  square (n=6) at ./sq.kr:4
+#1  0x00000000004000bf in main () at ./sq.kr:10
+(gdb) next
+5	    return r
+(gdb) print r
+$1 = 36
 (gdb) continue
+Breakpoint 2, main () at ./sq.kr:11
+11	    println(y)
+(gdb) info locals
+x = 36
+y = 36
 ```
 
-**What works:** breakpoints by function name (`break main`,
-`break square`), `info locals` and `print x` for named locals and
-parameters, `info functions`, and instruction-level stepping
-(`stepi` / `nexti`).
+(`x = 36` is not a typo: see the register limit below.)
 
-**Known limitations (verified against gdb 15.1):**
+**What works:** breakpoints by function name (`break square`; the stop is
+on the body's first statement) and by `file:line`, also in an imported
+file (`break std/io.kr:87`); `next`, `step`, `finish` and `list` by source
+line; `info args` for parameters and `info locals` for the other locals;
+`print x`; `info functions`; and `stepi` / `nexti` / `x/i $pc` at the
+instruction level.
 
-- **Source-line operations do not work yet.** The `.debug_line` table is
-  emitted and `readelf --debug-dump=rawline` decodes it, but gdb reports
-  "no line number information" — so `break file.kr:12`, `next`, `step`,
-  and `list` fall back to function/instruction granularity. Use `stepi`
-  and `x/i $pc` instead, and map addresses back to source with
-  `--emit=asm` ([§3](#3-inspecting-compiler-output)).
-- **Backtraces stop after the innermost frame.** No `.eh_frame` /
-  `.debug_frame` CFI is emitted, so `bt` reliably names the faulting
-  function but the caller chain beyond it shows `?? ()`.
-- Locals are visible but a value read before its assignment executes is
-  whatever was in the slot (frame slots are not cleared).
+**Known limitations (verified on x86_64 against gdb 17.1; arm64 output
+passes `llvm-dwarfdump --verify` but has not been driven with gdb):**
+
+- **A variable in a register is described by that register for the whole
+  function (#804).** No location lists are emitted, so once the register
+  is reused after the variable's last use, `print` shows the new contents
+  (`x = 36` above, after `square` returned in the same register). A value
+  read before its assignment executes is likewise whatever is in the
+  register or slot (frame slots are not cleared). With the default
+  optimizations a variable whose computation was folded away keeps its
+  location too, so gdb shows stale contents, never `<optimized out>`:
+  build with `--O0` when debugging.
+- **`--legacy -g` describes some parameters by a stack slot the
+  parameter is never stored to**, so `info args` prints 0 for them (#803).
+  Use the default IR backend when debugging.
+- **No CFI.** No `.eh_frame` / `.debug_frame` is emitted. On x86_64 gdb's
+  prologue analysis still walks the frames (`bt` above, and from a
+  SIGSEGV three calls deep), but nothing guarantees it, and other tools
+  that need CFI (perf's `--call-graph=dwarf`, libunwind) get no frames.
+- **Every variable is typed `u64`** in the DWARF, whatever its declared
+  type: `print` shows an `int32` -5 as 18446744073709551611 and an `f64`
+  as its bits (`print (int)a` and `print/f f` recover them).
 
 ### Reading a segfault
 

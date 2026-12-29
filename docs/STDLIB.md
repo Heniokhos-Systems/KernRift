@@ -589,7 +589,11 @@ caller-provided buffer.
 | `fn sha256_init(u64 ctx)` | Initialize a context buffer (caller allocates `SHA256_CTX_SIZE` bytes). |
 | `fn sha256_update(u64 ctx, u64 data, u64 len)` | Absorb `len` bytes. Callable any number of times with any chunk sizes. |
 | `fn sha256_final(u64 ctx, u64 out32)` | Finish and write the 32-byte digest to `out32`. |
-| `fn sha256_hash(u64 data, u64 len, u64 out32)` | One-shot convenience: init + update + final. |
+| `fn sha256_hash(u64 data, u64 len, u64 out32)` | One-shot convenience: init + update + final, with the context on its own stack. |
+
+The module allocates nothing (each block's round-constant table is built on the
+stack too) and keeps no shared state, so it works where `alloc` fails or is
+unavailable, and threads may hash at once, each with its own context.
 
 ```kr
 import "std/sha256.kr"
@@ -615,7 +619,7 @@ sha256_final(ctx, out)
 
 The remaining `sha256_*` symbols (`sha256_transform`, `sha256_ch`,
 `sha256_maj`, the sigma functions, `sha256_load_be32` / `sha256_store_be32`,
-`sha256_k_table`, `sha256_add_len`, `sha256_rotr`, `sha256_shr`) are internal
+`sha256_k_fill`, `sha256_add_len`, `sha256_rotr`, `sha256_shr`) are internal
 to the implementation.
 
 ---

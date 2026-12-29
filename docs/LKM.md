@@ -191,7 +191,8 @@ fn drv_mmap(uint64 file, uint64 vma) -> int64 {
 
 `@module_register_pci_driver` layers **PCI-driver mode** on top of
 misc-device mode (use both together — the auto-generated init/exit bodies
-host the registration calls). The compiler emits a `struct pci_driver` into
+host the registration calls; krc refuses `@module_register_pci_driver`
+without `@module_register_misc_device`). The compiler emits a `struct pci_driver` into
 `.data`, wires your probe/remove handlers into it, calls
 `__pci_register_driver` during init and `pci_unregister_driver` during
 cleanup.

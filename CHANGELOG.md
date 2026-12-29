@@ -406,7 +406,73 @@ it the arena), 185 -> 44 MB for `--legacy`.
   `cg_dealloc` leaves arena blocks in place. The slab registry doubles from 1 entry, so a fat self-compile's 4
   slabs grow it twice (rows `cg_dealloc_is_the_only_dealloc`, `cg_arena_registry_grows`).
 
+### Fixed — debug information (`-g`)
+
+gdb now works by source line on `-g` builds: `break file.kr:N` (in imported files too), `next`, `step` and `list`,
+and `break fn` stops on the body's first statement. Every `-g` build of the test corpus passes `llvm-dwarfdump
+--verify`, and readelf reads its line table without a warning. Programs built without `-g` do not change by one byte.
+What still does not work is listed in docs/DEBUGGING.md: no location lists (#804), wrong slots for some `--legacy`
+parameters (#803), no CFI, every variable typed `u64`. Each fix was checked
+against the previous commit over 745 files x 12 targets plus a `-g` leg on x86_64 and arm64, every changed byte
+accounted for. One row per fix.
+
+- **Backward line steps decode (#693a).** `emit_sleb128` shifted logically, so a negative `DW_LNS_advance_line` became
+  a 10-byte LEB of a huge number; readelf ("read LEB value is too large") and llvm-dwarfdump dropped the rest of the
+  table. krc's own `-g` build had 5504 of them. Row `dwarf_sleb128_negative_advance`.
+- **The file table has entries 0 and 1 (#693b).** Rows and `DW_AT_decl_file` used file 1 of a one-entry table, so
+  every row was `<corrupt>` to readelf. Row `dwarf_line_file_index_valid`; `debug_line_valid` now fails on any
+  readelf or llvm-dwarfdump complaint.
+- **Lines are per file (#118).** Line numbers counted from the start of the import-concatenated buffer and every row
+  named the primary file: `tests/fixtures/time_basic.kr`'s `main`, on its line 12, was at line 513. Each imported file
+  is now its own file-table entry with its own lines, and files are named by the path krc opened. Row
+  `dwarf_per_file_lines`.
+- **`break fn` stops at the body (#788).** The `prologue_end` flag went to whichever block was laid out after the
+  entry, often the return block, so `break fn` never fired on the call. It is now the body's first row, after the
+  parameter loads, on all four backends. Row `dwarf_prologue_end_at_body_entry`.
+- **Register numbers are DWARF numbers (#790).** Register locations used the hardware encoding: on x86_64 a variable
+  in `rsi`/`rdi`/`rbp` was described as `rbp`/`rsp`/`rdi`, and an `f64` in an xmm register (or arm64 `d8`-`d15`) as a
+  stack slot or an x-register. Row `dwarf_var_register_numbers`.
+- **No row reads a node index as a token (#791).** `loop`, `for`, `unsafe`/`volatile` pointer accesses and inlined
+  conversions left no token, and the fallback read a body node index or an access size as one, mapping code to
+  another function's or file's line. Row `dwarf_desugar_lines`.
+- **Parameters are `DW_TAG_formal_parameter` (#797).** gdb's `info args` said "No arguments." Row
+  `dwarf_formal_parameters`.
+- **An expression statement has a line on the IR path (#799).** A bare call on its own line (`f(x)`) had no row, so
+  `break file:N` on it could not resolve and stepping skipped it. A side effect: the `@naked`-on-Windows error now
+  points at the rejected statement, not at the function name. Row `dwarf_call_statement_lines`.
+- **No limit on variables (#800).** Variables past the 4096th had no DIEs (krc's own `-g` build: 4096 of 8802). The
+  table grows, and the footer groups variables by function instead of scanning them all per function, which
+  brings a 3000-function `-g` build from 2.14 s to 0.36 s. Row `dwarf_many_variables`.
+- **Lines past 65535 (#693c, closes #376).** Lines were stored as 16 bits and `DW_AT_decl_line` was `data2`, so
+  line 70001 was described as 4465. Row `dwarf_line_over_65535`.
+- **No limit on line rows (#354).** Rows past the 65536th were dropped, so the last functions of a large program
+  (krc's own `-g` build) had no line information. Row `dwarf_line_table_grows`.
+- **The last function ends at the end of the code (#787, #789).** Its symbol had `st_size` 0, its `DW_AT_high_pc`
+  ran over the strings and statics after the code, and the line sequence ended at its last row instead of its end.
+  Row `dwarf_code_end`.
+
 ### Fixed
+
+**`--emit=lkm`: static variables and device-mode calls keep their relocations (#805).** `.rela.text` was written
+only when the module's own code made an extern call, but it also holds every static-variable reference and the
+misc-device / PCI-driver init and cleanup calls. A module with a static, or a device mode, and no extern call
+loaded with those fields still 0: a static's load read code bytes, its store wrote into `.text`, and
+`misc_register` was called through displacement 0. `tests/helpers/lkm_check.py` now checks every `.rela.text`
+entry (inside `.text`, on a RIP-relative or call field, the device-mode entries present); with it, two existing
+suite modules turned out to be built without their relocations. Row `lkm_relocs_without_extern_call_x86_64`.
+
+**`--emit=lkm`: PCI-driver mode without misc-device mode is refused (#811).** The registration calls live in the
+generated misc-device init/cleanup bodies, so a PCI-only module never registered its driver, and (with #805
+fixed) carried six relocations aimed past the end of `.text`. docs/LKM.md already required both; krc now says
+so: `@module_register_pci_driver requires @module_register_misc_device`.
+
+**`std/sha256.kr` allocates nothing and shares nothing (#806).** `sha256_hash` took an unchecked `alloc()` for its
+context on every call, and the round-constant table one more; a refused allocation was then written through at
+address 0. The table was also filled once behind a first-use flag with no ordering, so on arm64 two threads
+hashing for the first time at once could read it half-filled. The context is now on the stack, and each block
+fills its own table on the stack. The compiler hashes every Mach-O signature page and signs APKs with it; its
+output does not change (APK outputs byte-identical over 2485 builds), with no measurable change in hashing speed. Row
+`sha256_no_alloc` (alloc overridden to return 0: two FIPS digests, no fault; no static besides the context size).
 
 **An inlined call keeps the parameter's and the result's declared type (#670, #683).** The inliner replaces
 a call of a small function (`fn hi(u64 x) -> u64 { return x >> 32 }`) with the function's expression, and
@@ -672,6 +738,11 @@ corpus), `call_ptr_f64_xtensa_refused` and `builtin_shadow_call_ptr` (both names
 x86_64 oracle at -O1, --O0 and --no-coalesce.
 
 ### Tests / infrastructure
+
+**Fourteen new rows (5885 tests).** One per debug-information fix (12), `lkm_relocs_without_extern_call_x86_64` and
+`sha256_no_alloc`. `tests/helpers/lkm_check.py` now checks every `.rela.text` entry of every module it is given
+(inside `.text`, a zero RIP-relative disp32 or call rel32 field, the misc-device and PCI-driver entries present) and
+takes `dataN` / `nosyscall` tokens; `lkm_strtab_min_shapes_x86_64` expects its four PCI-only shapes to be refused.
 
 **`cse_invalidate_set_pinned` strips `//` comments only (#782).** It also blanked everything from a `/*` to the
 next `*/`, but KernRift has no block comments, so an edit placed between the two in a pinned window was hidden
