@@ -597,7 +597,11 @@ fn inline_wrap(uint64 expr, uint64 wide, uint64 signed) -> uint64 {
     if w == 0 { return 0 }
     uint32 child = expr
     ast_set_child(w, child)
-    ast_set_tok(w, ast_tok(expr))
+    // The wrapped expression's line token, through ast_line_tok so an Ident
+    // or literal (token in data1, tok_idx often 0) still gives one. With
+    // ast_tok alone the wrapper was usually tokless and the line lookup read
+    // data1 -- the width flag 1 -- as token index 1 (#791).
+    ast_set_tok(w, ast_line_tok(expr))
     if wide != 0 { ast_set_data1(w, 1) }
     if signed != 0 { ast_set_data2(w, 1) }
     return w

@@ -2720,6 +2720,10 @@ fn parse_stmt() -> uint64 {
         ast_set_data4(while_node, loop_mark)
         uint32 bn = body_block
         ast_set_data1(while_node, bn)
+        // The `loop` line (#791). Without a tok every line lookup fell back
+        // to data1 -- the BODY NODE index -- and read it as a token index,
+        // so a function opening with `loop` got a row at a random line.
+        ast_set_tok(while_node, lt)
         return while_node
     }
 
@@ -2882,6 +2886,16 @@ fn parse_stmt() -> uint64 {
         ast_set_data2(var_node, tt)
         uint32 se = start_expr
         ast_set_child(var_node, se)
+        // The `for` line (#791): on the Block holding the init (a function's
+        // body-entry row takes its first statement's token, and a `for` is
+        // that Block) and on the While below. The iterator name is used, not
+        // for_tok: that slot is repurposed above and now points at the `..`
+        // text. The While had no tok, so its line lookup read data1 -- the
+        // body node index -- as a token index. The init VarDecl stays
+        // tokless: tok 0 with data1 0 is how resolve_vardecl_infer tells
+        // this iterator from a `let` (a `let` gets inferred, an iterator
+        // stays u64).
+        ast_set_tok(outer_block, tt)
         ast_append_child(outer_block, var_node)
 
         // Compare: IDENT < ForEndHoist(END)
@@ -2914,6 +2928,7 @@ fn parse_stmt() -> uint64 {
         uint64 while_node = ast_alloc(AstKind.While)
         uint32 cn = cmp_node
         ast_set_child(while_node, cn)
+        ast_set_tok(while_node, tt)
 
         // Increment: IDENT = IDENT + 1
         uint64 inc_ident = ast_alloc(AstKind.Ident)
@@ -3083,7 +3098,9 @@ fn parse_stmt() -> uint64 {
     // -> v }` silently typed v as f64 — `v / 2` on a u32 read of 4 returned
     // 0 instead of 2.
     if kind == 91 {
-        advance_tok()
+        // The statement's line token (#791): data1 of 41/42 is the type
+        // size, so without a tok the line table read a size as a token.
+        uint64 vol_kw_tok = advance_tok()
         expect(12)
         expect(22)
         expect(10)
@@ -3117,6 +3134,8 @@ fn parse_stmt() -> uint64 {
             uint64 dest_tok = expect(1)
             expect(13)
             uint64 node = ast_alloc(41)
+            uint32 vol_kw_tok32 = vol_kw_tok
+            ast_set_tok(node, vol_kw_tok32)
             uint32 ts = type_size
             ast_set_data1(node, ts)
             uint32 ae = addr_expr
@@ -3147,6 +3166,8 @@ fn parse_stmt() -> uint64 {
             uint64 val_expr = parse_expr()
             expect(13)
             uint64 node = ast_alloc(42)
+            uint32 vol_kw_tok32b = vol_kw_tok
+            ast_set_tok(node, vol_kw_tok32b)
             uint32 ts = type_size
             ast_set_data1(node, ts)
             uint32 ae = addr_expr
@@ -3177,7 +3198,9 @@ fn parse_stmt() -> uint64 {
 
     // Unsafe block: unsafe { *(addr as TYPE) -> val } or unsafe { *(addr as TYPE) = val }
     if kind == 76 {
-        advance_tok()
+        // The statement's line token (#791): data1 of 41/42 is the type
+        // size, so without a tok the line table read a size as a token.
+        uint64 uns_kw_tok = advance_tok()
         expect(12)
         expect(22)
         expect(10)
@@ -3216,6 +3239,8 @@ fn parse_stmt() -> uint64 {
             expect(13)
             // Use kind 41 for PtrLoad
             uint64 node = ast_alloc(41)
+            uint32 uns_kw_tok32 = uns_kw_tok
+            ast_set_tok(node, uns_kw_tok32)
             uint32 ts = type_size
             ast_set_data1(node, ts)
             uint32 ae = addr_expr
@@ -3252,6 +3277,8 @@ fn parse_stmt() -> uint64 {
             expect(13)
             // Use kind 42 for PtrStore
             uint64 node = ast_alloc(42)
+            uint32 uns_kw_tok32b = uns_kw_tok
+            ast_set_tok(node, uns_kw_tok32b)
             uint32 ts = type_size
             ast_set_data1(node, ts)
             uint32 ae = addr_expr

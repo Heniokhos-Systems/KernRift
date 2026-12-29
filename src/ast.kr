@@ -306,6 +306,47 @@ fn ast_tok(uint64 idx) -> uint32 {
     return val
 }
 
+// The token whose line a node reports in the DWARF line table and in
+// diagnostics (#791). That is the node's tok_idx when the parser set one.
+// Otherwise it is data1, but ONLY for kinds whose data1 is a token index
+// (see the kind table above). For every other kind data1 is a node index, a
+// type size or a flag, and reading it as a token index used to give a row a
+// random line: the `loop`/`for` desugar's While (data1 = body node) and the
+// PtrLoad/PtrStore statements (data1 = type size). Such a node now reports
+// no token (0) instead of a wrong one.
+@export
+fn ast_line_tok(uint64 idx) -> uint32 {
+    uint32 t = ast_tok(idx)
+    if t != 0 { return t }
+    uint32 k = ast_kind(idx)
+    uint64 wk = k
+    if wk >= 2 && wk <= 4 { return ast_data1(idx) }
+    if wk == 10 || wk == 11 { return ast_data1(idx) }
+    if wk >= 30 && wk <= 35 { return ast_data1(idx) }
+    if wk >= 37 && wk <= 40 { return ast_data1(idx) }
+    if wk == 43 || wk == 44 { return ast_data1(idx) }
+    if wk >= 46 && wk <= 48 { return ast_data1(idx) }
+    return 0
+}
+
+// ast_line_tok, then data2 for the kinds whose data2 is a token index: the
+// name token of Param, StaticDecl, VarDecl and the 2/3-tuple destructures,
+// and FieldAccess's field token. Statement-level callers that used to fall
+// back to data2 unconditionally (gen_stmt, gen_stmt_a64, the unreachable-code
+// diagnostic) use this one; for If/MatchArm/RangePat/TernaryOp data2 is a
+// node index and must not be read as a token (#791).
+@export
+fn ast_line_tok2(uint64 idx) -> uint32 {
+    uint32 t = ast_line_tok(idx)
+    if t != 0 { return t }
+    uint32 k = ast_kind(idx)
+    uint64 wk = k
+    if wk == 3 || wk == 4 || wk == 10 || wk == 36 || wk == 44 || wk == 47 {
+        return ast_data2(idx)
+    }
+    return 0
+}
+
 @export
 fn ast_set_child(uint64 idx, uint32 child) {
     uint64 p = node_base(idx) + 24

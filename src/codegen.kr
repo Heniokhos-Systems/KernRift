@@ -1722,8 +1722,7 @@ fn line_table_arm_body_entry(uint64 fn_node) {
         uint32 first = ast_child(wbody)
         uint64 wfirst = first
         if wfirst != 0 {
-            uint32 ft = ast_tok(wfirst)
-            if ft == 0 { ft = ast_data1(wfirst) }
+            uint32 ft = ast_line_tok(wfirst)
             uint64 wft = ft
             if wft != 0 { tok = wft }
         }
@@ -7157,8 +7156,7 @@ fn gen_expr_node(uint64 node) {
     expr_is_float = 0
 
     // Record line for debug info
-    uint32 dbg_tok = ast_tok(node)
-    if dbg_tok == 0 { dbg_tok = ast_data1(node) }
+    uint32 dbg_tok = ast_line_tok(node)
     uint64 wdbg = dbg_tok
     if wdbg != 0 { line_table_record(wdbg) }
 
@@ -15550,9 +15548,7 @@ fn asm_emit_a64(uint64 str_tok) {
 // Generate code for a statement
 @export
 fn gen_stmt(uint64 node) {
-    uint32 dbg_tok_s = ast_tok(node)
-    if dbg_tok_s == 0 { dbg_tok_s = ast_data1(node) }
-    if dbg_tok_s == 0 { dbg_tok_s = ast_data2(node) }
+    uint32 dbg_tok_s = ast_line_tok2(node)
     uint64 wdbg_s = dbg_tok_s
     if wdbg_s != 0 { line_table_record(wdbg_s) }
 

@@ -2447,16 +2447,12 @@ fn sema_ur_block(uint64 block_node) {
             // therefore never reported, while a declaration, assignment, if,
             // while or return in the same position was. Descend one level
             // before giving up.
-            uint32 ur_tok = ast_tok(wchild)
-            if ur_tok == 0 { ur_tok = ast_data1(wchild) }
-            if ur_tok == 0 { ur_tok = ast_data2(wchild) }
+            uint32 ur_tok = ast_line_tok2(wchild)
             if ur_tok == 0 {
                 uint32 ur_kid = ast_child(wchild)
                 uint64 wurk = ur_kid
                 if wurk != 0 {
-                    ur_tok = ast_tok(ur_kid)
-                    if ur_tok == 0 { ur_tok = ast_data1(ur_kid) }
-                    if ur_tok == 0 { ur_tok = ast_data2(ur_kid) }
+                    ur_tok = ast_line_tok2(ur_kid)
                 }
             }
             uint64 wur = ur_tok

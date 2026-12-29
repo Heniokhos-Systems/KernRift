@@ -1,0 +1,40 @@
+// #791: functions whose first statement is a desugared `loop` / `for` (a
+// While the parser builds itself) or an unsafe/volatile pointer access, plus
+// the compound `+=`/`|=` pointer stores (parse_ptr_compound_store). Line
+// numbers matter: tests/run_tests.sh's dwarf_desugar_lines row reads them.
+fn first_loop(u64 n) -> u64 {
+    loop {
+        if n > 3 { break }
+        n = n + 1
+    }
+    return n
+}
+
+fn first_for(u64 n) -> u64 {
+    for i in 0..n {
+        n = n + i
+    }
+    return n
+}
+
+fn first_ptr(u64 p) -> u64 {
+    unsafe { *(p as u64) = 9 }
+    unsafe { *(p as u64) += 2 }
+    u64 v = 0
+    unsafe { *(p as u64) -> v }
+    return v
+}
+
+fn first_vol(u64 p) -> u64 {
+    volatile { *(p as u32) = 7 }
+    volatile { *(p as u32) |= 1 }
+    u32 w = 0
+    volatile { *(p as u32) -> w }
+    return w
+}
+
+fn main() -> u64 {
+    u64[2] buf
+    u64 r = first_loop(1) + first_for(3) + first_ptr(buf) + first_vol(buf)
+    return r - 28
+}

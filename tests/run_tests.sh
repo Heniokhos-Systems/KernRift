@@ -26046,6 +26046,58 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_var_register_numbers ($VR_WHY)"; fi
 fi
 
+# --- dwarf_desugar_lines (#791) -----------------------------------------------
+# A line-table row takes a statement's tok_idx and, when that is 0, its
+# data1. The parser built some statements without a tok: the While a `loop`
+# or `for` desugars to (data1 = the body's NODE index) and the unsafe /
+# volatile pointer load and store, plain or compound (data1 = the access
+# size). Those indices were read as token indices, so
+# tests/fixtures/dwarf_desugar_lines.kr got
+# rows at other functions' lines: line 5 inside first_ptr and first_vol (the
+# size 8 or 4 read as token 8 or 4), and first_loop's prologue_end on line 5,
+# first_for's on 13 -- `break first_loop` stopped before the loop, on the
+# declaration. Now those nodes carry their statement's token and the
+# fallback reads data1 only for kinds whose data1 is a token (the compound
+# `+=`/`|=` stores, built by parse_ptr_compound_store, rely on that: they
+# sit on lines 22 and 30, after another statement). On x86_64 and
+# arm64, IR and --legacy: every row's line lies in its own function (the
+# functions are laid out in source order, so a row's function never goes
+# back and a new function starts on its declaration line), and the
+# prologue_end rows are each function's first statement: 6 14 21 29 37.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_desugar_lines "no llvm-dwarfdump"
+else
+    DL_D=$(mktemp -d "$SUITE_TMP/krc_dl.XXXXXX")
+    DL_WHY=""
+    for dl_a in x86_64 arm64; do
+        for dl_l in "" --legacy; do
+            dl_o="$DL_D/o.$dl_a$dl_l"
+            if ! "$KRC_RAW_CC" --arch=$dl_a $dl_l -g "$DIR/fixtures/dwarf_desugar_lines.kr" -o "$dl_o" > /dev/null 2>&1; then DL_WHY="$dl_a$dl_l: compile failed"; break 2; fi
+            dl_rows=$(llvm-dwarfdump --debug-line "$dl_o" 2>&1 | awk '/^0x0000/{ printf "%s%s ", $2, ($0 ~ /prologue_end/) ? "*" : "" }')
+            # Functions: first_loop 5-11, first_for 13-18, first_ptr 20-26,
+            # first_vol 28-34, main 36-40. The end_sequence row repeats the
+            # last line, so it passes too.
+            dl_bad=$(printf '%s\n' "$dl_rows" | awk '{
+                split("5 13 20 28 36", lo, " "); split("11 18 26 34 40", hi, " ")
+                f = 0
+                for (i = 1; i <= NF; i++) {
+                    ln = $i; sub(/\*$/, "", ln); ln += 0; g = 0
+                    for (j = 1; j <= 5; j++) if (ln >= lo[j] && ln <= hi[j]) g = j
+                    if (g == 0 || g < f || (g > f && ln != lo[g])) { print "row " i " (line " ln ")"; exit }
+                    f = g
+                }
+            }')
+            dl_pe=$(printf '%s\n' "$dl_rows" | tr ' ' '\n' | awk '/\*$/ { sub(/\*$/, ""); printf "%s%s", s, $0; s = " " }')
+            if [ -n "$dl_bad" ] || [ "$dl_pe" != "6 14 21 29 37" ]; then
+                DL_WHY="$dl_a$dl_l: rows '$dl_rows' (* = prologue_end): ${dl_bad:-every row in its function}, prologue_end on '$dl_pe' (want '6 14 21 29 37')"; break 2; fi
+        done
+    done
+    rm -rf "$DL_D"
+    if [ -z "$DL_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_desugar_lines: PASS (x86_64 and arm64, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_desugar_lines ($DL_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -28501,8 +28553,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5225 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5234, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5224 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5233, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -35339,7 +35391,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10190) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10188) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

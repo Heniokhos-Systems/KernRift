@@ -5189,8 +5189,7 @@ fn ir_lower_stmt(uint64 node) {
     if node == 0 { return }
     // Stash the statement's source token so every ir_emit that runs
     // during this stmt's lowering carries the right line for DWARF.
-    uint32 stmt_tok = ast_tok(node)
-    if stmt_tok == 0 { stmt_tok = ast_data1(node) }
+    uint32 stmt_tok = ast_line_tok(node)
     uint64 wst_tok = stmt_tok
     ir_current_src_tok = wst_tok
     uint32 kind = ast_kind(node)
