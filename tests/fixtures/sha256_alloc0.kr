@@ -1,0 +1,43 @@
+// std/sha256.kr when alloc fails: the override makes every alloc return 0.
+// sha256_hash must still give the FIPS 180-4 digests, because the module
+// allocates nothing (the context and the round-constant table are both on
+// the stack). Exit 0 when both digests match, 3 + i at the first wrong
+// message. (Before the fix it faults storing the round constants at
+// address 0.)
+import "../../std/sha256.kr"
+
+@builtin_override
+fn alloc(u64 n) -> u64 {
+    return 0
+}
+
+fn hexval(u64 c) -> u64 {
+    if c >= 97 { return c - 87 }
+    return c - 48
+}
+
+// 1 when the 32 bytes at d equal the 64 hex digits at hex
+fn digest_is(u64 d, u64 hex) -> u64 {
+    u64 i = 0
+    while i < 32 {
+        u64 want = hexval(load8(hex + i * 2)) * 16 + hexval(load8(hex + i * 2 + 1))
+        if load8(d + i) != want { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn main() -> uint32 {
+    u8[32] dig
+    sha256_hash("abc", 3, dig)
+    if digest_is(dig, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0 { return 3 }
+    u8[200] msg
+    u64 i = 0
+    while i < 200 {
+        store8(msg + i, 97)
+        i = i + 1
+    }
+    sha256_hash(msg, 200, dig)
+    if digest_is(dig, "c2a908d98f5df987ade41b5fce213067efbcc21ef2240212a41e54b5e7c28ae5") == 0 { return 4 }
+    return 0
+}

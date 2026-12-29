@@ -58,16 +58,14 @@ const u64 SHA256_OFF_LENLO  = 100
 const u64 SHA256_OFF_LENHI  = 104
 
 // ---------------------------------------------------------------------------
-// Round-constant table (FIPS 180-4), lazily allocated once and cached —
-// mirrors the std/font.kr pattern of a static pointer plus a first-call
-// guard so repeated hashing doesn't repeatedly re-populate it.
+// Round-constant table (FIPS 180-4). sha256_transform fills it into a table
+// on its own stack for every block: no allocation (nothing to refuse), and
+// no shared state, so two threads hashing at once cannot see each other's
+// half-filled table (#806; it used to be filled once behind an unordered
+// first-use flag). 64 stores per block is small next to the 64 rounds.
 // ---------------------------------------------------------------------------
 
-static u64 sha256_k_ptr = 0
-
-fn sha256_k_table() -> u64 {
-    if sha256_k_ptr != 0 { return sha256_k_ptr }
-    u64 k = alloc(256)
+fn sha256_k_fill(u64 k) {
     store32(k + 0, 0x428a2f98)
     store32(k + 4, 0x71374491)
     store32(k + 8, 0xb5c0fbcf)
@@ -132,8 +130,6 @@ fn sha256_k_table() -> u64 {
     store32(k + 244, 0xa4506ceb)
     store32(k + 248, 0xbef9a3f7)
     store32(k + 252, 0xc67178f2)
-    sha256_k_ptr = k
-    return k
 }
 
 // ---------------------------------------------------------------------------
@@ -274,7 +270,9 @@ fn sha256_transform(u64 ctx, u64 block) {
     u64 g = load32(ctx + SHA256_OFF_H + 24)
     u64 h = load32(ctx + SHA256_OFF_H + 28)
 
-    u64 kk = sha256_k_table()
+    u8[256] ktab
+    sha256_k_fill(ktab)
+    u64 kk = ktab
 
     t = 0
     while t < 64 {
@@ -446,11 +444,12 @@ fn sha256_final(u64 ctx, u64 out32) {
 }
 
 // Convenience one-shot: hash `len` bytes at `data` and write the 32-byte
-// digest to `out32` without the caller having to manage a context.
+// digest to `out32` without the caller having to manage a context. The
+// context is on the stack (SHA256_CTX_SIZE = 112 bytes), so the call
+// allocates nothing and cannot fail.
 fn sha256_hash(u64 data, u64 len, u64 out32) {
-    u64 ctx = alloc(SHA256_CTX_SIZE)
+    u8[112] ctx
     sha256_init(ctx)
     sha256_update(ctx, data, len)
     sha256_final(ctx, out32)
-    dealloc(ctx)
 }

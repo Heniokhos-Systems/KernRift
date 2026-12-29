@@ -26431,6 +26431,48 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_code_end ($CE_WHY)"; fi
 fi
 
+# --- sha256_no_alloc (robustness: std/sha256.kr allocates nothing) ----------
+# sha256_hash took an UNCHECKED alloc() for its context on every call, and
+# sha256_k_table one for the round constants: a refused allocation was then
+# written through at address 0. The compiler calls sha256_hash for every
+# Mach-O signature page and on the APK signing path, and user programs call
+# it too. Now the context is a u8[112] on the stack and the constants live in
+# a table sha256_transform fills on its own stack for every block, so there
+# is no lazy first-use flag either (#806: two threads hashing at once could
+# see the flag set before the table's stores). Behaviour:
+# tests/fixtures/sha256_alloc0.kr overrides alloc to return 0 and checks two
+# FIPS digests ("abc", 200 x 'a': two blocks); built for x86_64 and arm64,
+# the RUN_ARCH build must exit 0 (old std: SIGSEGV). Source: no alloc/dealloc
+# call left in std/sha256.kr, sha256_hash's context is u8[112],
+# SHA256_CTX_SIZE is still 112 and is the module's only static, and
+# sha256_transform declares its u8[256] round-constant table.
+TOTAL=$((TOTAL + 1))
+SN_WHY=""
+SN_SRC=$(sed 's|//.*||' "$DIR/../std/sha256.kr")
+printf '%s\n' "$SN_SRC" | grep -qE '(^|[^_a-zA-Z0-9])(de)?alloc\(' && SN_WHY="std/sha256.kr still calls alloc/dealloc"
+SN_FN=$(printf '%s\n' "$SN_SRC" | awk '/^fn sha256_hash\(/ { f = 1 } f { print } f && /^}/ { exit }')
+[ -z "$SN_WHY" ] && ! printf '%s\n' "$SN_FN" | grep -qE '^[[:space:]]*u8\[112\] ctx[[:space:]]*$' && SN_WHY="sha256_hash: no u8[112] ctx"
+[ -z "$SN_WHY" ] && ! printf '%s\n' "$SN_SRC" | grep -qE '^static uint64 SHA256_CTX_SIZE = 112[[:space:]]*$' && SN_WHY="SHA256_CTX_SIZE is not 112"
+[ -z "$SN_WHY" ] && [ "$(printf '%s\n' "$SN_SRC" | grep -cE '^[[:space:]]*static[[:space:]]')" != 1 ] && SN_WHY="a static besides SHA256_CTX_SIZE (a lazy first-use table, #806)"
+SN_TR=$(printf '%s\n' "$SN_SRC" | awk '/^fn sha256_transform\(/ { f = 1 } f { print } f && /^}/ { exit }')
+[ -z "$SN_WHY" ] && ! { printf '%s\n' "$SN_TR" | grep -qE '^[[:space:]]*u8\[256\] ktab[[:space:]]*$' && printf '%s\n' "$SN_TR" | grep -qF 'sha256_k_fill(ktab)'; } && SN_WHY="sha256_transform does not fill its own u8[256] ktab"
+if [ -z "$SN_WHY" ]; then
+    SN_D=$(mktemp -d "$SUITE_TMP/krc_sn.XXXXXX")
+    for sn_a in x86_64 arm64; do
+        if ! "$KRC_RAW_CC" --arch=$sn_a "$DIR/fixtures/sha256_alloc0.kr" -o "$SN_D/sn.$sn_a" > "$SN_D/log" 2>&1; then
+            SN_WHY="$sn_a: compile failed: $(grep -m1 -i error "$SN_D/log" | cut -c1-120)"; break
+        fi
+    done
+    if [ -z "$SN_WHY" ]; then
+        chmod +x "$SN_D/sn.$RUN_ARCH"
+        timeout -k 5 "$RUN_TEST_TIMEOUT" "$SN_D/sn.$RUN_ARCH" > /dev/null 2>&1; sn_rc=$?
+        [ "$sn_rc" = 0 ] || SN_WHY="$RUN_ARCH run: rc=$sn_rc, want 0 (3/4: wrong digest; 139: stored through alloc's 0)"
+    fi
+    rm -rf "$SN_D"
+fi
+if [ -z "$SN_WHY" ]; then PASS=$((PASS + 1)); echo "  sha256_no_alloc: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: sha256_no_alloc ($SN_WHY)"; fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
