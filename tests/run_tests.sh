@@ -25783,8 +25783,8 @@ fi
 # warning in either tool, show the exact backward advance, decode
 # to the exact line list, and the leg for the host (RUN_ARCH) must run to
 # exit 0. The raw compiler is used so the --arch of each leg is the only one.
-# The fixture's list starts 4 16 12: the row after entry carries an
-# out-of-line block's line (#788); re-pin it when #788 lands.
+# The fixture's list starts 4 5 16 12: the entry, the body-entry row on the
+# first statement (#788), then the out-of-line return block laid out next.
 TOTAL=$((TOTAL + 1))
 if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1; then
     skip_row dwarf_sleb128_negative_advance "no llvm-dwarfdump or readelf"
@@ -25796,9 +25796,9 @@ else
         sl_i=0; while [ $sl_i -lt 200 ]; do printf '        us = us + %d\n' $((sl_i % 7)); sl_i=$((sl_i + 1)); done
         printf '        u64[2] tv\n        store64(tv, us)\n        return load64(tv) & 0\n    }\n}\nfn main() -> u64 {\n    return sl(5)\n}\n'
     } > "$SL_D/big.kr"
-    SL_BIG_LINES="1 208 $(seq -s ' ' 5 206) 208 211 212 212"
+    SL_BIG_LINES="1 2 208 $(seq -s ' ' 5 206) 208 211 212 212"
     for sl_case in fix big; do
-        if [ $sl_case = fix ]; then sl_src="$DIR/fixtures/dwarf_negative_advance.kr"; sl_adv="-4 to 12"; sl_want="4 16 12 13 14 16 19 20 20"
+        if [ $sl_case = fix ]; then sl_src="$DIR/fixtures/dwarf_negative_advance.kr"; sl_adv="-4 to 12"; sl_want="4 5 16 12 13 14 16 19 20 20"
         else sl_src="$SL_D/big.kr"; sl_adv="-203 to 5"; sl_want="$SL_BIG_LINES"; fi
         for sl_a in x86_64 arm64; do
             sl_o="$SL_D/$sl_case.$sl_a"
@@ -25911,6 +25911,75 @@ else
     rm -rf "$PF_D"
     if [ -z "$PF_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_per_file_lines: PASS (time_basic, 2 and 3 files, x86_64 and arm64)"
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_per_file_lines ($PF_WHY)"; fi
+fi
+
+# --- dwarf_prologue_end_at_body_entry (#788) ---------------------------------
+# GDB's `break <fn>` stops at the row flagged prologue_end. That flag went to
+# the next row recorded after the entry with a new line, and an IR function's
+# entry block (parameter copies and a jump into the body) records none, so
+# in tests/fixtures/dwarf_negative_advance.kr it went to sl's return block
+# (line 16), laid out right after the entry block and reached only on the way
+# out: `break sl` fired at the return, never at the call. Now the row is
+# recorded where the prologue ends. On x86_64 and arm64, IR and --legacy:
+# sl's first two rows are the entry (line 4) and, at a higher address, the
+# body entry on the first statement (line 5), flagged prologue_end; no other
+# row of sl is (its rows are those before main's line 19). The body-entry
+# row follows the entry block's parameter loads: sl's parameter lives in
+# rbx/x19 and its DWARF location says so, so a stop before the load would
+# show a stale value. A @naked function's is at its entry (below). With
+# gdb, `break sl` on the host-arch IR build resolves to line 5.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_prologue_end_at_body_entry "no llvm-dwarfdump"
+else
+    PE_D=$(mktemp -d "$SUITE_TMP/krc_pe.XXXXXX")
+    PE_WHY=""
+    for pe_a in x86_64 arm64; do
+        for pe_l in "" --legacy; do
+            pe_o="$PE_D/o.$pe_a$pe_l"
+            if ! "$KRC_RAW_CC" --arch=$pe_a $pe_l -g "$DIR/fixtures/dwarf_negative_advance.kr" -o "$pe_o" > /dev/null 2>&1; then PE_WHY="$pe_a$pe_l: compile failed"; break 2; fi
+            # sl's rows as "address line prologue_end(0/1)", up to main's
+            # line. llvm-dwarfdump prints each address in 16 hex digits, so
+            # comparing them as strings orders them.
+            pe_r=$(llvm-dwarfdump --debug-line "$pe_o" 2>&1 | awk '/^0x0000/{ if ($2 == 19) exit; pe = ($0 ~ /prologue_end/) ? 1 : 0; print $1, $2, pe }')
+            pe_got=$(printf '%s\n' "$pe_r" | awk 'NR<=2 {printf "%s%s:%s", s, $2, $3; s=" "}')
+            pe_more=$(printf '%s\n' "$pe_r" | awk 'NR>2 && $3 == 1' | wc -l)
+            pe_a1=$(printf '%s\n' "$pe_r" | awk 'NR==1{print $1}'); pe_a2=$(printf '%s\n' "$pe_r" | awk 'NR==2{print $1}')
+            if [ "$pe_got" != "4:0 5:1" ] || [ "$pe_more" != 0 ] || [ "$(printf '%s\n%s\n' "$pe_a1" "$pe_a2" | sort | head -1)" != "$pe_a1" ] || [ "$pe_a1" = "$pe_a2" ]; then
+                PE_WHY="$pe_a$pe_l: sl's rows start '$pe_got' (line:prologue_end; want '4:0 5:1'), $pe_more more flagged, at $pe_a1 then $pe_a2"; break 2; fi
+            # x86_64 IR: the last instruction before the body-entry row is
+            # sl's parameter load, mov %rdi,%rbx (its DW_AT_location is rbx).
+            # $X86_OBJDUMP is empty where no objdump reads x86 (the native
+            # ARM64 job without the cross binutils): this check alone skips.
+            if [ "$pe_a$pe_l" = x86_64 ] && [ -n "$X86_OBJDUMP" ]; then
+                pe_last=$($X86_OBJDUMP -d --start-address=$pe_a1 --stop-address=$pe_a2 "$pe_o" 2>&1 | awk -F'\t' 'NF >= 3 {l = $3} END {print l}')
+                if ! printf '%s\n' "$pe_last" | grep -qE '^mov[lq]?[[:space:]]+%rdi,[[:space:]]*%rbx'; then
+                    PE_WHY="x86_64: the instruction before the body-entry row is '$pe_last', want sl's parameter load 'mov %rdi,%rbx'"; break 2; fi
+            fi
+        done
+    done
+    # A @naked function has no prologue and its body (an asm statement)
+    # records no row, so its body-entry row is at its entry address -- not
+    # after its code, in the next function (poke on lines 2-4, f1 from 5).
+    if [ -z "$PE_WHY" ]; then
+        printf '@naked\nfn poke() {\n    asm { "ret" }\n}\nfn f1(u64 k) -> u64 {\n    u64 x = k * 5\n    poke()\n    return x + 1\n}\nfn main() -> u64 {\n    return f1(3) - 16\n}\n' > "$PE_D/nk.kr"
+        for pe_a in x86_64 arm64; do
+            pe_o="$PE_D/nk.$pe_a"
+            if ! "$KRC_RAW_CC" --arch=$pe_a -g "$PE_D/nk.kr" -o "$pe_o" > /dev/null 2>&1; then PE_WHY="naked $pe_a: compile failed"; break; fi
+            pe_r=$(llvm-dwarfdump --debug-line "$pe_o" 2>&1 | awk '/^0x0000/{ if ($2 == 5) exit; pe = ($0 ~ /prologue_end/) ? 1 : 0; print $1, $2, pe }')
+            pe_got=$(printf '%s\n' "$pe_r" | awk '{printf "%s%s:%s", s, $2, $3; s=" "}')
+            pe_a1=$(printf '%s\n' "$pe_r" | awk 'NR==1{print $1}'); pe_a2=$(printf '%s\n' "$pe_r" | awk 'NR==2{print $1}')
+            if [ "$pe_got" != "2:0 2:1" ] || [ "$pe_a1" != "$pe_a2" ]; then
+                PE_WHY="naked $pe_a: poke's rows '$pe_got' at $pe_a1 then $pe_a2 (want '2:0 2:1', both at its entry)"; break; fi
+        done
+    fi
+    if [ -z "$PE_WHY" ] && command -v gdb > /dev/null 2>&1; then
+        pe_g=$(timeout -k 5 "$RUN_TEST_TIMEOUT" gdb -nx -batch -iex 'set debuginfod enabled off' -ex 'break sl' "$PE_D/o.$RUN_ARCH" 2>&1 | grep '^Breakpoint 1 at')
+        case $pe_g in *", line 5.") ;; *) PE_WHY="gdb $RUN_ARCH: '$pe_g', want line 5" ;; esac
+    fi
+    rm -rf "$PE_D"
+    if [ -z "$PE_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_prologue_end_at_body_entry: PASS (x86_64 and arm64, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_prologue_end_at_body_entry ($PE_WHY)"; fi
 fi
 
 # --- IR backend test ---
@@ -28368,8 +28437,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5177 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5186, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5198 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5207, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
@@ -35206,7 +35275,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10151) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10190) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

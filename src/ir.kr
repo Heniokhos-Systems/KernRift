@@ -703,6 +703,27 @@ fn ir_insn_base(uint64 idx) -> uint64 {
 // Read the opcode (offset 0, uint32) of instruction `idx`.
 @export
 @export
+// Where an IR emitter records the body-entry row (#788) in block bi: for
+// the entry block, right after its last parameter load -- IR_COPY with no
+// source vreg and imm < 100 (imm >= 100 is an asm output's physical
+// register), as the emitters read it -- and so before everything else the
+// body does. A parameter's DWARF location is the register it is loaded
+// into, so a breakpoint ahead of its load would show a stale value. Returns
+// that load's index; 0xFFFFFFFF for any other block, or when the entry
+// block loads no parameter (the row is then taken at once, before the
+// block's first instruction).
+fn ir_body_entry_point(uint64 bi) -> uint64 {
+    if bi != 0 { return 0xFFFFFFFF }
+    uint64 last = 0xFFFFFFFF
+    uint64 i = ir_bb_first_insn(0)
+    while i != 0xFFFFFFFF {
+        if ir_insn_opcode(i) == IR_COPY && ir_insn_src1(i) == 0 && ir_insn_imm(i) < 100 { last = i }
+        i = ir_insn_next(i)
+    }
+    if last == 0xFFFFFFFF { line_table_take_body_entry() }
+    return last
+}
+
 fn ir_insn_src_tok_at(uint64 idx) -> uint64 {
     if ir_insn_src_tok == 0 { return 0 }
     uint64 slot = ir_insn_src_tok + idx * 4
@@ -17957,6 +17978,9 @@ fn ir_emit_x86_function(uint64 fn_node) {
         }
     }
 
+    // The prologue ends here: arm the body-entry row (#788).
+    line_table_arm_body_entry(fn_node)
+
     // 6. Allocate block offset tracking and branch/return fixup lists
     //    Size based on ir_bb_count to support very large functions.
     //    Buffers are reused across functions — only re-alloc if a function
@@ -18004,6 +18028,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
         ir_fused_jcc_code = 0
 
         // Emit non-terminator instructions
+        uint64 be_after = ir_body_entry_point(bi)
         uint64 ii = ir_bb_first_insn(bi)
         while ii != 0xFFFFFFFF {
             uint64 iop = ir_insn_opcode(ii)
@@ -18011,8 +18036,12 @@ fn ir_emit_x86_function(uint64 fn_node) {
             if iop != 40 && iop != 41 {
                 ir_emit_x86_insn(ii)
             }
+            // #788: the body-entry row right after the last parameter load.
+            if ii == be_after { line_table_take_body_entry() }
             ii = ir_insn_next(ii)
         }
+        // #788: the body-entry row before the entry block's branch.
+        if bi == 0 { line_table_take_body_entry() }
 
         // Emit block terminator
         uint64 last = ir_bb_last_insn(bi)

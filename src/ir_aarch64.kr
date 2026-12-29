@@ -1580,7 +1580,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // low 32 bits of src1, rotates by src2 mod 32, and zeroes the upper
     // half — bit-identical to x86's `ROR r32, cl` lowering, so the result
     // is w32-clean and downstream `& 0xFFFFFFFF` masks stay elided
-    // (const-fold relies on that, see ir.kr:15907). The hardware count is
+    // (const-fold relies on that, see ir.kr:15928). The hardware count is
     // taken mod datasize, matching the documented `src2 mod imm` contract
     // without an explicit mask (unlike riscv, which must AND with 31).
     if op == 137 {
@@ -2725,14 +2725,14 @@ fn ir_emit_arm64_insn(uint64 ii) {
     if op == 94 {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 val_reg = ir_a64_resolve_src(s2_v, 10)
-        // Width is in the DEST slot (ir.kr:6390 for device fields, plus the
-        // vstore8/16/32/64 builtins at ir.kr:3102/3113/2756/2767).
+        // Width is in the DEST slot (ir.kr:6411 for device fields, plus the
+        // vstore8/16/32/64 builtins at ir.kr:3123/3134/2777/2788).
         // NOT dst_r: that is computed near the top of this function from
         // dest_v, which for op 94 is the width, not a vreg id.
         uint64 vw = dest_v
         // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt.
         // An unrecognised width takes the narrowest form, matching x86
-        // (ir.kr:13862): losing data locally beats corrupting neighbours.
+        // (ir.kr:13883): losing data locally beats corrupting neighbours.
         // Unreachable today — parser.kr:4732-4739 is the only producer and it
         // yields 1/2/4/8 only — but defensive, and cheap.
         uint64 vs_base = 0x089FFC00
@@ -2752,8 +2752,8 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // Width is in the IMM slot (ir.kr:4774 for device fields, plus the
-        // vload8/16/32/64 builtins at ir.kr:3085/3093/2777/2785).
+        // Width is in the IMM slot (ir.kr:4795 for device fields, plus the
+        // vload8/16/32/64 builtins at ir.kr:3106/3114/2798/2806).
         uint64 lw = imm
         // LDARB / LDARH / LDAR Wt / LDAR Xt. The narrow forms zero-extend into
         // Wt, and a Wt write zeroes Xt[63:32], so the 64-bit spill below stays
@@ -4080,6 +4080,9 @@ fn ir_emit_arm64_function(uint64 fn_node) {
         }
     }
 
+    // The prologue ends here: arm the body-entry row (#788).
+    line_table_arm_body_entry(fn_node)
+
     // 7. Allocate branch/return fixup tracking — see ir_block_offsets_cap
     //    note in ir.kr's x86 emitter for why this is now grow-as-needed.
     uint64 bo_need = ir_bb_count
@@ -4119,14 +4122,19 @@ fn ir_emit_arm64_function(uint64 fn_node) {
         ir_a64_fused_cmp_op = 0
 
         // Emit non-terminator instructions
+        uint64 be_after = ir_body_entry_point(bi)
         uint64 ii = ir_bb_first_insn(bi)
         while ii != 0xFFFFFFFF {
             uint64 iop = ir_insn_opcode(ii)
             if iop != 40 && iop != 41 {
                 ir_emit_arm64_insn(ii)
             }
+            // #788: the body-entry row right after the last parameter load.
+            if ii == be_after { line_table_take_body_entry() }
             ii = ir_insn_next(ii)
         }
+        // #788: the body-entry row before the entry block's branch.
+        if bi == 0 { line_table_take_body_entry() }
 
         // Emit block terminator
         uint64 last = ir_bb_last_insn(bi)

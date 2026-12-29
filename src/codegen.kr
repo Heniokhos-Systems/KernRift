@@ -1602,10 +1602,20 @@ fn patch_u64(uint64 offset, uint64 val) {
 // DWARF line table recording
 // ---------------------------------------------------------------------------
 
-// Flag set by `line_table_record_fn_entry` so the next distinct line
-// recording emits DW_LNS_set_prologue_end. GDB uses that flag to stop
-// at the first real statement on 'break <fn>'.
-static uint64 line_prologue_pending = 0
+// The body-entry row (#788). GDB's `break <fn>` stops at the row flagged
+// DW_LNS_set_prologue_end, so that row must be at the first instruction
+// past the prologue. It used to be armed at the function's entry and given
+// to the next row recorded with a new line -- and an IR function's entry
+// block (parameter copies and a jump) records no row, so the flag went to
+// whatever block was laid out next, which can be one reached only on the
+// way out: the breakpoint then fired at the return, not at entry. Now each
+// backend arms it where its prologue ends (line_table_arm_body_entry, with
+// the token of the body's first statement), and the next row recorded,
+// whatever its line, is the body-entry row. The IR emitters take it right
+// after the entry block's parameter loads (ir_body_entry_point), so it
+// lands before the rest of the body even when that records no row (an
+// asm statement) or starts with the entry block's branch.
+static uint64 line_body_entry_tok = 0
 
 // Which file and line a token is on, for -g (#118). Imports are
 // concatenated into import_buf (import_append) and a token's line
@@ -1660,7 +1670,12 @@ fn line_table_record(uint64 tok_idx) {
     dbg_tok_at(tok_idx)
     uint64 line = dbg_tok_line
     uint64 file = dbg_tok_file
-    if line == last_recorded_line && file == last_recorded_file && line_table_count > 0 { return }
+    uint8 fl = 0
+    if line_body_entry_tok != 0 {
+        // The body-entry row: recorded even on the entry row's line.
+        line_body_entry_tok = 0
+        fl = 1
+    } else if line == last_recorded_line && file == last_recorded_file && line_table_count > 0 { return }
     if line_table_count >= 65536 { return }
     // Entry layout (16 bytes):
     //   [0..4)   code offset (u32)
@@ -1678,26 +1693,50 @@ fn line_table_record(uint64 tok_idx) {
     uint16 ln = line
     unsafe { *(e8 as uint16) = ln }
     uint64 e12 = entry + 12
-    uint8 fl = 0
-    if line_prologue_pending != 0 {
-        fl = 1
-        line_prologue_pending = 0
-    }
     unsafe { *(e12 as uint8) = fl }
     line_table_count = line_table_count + 1
     last_recorded_line = line
     last_recorded_file = file
 }
 
-// Record a function's entry address and arm the prologue_end flag for
-// the next line recording. Callers (main.kr fn dispatch) invoke this
-// right after fn_register(). The next time line_table_record fires
-// with a different line, that entry is marked so DW_LNS_set_prologue_end
-// is emitted for it.
+// Record a function's entry address. Callers (main.kr fn dispatch) invoke
+// this right after fn_register(). A body-entry row a previous function
+// armed and never recorded (an empty body) is dropped here, so it cannot
+// land in this function.
 @export
 fn line_table_record_fn_entry(uint64 fn_tok) {
+    line_body_entry_tok = 0
     line_table_record(fn_tok)
-    line_prologue_pending = 1
+}
+
+// Arm the body-entry row (#788, above) where a backend's prologue ends:
+// the next row recorded is flagged prologue_end. Its line, if the IR entry
+// block records none, is the body's first statement's (the function's own
+// for an empty body).
+fn line_table_arm_body_entry(uint64 fn_node) {
+    if debug_info_mode == 0 { return }
+    uint64 tok = ast_data1(fn_node)
+    uint32 body = ast_data3(fn_node)
+    uint64 wbody = body
+    if wbody != 0 {
+        uint32 first = ast_child(wbody)
+        uint64 wfirst = first
+        if wfirst != 0 {
+            uint32 ft = ast_tok(wfirst)
+            if ft == 0 { ft = ast_data1(wfirst) }
+            uint64 wft = ft
+            if wft != 0 { tok = wft }
+        }
+    }
+    line_body_entry_tok = tok
+}
+
+// The IR emitters' call (ir_body_entry_point, ir.kr): record the armed
+// body-entry row now, on the first statement's line, if nothing has
+// recorded it yet.
+fn line_table_take_body_entry() {
+    if line_body_entry_tok == 0 { return }
+    line_table_record(line_body_entry_tok)
 }
 
 // LEB128 encoding helpers (for DWARF)
@@ -18061,7 +18100,8 @@ fn gen_function(uint64 fn_node) {
     // Reset return fixups for this function
     ret_fixup_count = 0
 
-    // Generate body
+    // Generate body. The prologue ends here: arm the body-entry row (#788).
+    line_table_arm_body_entry(fn_node)
     uint32 body_idx = ast_data3(fn_node)
     uint64 wbody = body_idx
     if wbody != 0 {

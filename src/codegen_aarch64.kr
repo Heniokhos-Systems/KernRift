@@ -7506,7 +7506,8 @@ fn gen_function_a64(uint64 fn_node) {
 
     ret_fixup_count = 0
 
-    // Generate body
+    // Generate body. The prologue ends here: arm the body-entry row (#788).
+    line_table_arm_body_entry(fn_node)
     uint32 body_idx = ast_data3(fn_node)
     uint64 wbody = body_idx
     if wbody != 0 {
