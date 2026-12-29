@@ -5630,7 +5630,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     // codegen so no local stub/symbol is emitted; the call
                     // site records an R_RISCV_CALL_PLT relocation instead
                     // (mirror of gen_function/gen_function_a64's extern
-                    // early-return, codegen.kr:17138 / codegen_aarch64.kr:7002).
+                    // early-return, codegen.kr:17146 / codegen_aarch64.kr:7002).
                     uint32 rv_ann_flags = ast_data4(wchild)
                     uint64 rv_is_extern = rv_ann_flags & 8
                     // Raw mode already emitted the entry function at
@@ -6347,6 +6347,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     // #143: the end of code (before any string or static byte, spec M1):
     // the last function's record ends here, and so does a --test-listing.
     uw_fn_end(codegen_output_len())
+    line_table_set_code_end(codegen_output_len())   // DWARF too (#787, #789)
 
     // Emit string data BEFORE static data so trailing zero bytes from
     // uninitialised static arrays end up at the tail of the file — the

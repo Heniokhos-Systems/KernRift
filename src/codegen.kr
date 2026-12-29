@@ -579,6 +579,11 @@ fn tm_slice(uint64 label) {
 }
 static uint64 line_table = 0
 static uint64 line_table_cap = 0      // entries; doubles in line_table_record (#354)
+// File offset where the code ends -- before the string and static data
+// that follow it in .text (main.kr sets it where the #143 unwinder records
+// the same end). The last function's size, its DW_AT_high_pc and the line
+// program's end_sequence all end here (#787, #789). 0 = not recorded.
+static uint64 dbg_code_end = 0
 static uint64 line_table_count = 0
 static uint64 last_recorded_line = 0
 static uint64 last_recorded_file = 0
@@ -1711,6 +1716,9 @@ fn line_table_record(uint64 tok_idx) {
     last_recorded_line = line
     last_recorded_file = file
 }
+
+@export
+fn line_table_set_code_end(uint64 off) { dbg_code_end = off }
 
 // Record a function's entry address. Callers (main.kr fn dispatch) invoke
 // this right after fn_register(). A body-entry row a previous function
@@ -19413,6 +19421,10 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     uint64 prev_line = 1
     uint64 prev_file = 1
     uint64 prev_pc = text_start
+    // Where the code ends (dbg_code_end); without a record, where .text
+    // ends, as before.
+    uint64 dbg_code_end_off = debug_line_off
+    if dbg_code_end != 0 && dbg_code_end <= debug_line_off { dbg_code_end_off = dbg_code_end }
     uint64 li = 0
     while li < line_table_count {
         uint64 le = line_table + li * 16
@@ -19475,7 +19487,14 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         li = li + 1
     }
 
-    // DW_LNE_end_sequence
+    // DW_LNE_end_sequence, at the end of the code (#789). It used to sit at
+    // the last row's address, so the sequence ended there and the code after
+    // it -- the rest of the last function -- had no line: `break main` in a
+    // one-function program found nothing past its first rows.
+    if dbg_code_end_off > prev_pc {
+        emit_byte(2)      // DW_LNS_advance_pc
+        emit_uleb128(dbg_code_end_off - prev_pc)
+    }
     emit_byte(0); emit_uleb128(1); emit_byte(1)
 
     // Patch unit_length
@@ -19775,8 +19794,8 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         uint32 fn_off = 0
         unsafe { *(fe4 as uint32) -> fn_off }
         uint64 wfo = fn_off
-        // Function end = next fn's start, or debug_line_off for the last.
-        uint64 fn_end = debug_line_off
+        // Function end = next fn's start, or the end of the code for the last (#787).
+        uint64 fn_end = dbg_code_end_off      // the last function: to the end of the code (#787)
         if di_fi + 1 < fn_count {
             uint64 next_fe = fn_table + (di_fi + 1) * 8 + 4
             uint32 next_off = 0
@@ -19982,8 +20001,10 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         emit_u16_le(1)
         // st_value (8 bytes): virtual address
         emit_u64_le(0x400000 + wfo)
-        // st_size (8 bytes): function size (approximate: next fn offset - this offset)
-        uint64 fn_size = 0
+        // st_size (8 bytes): function size -- to the next function, or for
+        // the last one to the end of the code (#787; it was 0, so a debugger
+        // or profiler could not place an address inside it).
+        uint64 fn_size = dbg_code_end_off - wfo
         if fi + 1 < fn_count {
             uint64 next_fe = fn_table + (fi + 1) * 8 + 4
             uint32 next_off = 0

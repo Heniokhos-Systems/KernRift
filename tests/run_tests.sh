@@ -26376,6 +26376,61 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_line_table_grows ($LG_WHY)"; fi
 fi
 
+# --- dwarf_code_end (#787, #789) ----------------------------------------------
+# The last function ended nowhere: its symbol's st_size was 0 (the size was
+# the distance to the next function, and the last has none), its
+# DW_AT_high_pc ran on over the string and static data to the end of .text,
+# and the line program's end_sequence sat at the last row's address, so the
+# code after that row -- the rest of the last function -- was in no
+# sequence. All three end at the end of the code now. On x86_64 and arm64,
+# IR and --legacy, for the one-function program below and for
+# tests/fixtures/dwarf_negative_advance.kr: the highest-addressed function
+# symbol has st_size > 0, and its st_value + st_size, the DW_AT_high_pc of
+# its subprogram and the end_sequence address are one and the same.
+# In the one-function program the prologue_end row is line 2, and with gdb
+# `break main` (host-arch IR build) stops on line 2, not the entry (the
+# leg is skipped, with the reason, where gdb may not trace).
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row dwarf_code_end "no llvm-dwarfdump or llvm-objdump"
+else
+    CE_D=$(mktemp -d "$SUITE_TMP/krc_ce.XXXXXX")
+    CE_WHY=""
+    printf 'fn main() -> u64 {\n    print_str("a\\n")\n    u64 b = get_target_os() * 7\n    print_str("hi\\n")\n    return b & 0\n}\n' > "$CE_D/one.kr"
+    for ce_src in "$CE_D/one.kr" "$DIR/fixtures/dwarf_negative_advance.kr"; do
+        for ce_a in x86_64 arm64; do
+            for ce_l in "" --legacy; do
+                ce_o="$CE_D/o.$(basename "$ce_src" .kr).$ce_a$ce_l"
+                if ! "$KRC_RAW_CC" --arch=$ce_a $ce_l -g "$ce_src" -o "$ce_o" > /dev/null 2>&1; then CE_WHY="$(basename "$ce_src") $ce_a$ce_l: compile failed"; break 3; fi
+                # the highest-addressed function symbol: value, size, name
+                ce_sym=$(llvm-objdump -t "$ce_o" 2>&1 | awk '$3 == "F" && $4 == ".text" { print $1, $5, $6 }' | sort | tail -1)
+                ce_val=$((0x${ce_sym%% *})); ce_rest=${ce_sym#* }; ce_size=$((0x${ce_rest%% *})); ce_name=${ce_rest#* }
+                ce_end=$(llvm-dwarfdump --debug-line "$ce_o" 2>&1 | awk '/^0x0000/ && /end_sequence/ { print $1 }')
+                ce_hi=$(llvm-dwarfdump --debug-info "$ce_o" 2>&1 | awk -v n="(\"$ce_name\")" '/DW_TAG_subprogram/ { s = 0 } /DW_AT_name/ && $2 == n { s = 1 } s && /DW_AT_high_pc/ { v = $2; gsub(/[()]/, "", v); print v; exit }')
+                if [ "$ce_size" -le 0 ] || [ -z "$ce_end" ] || [ -z "$ce_hi" ] || [ $((ce_val + ce_size)) != $((ce_end)) ] || [ $((ce_hi)) != $((ce_end)) ]; then
+                    CE_WHY="$(basename "$ce_src") $ce_a$ce_l: last function $ce_name at $(printf '0x%x' $ce_val), st_size $ce_size, high_pc ${ce_hi:-none}, end_sequence ${ce_end:-none}"; break 3; fi
+                if [ "$ce_src" = "$CE_D/one.kr" ]; then
+                    ce_pe=$(llvm-dwarfdump --debug-line "$ce_o" 2>&1 | awk '/^0x0000/ && /prologue_end/ { printf "%s%s", s, $2; s = " " }')
+                    [ "$ce_pe" = 2 ] || { CE_WHY="one.kr $ce_a$ce_l: prologue_end on '$ce_pe', want 2"; break 3; }
+                fi
+            done
+        done
+    done
+    ce_gnote=""
+    if [ -z "$CE_WHY" ] && command -v gdb > /dev/null 2>&1; then
+        ce_gout=$(cd "$CE_D" && timeout -k 5 "$RUN_TEST_TIMEOUT" gdb -nx -batch -iex 'set debuginfod enabled off' -ex 'break main' -ex run "./o.one.$RUN_ARCH" 2>&1)
+        ce_g=$(printf '%s\n' "$ce_gout" | grep '^Breakpoint 1, ')
+        if [ -z "$ce_g" ] && printf '%s\n' "$ce_gout" | grep -qiE "ptrace|Operation not permitted|Couldn't get registers"; then
+            ce_gnote="; gdb leg skipped: $( { printf '%s\n' "$ce_gout" | grep -iE "ptrace|Couldn't get registers"; printf '%s\n' "$ce_gout" | grep -i "Operation not permitted"; } | head -1)"
+        else
+            case $ce_g in *"one.kr:2") ;; *) CE_WHY="gdb $RUN_ARCH: '$ce_g', want a stop at one.kr:2" ;; esac
+        fi
+    fi
+    rm -rf "$CE_D"
+    if [ -z "$CE_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_code_end: PASS (x86_64 and arm64, IR and --legacy$ce_gnote)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_code_end ($CE_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -35669,7 +35724,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10201) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10209) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the
