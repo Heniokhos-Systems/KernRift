@@ -25684,14 +25684,28 @@ else
     echo "  debug_no_flag: PASS"
 fi
 
-# Test: readelf can decode the line info
+# Test: readelf can decode the line info, with no complaint. It used to
+# grep for "DWARF Version" alone, which a table readelf flags on every row
+# still prints: with one file entry (index 0) and rows on file 1 it warned
+# "file index 1 >= number of files 1" and named the file <corrupt> (#693b),
+# and this row passed. Now any warning, error or <corrupt> from readelf's
+# decoded line dump, or a warning from llvm-dwarfdump when it is there, fails.
 TOTAL=$((TOTAL + 1))
-if readelf --debug-dump=line $SUITE_TMP/krc_g_$$ 2>&1 | grep -q "DWARF Version"; then
-    PASS=$((PASS + 1))
-    echo "  debug_line_valid: PASS"
-else
+DLV_D=$(readelf --debug-dump=decodedline $SUITE_TMP/krc_g_$$ 2>&1)
+DLV_DD=""
+command -v llvm-dwarfdump > /dev/null 2>&1 && DLV_DD=$(llvm-dwarfdump --debug-line $SUITE_TMP/krc_g_$$ 2>&1 | grep -iE '(^|[^a-z_])(warning|error):' | head -1)
+if ! readelf --debug-dump=line $SUITE_TMP/krc_g_$$ 2>&1 | grep -q "DWARF Version"; then
     echo "FAIL: debug_line_valid (readelf could not decode)"
     FAIL=$((FAIL + 1))
+elif printf '%s\n' "$DLV_D" | grep -qE 'readelf: (Warning|Error)|<corrupt>'; then
+    echo "FAIL: debug_line_valid (readelf: $(printf '%s\n' "$DLV_D" | grep -E 'readelf: (Warning|Error)|<corrupt>' | head -1))"
+    FAIL=$((FAIL + 1))
+elif [ -n "$DLV_DD" ]; then
+    echo "FAIL: debug_line_valid (llvm-dwarfdump: $DLV_DD)"
+    FAIL=$((FAIL + 1))
+else
+    PASS=$((PASS + 1))
+    echo "  debug_line_valid: PASS"
 fi
 
 # Test: symtab has function names
@@ -25707,6 +25721,53 @@ fi
 rm -f "$REPO_ROOT/test_tmp_$$.kr" $SUITE_TMP/krc_g_$$ $SUITE_TMP/krc_nog_$$
 
 fi  # end x86_64 + readelf gate
+
+# --- dwarf_line_file_index_valid (#693b) ------------------------------------
+# The -g line program's file table held one entry (index 0, the source
+# file) while every row used the file register's initial value 1 and
+# DW_AT_decl_file said 1: readelf printed "file index 1 >= number of files 1"
+# and <corrupt> for every row. Entries 0 and 1 now both name the source file
+# (as GCC writes them). On x86_64 and arm64, a two-function import-free
+# program: readelf's decoded lines name the source file on every row, with
+# no warning; the file table lists exactly two entries, both the file; each
+# subprogram's DW_AT_decl_file is 1 and resolves to the file in
+# llvm-dwarfdump; llvm-dwarfdump --debug-line has no warning, and
+# llvm-dwarfdump --verify passes.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1; then
+    skip_row dwarf_line_file_index_valid "no llvm-dwarfdump or readelf"
+else
+    FI_D=$(mktemp -d "$SUITE_TMP/krc_fi.XXXXXX")
+    FI_WHY=""
+    printf 'fn twice(u64 x) -> u64 {\n    u64 y = x + x\n    return y\n}\nfn main() -> u64 {\n    u64 r = twice(3)\n    return r - 6\n}\n' > "$FI_D/fidx.kr"
+    for fi_a in x86_64 arm64; do
+        fi_o="$FI_D/o.$fi_a"
+        if ! ( cd "$FI_D" && "$KRC_RAW_CC" --arch=$fi_a -g fidx.kr -o "$fi_o" > /dev/null 2>&1 ); then FI_WHY="$fi_a: compile failed"; break; fi
+        fi_dl=$(readelf --debug-dump=decodedline "$fi_o" 2>&1)
+        if printf '%s\n' "$fi_dl" | grep -qE 'readelf: (Warning|Error)|<corrupt>'; then
+            FI_WHY="$fi_a: readelf: $(printf '%s\n' "$fi_dl" | grep -E 'readelf: (Warning|Error)|<corrupt>' | head -1)"; break; fi
+        fi_rows=$(printf '%s\n' "$fi_dl" | awk '$2 ~ /^[0-9]+$/ && $3 ~ /^0x/' | wc -l)
+        fi_named=$(printf '%s\n' "$fi_dl" | awk '$1 == "fidx.kr" && $2 ~ /^[0-9]+$/ && $3 ~ /^0x/' | wc -l)
+        if [ "$fi_rows" -lt 4 ] || [ "$fi_rows" != "$fi_named" ]; then FI_WHY="$fi_a: $fi_named of $fi_rows rows name fidx.kr"; break; fi
+        fi_dd=$(llvm-dwarfdump --debug-line "$fi_o" 2>&1)
+        if printf '%s\n' "$fi_dd" | grep -qiE '(^|[^a-z_])(warning|error):'; then FI_WHY="$fi_a: llvm-dwarfdump: $(printf '%s\n' "$fi_dd" | grep -iE '(^|[^a-z_])(warning|error):' | head -1)"; break; fi
+        # --verify checks each row's file index and DW_AT_decl_file against
+        # the table; it warns that file_names[1] duplicates [0] (the GCC
+        # pair), so the verdict is its exit status and "No errors.".
+        fi_vf=$(llvm-dwarfdump --verify "$fi_o" 2>&1); fi_vrc=$?
+        if [ $fi_vrc != 0 ] || ! printf '%s\n' "$fi_vf" | grep -q '^No errors\.'; then
+            FI_WHY="$fi_a: llvm-dwarfdump --verify rc=$fi_vrc: $(printf '%s\n' "$fi_vf" | grep -iE 'error' | head -1)"; break; fi
+        fi_names=$(printf '%s\n' "$fi_dd" | grep -E '^file_names\[ *[0-9]+\]:' -A1 | grep -c 'name: "fidx.kr"')
+        fi_count=$(printf '%s\n' "$fi_dd" | grep -cE '^file_names\[ *[0-9]+\]:')
+        [ "$fi_count/$fi_names" = 2/2 ] || { FI_WHY="$fi_a: file table has $fi_count entries, $fi_names naming fidx.kr (want 2/2)"; break; }
+        fi_info=$(llvm-dwarfdump --debug-info "$fi_o" 2>&1)
+        fi_df=$(printf '%s\n' "$fi_info" | grep -c 'DW_AT_decl_file.*("\(\./\)\{0,1\}fidx.kr")')
+        [ "$fi_df" = 2 ] || { FI_WHY="$fi_a: $fi_df subprograms with DW_AT_decl_file resolving to fidx.kr (want 2): $(printf '%s\n' "$fi_info" | grep DW_AT_decl_file | head -1)"; break; }
+    done
+    rm -rf "$FI_D"
+    if [ -z "$FI_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_line_file_index_valid: PASS (x86_64 and arm64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_line_file_index_valid ($FI_WHY)"; fi
+fi
 
 # --- dwarf_sleb128_negative_advance (#693a) ---------------------------------
 # A -g line program steps back whenever a later-emitted row has a lower line

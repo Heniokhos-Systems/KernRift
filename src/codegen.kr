@@ -19256,25 +19256,33 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     emit_uleb128(1)           // directories_count = 1
     emit_byte(46); emit_byte(0)  // ".\0"
 
-    // File name table (DWARF 5): 1 file
+    // File name table (DWARF 5). Entry 0 is the primary source file and
+    // entry 1 the same file again (#693b): the line program's file register
+    // starts at 1 and DW_AT_decl_file says 1, so with entry 0 alone every
+    // row named a file that did not exist (readelf: "file index 1 >= number
+    // of files 1"). GCC writes the same pair.
     emit_byte(2)              // file_name_entry_format_count
     emit_uleb128(1)           // DW_LNCT_path
     emit_uleb128(8)           // DW_FORM_string
     emit_uleb128(2)           // DW_LNCT_directory_index
     emit_uleb128(15)          // DW_FORM_udata
-    emit_uleb128(1)           // file_names_count = 1
-    // File entry: real input basename + directory 0
-    uint64 fn_bi = 0
-    while fn_bi < name_len {
-        uint64 sp = input_path + name_start + fn_bi
-        uint64 cb = 0
-        unsafe { *(sp as uint8) -> cb }
-        uint8 b = cb
-        emit_byte(b)
-        fn_bi = fn_bi + 1
+    emit_uleb128(2)           // file_names_count = 2
+    // Each entry: real input basename + directory 0
+    uint64 fn_rep = 0
+    while fn_rep < 2 {
+        uint64 fn_bi = 0
+        while fn_bi < name_len {
+            uint64 sp = input_path + name_start + fn_bi
+            uint64 cb = 0
+            unsafe { *(sp as uint8) -> cb }
+            uint8 b = cb
+            emit_byte(b)
+            fn_bi = fn_bi + 1
+        }
+        emit_byte(0)
+        emit_uleb128(0)           // directory_index = 0
+        fn_rep = fn_rep + 1
     }
-    emit_byte(0)
-    emit_uleb128(0)           // directory_index = 0
 
     // Patch header_length
     uint64 header_end = out_len
