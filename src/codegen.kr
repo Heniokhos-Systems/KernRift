@@ -19746,12 +19746,19 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
                 emit_u32_le(dv_name_off)          // DW_AT_name
                 emit_u32_le(u64_type_off)         // DW_AT_type ref4 (all u64 for now)
                 if wdk == 1 {
-                    // In a physical register: DW_OP_reg<N> (N < 32).
-                    // For N >= 32 would use DW_OP_regx, but KernRift's
-                    // regalloc caps well below that.
-                    emit_uleb128(1)               // exprloc length
-                    uint8 rop = 0x50 + (wdso & 0x1F)
-                    emit_byte(rop)
+                    // In a register, by its DWARF number (ir_dwarf_reg_of,
+                    // #790): DW_OP_reg<N> below 32, else DW_OP_regx N
+                    // (arm64's v8-v15 are 72-79; x86_64's xmm8-15 are 25-32).
+                    if wdso < 32 {
+                        emit_uleb128(1)           // exprloc length
+                        uint8 rop = 0x50 + wdso
+                        emit_byte(rop)
+                    } else {
+                        // N <= 95, a one-byte ULEB.
+                        emit_uleb128(2)           // exprloc length
+                        emit_byte(0x90)           // DW_OP_regx
+                        emit_uleb128(wdso)
+                    }
                 } else {
                     // Spilled: DW_OP_fbreg <offset>.
                     if wdso < 64 {

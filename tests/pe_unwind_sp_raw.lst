@@ -6,7 +6,7 @@ codegen.kr|asm_emit_x86|if asm_match(sptr, 0, "popfq", 5) != 0 && slen == 5 { em
 codegen.kr|asm_emit_x86|if asm_match(sptr, 0, "pushfq", 6) != 0 && slen == 6 { emit_byte(0x9C); return }|1|the inline assembler; an asm block reports once as an op/node (X14, L9)
 codegen.kr|asm_emit_x86|if pr >= 8 { emit_byte(0x41); emit_byte(0x50 + (pr - 8)) } else { emit_byte(0x50 + pr) }|1|the inline assembler; an asm block reports once as an op/node (X14, L9)
 codegen.kr|asm_emit_x86|if qr >= 8 { emit_byte(0x41); emit_byte(0x58 + (qr - 8)) } else { emit_byte(0x58 + qr) }|1|the inline assembler; an asm block reports once as an op/node (X14, L9)
-codegen.kr|emit_elf_debug_footer|uint8 rop = 0x50 + (wdso & 0x1F)|1|DWARF data byte, not code
+codegen.kr|emit_elf_debug_footer|uint8 rop = 0x50 + wdso|1|DWARF data byte, not code
 codegen.kr|emit_elf_lkm|emit_byte(0x48); emit_byte(0x83); emit_byte(0xc4); emit_byte(0x08)|2|Linux kernel-module stub (target_os != 2)
 codegen.kr|emit_elf_lkm|emit_byte(0x48); emit_byte(0x83); emit_byte(0xec); emit_byte(0x08)|2|Linux kernel-module stub (target_os != 2)
 codegen.kr|emit_pop_rcx|emit_byte(0x59)|1|Linux/macOS file_size temporaries only (L11: codegen.kr emit_push_rax/emit_pop_rcx callers are non-Windows)

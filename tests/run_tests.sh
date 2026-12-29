@@ -25982,6 +25982,70 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_prologue_end_at_body_entry ($PE_WHY)"; fi
 fi
 
+# --- dwarf_var_register_numbers (#790) ----------------------------------------
+# A -g variable in a register is DW_OP_reg<N>/DW_OP_regx N, N its DWARF
+# number. x86_64's DWARF numbers are not the hardware encodings: DWARF
+# counts rax rdx rcx rbx rsi rdi rbp rsp, r8-r15, then xmm0-15 at 17-32, so
+# a variable in rsi, rdi or rbp was described as rbp, rsp or rdi; an f64 in
+# an xmm home as its unused stack slot (fbreg); on arm64 an f64 in a d8-d15
+# home as an x-register (v0-v31 are DWARF 64-95). On x86_64 and arm64, from
+# the code itself: each parameter's DIE names the register its load in the
+# entry block writes (the instructions from the entry to the prologue_end
+# row, #788, that move a value into a register, less the x86_64/arm64
+# scratch rax/x9) -- eight u64 parameters (two of them stack-passed on
+# x86_64) and two f64 ones beside a u64; the f64 local acc is in an
+# xmm/v8-v15 register. readelf decodes the DIEs, llvm-objdump the code.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1 || ! command -v readelf > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+    skip_row dwarf_var_register_numbers "no llvm-dwarfdump, readelf or llvm-objdump"
+else
+    VR_D=$(mktemp -d "$SUITE_TMP/krc_vr.XXXXXX")
+    VR_WHY=""
+    printf 'fn f8(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) -> u64 {\n    u64 s = a + c + e + g + h\n    return s - 25 + b - b + d - d + f - f\n}\nfn main() -> u64 {\n    return f8(1, 2, 3, 4, 5, 6, 7, 9)\n}\n' > "$VR_D/p8.kr"
+    printf 'fn fsum(f64 x, f64 y, u64 n) -> u64 {\n    f64 acc = x\n    u64 i = 0\n    while i < n {\n        acc = acc * y + x\n        i = i + 1\n    }\n    if acc > 100.0 { return 1 }\n    return 0\n}\nfn main() -> u64 {\n    return fsum(1.5, 2.0, 3)\n}\n' > "$VR_D/fl.kr"
+    # "name reg" for each variable DIE of function $2 in $1, from readelf.
+    vr_locs() {
+        readelf --debug-dump=info "$1" 2>/dev/null | awk -v F="$2" '
+            /DW_TAG_subprogram/ { infn = 0 }
+            /DW_AT_name/ { n = $NF; if (sub_next) { infn = (n == F); sub_next = 0 } else if (infn) cur = n }
+            /DW_TAG_subprogram/ { sub_next = 1 }
+            /DW_AT_location/ && infn { r = $0; sub(/.*\(/, "", r); sub(/\)\)?.*/, "", r); if (r ~ /fbreg/) r = "stack"; print cur, r }'
+    }
+    # Registers written by the moves from function $2's entry to its
+    # prologue_end row, in order, less the scratch register.
+    vr_loads() {
+        vr_lo=$(llvm-dwarfdump --debug-info "$1" 2>/dev/null | grep -A4 "DW_AT_name.*(\"$2\")" | sed -n 's/.*DW_AT_low_pc.*(\(0x[0-9a-f]*\)).*/\1/p')
+        # The function's prologue_end row: the first one past its entry.
+        vr_pe=$(llvm-dwarfdump --debug-line "$1" 2>/dev/null | awk '/^0x0000/ && /prologue_end/ { print $1 }' \
+            | while read vr_x; do if [ $((vr_x)) -gt $((vr_lo)) ]; then echo $vr_x; break; fi; done)
+        llvm-objdump -d --no-show-raw-insn --start-address=$vr_lo --stop-address=$vr_pe "$1" 2>/dev/null \
+            | awk -v A="$3" '$2 ~ /^(movq|movl|mov|fmov)$/ {
+                if (A == "x86_64") { d = $NF } else { d = $3; sub(/,$/, "", d) }
+                sub(/^%/, "", d); if (d ~ /^d[0-9]+$/) d = "v" substr(d, 2)
+                if (d != "rax" && d != "x9" && d != "eax" && d != "w9") print d }'
+    }
+    for vr_a in x86_64 arm64; do
+        for vr_f in p8 fl; do
+            vr_o="$VR_D/$vr_f.$vr_a"
+            if ! "$KRC_RAW_CC" --arch=$vr_a -g "$VR_D/$vr_f.kr" -o "$vr_o" > /dev/null 2>&1; then VR_WHY="$vr_f $vr_a: compile failed"; break 2; fi
+            vr_fn=f8; vr_pn="a b c d e f g h"; [ $vr_f = fl ] && { vr_fn=fsum; vr_pn="x y n"; }
+            vr_l=$(vr_locs "$vr_o" $vr_fn)
+            vr_want=$(vr_loads "$vr_o" $vr_fn $vr_a | paste -sd' ')
+            vr_got=$(for vr_p in $vr_pn; do printf '%s\n' "$vr_l" | awk -v P=$vr_p '$1 == P { print $2; exit }'; done | paste -sd' ')
+            vr_nw=$(printf '%s\n' $vr_pn | wc -l)
+            if [ "$vr_got" != "$vr_want" ] || [ $(printf '%s\n' $vr_want | wc -l) != $vr_nw ]; then
+                VR_WHY="$vr_f $vr_a: parameters ($vr_pn) described as '$vr_got', loaded into '$vr_want'"; break 2; fi
+            if [ $vr_f = fl ]; then
+                vr_acc=$(printf '%s\n' "$vr_l" | awk '$1 == "acc" { print $2; exit }')
+                case "$vr_a:$vr_acc" in x86_64:xmm[0-9]*|arm64:v8|arm64:v9|arm64:v1[0-5]) ;; *) VR_WHY="fl $vr_a: acc described as '$vr_acc', want an xmm / v8-v15 register"; break 2 ;; esac
+            fi
+        done
+    done
+    rm -rf "$VR_D"
+    if [ -z "$VR_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_var_register_numbers: PASS (x86_64 and arm64, u64 and f64)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_var_register_numbers ($VR_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -28437,8 +28501,8 @@ fi
 
 # --- Xtensa LX6 stack arrays + memory intrinsics (merged Task 4+5) boot test ---
 # mem_stack.kr exercises IR_STACK_ADDR (32) together with IR_MEMSET (76) /
-# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5198 emits IR_STACK_ADDR for a local
-# array only ever paired with the IR_MEMSET zero-init at ir.kr:5207, so
+# IR_MEMCPY (72) / IR_MEMCMP (88) — ir.kr:5225 emits IR_STACK_ADDR for a local
+# array only ever paired with the IR_MEMSET zero-init at ir.kr:5234, so
 # the two can't be tested apart. Part 1: `u32[4] a` prints a[0] BEFORE any
 # write (proves the implicit zero-init), fills a[i]=i+1, prints the sum.
 # Part 2: explicit `memset(b,65,8)` + `memcpy(c,b,4)` builtins, c[0] printed
