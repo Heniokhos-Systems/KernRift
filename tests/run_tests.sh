@@ -26212,6 +26212,62 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_call_statement_lines ($CS_WHY)"; fi
 fi
 
+# --- dwarf_many_variables (#800) ----------------------------------------------
+# The -g variable table held 4096 entries and dropped every later variable
+# without a word: in the program below (45 functions of a parameter and 100
+# locals, then main's s -- 4546 variables) llvm-dwarfdump found 4055
+# variables and 41 parameters, and g41-g44 had no variable DIEs at all. The
+# table now doubles. On x86_64 and arm64, IR and --legacy: every gN has its
+# formal parameter p and its 100 variables vN_0 .. vN_99, main has s (4501
+# variables, 45 parameters in all), and --verify passes.
+TOTAL=$((TOTAL + 1))
+if ! command -v llvm-dwarfdump > /dev/null 2>&1; then
+    skip_row dwarf_many_variables "no llvm-dwarfdump"
+else
+    MV_D=$(mktemp -d "$SUITE_TMP/krc_mv.XXXXXX")
+    MV_WHY=""
+    {
+        mv_f=0
+        while [ $mv_f -lt 45 ]; do
+            printf 'fn g%d(u64 p) -> u64 {\n' $mv_f
+            mv_k=0; while [ $mv_k -lt 100 ]; do printf '    u64 v%d_%d = p + %d\n' $mv_f $mv_k $mv_k; mv_k=$((mv_k + 1)); done
+            printf '    return v%d_0 + v%d_99 - p - p - 99\n}\n' $mv_f $mv_f
+            mv_f=$((mv_f + 1))
+        done
+        printf 'fn main() -> u64 {\n    u64 s = 0\n'
+        mv_f=0; while [ $mv_f -lt 45 ]; do printf '    s = s + g%d(1)\n' $mv_f; mv_f=$((mv_f + 1)); done
+        printf '    return s\n}\n'
+    } > "$MV_D/mv.kr"
+    for mv_a in x86_64 arm64; do
+        for mv_l in "" --legacy; do
+            mv_o="$MV_D/o.$mv_a$mv_l"
+            if ! "$KRC_RAW_CC" --arch=$mv_a $mv_l -g "$MV_D/mv.kr" -o "$mv_o" > /dev/null 2>&1; then MV_WHY="$mv_a$mv_l: compile failed"; break 2; fi
+            # "function P|V name" per child DIE, then per function: its
+            # parameters and how many of its variables are named vN_0..vN_99
+            mv_bad=$(llvm-dwarfdump --debug-info "$mv_o" 2>&1 | awk '
+                /DW_TAG_subprogram/ { t = "S"; next }
+                /DW_TAG_formal_parameter/ { t = "P"; next }
+                /DW_TAG_variable/ { t = "V"; next }
+                /DW_TAG_/ { t = ""; next }
+                /DW_AT_name/ && t != "" { n = $2; gsub(/[()"]/, "", n)
+                    if (t == "S") fn = n
+                    else if (t == "P") { np++; par[fn] = par[fn] n }
+                    else { nv++; if (fn ~ /^g[0-9]+$/ && n ~ ("^v" substr(fn, 2) "_[0-9]+$")) own[fn]++; else if (fn == "main" && n == "s") ms = 1 }
+                    t = "" }
+                END {
+                    for (f = 0; f < 45; f++) { g = "g" f; if (par[g] != "p" || own[g] != 100) { print g ": parameters \"" par[g] "\", " own[g] + 0 " of its 100 variables"; exit } }
+                    if (!ms) { print "main has no s"; exit }
+                    if (nv != 4501 || np != 45) print nv " variables and " np " parameters, want 4501 and 45"
+                }')
+            if [ -n "$mv_bad" ]; then MV_WHY="$mv_a$mv_l: $mv_bad"; break 2; fi
+            if ! llvm-dwarfdump --verify "$mv_o" 2>&1 | grep -q '^No errors\.'; then MV_WHY="$mv_a$mv_l: llvm-dwarfdump --verify fails"; break 2; fi
+        done
+    done
+    rm -rf "$MV_D"
+    if [ -z "$MV_WHY" ]; then PASS=$((PASS + 1)); echo "  dwarf_many_variables: PASS (4546 variables, x86_64 and arm64, IR and --legacy)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: dwarf_many_variables ($MV_WHY)"; fi
+fi
+
 # --- IR backend test ---
 echo ""
 echo "--- IR backend test ---"
@@ -35505,7 +35561,7 @@ done
 # file_read; nr 8 is file_size twice), so a regression to the coarse "syscall"
 # label -- or a cross-wired name, which is worse -- must fail here.
 # println_str and time_ns are deliberately absent. The legacy backend shares
-# ONE lowering for print_str/println_str (src/codegen.kr:10188) and names it
+# ONE lowering for print_str/println_str (src/codegen.kr:10194) and names it
 # "print_str" for both, and its time_ns() body reaches the emitter through the
 # surrounding exit() first -- so asserting either name here would be asserting
 # something untrue. Both builtins ARE covered, on both arches, by the

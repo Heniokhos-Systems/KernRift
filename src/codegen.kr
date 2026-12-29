@@ -599,8 +599,14 @@ fn debug_var_record(uint64 fn_idx, uint64 name_tok, uint64 stack_offset) {
 @export
 fn debug_var_record_loc(uint64 fn_idx, uint64 name_tok, uint64 loc_value, uint64 loc_kind) {
     if debug_info_mode == 0 { return }
-    if debug_var_table == 0 { debug_var_table = cg_alloc(debug_var_cap * 16) }
-    if debug_var_count >= debug_var_cap { return }
+    if debug_var_table == 0 { debug_var_table = cg_alloc_or_die(debug_var_cap * 16, "the -g variable table") }
+    // Grows by doubling. It stopped at 4096 entries and dropped every
+    // later variable without a word, so a large -g program's functions
+    // past that point had no variable DIEs (#800).
+    if debug_var_count >= debug_var_cap {
+        debug_var_table = grow_buf(debug_var_table, debug_var_cap * 16, debug_var_cap * 32)
+        debug_var_cap = debug_var_cap * 2
+    }
     uint64 entry = debug_var_table + debug_var_count * 16
     uint32 fi = fn_idx
     unsafe { *(entry as uint32) = fi }
@@ -19626,7 +19632,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     // And every debug_var name.
     uint64 ds_var_name_offs = 0
     if debug_var_count > 0 {
-        ds_var_name_offs = cg_alloc(debug_var_count * 8)
+        ds_var_name_offs = cg_alloc_or_die(debug_var_count * 8, "the -g variable name table")
         uint64 dvi = 0
         while dvi < debug_var_count {
             uint64 dve = debug_var_table + dvi * 16
@@ -19710,6 +19716,50 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         tdi = tdi + 1
     }
 
+    // The variables grouped by function, once (#800): dv_fn_first[f] ..
+    // dv_fn_first[f + 1] index dv_by_fn, which lists function f's entries in
+    // recording order (a counting sort). Each subprogram below walks only its
+    // own. Scanning the whole table per function was O(functions x
+    // variables), bounded only while the table stopped at 4096 entries.
+    uint64 dv_fn_first = cg_alloc_or_die((fn_count + 1) * 8, "the -g variable index")
+    memset(dv_fn_first, 0, (fn_count + 1) * 8)
+    uint64 dv_by_fn = cg_alloc_or_die(debug_var_count * 8 + 8, "the -g variable index")
+    uint64 dvc = 0
+    while dvc < debug_var_count {
+        uint32 dvc_fn = 0
+        uint64 dvc_e = debug_var_table + dvc * 16
+        unsafe { *(dvc_e as uint32) -> dvc_fn }
+        uint64 wdvc_fn = dvc_fn
+        if wdvc_fn < fn_count {
+            uint64 cslot = dv_fn_first + (wdvc_fn + 1) * 8
+            store64(cslot, load64(cslot) + 1)
+        }
+        dvc = dvc + 1
+    }
+    uint64 dvf = 0
+    while dvf < fn_count {
+        uint64 nslot2 = dv_fn_first + (dvf + 1) * 8
+        store64(nslot2, load64(nslot2) + load64(dv_fn_first + dvf * 8))
+        dvf = dvf + 1
+    }
+    // Fill: a cursor per function, starting at its first slot.
+    uint64 dv_cur = cg_alloc_or_die(fn_count * 8 + 8, "the -g variable index")
+    memcpy(dv_cur, dv_fn_first, fn_count * 8 + 8)
+    dvc = 0
+    while dvc < debug_var_count {
+        uint32 dvc_fn2 = 0
+        uint64 dvc_e2 = debug_var_table + dvc * 16
+        unsafe { *(dvc_e2 as uint32) -> dvc_fn2 }
+        uint64 wdvc_fn2 = dvc_fn2
+        if wdvc_fn2 < fn_count {
+            uint64 curslot = dv_cur + wdvc_fn2 * 8
+            uint64 pos = load64(curslot)
+            store64(dv_by_fn + pos * 8, dvc)
+            store64(curslot, pos + 1)
+        }
+        dvc = dvc + 1
+    }
+
     // One subprogram DIE per function.
     uint64 di_fi = 0
     while di_fi < fn_count {
@@ -19750,8 +19800,9 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         emit_byte(0)                          // sleb128 offset = 0
         // DW_FORM_flag_present — no bytes
 
-        // Variable DIE children — every debug_var_table entry tagged
-        // with this function's index. Location: DW_OP_fbreg <offset>.
+        // Variable DIE children — this function's debug_var_table entries
+        // (dv_by_fn, above), in recording order. Location: a register or
+        // DW_OP_fbreg <offset>.
         // Two passes: the parameters first, as DW_TAG_formal_parameter
         // (abbrev 5), then the other variables (abbrev 4). A parameter is a
         // variable whose name token lies in the function's parameter list,
@@ -19764,8 +19815,10 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         uint64 dv_plist_end = dbg_param_list_end(wfti)
         uint64 dv_pass = 0
         while dv_pass < 2 {
-            uint64 dvji = 0
-            while dvji < debug_var_count {
+            uint64 dvk = load64(dv_fn_first + di_fi * 8)
+            uint64 dvk_end = load64(dv_fn_first + (di_fi + 1) * 8)
+            while dvk < dvk_end {
+                uint64 dvji = load64(dv_by_fn + dvk * 8)
                 uint64 dve2 = debug_var_table + dvji * 16
                 uint32 dv_fn_idx = 0
                 unsafe { *(dve2 as uint32) -> dv_fn_idx }
@@ -19837,7 +19890,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
                         }
                     }
                 }
-                dvji = dvji + 1
+                dvk = dvk + 1
             }
             dv_pass = dv_pass + 1
         }
