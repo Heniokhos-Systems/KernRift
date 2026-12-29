@@ -38475,21 +38475,56 @@ else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_page_cross_x86_64 ($LKM_WHY)"; f
 # without __kmalloc_noprof/kfree 1. The other 11 shapes make sure every mode
 # still builds and checks. Green on the unfixed compiler too (no check,
 # overrun inside the page): lkm_strtab_page_cross_x86_64 is the red row.
+# #811: PCI-driver mode alone is refused (its registration calls live in the
+# misc-device bodies), so the four PCI-only shapes must fail with that
+# message and leave no .ko; the other eight build and check.
 TOTAL=$((TOTAL + 1))
 LKM_WHY=""
 for LKM_MP in "1 0:misc" "0 1:pci" "1 1:misc+pci"; do
     for LKM_AD in "0 0" "1 0" "0 1" "1 1"; do
         python3 "$DIR/helpers/lkm_gen.py" min ${LKM_MP%%:*} $LKM_AD > "$LKM_DIR/ms.kr"
         rm -f "$LKM_DIR/ms.ko"
-        if ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/ms.kr" -o "$LKM_DIR/ms.ko" > "$LKM_DIR/ms.err" 2>&1; then
+        if [ "${LKM_MP#*:}" = pci ]; then
+            if $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/ms.kr" -o "$LKM_DIR/ms.ko" > "$LKM_DIR/ms.err" 2>&1 || [ -e "$LKM_DIR/ms.ko" ] \
+               || ! grep -qF "krc: @module_register_pci_driver requires @module_register_misc_device" "$LKM_DIR/ms.err"; then
+                LKM_WHY="$LKM_WHY [pci alone alloc/dealloc=$LKM_AD: not refused with the #811 message: $(head -1 "$LKM_DIR/ms.err" | cut -c1-120)]"
+            fi
+        elif ! $KRC --arch=x86_64 --emit=lkm "$LKM_DIR/ms.kr" -o "$LKM_DIR/ms.ko" > "$LKM_DIR/ms.err" 2>&1; then
             LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(grep -m1 "error:" "$LKM_DIR/ms.err" | cut -c1-140)]"
         elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_DIR/ms.ko" ${LKM_MP#*:} 2>&1); then
             LKM_WHY="$LKM_WHY [${LKM_MP#*:} alloc/dealloc=$LKM_AD: $(tail -1 <<< "$LKM_O" | cut -c1-140)]"
         fi
     done
 done
-if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_min_shapes_x86_64: PASS (12 minimal misc/PCI/both x alloc/dealloc modules build and check)"
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_strtab_min_shapes_x86_64: PASS (8 minimal misc/both x alloc/dealloc modules build and check; 4 PCI-only refused)"
 else FAIL=$((FAIL + 1)); echo "FAIL: lkm_strtab_min_shapes_x86_64 ($LKM_WHY)"; fi
+
+# lkm_relocs_without_extern_call_x86_64 (#805): emit_elf_lkm wrote .rela.text
+# only when the module's code made an extern call, but the section also holds
+# every static-variable reference (PC32 against .data) and the misc-device /
+# PCI-driver init and cleanup sites. A module with statics, or a device mode,
+# and no extern call of its own lost them all: the fields stayed 0, so a load
+# read code bytes and a store wrote into .text. Three fixtures, IR and
+# --legacy, checked by lkm_check.py, which now also requires every .rela.text
+# entry to patch a zero RIP-relative disp32 or call rel32 inside .text:
+# lkm_static_no_extern (data4: exactly four PC32 against .data), a misc device
+# (misc_register/misc_deregister and _lkm_miscdev) and misc+PCI (those plus
+# the six PCI entries); none holds a syscall byte pair. Red on the unfixed
+# compiler: no .rela.text in any of the six.
+TOTAL=$((TOTAL + 1))
+LKM_WHY=""
+for LKM_FX in lkm_static_no_extern:basic+data4+nosyscall lkm_misc_no_extern_call:misc+nosyscall lkm_misc_pci_no_extern_call:misc+pci+nosyscall; do
+    for LKM_L in "" --legacy; do
+        LKM_K="$LKM_DIR/${LKM_FX%%:*}$LKM_L.ko"
+        if ! $KRC --arch=x86_64 $LKM_L --emit=lkm "$DIR/fixtures/${LKM_FX%%:*}.kr" -o "$LKM_K" > "$LKM_DIR/rx.err" 2>&1; then
+            LKM_WHY="$LKM_WHY [${LKM_FX%%:*}$LKM_L: $(grep -m1 "error" "$LKM_DIR/rx.err" | cut -c1-120)]"
+        elif ! LKM_O=$(python3 "$DIR/helpers/lkm_check.py" "$LKM_K" "${LKM_FX#*:}" 2>&1); then
+            LKM_WHY="$LKM_WHY [${LKM_FX%%:*}$LKM_L: $(tail -1 <<< "$LKM_O" | cut -c1-160)]"
+        fi
+    done
+done
+if [ -z "$LKM_WHY" ]; then PASS=$((PASS + 1)); echo "  lkm_relocs_without_extern_call_x86_64: PASS (static, misc and misc+PCI modules with no extern call keep their .rela.text, IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lkm_relocs_without_extern_call_x86_64 ($LKM_WHY)"; fi
 
 # lkm_modinfo_long_strings_x86_64 (#692): .modinfo was built in a fixed
 # 1024-byte buffer with no bound; a 4100-character @module_description ran

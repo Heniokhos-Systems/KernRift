@@ -1,0 +1,14 @@
+// #805: a misc-device module whose own code calls no extern. The generated
+// init/cleanup still call misc_register / misc_deregister on _lkm_miscdev; those
+// four .rela.text entries were dropped with the rest of the section.
+@module_license("GPL")
+@module_name("lkm805m")
+@module_register_misc_device("lkm805m")
+
+extern fn misc_register(uint64 dev) -> int32
+extern fn misc_deregister(uint64 dev) -> int32
+
+@lkm_ioctl_handler
+fn drv_ioctl(uint64 file, uint64 cmd, uint64 arg) -> int64 {
+    return 0
+}

@@ -1,0 +1,14 @@
+// #805: a module with a static and no extern call. Its four accesses to cnt
+// (a load and a store in each of init and exit) need R_X86_64_PC32 entries
+// against .data; emit_elf_lkm dropped the whole .rela.text when there was no
+// extern call, so they kept displacement 0.
+static u64 cnt = 0
+@module_init
+fn i() -> u64 {
+    cnt = cnt + 1
+    return 0
+}
+@module_exit
+fn e() {
+    cnt = cnt + 2
+}

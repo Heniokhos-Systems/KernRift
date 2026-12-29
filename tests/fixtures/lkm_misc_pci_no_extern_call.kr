@@ -1,0 +1,25 @@
+// #805: misc-device plus PCI-driver mode, no extern call in the user code. The
+// generated bodies need ten .rela.text entries (misc 4, PCI 6); all were dropped.
+@module_license("GPL")
+@module_name("lkm805p")
+@module_register_misc_device("lkm805p")
+@module_register_pci_driver("lkm805p")
+
+extern fn misc_register(uint64 dev) -> int32
+extern fn misc_deregister(uint64 dev) -> int32
+extern fn __pci_register_driver(uint64 drv, uint64 owner, uint64 name) -> int32
+extern fn pci_unregister_driver(uint64 drv)
+
+@pci_probe_handler
+fn driver_probe(uint64 pdev, uint64 id) -> int64 {
+    return 0
+}
+
+@pci_remove_handler
+fn driver_remove(uint64 pdev) {
+}
+
+@lkm_ioctl_handler
+fn driver_ioctl(uint64 file, uint64 cmd, uint64 arg) -> int64 {
+    return 0
+}

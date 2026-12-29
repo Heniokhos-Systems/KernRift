@@ -20524,6 +20524,15 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // Task 3's init wiring must not reach for these vars.
     uint64 pci_probe_code_off = 0
     uint64 pci_remove_code_off = 0
+    // #811: the __pci_register_driver / pci_unregister_driver calls live in
+    // the generated misc-device init/cleanup bodies, so PCI-driver mode needs
+    // misc-device mode (docs/LKM.md). Alone it built a module that never
+    // registered its driver, with six .rela.text entries aimed past .text.
+    if pci_drv_mode != 0 && misc_dev_mode == 0 {
+        uint64 wmsg_811 = "krc: @module_register_pci_driver requires @module_register_misc_device (its generated init/exit bodies make the registration calls)\n"
+        write(2, wmsg_811, str_len(wmsg_811))
+        fatal_exit()
+    }
     if pci_drv_mode != 0 {
         pci_probe_code_off = fn_lookup(module_info_pci_probe_fn())
         if pci_probe_code_off == 0xFFFFFFFF {
@@ -20868,8 +20877,12 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     // .rela.text\0 (11 bytes), then .modinfo\0 (9), then
     // .gnu.linkonce.this_module\0 (26), then
     // .rela.gnu.linkonce.this_module\0 (31).
+    // .rela.text is present whenever any entry goes in it -- the same terms
+    // as rela_text_count below: extern calls, the misc-device and PCI-driver
+    // init/cleanup sites, and static-variable references (#805: a module
+    // with statics or a device mode but no extern call lost them all).
     uint64 has_relocs = 0
-    if extern_call_count > 0 { has_relocs = 1 }
+    if extern_call_count > 0 || static_fixup_count > 0 || misc_dev_mode != 0 || pci_drv_mode != 0 { has_relocs = 1 }
 
     // shstrtab layout extension (Phase A.1.4): + four more section
     // names for .note.Linux + __versions family. Empirically required
@@ -21794,7 +21807,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     pi = 0
     while pi < rela_text_align_pad { emit_byte(0); pi = pi + 1 }
 
-    // ---- Emit .rela.text (if has externs) ----
+    // ---- Emit .rela.text (if it has any entry, #805) ----
     if has_relocs != 0 {
         uint64 user_rela_count = extern_call_count
         uint64 ri = 0
@@ -22162,7 +22175,7 @@ fn emit_elf_lkm(uint64 text_len, uint64 data_len, uint64 arch) {
     emit_u64_le(32)
     emit_u64_le(0)
 
-    // Section 13: .rela.text (if has externs)
+    // Section 13: .rela.text (if it has any entry, #805)
     if has_relocs != 0 {
         emit_u32_le(shstr_rela_text_off)
         emit_u32_le(4)             // SHT_RELA
